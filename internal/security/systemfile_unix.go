@@ -25,13 +25,13 @@ const (
 	SystemConfigLockPerm os.FileMode = 0o600
 )
 
-// AgentGroupID returns the gid of AgentGroup, or ErrAgentGroupMissing.
+// AgentGroupID returns the gid of AgentGroup, or ErrGroupMissing.
 func AgentGroupID() (int, error) {
 	g, err := user.LookupGroup(AgentGroup)
 	if err != nil {
 		var unknown user.UnknownGroupError
 		if errors.As(err, &unknown) {
-			return 0, ErrAgentGroupMissing
+			return 0, ErrGroupMissing.With(nil, AgentGroup)
 		}
 		return 0, errcode.New(errcode.AccountNotChanged).With(err, "look up group "+AgentGroup)
 	}

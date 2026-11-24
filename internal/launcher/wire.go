@@ -35,9 +35,13 @@ import (
 const Version = 2
 
 // AgentAccount is the system account the network agent runs as: the only
-// peer the launcher serves, and the login of a run_as_agent session.
-// It is _localport on macOS and localport elsewhere.
+// peer the launcher serves, and never a session login. It is _localport on
+// macOS and localport elsewhere.
 const AgentAccount = agentaccount.Name
+
+// SessionAccount is the login of every session of a session_account device:
+// an account that owns nothing and belongs to no other group.
+const SessionAccount = agentaccount.Session
 
 // MaxMessage bounds one request or response body in bytes.
 const MaxMessage = 4 << 10

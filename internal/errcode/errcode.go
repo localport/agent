@@ -85,17 +85,17 @@ const (
 	PackageManagerExecutable Code = "AG013"
 	SessionAppInvalid        Code = "AG014"
 
-	RunAsAgentFiles      Code = "AG020"
-	RunLocked            Code = "AG021"
-	SessionsNeedService  Code = "AG022"
-	HostCapability       Code = "AG023"
-	LoginsWithoutSession Code = "AG024"
-	SessionWithoutLogins Code = "AG025"
-	DesktopWithoutTarget Code = "AG026"
-	FilesRootMissing     Code = "AG027"
-	InvalidLocalConfig   Code = "AG028"
-	RunAsAgentLogins     Code = "AG029"
-	ForwardingTerminal   Code = "AG030"
+	SessionAccountUnsupported Code = "AG020"
+	RunLocked                 Code = "AG021"
+	SessionsNeedService       Code = "AG022"
+	HostCapability            Code = "AG023"
+	LoginsWithoutSession      Code = "AG024"
+	SessionWithoutLogins      Code = "AG025"
+	DesktopWithoutTarget      Code = "AG026"
+	FilesRootMissing          Code = "AG027"
+	InvalidLocalConfig        Code = "AG028"
+	SessionAccountLogins      Code = "AG029"
+	ForwardingTerminal        Code = "AG030"
 
 	NoDevice         Code = "AG031"
 	NoDeviceStarts   Code = "AG032"
@@ -188,14 +188,14 @@ const (
 	AccountMissing          Code = "AG137"
 	AccountNotChanged       Code = "AG138"
 	SystemNeedsRoot         Code = "AG139"
-	AgentGroupMissing       Code = "AG140"
+	SystemGroupMissing      Code = "AG140"
 	LocalConfigUnusable     Code = "AG141"
 	LocalConfigBusy         Code = "AG142"
 	LocalConfigNotWritten   Code = "AG143"
 	TunnelConfigInvalid     Code = "AG144"
 	LogFileUnusable         Code = "AG145"
 	TokenFileUnreadable     Code = "AG146"
-	AgentAccountUnsafe      Code = "AG147"
+	SystemAccountUnsafe     Code = "AG147"
 	UnknownCommand          Code = "AG148"
 	StoreBusy               Code = "AG149"
 	DeviceNotNamed          Code = "AG150"
@@ -237,7 +237,7 @@ var registry = []Entry{
 	{PackageManagerExecutable, "Package manager executable", "a localport installed by a package manager cannot run as the device service"},
 	{SessionAppInvalid, "Session app invalid", "Localport.app beside the localport executable is missing or not signed by Localport"},
 
-	{RunAsAgentFiles, "Files with run_as_agent", "files on a device that runs sessions as the agent account needs a files root: set one with --files-root DIR"},
+	{SessionAccountUnsupported, "session_account on Windows", "session_account is not available on Windows, where sessions log on as the login"},
 	{RunLocked, "Devices already running", "localport is already running the devices of this config"},
 	{SessionsNeedService, "Sessions need the device service", "terminal and files sessions run only under the installed device service, because the session launcher serves only its account"},
 	{HostCapability, "Terminal, files or forwarding with a host", "terminal, files and forwarding act on this machine only and cannot be enabled with a host"},
@@ -246,7 +246,7 @@ var registry = []Entry{
 	{DesktopWithoutTarget, "Desktop without target", "desktop needs an rdp or vnc target"},
 	{FilesRootMissing, "Files root missing", "files root is not an existing directory"},
 	{InvalidLocalConfig, "Invalid local config", "invalid local config"},
-	{RunAsAgentLogins, "Logins with run_as_agent", "a device that runs sessions as the agent account names no logins"},
+	{SessionAccountLogins, "Logins with session_account", "a device with session_account takes no logins, since its sessions run as " + agentaccount.Session},
 	{ForwardingTerminal, "Forwarding without terminal", "forwarding rides an ssh connection and needs terminal enabled"},
 
 	{NoDevice, "No enrolled device", "no enrolled device"},
@@ -343,17 +343,17 @@ var registry = []Entry{
 	{InvalidArgument, "Invalid argument", "an argument or flag value was refused"},
 	{InvalidConfigValue, "Invalid config value", "a config value was refused"},
 	{UnsupportedHere, "Not supported on this OS", "not supported on this operating system"},
-	{AccountMissing, "Agent account missing", "the agent account " + agentaccount.Name + " does not exist; create it with: sudo localport service install"},
-	{AccountNotChanged, "Agent account not changed", "the agent account " + agentaccount.Name + " could not be created, looked up or inspected"},
+	{AccountMissing, "System account missing", "a localport system account does not exist; run sudo localport service install"},
+	{AccountNotChanged, "System account not changed", "a localport system account or group could not be created, looked up or inspected"},
 	{SystemNeedsRoot, "Needs root", "only root or an elevated Administrator changes the device config directory"},
-	{AgentGroupMissing, "Agent group missing", "the group " + agentaccount.Name + " does not exist; create it with: sudo localport service install"},
+	{SystemGroupMissing, "System group missing", "a localport system group does not exist; run sudo localport service install"},
 	{LocalConfigUnusable, "Local config unusable", "the local config cannot be located, read, secured or locked"},
 	{LocalConfigBusy, "Local config busy", "another localport command is still changing the local config"},
 	{LocalConfigNotWritten, "Local config not written", "the local config could not be written"},
 	{TunnelConfigInvalid, "Invalid tunnel config", "the tunnel config file cannot be read or holds an invalid entry"},
 	{LogFileUnusable, "Log file unusable", "the --log-file path cannot be opened as the agent's log"},
 	{TokenFileUnreadable, "Token file unreadable", "the token file named by the _FILE variable cannot be read"},
-	{AgentAccountUnsafe, "Agent account unsafe", "the agent account " + agentaccount.Name + " can log in or reaches other users' files; remove it, then run: sudo localport service install"},
+	{SystemAccountUnsafe, "System account unsafe", "a localport system account can log in or reaches more than it needs; remove it, then run sudo localport service install"},
 	{UnknownCommand, "Unknown command", "no such localport command"},
 	{StoreBusy, "Credential store busy", "localport service uninstall --purge is deleting the device credentials; retry when it finishes"},
 	{DeviceNotNamed, "Device not named", "several devices are enrolled on this machine; name one, or give --all"},

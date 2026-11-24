@@ -534,3 +534,21 @@ func TestShellUsable(t *testing.T) {
 		}
 	}
 }
+
+// A login that resolves to the agent account's uid is refused under any
+// name, and so is every login when the agent account cannot be resolved.
+func TestNotAgentAccount(t *testing.T) {
+	prev := agentAccountUID
+	t.Cleanup(func() { agentAccountUID = prev })
+	agentAccountUID = func() (uint32, error) { return 990, nil }
+	if err := notAgentAccount(account{Name: "pi", UID: 1000}); err != nil {
+		t.Fatalf("another account = %v, want accepted", err)
+	}
+	if err := notAgentAccount(account{Name: "alias", UID: 990}); err == nil {
+		t.Fatal("an account with the agent account's uid was accepted")
+	}
+	agentAccountUID = func() (uint32, error) { return 0, errors.New("nss down") }
+	if err := notAgentAccount(account{Name: "pi", UID: 1000}); err == nil {
+		t.Fatal("a login was accepted while the agent account could not be resolved")
+	}
+}

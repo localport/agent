@@ -257,19 +257,28 @@ func TestRemoveAgentDirsKeepsCredentials(t *testing.T) {
 	}
 }
 
-// Purge keeps the account and names the host's commands that remove it.
+// Purge keeps the accounts and the status group and names the host's
+// commands that remove each.
 func TestKeptAccountNoticeNamesTheRemoval(t *testing.T) {
-	got := keptAccountNotice([]string{"/usr/sbin/userdel", "localport"}, []string{"/usr/sbin/groupdel", "localport"})
-	if !strings.Contains(got, "kept the account "+service.AgentAccount) || !strings.Contains(got, "sudo /usr/sbin/userdel localport, then sudo /usr/sbin/groupdel localport") {
-		t.Fatalf("notice = %q", got)
+	got := keptAccountNotice(service.Removal{Name: "localport", Commands: [][]string{{"/usr/sbin/userdel", "localport"}, {"/usr/sbin/groupdel", "localport"}}})
+	if want := "kept localport (it may own files elsewhere); to remove it: sudo /usr/sbin/userdel localport, then sudo /usr/sbin/groupdel localport"; got != want {
+		t.Fatalf("notice = %q, want %q", got, want)
 	}
 	if runtime.GOOS == "darwin" {
-		want := "kept the account _localport (it may own files elsewhere); to remove it: sudo /usr/bin/dscl . -delete /Users/_localport, then sudo /usr/bin/dscl . -delete /Groups/_localport if the group remains"
-		if got := keptAccountNotice(service.AccountRemoval()); got != want {
+		removals := service.AccountRemoval()
+		var names []string
+		for _, r := range removals {
+			names = append(names, r.Name)
+		}
+		if want := []string{service.AgentAccount, service.SessionAccount, service.StatusGroup}; !slices.Equal(names, want) {
+			t.Fatalf("macOS removals name %q, want %q", names, want)
+		}
+		want := "kept _localport-status (it may own files elsewhere); to remove it: sudo /usr/bin/dscl . -delete /Groups/_localport-status"
+		if got := keptAccountNotice(removals[2]); got != want {
 			t.Fatalf("macOS notice = %q, want %q", got, want)
 		}
 	}
-	if got := keptAccountNotice(nil, nil); !strings.Contains(got, "package that created it owns it") {
+	if got := keptAccountNotice(service.Removal{Name: "localport"}); !strings.Contains(got, "package that created it owns it") {
 		t.Fatalf("notice without a tool = %q", got)
 	}
 }

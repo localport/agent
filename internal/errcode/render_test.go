@@ -277,25 +277,25 @@ func TestRenderPlainChains(t *testing.T) {
 	}
 }
 
-// The account codes name the platform's agent account: _localport on macOS, else localport.
-func TestAccountCodesNameThePlatformAccount(t *testing.T) {
+// Account codes cover several accounts, so the detail names one; AG038 names
+// the platform's agent account itself.
+func TestAccountCodesNameTheAccountInTheDetail(t *testing.T) {
 	account := "localport"
 	if runtime.GOOS == "darwin" {
 		account = "_localport"
 	}
 	for code, want := range map[errcode.Code]string{
-		errcode.AccountMissing:     "the agent account " + account + " does not exist; create it with: sudo localport service install [AG137]",
-		errcode.AccountNotChanged:  "the agent account " + account + " could not be created, looked up or inspected [AG138]",
-		errcode.AgentGroupMissing:  "the group " + account + " does not exist; create it with: sudo localport service install [AG140]",
-		errcode.AgentChildStart:    "localport could not start itself as the agent account " + account + " [AG038]",
-		errcode.AgentAccountUnsafe: "the agent account " + account + " can log in or reaches other users' files; remove it, then run: sudo localport service install: it is a member of staff [AG147]",
+		errcode.AccountMissing:      "a localport system account does not exist; run sudo localport service install: localport-session [AG137]",
+		errcode.AccountNotChanged:   "a localport system account or group could not be created, looked up or inspected: localport-session [AG138]",
+		errcode.SystemGroupMissing:  "a localport system group does not exist; run sudo localport service install: localport-session [AG140]",
+		errcode.SystemAccountUnsafe: "a localport system account can log in or reaches more than it needs; remove it, then run sudo localport service install: localport-session [AG147]",
 	} {
-		detail := ""
-		if code == errcode.AgentAccountUnsafe {
-			detail = "it is a member of staff"
-		}
-		if text, _ := errcode.Render(errcode.New(code).With(nil, detail)); text != want {
+		if text, _ := errcode.Render(errcode.New(code).With(nil, "localport-session")); text != want {
 			t.Errorf("%s: Render = %q, want %q", code, text, want)
 		}
+	}
+	want := "localport could not start itself as the agent account " + account + " [AG038]"
+	if text, _ := errcode.Render(errcode.New(errcode.AgentChildStart).With(nil, "")); text != want {
+		t.Errorf("AG038: Render = %q, want %q", text, want)
 	}
 }

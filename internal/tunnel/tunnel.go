@@ -233,9 +233,10 @@ type Options struct {
 	Capabilities []string
 	Logins       []string
 	Desktop      []string
-	// SessionAuth and RunAsAgent are reported on Register for display only.
-	SessionAuth string
-	RunAsAgent  bool
+	// SessionAuth and SessionAccount are reported on Register for display
+	// only.
+	SessionAuth    string
+	SessionAccount bool
 	// FullDiskAccess is reported on Register and by device_report, for
 	// display only; nil reports none.
 	FullDiskAccess *FullDiskAccessState
@@ -1854,7 +1855,7 @@ func (t *Tunnel) registerPayload(nonce string) *proto.RegisterPayload {
 		Logins:          t.opts.Logins,
 		Desktop:         t.opts.Desktop,
 		SessionAuth:     t.opts.SessionAuth,
-		RunAsAgent:      t.opts.RunAsAgent,
+		SessionAccount:  t.opts.SessionAccount,
 		FullDiskAccess:  fda,
 	}
 }

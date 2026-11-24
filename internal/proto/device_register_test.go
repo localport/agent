@@ -10,12 +10,12 @@ import (
 // authenticates it, and reports what the device enabled locally.
 func TestDeviceRegisterOmitsTheTokenAndCarriesCapabilities(t *testing.T) {
 	raw, err := json.Marshal(&RegisterPayload{
-		Kind:         KindDevice,
-		Capabilities: []string{"terminal", "desktop"},
-		Logins:       []string{"pi"},
-		Desktop:      []string{"rdp"},
-		SessionAuth:  "no_pam",
-		RunAsAgent:   true,
+		Kind:           KindDevice,
+		Capabilities:   []string{"terminal", "desktop"},
+		Logins:         []string{"pi"},
+		Desktop:        []string{"rdp"},
+		SessionAuth:    "no_pam",
+		SessionAccount: true,
 		// FullDiskAccess left empty, as off macOS.
 	})
 	if err != nil {
@@ -26,7 +26,7 @@ func TestDeviceRegisterOmitsTheTokenAndCarriesCapabilities(t *testing.T) {
 		t.Errorf("device Register sends a token: %s", s)
 	}
 	for _, want := range []string{`"capabilities":["terminal","desktop"]`, `"logins":["pi"]`, `"desktop":["rdp"]`,
-		`"session_auth":"no_pam"`, `"run_as_agent":true`} {
+		`"session_auth":"no_pam"`, `"session_account":true`} {
 		if !strings.Contains(s, want) {
 			t.Errorf("Register %s lacks %s", s, want)
 		}
@@ -35,7 +35,7 @@ func TestDeviceRegisterOmitsTheTokenAndCarriesCapabilities(t *testing.T) {
 		t.Errorf("Register %s carries full_disk_access off macOS", s)
 	}
 	mac, _ := json.Marshal(&RegisterPayload{Kind: KindDevice, SessionAuth: "pam", FullDiskAccess: "denied"})
-	if !strings.Contains(string(mac), `"full_disk_access":"denied"`) || strings.Contains(string(mac), `"run_as_agent"`) {
+	if !strings.Contains(string(mac), `"full_disk_access":"denied"`) || strings.Contains(string(mac), `"session_account"`) {
 		t.Errorf("macOS Register %s", mac)
 	}
 	bind, _ := json.Marshal(&MuxBindPayload{SessionID: "s"})

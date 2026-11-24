@@ -62,6 +62,8 @@ type launchd struct {
 	plistPath string
 	// logDir is launchdAgentLogDir outside tests.
 	logDir string
+	// pamDir receives darwinPAMServices; /etc/pam.d outside tests.
+	pamDir string
 	// account resolves the agent account's ids (LookupAccount).
 	account func() (Account, error)
 	run     runner
@@ -97,10 +99,18 @@ func (l launchd) plists() []string {
 
 func target(label string) string { return "system/" + label }
 
-// Check refuses a plist without the ManagedBy marker, and a loaded job whose
-// plist is not ours.
-func (l launchd) Check() ([]string, error) {
+// checkOwnedFiles refuses a plist or PAM service file without its marker.
+func (l launchd) checkOwnedFiles() error {
 	if err := checkOwned(plistMarker, l.plists()...); err != nil {
+		return err
+	}
+	return checkOwned(scriptMarker, pamServicePaths(l.pamDir)...)
+}
+
+// Check refuses a plist or PAM service file without the ManagedBy marker, and
+// a loaded job whose plist is not ours.
+func (l launchd) Check() ([]string, error) {
+	if err := l.checkOwnedFiles(); err != nil {
 		return nil, err
 	}
 	for _, j := range l.jobs() {
@@ -120,11 +130,11 @@ func (l launchd) Check() ([]string, error) {
 
 func (l launchd) Installed() (bool, error) { return owned(l.plistPath, plistMarker) }
 
-// Install installs the launcher bundle beside exe (sessionApp.install),
-// writes both plists and boots each daemon out and in again, the launcher
-// first, so the agent's first session finds its socket.
+// Install installs the launcher bundle beside exe, writes the PAM services the
+// helper runs and both plists, and boots each daemon out and in again, the
+// launcher first so the agent's first session finds its socket.
 func (l launchd) Install(ctx context.Context, exe string) error {
-	if err := checkOwned(plistMarker, l.plists()...); err != nil {
+	if err := l.checkOwnedFiles(); err != nil {
 		return err
 	}
 	acct, err := l.account()
@@ -142,6 +152,9 @@ func (l launchd) Install(ctx context.Context, exe string) error {
 		return err
 	}
 	if err := l.app.install(ctx, exe); err != nil {
+		return err
+	}
+	if err := writePAMServices(l.pamDir); err != nil {
 		return err
 	}
 	for _, j := range l.jobs() {
@@ -177,16 +190,23 @@ func (l launchd) Reload(ctx context.Context) error {
 	return err
 }
 
-// Uninstall boots both daemons out and removes their plists and the
-// launcher bundle. Whichever of them a partial install or removal left is
-// removed too; ErrNotInstalled only when none is there.
+// Uninstall boots both daemons out and removes their plists, the PAM
+// services and the launcher bundle. Whichever of them a partial install or
+// removal left is removed too; ErrNotInstalled only when none is there.
 func (l launchd) Uninstall(ctx context.Context) error {
-	if err := checkOwned(plistMarker, l.plists()...); err != nil {
+	if err := l.checkOwnedFiles(); err != nil {
 		return err
 	}
 	installed := l.app.installed()
 	for _, p := range l.plists() {
 		exists, err := owned(p, plistMarker)
+		if err != nil {
+			return err
+		}
+		installed = installed || exists
+	}
+	for _, p := range pamServicePaths(l.pamDir) {
+		exists, err := owned(p, scriptMarker)
 		if err != nil {
 			return err
 		}
@@ -200,6 +220,11 @@ func (l launchd) Uninstall(ctx context.Context) error {
 			return err
 		}
 		if err := removeOwned(j.plist, plistMarker); err != nil && !errors.Is(err, ErrNotInstalled) {
+			return err
+		}
+	}
+	for _, p := range pamServicePaths(l.pamDir) {
+		if err := removeOwned(p, scriptMarker); err != nil && !errors.Is(err, ErrNotInstalled) {
 			return err
 		}
 	}

@@ -45,12 +45,12 @@ var (
 // and no login.defs.
 func TestLinuxAccountShapeAcceptsASystemAccount(t *testing.T) {
 	linuxDatabases(t, safePasswd, safeShadow, safeGroup, "SYS_UID_MAX 999\n")
-	if err := linuxAccountShape(Account{UID: 998, GID: 997}); err != nil {
+	if err := linuxAccountShape(agentAccount, Account{UID: 998, GID: 997}); err != nil {
 		t.Fatalf("a system account = %v, want accepted", err)
 	}
 	openwrt := AgentAccount + ":x:32768:32768:" + AgentAccount + ":/var/run/" + AgentAccount + ":/bin/false\n"
 	linuxDatabases(t, openwrt, AgentAccount+":x:0:0:99999:7:::\n", AgentAccount+":x:32768:\n", "")
-	if err := linuxAccountShape(Account{UID: 32768, GID: 32768}); err != nil {
+	if err := linuxAccountShape(agentAccount, Account{UID: 32768, GID: 32768}); err != nil {
 		t.Fatalf("an OpenWrt account = %v, want accepted", err)
 	}
 }
@@ -77,8 +77,8 @@ func TestLinuxAccountShapeRefusesAnUnsafeAccount(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			linuxDatabases(t, c.passwd, c.shadow, c.group, c.defs)
-			err := linuxAccountShape(c.acct)
-			if !errors.Is(err, errcode.New(errcode.AgentAccountUnsafe)) || !strings.Contains(err.Error(), c.want) {
+			err := linuxAccountShape(agentAccount, c.acct)
+			if !errors.Is(err, errcode.New(errcode.SystemAccountUnsafe)) || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("linuxAccountShape = %v, want AG147 naming %q", err, c.want)
 			}
 		})
@@ -96,14 +96,14 @@ func TestLinuxAccountShapeWithoutTheShadow(t *testing.T) {
 	if err := os.Chmod(shadowPath, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := linuxAccountShape(Account{UID: 998, GID: 997}); !errors.Is(err, ErrPasswordUnchecked) {
+	if err := linuxAccountShape(agentAccount, Account{UID: 998, GID: 997}); !errors.Is(err, ErrPasswordUnchecked) {
 		t.Fatalf("unreadable shadow = %v, want ErrPasswordUnchecked", err)
 	}
-	if err := linuxAccountShape(Account{UID: 0, GID: 997}); !errors.Is(err, errcode.New(errcode.AgentAccountUnsafe)) {
+	if err := linuxAccountShape(agentAccount, Account{UID: 0, GID: 997}); !errors.Is(err, errcode.New(errcode.SystemAccountUnsafe)) {
 		t.Fatalf("unreadable shadow, uid 0 = %v, want AG147", err)
 	}
 	linuxDatabases(t, safePasswd, "", safeGroup, "")
-	if err := linuxAccountShape(Account{UID: 998, GID: 997}); err != nil {
+	if err := linuxAccountShape(agentAccount, Account{UID: 998, GID: 997}); err != nil {
 		t.Fatalf("no shadow database = %v, want accepted", err)
 	}
 }
@@ -111,8 +111,29 @@ func TestLinuxAccountShapeWithoutTheShadow(t *testing.T) {
 // An account whose group has no entry has the wrong primary group (AG147).
 func TestLinuxAccountShapeWithoutTheGroup(t *testing.T) {
 	linuxDatabases(t, safePasswd, safeShadow, "root:x:0:\n", "")
-	err := linuxAccountShape(Account{UID: 998, GID: 997})
-	if !errors.Is(err, errcode.New(errcode.AgentAccountUnsafe)) || !strings.Contains(err.Error(), "primary group") {
+	err := linuxAccountShape(agentAccount, Account{UID: 998, GID: 997})
+	if !errors.Is(err, errcode.New(errcode.SystemAccountUnsafe)) || !strings.Contains(err.Error(), "primary group") {
 		t.Fatalf("no group entry = %v, want AG147 naming the primary group", err)
+	}
+}
+
+// The session account has the agent account's shape and may belong to no
+// group but its own: membership in the agent or status group is refused.
+func TestLinuxSessionAccountShape(t *testing.T) {
+	passwd := SessionAccount + ":x:996:995:Localport sessions:/nonexistent:/usr/sbin/nologin\n"
+	shadow := SessionAccount + ":!*:19000::::::\n"
+	base := AgentAccount + ":x:997:\n" + SessionAccount + ":x:995:\n" + StatusGroup + ":x:994:\n"
+	linuxDatabases(t, passwd, shadow, base, "SYS_UID_MAX 999\n")
+	if err := linuxAccountShape(sessionAccount, Account{UID: 996, GID: 995}); err != nil {
+		t.Fatalf("a session account in its own group only = %v, want accepted", err)
+	}
+	for g, line := range map[string]string{AgentAccount: AgentAccount + ":x:997:", StatusGroup: StatusGroup + ":x:994:"} {
+		group := strings.Replace(base, line, line+SessionAccount, 1)
+		linuxDatabases(t, passwd, shadow, group, "SYS_UID_MAX 999\n")
+		err := linuxAccountShape(sessionAccount, Account{UID: 996, GID: 995})
+		var coded *errcode.Error
+		if !errors.As(err, &coded) || coded.Code != errcode.SystemAccountUnsafe || !strings.Contains(coded.Detail, SessionAccount+": it is a member of "+g) {
+			t.Errorf("member of %s: linuxAccountShape = %v, want AG147 naming it", g, err)
+		}
 	}
 }

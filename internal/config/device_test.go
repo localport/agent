@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/localport/agent/internal/agentaccount"
+
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/ports"
@@ -36,7 +38,7 @@ func TestLocalDeviceEqualSeesEveryField(t *testing.T) {
 		"FilesRoot":      func(d *LocalDevice) { d.FilesRoot = "/srv" },
 		"RDP":            func(d *LocalDevice) { d.RDP = "localhost:3389" },
 		"VNC":            func(d *LocalDevice) { d.VNC = "localhost:5900" },
-		"RunAsAgent":     func(d *LocalDevice) { d.RunAsAgent = true },
+		"SessionAccount": func(d *LocalDevice) { d.SessionAccount = true },
 		"Paused":         func(d *LocalDevice) { d.Paused = true },
 	}
 	if n := reflect.TypeFor[LocalDevice]().NumField(); n != len(edits) {
@@ -277,7 +279,10 @@ func TestLocalConfigValidation(t *testing.T) {
 		{"rdp port zero", device("    enable: [desktop]\n    rdp: 127.0.0.1:0\n"), "linux", `rdp: "127.0.0.1:0" has no port between 1 and 65535`},
 		{"vnc without host", device("    enable: [desktop]\n    vnc: :5900\n"), "linux", `vnc: ":5900" is not HOST:PORT`},
 		{"terminal without logins", device("    enable: [terminal]\n"), "linux", "terminal and files need at least one login"},
-		{"files as the agent account without files_root", device("    enable: [files]\n    run_as_agent: true\n"), "linux", "needs a files root: set one with --files-root DIR"},
+		{"session_account on windows", device("    enable: [terminal]\n    session_account: true\n"), "windows", "session_account is not available on Windows"},
+		{"session_account with logins", device("    enable: [terminal]\n    session_account: true\n    logins: [pi]\n"), "linux", "takes no logins"},
+		{"agent account as a login", device("    enable: [terminal]\n    logins: [" + agentaccount.Name + "]\n"), "linux", `login "` + agentaccount.Name + `" is a localport system account`},
+		{"session account as a login", device("    enable: [terminal]\n    logins: [" + agentaccount.Session + "]\n"), "linux", `login "` + agentaccount.Session + `" is a localport system account`},
 		{"files_root relative", device("    files_root: home/pi\n"), "linux", `files_root: "home/pi" is not an absolute path`},
 		{"second document", device("") + "---\nversion: 2\ndevices: []\n", "linux", "more than one YAML document"},
 		{"second document unparsable", device("") + "---\n: [\n", "linux", "more than one YAML document"},
@@ -303,8 +308,9 @@ func TestLocalConfigValidation(t *testing.T) {
 		{"files on windows", device("    enable: [terminal, files]\n    logins: [admin]\n"), "windows"},
 		{"password logins on windows", device("    enable: [terminal]\n    logins: [admin, bob@corp.example]\n    password_logins: [bob@corp.example]\n"), "windows"},
 		{"bare device", device(""), "linux"},
-		{"files as the agent account in a files_root", device("    enable: [files]\n    run_as_agent: true\n    files_root: " + dir + "\n"), "linux"},
-		{"terminal as the agent account", device("    enable: [terminal]\n    run_as_agent: true\n"), "linux"},
+		{"files as the session account in a files_root", device("    enable: [files]\n    session_account: true\n    files_root: " + dir + "\n"), "linux"},
+		{"files as the session account without a files_root", device("    enable: [files]\n    session_account: true\n"), "linux"},
+		{"terminal as the session account", device("    enable: [terminal]\n    session_account: true\n"), "darwin"},
 		// An unmounted volume must not stop the devices from loading.
 		{"files_root missing", device("    files_root: " + filepath.Join(dir, "missing") + "\n"), "linux"},
 		{"files_root a file", device("    files_root: " + file + "\n"), "linux"},

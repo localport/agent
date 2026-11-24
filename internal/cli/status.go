@@ -102,8 +102,8 @@ func printStatusDevices(ctx context.Context, w io.Writer) error {
 		for i, c := range d.Enable {
 			enable[i] = string(c)
 		}
-		fmt.Fprintf(w, "device     %s\n  state    %s\n  enable   %s\n  logins   %s\n  run_as_agent %t\n",
-			d.Identity, deviceState(doc, store, d), listOrNone(enable), listOrNone(d.Logins), d.RunAsAgent)
+		fmt.Fprintf(w, "device     %s\n  state    %s\n  enable   %s\n  logins   %s\n  session_account %t\n",
+			d.Identity, deviceState(doc, store, d), listOrNone(enable), listOrNone(d.Logins), d.SessionAccount)
 		if len(d.PasswordLogins) > 0 {
 			fmt.Fprintf(w, "  password_logins %s\n", listOrNone(d.PasswordLogins))
 		}

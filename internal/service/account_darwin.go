@@ -60,12 +60,13 @@ func lstatDirOwner(path string) (ownerIDs, bool) {
 	return ownerIDs{uid: int(st.Uid), gid: int(st.Gid)}, true
 }
 
-// createAccount creates the hidden user with dscl in the role-account shape,
-// with the ids accountIDs picks for it, and its group when missing. A group
-// of that name that already exists keeps its gid, so files it owns keep their
-// group. It never runs sysadminctl, which writes a ShadowHash and adds the
-// account to staff.
-func createAccount(ctx context.Context, run runner, identityDir string) error {
+// createAccount creates the hidden user sa with dscl in the role-account
+// shape, with the ids accountIDs picks for it, and its group when missing. A
+// group of that name that already exists keeps its gid, so files it owns
+// keep their group. identityDir is empty for the session account, which owns
+// no directory. It never runs sysadminctl, which writes a ShadowHash and adds
+// the account to staff.
+func createAccount(ctx context.Context, run runner, sa systemAccount, identityDir string) error {
 	uids, err := run(ctx, dsclPath, ".", "-list", "/Users", "UniqueID")
 	if err != nil {
 		return err
@@ -74,20 +75,19 @@ func createAccount(ctx context.Context, run runner, identityDir string) error {
 	if err != nil {
 		return err
 	}
-	owner, hasOwner := identityDirOwner(identityDir)
-	uid, gid, err := accountIDs(uids, gids, owner, hasOwner)
+	var owner ownerIDs
+	hasOwner := false
+	if identityDir != "" {
+		owner, hasOwner = identityDirOwner(identityDir)
+	}
+	uid, gid, err := accountIDs(uids, gids, sa.name, owner, hasOwner)
 	if err != nil {
 		return err
 	}
-	group := "/Groups/" + AgentAccount
-	usr := "/Users/" + AgentAccount
+	usr := "/Users/" + sa.name
 	var steps [][]string
-	if _, found := listedID(gids, AgentAccount); !found {
-		steps = [][]string{
-			{".", "-create", group},
-			{".", "-create", group, "PrimaryGroupID", strconv.Itoa(gid)},
-			{".", "-create", group, "Password", accountPassword},
-		}
+	if _, found := listedID(gids, sa.name); !found {
+		steps = groupSteps(sa.name, gid)
 	}
 	for _, args := range append(steps, [][]string{
 		{".", "-create", usr},
@@ -95,10 +95,43 @@ func createAccount(ctx context.Context, run runner, identityDir string) error {
 		{".", "-create", usr, "PrimaryGroupID", strconv.Itoa(gid)},
 		{".", "-create", usr, "UserShell", accountShell},
 		{".", "-create", usr, "NFSHomeDirectory", accountHomeDir},
-		{".", "-create", usr, "RealName", accountDescription},
+		{".", "-create", usr, "RealName", sa.description},
 		{".", "-create", usr, "Password", accountPassword},
 		{".", "-create", usr, "IsHidden", "1"},
 	}...) {
+		if _, err := run(ctx, dsclPath, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// groupSteps are the dscl arguments that create the group name with gid.
+func groupSteps(name string, gid int) [][]string {
+	group := "/Groups/" + name
+	return [][]string{
+		{".", "-create", group},
+		{".", "-create", group, "PrimaryGroupID", strconv.Itoa(gid)},
+		{".", "-create", group, "Password", accountPassword},
+	}
+}
+
+// createGroup creates the group name with dscl and the first id free as both
+// a uid and a gid in the account range.
+func createGroup(ctx context.Context, run runner, name string) error {
+	uids, err := run(ctx, dsclPath, ".", "-list", "/Users", "UniqueID")
+	if err != nil {
+		return err
+	}
+	gids, err := run(ctx, dsclPath, ".", "-list", "/Groups", "PrimaryGroupID")
+	if err != nil {
+		return err
+	}
+	gid, err := freeSystemID(uids, gids, name)
+	if err != nil {
+		return err
+	}
+	for _, args := range groupSteps(name, gid) {
 		if _, err := run(ctx, dsclPath, args...); err != nil {
 			return err
 		}
@@ -110,14 +143,14 @@ func createAccount(ctx context.Context, run runner, identityDir string) error {
 // outputs. The uid is the identity directory owner's when that uid lies in
 // the account range and no account holds it, so the credentials keep their
 // owner and no key material is chowned; otherwise it is the first id free as
-// both a uid and a gid. The directory's gid grants nothing (the directory is
-// 0700, its files 0600), so it does not decide reuse. An existing agent group
-// keeps its gid. A new group takes the first of the directory's gid, the uid
-// and a fresh id that lies in the range and is held by no group.
-func accountIDs(uids, gids string, owner ownerIDs, hasOwner bool) (uid, gid int, err error) {
-	groupGID, groupFound := listedID(gids, AgentAccount)
+// both a uid and a gid. An existing group of the account's name keeps its
+// gid; a new group takes the directory's gid or the uid when in range and
+// free, else a fresh id. The directory's gid grants nothing (the directory is
+// 0700), so it does not decide uid reuse.
+func accountIDs(uids, gids, name string, owner ownerIDs, hasOwner bool) (uid, gid int, err error) {
+	groupGID, groupFound := listedID(gids, name)
 	if !hasOwner || !inAccountRange(owner.uid) || idListed(uids, owner.uid) {
-		id, err := freeSystemID(uids, gids)
+		id, err := freeSystemID(uids, gids, name)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -134,22 +167,23 @@ func accountIDs(uids, gids string, owner ownerIDs, hasOwner bool) (uid, gid int,
 			return owner.uid, id, nil
 		}
 	}
-	gid, err = freeSystemID(uids, gids)
+	gid, err = freeSystemID(uids, gids, name)
 	return owner.uid, gid, err
 }
 
 func inAccountRange(id int) bool { return id >= accountIDFirst && id < accountIDLimit }
 
-// checkAccountShape refuses, with AgentAccountUnsafe, an account that can log
+// checkAccountShape refuses, with SystemAccountUnsafe, an account that can log
 // in or reaches other users' files: an authentication authority, a password
 // other than "*", a shell other than /usr/bin/false, a primary group other
-// than the agent group, a uid outside the account range, or membership in a
-// privileged group. dsmemberutil resolves nested and implicit membership.
-// localport never edits an existing account to fit.
-func checkAccountShape(ctx context.Context, run runner, acct Account) error {
-	out, err := run(ctx, dsclPath, ".", "-read", "/Users/"+AgentAccount)
+// than its own, a uid outside the account range, or membership in a
+// privileged group; the session account also in the agent or status group.
+// dsmemberutil resolves nested and implicit membership. localport never
+// edits an existing account to fit.
+func checkAccountShape(ctx context.Context, run runner, sa systemAccount, acct Account) error {
+	out, err := run(ctx, dsclPath, ".", "-read", "/Users/"+sa.name)
 	if err != nil {
-		return errAccount.With(err, "read "+AgentAccount)
+		return errAccount.With(err, "read "+sa.name)
 	}
 	gids, err := run(ctx, dsclPath, ".", "-list", "/Groups", "PrimaryGroupID")
 	if err != nil {
@@ -166,14 +200,18 @@ func checkAccountShape(ctx context.Context, run runner, acct Account) error {
 	if !slices.Equal(rec["UserShell"], []string{accountShell}) {
 		unsafe = append(unsafe, "its shell is not "+accountShell)
 	}
-	if gid, found := listedID(gids, AgentAccount); !found || gid != acct.GID {
-		unsafe = append(unsafe, "its primary group is not "+AgentAccount)
+	if gid, found := listedID(gids, sa.name); !found || gid != acct.GID {
+		unsafe = append(unsafe, "its primary group is not "+sa.name)
 	}
 	if !inAccountRange(acct.UID) {
 		unsafe = append(unsafe, fmt.Sprintf("its uid %d is outside %d-%d", acct.UID, accountIDFirst, accountIDLimit-1))
 	}
-	for _, g := range privilegedGroups {
-		member, err := isMember(ctx, run, g)
+	forbidden := privilegedGroups
+	if sa.ownGroupOnly {
+		forbidden = append(slices.Clone(privilegedGroups), AgentAccount, StatusGroup)
+	}
+	for _, g := range forbidden {
+		member, err := isMember(ctx, run, sa.name, g)
 		if err != nil {
 			return errAccount.With(err, "check membership in "+g)
 		}
@@ -182,15 +220,15 @@ func checkAccountShape(ctx context.Context, run runner, acct Account) error {
 		}
 	}
 	if len(unsafe) > 0 {
-		return errcode.New(errcode.AgentAccountUnsafe).With(nil, strings.Join(unsafe, "; "))
+		return errcode.New(errcode.SystemAccountUnsafe).With(nil, sa.name+": "+strings.Join(unsafe, "; "))
 	}
 	return nil
 }
 
-// isMember reports whether the agent account is a member of group, from
+// isMember reports whether the account name is a member of group, from
 // dsmemberutil's answer. Any other answer is an error.
-func isMember(ctx context.Context, run runner, group string) (bool, error) {
-	out, err := run(ctx, dsmemberutilPath, "checkmembership", "-U", AgentAccount, "-G", group)
+func isMember(ctx context.Context, run runner, name, group string) (bool, error) {
+	out, err := run(ctx, dsmemberutilPath, "checkmembership", "-U", name, "-G", group)
 	if err != nil {
 		return false, err
 	}
@@ -235,9 +273,16 @@ func dsclRecord(out string) map[string][]string {
 	return rec
 }
 
-// accountRemoval is the dscl commands that delete the user and the group.
-func accountRemoval() (usr, group []string) {
-	return []string{dsclPath, ".", "-delete", "/Users/" + AgentAccount}, []string{dsclPath, ".", "-delete", "/Groups/" + AgentAccount}
+// accountRemoval is the dscl commands that delete each user and its group,
+// and the status group.
+func accountRemoval() []Removal {
+	out := make([]Removal, 0, 3)
+	for _, name := range []string{AgentAccount, SessionAccount} {
+		out = append(out, Removal{Name: name, Commands: [][]string{
+			{dsclPath, ".", "-delete", "/Users/" + name}, {dsclPath, ".", "-delete", "/Groups/" + name},
+		}})
+	}
+	return append(out, Removal{Name: StatusGroup, Commands: [][]string{{dsclPath, ".", "-delete", "/Groups/" + StatusGroup}}})
 }
 
 // dsclIDs parses a `dscl . -list <path> <id key>` output, one "name id" per
@@ -270,9 +315,9 @@ func idListed(out string, id int) (listed bool) {
 	return listed
 }
 
-// freeSystemID returns the first id in [accountIDFirst, accountIDLimit) that
-// is neither a uid nor a gid in the dscl -list outputs.
-func freeSystemID(uids, gids string) (int, error) {
+// freeSystemID returns the first id in [accountIDFirst, accountIDLimit) that no
+// uid or gid in the dscl -list outputs holds; name only labels the error.
+func freeSystemID(uids, gids, name string) (int, error) {
 	used := map[int]bool{}
 	for _, out := range []string{uids, gids} {
 		dsclIDs(out, func(_ string, id int) { used[id] = true })
@@ -282,5 +327,5 @@ func freeSystemID(uids, gids string) (int, error) {
 			return id, nil
 		}
 	}
-	return 0, fmt.Errorf("no id between %d and %d is free for the account %s", accountIDFirst, accountIDLimit-1, AgentAccount)
+	return 0, fmt.Errorf("no id between %d and %d is free for %s", accountIDFirst, accountIDLimit-1, name)
 }

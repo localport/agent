@@ -97,11 +97,11 @@ func TestSystemConfigWriteRefusesNonRoot(t *testing.T) {
 
 func TestSystemConfigWriteNamesInstallWhenGroupMissing(t *testing.T) {
 	f := systemTestFile(t, true)
-	agentGroupID = func() (int, error) { return 0, security.ErrAgentGroupMissing }
+	agentGroupID = func() (int, error) { return 0, security.ErrGroupMissing }
 	cfg := systemTestConfig()
 	err := WriteLocal(f, cfg, cfg.Devices[0].Identity)
-	if !errors.Is(err, security.ErrAgentGroupMissing) {
-		t.Fatalf("WriteLocal without the group = %v, want ErrAgentGroupMissing", err)
+	if !errors.Is(err, security.ErrGroupMissing) {
+		t.Fatalf("WriteLocal without the group = %v, want ErrGroupMissing", err)
 	}
 }
 

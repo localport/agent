@@ -87,13 +87,13 @@ func TestDeviceOptionsCarryTheSpec(t *testing.T) {
 	spec := config.DeviceSpec{
 		Name: "gw-01", Identity: "tun12345.gw-01", Host: "10.0.0.5", Edge: "eu.edge.localport.dev:443",
 		Capabilities: []string{"terminal"}, Logins: []string{"pi"}, Desktop: []string{"vnc"},
-		SessionAuth: "pam", RunAsAgent: true, FullDiskAccess: fda,
+		SessionAuth: "pam", SessionAccount: true, FullDiskAccess: fda,
 	}
 	opts := deviceOptions(spec)
 	if opts.Identity != spec.Identity || opts.Label != spec.Name || opts.ClientName != spec.Name || opts.Host != spec.Host || opts.Edge != spec.Edge {
 		t.Fatalf("options identity=%q label=%q client=%q host=%q edge=%q", opts.Identity, opts.Label, opts.ClientName, opts.Host, opts.Edge)
 	}
-	if len(opts.Capabilities) != 1 || len(opts.Logins) != 1 || len(opts.Desktop) != 1 || opts.SessionAuth != "pam" || !opts.RunAsAgent || opts.FullDiskAccess.Load() != "granted" {
+	if len(opts.Capabilities) != 1 || len(opts.Logins) != 1 || len(opts.Desktop) != 1 || opts.SessionAuth != "pam" || !opts.SessionAccount || opts.FullDiskAccess.Load() != "granted" {
 		t.Fatalf("session settings not carried: %+v", opts)
 	}
 	if opts.Credential != nil {

@@ -191,10 +191,16 @@ jobs:
           sudo apt-get install -qq -y --no-install-recommends libpam0g-dev >/dev/null
           sudo install -m 0644 packaging/pam/localport.debian /etc/pam.d/localport
           sudo useradd --create-home --shell /bin/sh lptest
-      - run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_LOGIN=lptest LOCALPORT_REQUIRE_ROOT_TESTS=1 make test-root
+      - name: the localport accounts, as the package creates them
+        run: |
+          sudo install -m 0644 packaging/nfpm/sysusers.conf /usr/lib/sysusers.d/localport.conf
+          sudo sh packaging/nfpm/postinstall.sh
+      - name: localport up accepts the accounts the package created
+        run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootSystemLayout$' ./internal/cli
+      - run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_LOGIN=lptest LOCALPORT_TEST_SESSION_ACCOUNT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 make test-root
 
   # The TestRoot tests on macOS, as root with OpenDirectory PAM and the
-  # localport PAM service. The runner has passwordless sudo.
+  # localport PAM services. The runner has passwordless sudo.
   test-root-macos:
     name: Test as root (PAM, macOS)
     runs-on: macos-26
@@ -207,11 +213,13 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - name: The test account and the PAM service
-        run: |
-          sudo sysadminctl -addUser lptest -shell /bin/sh -password "$(openssl rand -base64 24)"
-          sudo install -m 0644 packaging/pam/localport.darwin /etc/pam.d/localport
-      - run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_LOGIN=lptest LOCALPORT_REQUIRE_ROOT_TESTS=1 make test-root
+      - name: The test account
+        run: sudo sysadminctl -addUser lptest -shell /bin/sh -password "$(openssl rand -base64 24)"
+      - name: the localport accounts, as localport up creates them on a fresh host
+        run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootSystemLayout$' ./internal/cli
+      - name: the PAM services, as localport service install writes them
+        run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootPAMServices$' ./internal/service
+      - run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_LOGIN=lptest LOCALPORT_TEST_SESSION_ACCOUNT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 make test-root
 
   # The helper's password logon (LogonUser) for a real local account, created
   # with a generated password. The full helper needs SYSTEM, which a runner

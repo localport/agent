@@ -107,7 +107,7 @@ func serve(t *testing.T, uid uint32, load func() (*config.LocalConfig, error), e
 		t.Fatal(err)
 	}
 	s := &Server{
-		AgentUID: uid, AgentAccount: AgentAccount, LoadConfig: load, HelperPath: exe,
+		AgentUID: uid, SessionAccount: SessionAccount, LoadConfig: load, HelperPath: exe,
 		Probe: func() Probe { return Probe{PAM: true, FullDiskAccess: FullDiskAccessDenied} },
 		Log:   t.Logf,
 	}
@@ -346,7 +346,9 @@ func TestStartRefusesWhatTheConfigDoesNotEnable(t *testing.T) {
 			r.Device = "01kpq7x2abcd34/device/tun12345.other"
 			return r
 		}(), CodeDeviceUnknown},
-		{"run_as_agent takes only the agent account", config.LocalDevice{Enable: terminal, RunAsAgent: true}, terminalRequest("pi"), CodeLoginNotEnabled},
+		{"session_account takes only the session account", config.LocalDevice{Enable: terminal, SessionAccount: true}, terminalRequest("pi"), CodeLoginNotEnabled},
+		{"session_account refuses the agent account", config.LocalDevice{Enable: terminal, SessionAccount: true}, terminalRequest(AgentAccount), CodeLoginNotEnabled},
+		{"the session account is no device's own login", config.LocalDevice{Enable: terminal, Logins: []string{SessionAccount}}, terminalRequest(SessionAccount), CodeLoginNotEnabled},
 		{"helper refusal", config.LocalDevice{Enable: terminal, Logins: []string{"refuse"}}, terminalRequest("refuse"), CodeAccountRefused},
 		{"helper refusal after the request read bound", config.LocalDevice{Enable: terminal, Logins: []string{"slow-refuse"}}, terminalRequest("slow-refuse"), CodeAccountRefused},
 	} {
@@ -366,10 +368,10 @@ func TestStartRefusesWhatTheConfigDoesNotEnable(t *testing.T) {
 	}
 }
 
-func TestRunAsAgentStartsTheAgentAccount(t *testing.T) {
-	s := &Server{AgentAccount: AgentAccount, LoadConfig: testConfig(t, config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal}, RunAsAgent: true})}
-	h, err := s.authorize(terminalRequest(AgentAccount), "")
-	if err != nil || !h.AgentAccount || h.Login != AgentAccount {
+func TestSessionAccountDeviceStartsTheSessionAccount(t *testing.T) {
+	s := &Server{SessionAccount: SessionAccount, LoadConfig: testConfig(t, config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal}, SessionAccount: true})}
+	h, err := s.authorize(terminalRequest(SessionAccount), "")
+	if err != nil || !h.SessionAccount || h.Login != SessionAccount {
 		t.Fatalf("authorize = %+v, %v", h, err)
 	}
 }

@@ -22,3 +22,14 @@ const (
 	LinuxControlSocketPath  = "/run/localport/control.sock"
 	DarwinControlSocketPath = "/var/run/localport/control.sock"
 )
+
+// The PAM services the session helper runs, in /etc/pam.d. PAMService runs
+// a device's own logins on Linux and macOS. On macOS the session account's
+// sessions run PAMSessionAccountService, whose account stage skips only the
+// login-shell check, as Apple's su stack does; Linux runs PAMService for
+// them too. The packages write the Linux file, launchd's install the macOS
+// ones.
+const (
+	PAMService               = "localport"
+	PAMSessionAccountService = "localport-session-account"
+)

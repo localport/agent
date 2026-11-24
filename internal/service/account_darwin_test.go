@@ -14,7 +14,6 @@ import (
 const (
 	listUsers  = dsclPath + " . -list /Users UniqueID"
 	listGroups = dsclPath + " . -list /Groups PrimaryGroupID"
-	readUser   = dsclPath + " . -read /Users/" + AgentAccount
 )
 
 // noIdentityDir makes createAccount see no identity directory until the test
@@ -42,7 +41,7 @@ func TestCreateAccountWritesTheRoleAccountShape(t *testing.T) {
 			usr + " PrimaryGroupID " + gid,
 			usr + " UserShell /usr/bin/false",
 			usr + " NFSHomeDirectory /var/empty",
-			usr + " RealName " + accountDescription,
+			usr + " RealName " + agentAccount.description,
 			usr + " Password *",
 			usr + " IsHidden 1",
 		}
@@ -59,7 +58,7 @@ func TestCreateAccountWritesTheRoleAccountShape(t *testing.T) {
 		}, userSteps("450")...)},
 	} {
 		r := &recorder{out: map[string]string{listUsers: "root 0\n_www 70\n", listGroups: tc.groups}}
-		if err := createAccount(context.Background(), r.run, "/identity"); err != nil {
+		if err := createAccount(context.Background(), r.run, agentAccount, "/identity"); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if want := append([]string{listUsers, listGroups}, tc.want...); !slices.Equal(r.calls, want) {
@@ -73,7 +72,7 @@ func TestCreateAccountWritesTheRoleAccountShape(t *testing.T) {
 func TestCreateAccountReusesTheIdentityDirOwner(t *testing.T) {
 	withIdentityDirOwner(t, ownerIDs{uid: 480, gid: 480}, true)
 	r := &recorder{out: map[string]string{listUsers: "root 0\n", listGroups: "wheel 0\n"}}
-	if err := createAccount(context.Background(), r.run, "/identity"); err != nil {
+	if err := createAccount(context.Background(), r.run, agentAccount, "/identity"); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
@@ -108,7 +107,7 @@ func TestAccountIDs(t *testing.T) {
 		"owner gid outside the range":     {groups: "wheel 0\n", owner: ownerIDs{480, 1234}, hasOwner: true, uid: 480, gid: 480},
 		"owner gid and uid held as gids":  {groups: "wheel 0\nmine 481\nyours 480\n", owner: ownerIDs{480, 481}, hasOwner: true, uid: 480, gid: 450},
 	} {
-		uid, gid, err := accountIDs(users, tc.groups, tc.owner, tc.hasOwner)
+		uid, gid, err := accountIDs(users, tc.groups, AgentAccount, tc.owner, tc.hasOwner)
 		if err != nil || uid != tc.uid || gid != tc.gid {
 			t.Errorf("%s: accountIDs = %d, %d, %v; want %d, %d", name, uid, gid, err, tc.uid, tc.gid)
 		}
@@ -118,14 +117,14 @@ func TestAccountIDs(t *testing.T) {
 func TestFreeSystemID(t *testing.T) {
 	uids := "root 0\n_www 70\ntaken 450\n"
 	gids := "wheel 0\ngroup451 451\nmalformed\n"
-	if id, err := freeSystemID(uids, gids); err != nil || id != 452 {
+	if id, err := freeSystemID(uids, gids, AgentAccount); err != nil || id != 452 {
 		t.Fatalf("freeSystemID = %d, %v, want 452", id, err)
 	}
 	var all string
 	for id := accountIDFirst; id < accountIDLimit; id++ {
 		all += "u " + strconv.Itoa(id) + "\n"
 	}
-	if _, err := freeSystemID(all, ""); err == nil {
+	if _, err := freeSystemID(all, "", AgentAccount); err == nil {
 		t.Fatal("freeSystemID found an id with every one taken")
 	}
 }
@@ -147,6 +146,7 @@ UserShell: /usr/bin/false
 
 // accountDB answers the shape check's dscl and dsmemberutil commands.
 type accountDB struct {
+	name    string // the account read; AgentAccount when empty
 	record  string
 	groups  string
 	members []string
@@ -154,14 +154,18 @@ type accountDB struct {
 }
 
 func (db accountDB) run(_ context.Context, name string, args ...string) (string, error) {
+	acct := db.name
+	if acct == "" {
+		acct = AgentAccount
+	}
 	call := strings.Join(append([]string{name}, args...), " ")
 	switch call {
-	case readUser:
+	case dsclPath + " . -read /Users/" + acct:
 		return db.record, nil
 	case listGroups:
 		return db.groups, nil
 	}
-	if name == dsmemberutilPath && len(args) == 5 && args[0] == "checkmembership" && args[2] == AgentAccount {
+	if name == dsmemberutilPath && len(args) == 5 && args[0] == "checkmembership" && args[2] == acct {
 		if !slices.Contains(db.members, args[4]) {
 			return "user is not a member of the group\n", nil
 		}
@@ -176,7 +180,7 @@ func (db accountDB) run(_ context.Context, name string, args ...string) (string,
 func TestCheckAccountShape(t *testing.T) {
 	inShape := Account{UID: 460, GID: 460}
 	groups := "wheel 0\nstaff 20\n" + AgentAccount + " 460\n"
-	if err := checkAccountShape(context.Background(), accountDB{record: inShapeRecord, groups: groups}.run, inShape); err != nil {
+	if err := checkAccountShape(context.Background(), accountDB{record: inShapeRecord, groups: groups}.run, agentAccount, inShape); err != nil {
 		t.Fatalf("in-shape account refused: %v", err)
 	}
 	replace := func(old, repl string) string { return strings.Replace(inShapeRecord, old, repl, 1) }
@@ -206,9 +210,9 @@ func TestCheckAccountShape(t *testing.T) {
 		if tc.acct == (Account{}) {
 			tc.acct = inShape
 		}
-		err := checkAccountShape(context.Background(), tc.db.run, tc.acct)
+		err := checkAccountShape(context.Background(), tc.db.run, agentAccount, tc.acct)
 		var coded *errcode.Error
-		if !errors.As(err, &coded) || coded.Code != errcode.AgentAccountUnsafe || !strings.Contains(coded.Detail, tc.reason) {
+		if !errors.As(err, &coded) || coded.Code != errcode.SystemAccountUnsafe || !strings.Contains(coded.Detail, tc.reason) {
 			t.Errorf("%s: checkAccountShape = %v, want AG147 naming %q", name, err, tc.reason)
 		}
 	}
@@ -223,7 +227,7 @@ func TestCheckAccountShapeFailsClosed(t *testing.T) {
 		"unreadable record": func(context.Context, string, ...string) (string, error) { return "", errors.New("eDSRecordNotFound") },
 		"unknown answer":    accountDB{record: inShapeRecord, groups: groups, members: []string{"staff"}, member: "There was an unknown error.\n"}.run,
 	} {
-		err := checkAccountShape(context.Background(), run, inShape)
+		err := checkAccountShape(context.Background(), run, agentAccount, inShape)
 		if !errors.Is(err, errcode.New(errcode.AccountNotChanged)) {
 			t.Errorf("%s: checkAccountShape = %v, want AG138", name, err)
 		}
@@ -245,5 +249,56 @@ func TestDsclRecord(t *testing.T) {
 	}
 	if v, ok := rec["Empty"]; !ok || v != nil {
 		t.Errorf("Empty = %q, %v; want present with no values", v, ok)
+	}
+}
+
+// The session account has the agent account's shape and may belong to no
+// group but its own: membership in the agent or status group is refused,
+// and the agent account may be in either.
+func TestCheckSessionAccountShape(t *testing.T) {
+	inShape := Account{UID: 461, GID: 461}
+	record := strings.NewReplacer("460", "461", "Localport agent", "Localport sessions", "_localport\n", SessionAccount+"\n").Replace(inShapeRecord)
+	groups := "wheel 0\nstaff 20\n" + AgentAccount + " 460\n" + SessionAccount + " 461\n"
+	db := accountDB{name: SessionAccount, record: record, groups: groups}
+	if err := checkAccountShape(context.Background(), db.run, sessionAccount, inShape); err != nil {
+		t.Fatalf("in-shape session account refused: %v", err)
+	}
+	for _, g := range []string{AgentAccount, StatusGroup, "admin"} {
+		db.members = []string{g}
+		err := checkAccountShape(context.Background(), db.run, sessionAccount, inShape)
+		var coded *errcode.Error
+		if !errors.As(err, &coded) || coded.Code != errcode.SystemAccountUnsafe || !strings.Contains(coded.Detail, SessionAccount+": it is a member of "+g) {
+			t.Errorf("member of %s: checkAccountShape = %v, want AG147 naming the session account and %s", g, err, g)
+		}
+	}
+	agent := accountDB{record: inShapeRecord, groups: groups, members: []string{StatusGroup}}
+	if err := checkAccountShape(context.Background(), agent.run, agentAccount, Account{UID: 460, GID: 460}); err != nil {
+		t.Errorf("agent account in the status group refused: %v", err)
+	}
+}
+
+// createGroup writes the group record under the first id free as both a uid
+// and a gid, and nothing else.
+func TestCreateGroup(t *testing.T) {
+	r := &recorder{out: map[string]string{listUsers: "root 0\n_localport 450\n", listGroups: "wheel 0\n_localport 450\n"}}
+	if err := createGroup(context.Background(), r.run, StatusGroup); err != nil {
+		t.Fatal(err)
+	}
+	group := dsclPath + " . -create /Groups/" + StatusGroup
+	want := []string{listUsers, listGroups, group, group + " PrimaryGroupID 451", group + " Password *"}
+	if !slices.Equal(r.calls, want) {
+		t.Errorf("calls\n%q\nwant\n%q", r.calls, want)
+	}
+}
+
+// The session account owns no directory, so it never takes the identity directory's ids.
+func TestCreateSessionAccountTakesFreshIDs(t *testing.T) {
+	withIdentityDirOwner(t, ownerIDs{uid: 480, gid: 480}, true)
+	r := &recorder{out: map[string]string{listUsers: "root 0\n", listGroups: "wheel 0\n"}}
+	if err := createAccount(context.Background(), r.run, sessionAccount, ""); err != nil {
+		t.Fatal(err)
+	}
+	if want := dsclPath + " . -create /Users/" + SessionAccount + " UniqueID 450"; !slices.Contains(r.calls, want) {
+		t.Errorf("calls %q lack %q", r.calls, want)
 	}
 }

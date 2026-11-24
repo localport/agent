@@ -24,19 +24,21 @@ import (
 // system config, which prepareSystemLayout readies.
 func needsSystemLayout(file config.LocalConfigFile) bool { return needsAgentChild(file) }
 
-// prepareSystemLayout readies the machine-wide state for the agent account,
-// as root, before the agent service runs or a child touches the store: the
-// account (service.EnsureAccount; on macOS a recreated account takes the ids
-// that own an existing identity directory, so its credentials keep their
-// owner), the device directory root:AgentGroup 0750 with run.lock
-// root:AgentGroup 0660 (config.EnsureSystemRunLock) and the identity
-// directory owned by the account with mode 0700. agent.yaml gets
-// root:AgentGroup 0640 from config.WriteLocal. An unsafe account is refused
-// before any file is written. It is idempotent.
+// prepareSystemLayout readies the machine-wide state as root, before the
+// agent service runs or a child touches the store: the agent account, status
+// group and session account, the device directory with run.lock and the
+// identity directory owned by the agent account with mode 0700. An unsafe
+// account is refused before any file is written. It is idempotent.
 func prepareSystemLayout(ctx context.Context, file config.LocalConfigFile) error {
 	idDir := filepath.Join(filepath.Dir(file.Path), "identity")
 	acct, err := service.EnsureAccount(ctx, idDir)
 	if err != nil {
+		return err
+	}
+	if _, err := service.EnsureStatusGroup(ctx); err != nil {
+		return err
+	}
+	if _, err := service.EnsureSessionAccount(ctx); err != nil {
 		return err
 	}
 	if err := config.EnsureSystemRunLock(file); err != nil {
@@ -108,8 +110,8 @@ func dirEmpty(fd int, path string) (bool, error) {
 
 // removeAgentDirs removes the identity directory and logDir after
 // `service uninstall --purge`. Both stay while the identity directory holds
-// non-device credentials. The agent account always stays; the notice names
-// the commands that remove it.
+// non-device credentials. The accounts and the status group always stay; the
+// notice names the commands that remove them.
 func removeAgentDirs(file config.LocalConfigFile, logDir string) error {
 	idDir := filepath.Join(filepath.Dir(file.Path), "identity")
 	switch err := os.Remove(idDir); {
@@ -125,17 +127,22 @@ func removeAgentDirs(file config.LocalConfigFile, logDir string) error {
 	if err := os.RemoveAll(logDir); err != nil {
 		return errcode.New(errcode.StoreNotPurged).With(err, "remove "+logDir)
 	}
-	fmt.Fprintf(os.Stderr, "  %s\n", keptAccountNotice(service.AccountRemoval()))
+	for _, r := range service.AccountRemoval() {
+		fmt.Fprintf(os.Stderr, "  %s\n", keptAccountNotice(r))
+	}
 	return nil
 }
 
-// keptAccountNotice tells the administrator that the account stays and how
-// to remove it: usr and group are service.AccountRemoval's commands, nil
-// where the host's package owns the account.
-func keptAccountNotice(usr, group []string) string {
-	if usr == nil {
-		return fmt.Sprintf("kept the account %s: the package that created it owns it", service.AgentAccount)
+// keptAccountNotice tells the administrator that the account or group r
+// names stays and how to remove it: r.Commands are service.AccountRemoval's
+// commands, nil where the host's package owns it.
+func keptAccountNotice(r service.Removal) string {
+	if r.Commands == nil {
+		return fmt.Sprintf("kept %s: the package that created it owns it", r.Name)
 	}
-	return fmt.Sprintf("kept the account %s (it may own files elsewhere); to remove it: sudo %s, then sudo %s if the group remains",
-		service.AgentAccount, strings.Join(usr, " "), strings.Join(group, " "))
+	cmds := make([]string, len(r.Commands))
+	for i, c := range r.Commands {
+		cmds[i] = "sudo " + strings.Join(c, " ")
+	}
+	return fmt.Sprintf("kept %s (it may own files elsewhere); to remove it: %s", r.Name, strings.Join(cmds, ", then "))
 }

@@ -77,10 +77,10 @@ type DeviceSpec struct {
 	// PasswordLogins are the Logins whose sessions ask for the login's
 	// password (LocalDevice.PasswordLogins); local to the session server.
 	PasswordLogins []string
-	// SessionAuth and RunAsAgent are reported on Register for display: the
-	// launcher's probe and the run_as_agent opt-in.
-	SessionAuth string
-	RunAsAgent  bool
+	// SessionAuth and SessionAccount are reported on Register for display:
+	// the launcher's probe and the session_account opt-in.
+	SessionAuth    string
+	SessionAccount bool
 	// FullDiskAccess is shared by the run's devices with logins, kept current
 	// by probes and session responses; nil for a device without logins.
 	FullDiskAccess *tunnel.FullDiskAccessState

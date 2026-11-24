@@ -1,12 +1,12 @@
 //go:build cgo && (linux || darwin)
 
 // Package sessionhelper is `localport-session helper`: one root process per
-// session that the launcher starts with the session channel on fd 3 and its
+// session, started by the launcher with the session channel on fd 3 and its
 // control socket on fd 4. It resolves the login through NSS, runs the PAM
-// service `localport` (account, setcred, open_session; on a no-PAM build
-// the account checks sshd applies without PAM), opens the PTY, writes utmp,
-// starts the login's shell as its parent, relays the PTY over the channel's
-// frames, and on the end closes the PAM session and clears utmp.
+// service pamServiceFor picks (account, setcred, open_session; without PAM,
+// the account checks sshd applies), opens the PTY, writes utmp, starts the
+// login's shell, relays the PTY over the channel, and at the end closes the
+// PAM session and clears utmp.
 //
 // The caller runs Run on the main goroutine with the OS thread locked:
 // pam_loginuid and pam_selinux act on the calling thread, and the shell is
@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,6 +35,15 @@ import (
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/launcher"
 )
+
+// pamServiceFor is the PAM service a session on goos runs, which is
+// launcher.PAMService except for the session account on macOS.
+func pamServiceFor(goos string, sessionAccount bool) string {
+	if goos == "darwin" && sessionAccount {
+		return launcher.PAMSessionAccountService
+	}
+	return launcher.PAMService
+}
 
 const (
 	channelFD = 3
@@ -91,11 +101,19 @@ func Run(log func(string, ...any)) int {
 	if err != nil {
 		return refuse(launcher.CodeAccountUnavailable, err)
 	}
-	shell := a.Shell
-	if req.AgentAccount {
-		// The agent account's login shell is nologin. No PAM runs for it, so
-		// /etc/nologin is checked here on every build.
-		shell = "/bin/sh"
+	if err := notAgentAccount(a); err != nil {
+		return refuse(launcher.CodeAccountRefused, err)
+	}
+	shell, filesHome := a.Shell, a.Home
+	if req.SessionAccount {
+		// The session account's shell is nologin and its password locked,
+		// so no other login service can use it; its sessions run /bin/sh
+		// and check /etc/nologin here on every build. It has no home, so
+		// its file sessions start at /.
+		if a.Name != launcher.SessionAccount {
+			return refuse(launcher.CodeAccountRefused, fmt.Errorf("%s is not the session account %s", a.Name, launcher.SessionAccount))
+		}
+		shell, filesHome = "/bin/sh", "/"
 		err = checkNologin(a.UID, nologinPath)
 	} else {
 		err = accountChecks(a)
@@ -137,13 +155,13 @@ func Run(log func(string, ...any)) int {
 		return refuse(launcher.CodeInternal, err)
 	}
 	var pam *pamSession
-	if pamAvailable && !req.AgentAccount {
+	if pamAvailable {
 		if err := restoreStartFileLimit(); err != nil {
 			closePTY()
 			return refuse(launcher.CodePAMFailed, err)
 		}
 		rhost, _, _ := launcher.SplitClientAddr(req.ClientAddr)
-		pam, err = openPAM(a.Name, pamTTY, rhost, a.GID, msgs)
+		pam, err = openPAM(pamServiceFor(runtime.GOOS, req.SessionAccount), a.Name, pamTTY, rhost, a.GID, msgs)
 		if err != nil {
 			closePTY()
 			if errors.Is(err, errPAMAccount) {
@@ -167,17 +185,17 @@ func Run(log func(string, ...any)) int {
 		cred: &syscall.Credential{Uid: a.UID, Gid: a.GID, Groups: a.Groups, NoSetGroups: pam != nil && pamAvailable},
 	}
 	if req.Kind == launcher.KindSFTP {
-		// The file server is this binary run as the login, as sshd runs sftp-server:
-		// confined to files_root, else the whole file system with relative paths
-		// starting at the login's home, which must be a directory. Without Full Disk
-		// Access filesSession confines it.
+		// The file server is this binary run as the login, as sshd runs
+		// sftp-server. It sees files_root, else the whole file system with
+		// relative paths from the login's home (/ for the session account).
+		// Without Full Disk Access it is confined to files_root, else the home.
 		if plan.path, err = os.Executable(); err != nil {
 			pam.close()
 			return refuse(launcher.CodeSpawnFailed, err)
 		}
 		access := FilesAccess{Download: req.FilesDownload, Upload: req.FilesUpload}
 		var v launcher.Started
-		if plan.args, v, err = filesSession(access, req.Root, a.Home, req.FullDiskAccess); err != nil {
+		if plan.args, v, err = filesSession(access, req.Root, filesHome, req.FullDiskAccess); err != nil {
 			pam.close()
 			if errors.Is(err, errProtectedRoot) {
 				return refuse(launcher.CodeFullDiskAccessRequired, err)
@@ -544,6 +562,26 @@ func noteNologin(msgs *pamMessages, err error, path string) {
 	if errors.Is(err, errcode.New(errcode.LoginsDisabled)) {
 		msgs.add(nologinText(path))
 	}
+}
+
+// agentAccountUID returns the agent account's uid; tests replace it.
+var agentAccountUID = func() (uint32, error) {
+	a, err := lookupAccount(launcher.AgentAccount)
+	return a.UID, err
+}
+
+// notAgentAccount refuses a login that resolves to the agent account's uid,
+// under any name: a session as that uid could reach the launcher socket, the
+// device keys and the run lock. A failed lookup refuses too.
+func notAgentAccount(a account) error {
+	uid, err := agentAccountUID()
+	if err != nil {
+		return fmt.Errorf("resolve the agent account %s: %w", launcher.AgentAccount, err)
+	}
+	if a.UID == uid {
+		return fmt.Errorf("%s resolves to the agent account %s", a.Name, launcher.AgentAccount)
+	}
+	return nil
 }
 
 // checkNologin refuses uid when the file at path exists and uid is not root,

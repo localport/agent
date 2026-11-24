@@ -1,11 +1,11 @@
 #!/bin/sh
-# Creates the system group and user "localport" that the agent runs as, from
+# Creates the system accounts of the device service from
 # /usr/lib/sysusers.d/localport.conf when systemd-sysusers is present and
-# otherwise with the same values. Idempotent. Package removal and
-# `localport service uninstall --purge` both keep the account.
+# otherwise with the same values: the users and same-name groups "localport"
+# (the agent) and "localport-session" (sessions of session_account devices),
+# and the group "localport-status" (status readers). Idempotent. Package
+# removal and `localport service uninstall --purge` both keep them.
 set -e
-
-name=localport
 
 if command -v systemd-sysusers >/dev/null 2>&1; then
 	systemd-sysusers localport.conf
@@ -20,17 +20,34 @@ for f in /usr/sbin/nologin /sbin/nologin; do
 	fi
 done
 
-if command -v useradd >/dev/null 2>&1; then
-	getent group "$name" >/dev/null 2>&1 || groupadd --system "$name"
-	getent passwd "$name" >/dev/null 2>&1 ||
-		useradd --system --gid "$name" --no-create-home --home-dir /nonexistent \
-			--shell "$nologin" --comment "Localport agent" "$name"
-elif command -v adduser >/dev/null 2>&1; then
-	# BusyBox (Alpine without shadow).
-	grep -q "^$name:" /etc/group || addgroup -S "$name"
-	id -u "$name" >/dev/null 2>&1 ||
-		adduser -S -D -H -h /nonexistent -s "$nologin" -G "$name" -g "Localport agent" "$name"
-else
-	echo "localport: no useradd or adduser; create the system user and group $name" >&2
+# account NAME DESCRIPTION creates the system group and user NAME.
+account() {
+	if command -v useradd >/dev/null 2>&1; then
+		getent group "$1" >/dev/null 2>&1 || groupadd --system "$1"
+		getent passwd "$1" >/dev/null 2>&1 ||
+			useradd --system --gid "$1" --no-create-home --home-dir /nonexistent \
+				--shell "$nologin" --comment "$2" "$1"
+	else
+		# BusyBox (Alpine without shadow).
+		grep -q "^$1:" /etc/group || addgroup -S "$1"
+		id -u "$1" >/dev/null 2>&1 ||
+			adduser -S -D -H -h /nonexistent -s "$nologin" -G "$1" -g "$2" "$1"
+	fi
+}
+
+group() {
+	if command -v groupadd >/dev/null 2>&1; then
+		getent group "$1" >/dev/null 2>&1 || groupadd --system "$1"
+	else
+		grep -q "^$1:" /etc/group || addgroup -S "$1"
+	fi
+}
+
+if ! command -v useradd >/dev/null 2>&1 && ! command -v adduser >/dev/null 2>&1; then
+	echo "localport: no useradd or adduser; create the system users and groups localport and localport-session, and the group localport-status" >&2
 	exit 1
 fi
+
+account localport "Localport agent"
+account localport-session "Localport sessions"
+group localport-status

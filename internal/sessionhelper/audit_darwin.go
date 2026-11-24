@@ -49,30 +49,35 @@ import (
 // newAuditSession gives the helper, and every process it starts, a new BSM
 // audit session for the login uid as Apple's sshd does, so BSM audit and
 // Endpoint Security attribute the session's activity to the login and mark
-// it remote. clientAddr is the session client's `ip:port`; empty or invalid
-// leaves the terminal id empty.
+// it remote. clientAddr is the session client's `ip:port` (auditTermID).
 func newAuditSession(uid uint32, name string, tty bool, clientAddr string) error {
-	var addr [16]byte
-	typ, port := C.uint(0), C.uint(0)
-	if ip, p, ok := launcher.SplitClientAddr(clientAddr); ok {
-		parsed := net.ParseIP(ip)
-		if v4 := parsed.To4(); v4 != nil {
-			copy(addr[:], v4)
-			typ = C.AU_IPv4
-		} else {
-			copy(addr[:], parsed.To16())
-			typ = C.AU_IPv6
-		}
-		port = C.uint(p)
-	}
+	typ, addr, port := auditTermID(clientAddr)
 	t := C.int(0)
 	if tty {
 		t = 1
 	}
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
-	if rc := C.lp_new_audit_session(C.uid_t(uid), cname, t, typ, (*C.uchar)(unsafe.Pointer(&addr[0])), port); rc != 0 {
+	if rc := C.lp_new_audit_session(C.uid_t(uid), cname, t, C.uint(typ), (*C.uchar)(unsafe.Pointer(&addr[0])), C.uint(port)); rc != 0 {
 		return fmt.Errorf("setaudit_addr: %w", syscall.Errno(rc))
 	}
 	return nil
+}
+
+// auditTermID is the audit terminal id of clientAddr: its type (AU_IPv4 or
+// AU_IPv6), address and port. An empty or invalid clientAddr is AU_IPv4
+// 0.0.0.0 port 0, the unknown terminal, because setaudit_addr refuses any
+// other type with EINVAL.
+func auditTermID(clientAddr string) (typ uint32, addr [16]byte, port uint32) {
+	ip, p, ok := launcher.SplitClientAddr(clientAddr)
+	if !ok {
+		return C.AU_IPv4, addr, 0
+	}
+	parsed := net.ParseIP(ip)
+	if v4 := parsed.To4(); v4 != nil {
+		copy(addr[:], v4)
+		return C.AU_IPv4, addr, uint32(p)
+	}
+	copy(addr[:], parsed.To16())
+	return C.AU_IPv6, addr, uint32(p)
 }

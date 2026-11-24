@@ -37,7 +37,7 @@ func TestFailedCommandIsCoded(t *testing.T) {
 	run := func(context.Context, string, ...string) (string, error) {
 		return execRun(context.Background(), fail[0], fail[1:]...)
 	}
-	_, err = ensureAccount(context.Background(), run, &fakeAccounts{}, "")
+	_, err = ensureAccount(context.Background(), run, &fakeAccounts{}, agentAccount, "")
 	wantCode(t, err, errcode.AccountNotChanged)
 	if errors.Is(err, errcode.New(errcode.ServiceManagerFailed)) {
 		t.Fatalf("account create = %v, want AG138 only", err)
@@ -50,8 +50,8 @@ func TestUnwritableDefinitionIsCoded(t *testing.T) {
 }
 
 func TestAccountFailuresAreCoded(t *testing.T) {
-	_, err := lookupAccount(&fakeAccounts{})
+	_, err := lookupAccount(&fakeAccounts{}, AgentAccount)
 	wantCode(t, err, errcode.AccountMissing)
-	_, err = lookupAccount(&fakeAccounts{err: errors.New("nss down")})
+	_, err = lookupAccount(&fakeAccounts{err: errors.New("nss down")}, AgentAccount)
 	wantCode(t, err, errcode.AccountNotChanged)
 }

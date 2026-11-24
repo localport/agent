@@ -23,7 +23,7 @@ const pamAvailable = false
 // pamSession is empty without PAM.
 type pamSession struct{}
 
-func openPAM(string, string, string, uint32, *pamMessages) (*pamSession, error) {
+func openPAM(string, string, string, string, uint32, *pamMessages) (*pamSession, error) {
 	return &pamSession{}, nil
 }
 func (*pamSession) env() []string { return nil }

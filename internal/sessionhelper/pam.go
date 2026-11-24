@@ -80,9 +80,6 @@ import (
 // pamAvailable reports that this build opens a PAM session.
 const pamAvailable = true
 
-// pamService is the PAM service the helper runs, /etc/pam.d/localport.
-const pamService = "localport"
-
 // pamSession is one PAM transaction. Its methods run on the helper's locked
 // OS thread: pam_loginuid writes /proc/self/loginuid and pam_selinux sets
 // the exec context of the calling thread.
@@ -95,14 +92,13 @@ type pamSession struct {
 	collector cgo.Handle
 }
 
-// openPAM runs the account stack, establishes credentials and opens the
-// session for login on tty (a device path such as /dev/pts/3), from rhost
-// (the client's IP, PAM_RHOST; empty when unknown). It sets this process's
-// supplementary groups to the login's before pam_setcred, so groups a PAM
-// module adds survive to the child, which keeps them (NoSetGroups). The
-// modules' informational and error messages go to msgs.
-func openPAM(login, tty, rhost string, gid uint32, msgs *pamMessages) (*pamSession, error) {
-	cService, cUser := C.CString(pamService), C.CString(login)
+// openPAM runs service's account stack, establishes credentials and opens the
+// session for login on tty (a device path such as /dev/pts/3) from rhost (the
+// client's IP; empty when unknown). It sets the login's supplementary groups
+// before pam_setcred, so groups a module adds reach the child, which keeps
+// them (NoSetGroups). Module messages go to msgs.
+func openPAM(service, login, tty, rhost string, gid uint32, msgs *pamMessages) (*pamSession, error) {
+	cService, cUser := C.CString(service), C.CString(login)
 	defer C.free(unsafe.Pointer(cService))
 	defer C.free(unsafe.Pointer(cUser))
 	p := &pamSession{collector: cgo.NewHandle(msgs)}

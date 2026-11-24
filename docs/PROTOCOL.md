@@ -109,8 +109,9 @@ the control plane shows them and decides nothing on them.
   `no_pam` on Linux and macOS; `s4u`, or `s4u_domain_unreachable` when a
   domain-joined Windows device found no domain controller. Absent when the
   launcher did not answer or, on Windows, could not tell.
-- `run_as_agent`: `true` when the device config runs its sessions as the
-  agent account (`run_as_agent` in `agent.yaml`).
+- `session_account`: `true` when the device config runs its sessions as the
+  session account (`session_account` in `agent.yaml`); `logins` then names
+  that account only.
 - `full_disk_access`: macOS only. `granted` or `denied` when the session
   launcher holds or lacks Full Disk Access, `unknown` when its check was
   inconclusive. It is the agent's latest launcher reading (start-up probe,
@@ -846,11 +847,12 @@ stream:
      ended: full_disk_access_revoked` when the grant is removed while it runs:
      the launcher and the session's own helper each re-read it every 30
      seconds. An unreadable state leaves the session running.
-   - Every login, agent-account sessions included, runs in its own BSM audit
+   - Every login, session-account sessions included, runs in its own BSM audit
      session as under Apple's sshd: the login's audit user id, flags remote and
-     authenticated, a TTY flag for a PTY, the client address as terminal id. A
-     failure refuses the request `kind_unavailable`. Linux sets the login uid
-     through `pam_loginuid`; Windows has no equivalent.
+     authenticated, a TTY flag for a PTY, the client address as terminal id
+     (`0.0.0.0` port 0 when the edge reported none). A failure refuses the
+     request `internal`. Linux sets the login uid through `pam_loginuid`;
+     Windows has no equivalent.
 
    Port forwarding (RFC 4254 section 7, OpenSSH PROTOCOL section 2.4) is
    served on an `ssh` connection only, when the device's config enables

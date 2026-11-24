@@ -103,11 +103,11 @@ type RegisterPayload struct {
 
 	// SessionAuth (pam, no_pam; on Windows s4u, s4u_domain_unreachable) and
 	// FullDiskAccess (granted, denied, unknown; omitted off macOS) are the
-	// session launcher's probe; RunAsAgent is the device config's opt-in to
-	// run sessions as the agent account. Display only: the control plane
+	// session launcher's probe; SessionAccount is the device config's opt-in to
+	// run sessions as the session account. Display only: the control plane
 	// shows them and decides nothing on them.
 	SessionAuth    string `json:"session_auth,omitempty"`
-	RunAsAgent     bool   `json:"run_as_agent,omitempty"`
+	SessionAccount bool   `json:"session_account,omitempty"`
 	FullDiskAccess string `json:"full_disk_access,omitempty"`
 }
 

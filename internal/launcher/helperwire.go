@@ -63,9 +63,10 @@ type HelperRequest struct {
 	// (Request.FilesDownload, Request.FilesUpload).
 	FilesDownload bool `json:"files_download,omitempty"`
 	FilesUpload   bool `json:"files_upload,omitempty"`
-	// AgentAccount runs the session as the agent's own account without PAM (the
-	// run_as_agent opt-in). Login is then the agent account's name. Unix only.
-	AgentAccount bool `json:"agent_account,omitempty"`
+	// SessionAccount runs the session as the session account (the
+	// session_account opt-in): Login is then that account's name, and the
+	// helper uses /bin/sh, since the account's own shell is nologin. Unix only.
+	SessionAccount bool `json:"session_account,omitempty"`
 	// ClientAddr is the session client's `ip:port` (Request.ClientAddr),
 	// empty when unknown.
 	ClientAddr string `json:"client_addr,omitempty"`
@@ -107,11 +108,12 @@ func startFailureCode(err error) string {
 }
 
 // authorize checks req against the device config load reads now and returns
-// what the helper is told. agentAccount is the login a run_as_agent device
-// serves; empty where there is no such account (Windows), which refuses
-// every run_as_agent request. fullDiskAccess is the launcher's reading for
+// what the helper is told. sessionAccount is the login a session_account
+// device serves; empty where there is no such account (Windows), which
+// refuses every session_account request. No device may name sessionAccount
+// as a login of its own. fullDiskAccess is the launcher's reading for
 // this request, empty where the platform has none; the helper decides on it.
-func authorize(load func() (*config.LocalConfig, error), agentAccount string, req Request, fullDiskAccess string) (HelperRequest, error) {
+func authorize(load func() (*config.LocalConfig, error), sessionAccount string, req Request, fullDiskAccess string) (HelperRequest, error) {
 	cfg, err := load()
 	if err != nil {
 		return HelperRequest{}, fmt.Errorf("%w: %w", Refusal(CodeConfigUnreadable), err)
@@ -142,12 +144,12 @@ func authorize(load func() (*config.LocalConfig, error), agentAccount string, re
 		h.Root, h.FilesDownload, h.FilesUpload = d.FilesRoot, req.FilesDownload, req.FilesUpload
 	}
 	switch {
-	case d.RunAsAgent:
-		if agentAccount == "" || req.Login != agentAccount {
+	case d.SessionAccount:
+		if sessionAccount == "" || req.Login != sessionAccount {
 			return HelperRequest{}, Refusal(CodeLoginNotEnabled)
 		}
-		h.AgentAccount = true
-	case !slices.Contains(d.Logins, req.Login):
+		h.SessionAccount = true
+	case req.Login == sessionAccount || !slices.Contains(d.Logins, req.Login):
 		return HelperRequest{}, Refusal(CodeLoginNotEnabled)
 	}
 	return h, nil

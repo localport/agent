@@ -352,7 +352,7 @@ func TestStatusAccountLine(t *testing.T) {
 	for want, err := range map[string]error{
 		"ok":    nil,
 		"AG137": errcode.New(errcode.AccountMissing).With(nil, ""),
-		"AG147": errcode.New(errcode.AgentAccountUnsafe).With(nil, "shell /bin/zsh"),
+		"AG147": errcode.New(errcode.SystemAccountUnsafe).With(nil, "shell /bin/zsh"),
 		"ok except the password, which only root can check": service.ErrPasswordUnchecked,
 	} {
 		checkAccount = func(context.Context) (service.Account, error) { return service.Account{UID: 450}, err }

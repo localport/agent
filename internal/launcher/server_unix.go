@@ -27,9 +27,9 @@ type Server struct {
 	AgentUID uint32
 	// AgentGID is the agent group: its members, root and AgentUID read the status.
 	AgentGID uint32
-	// AgentAccount is the agent account's name, the login of a session
-	// that runs as the agent account.
-	AgentAccount string
+	// SessionAccount is the session account's name, the login of every
+	// session of a session_account device.
+	SessionAccount string
 	// LoadConfig reads the root-owned device config; called per request.
 	LoadConfig func() (*config.LocalConfig, error)
 	// HelperPath is the absolute path of localport-session.
@@ -270,7 +270,7 @@ func (s *Server) readFullDiskAccess(kind string) string {
 
 // authorize checks req against the device config it re-reads now.
 func (s *Server) authorize(req Request, fullDiskAccess string) (HelperRequest, error) {
-	return authorize(s.LoadConfig, s.AgentAccount, req, fullDiskAccess)
+	return authorize(s.LoadConfig, s.SessionAccount, req, fullDiskAccess)
 }
 
 // run starts one helper with channel on fd 3 and its control socket on fd

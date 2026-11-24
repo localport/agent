@@ -43,20 +43,20 @@ var linuxNologinShells = []string{"/usr/sbin/nologin", "/sbin/nologin", "/usr/bi
 // runtime that does.
 var linuxPrivilegedGroups = []string{"root", "wheel", "sudo", "admin", "adm", "shadow", "disk", "docker", "lxd"}
 
-// linuxAccountShape refuses an existing Linux account that could log in or reach
-// more than the agent needs, as useradd --system and systemd-sysusers create
-// it: a locked password (no crypt(3) result in shadow), a nologin shell, the
-// localport group as primary group, a uid other than root's and, where
-// login.defs defines the system range, within it (SYS_UID_MAX), a home it
-// cannot write (so it holds no SSH keys of its own),
-// and no membership in linuxPrivilegedGroups. It never edits the account.
-func linuxAccountShape(acct Account) error {
-	pw, err := accountEntry(passwdPath, 7)
+// linuxAccountShape refuses an existing Linux account sa that could log in or
+// reach more than it needs. It wants the shape useradd --system and
+// systemd-sysusers create: a locked password, a nologin shell, its own group as
+// primary group, a non-root uid within SYS_UID_MAX where login.defs sets one, a
+// home it cannot write (so it holds no SSH keys), and no membership in
+// linuxPrivilegedGroups, or with sa.ownGroupOnly in any other group. It never
+// edits the account.
+func linuxAccountShape(sa systemAccount, acct Account) error {
+	pw, err := accountEntry(passwdPath, sa.name, 7)
 	if err != nil {
 		return errAccount.With(err, "read "+passwdPath)
 	}
 	var unsafe []string
-	locked, err := passwordLocked(pw[1])
+	locked, err := passwordLocked(sa.name, pw[1])
 	unchecked := errors.Is(err, ErrPasswordUnchecked)
 	switch {
 	case unchecked:
@@ -68,10 +68,10 @@ func linuxAccountShape(acct Account) error {
 	if !slices.Contains(linuxNologinShells, pw[6]) {
 		unsafe = append(unsafe, "its shell "+pw[6]+" allows a login")
 	}
-	gr, err := accountEntry(groupPath, 3)
+	gr, err := accountEntry(groupPath, sa.name, 3)
 	switch {
 	case errors.Is(err, errNoEntry), err == nil && gr[2] != strconv.Itoa(acct.GID):
-		unsafe = append(unsafe, "its primary group is not "+AgentAccount)
+		unsafe = append(unsafe, "its primary group is not "+sa.name)
 	case err != nil:
 		return errAccount.With(err, "read "+groupPath)
 	}
@@ -90,17 +90,17 @@ func linuxAccountShape(acct Account) error {
 	} else if writable {
 		unsafe = append(unsafe, "its home "+pw[5]+" is writable by it")
 	}
-	groups, err := memberGroups(acct.GID)
+	groups, err := memberGroups(sa.name, acct.GID)
 	if err != nil {
 		return errAccount.With(err, "read "+groupPath)
 	}
 	for _, name := range groups {
-		if slices.Contains(linuxPrivilegedGroups, name) {
+		if slices.Contains(linuxPrivilegedGroups, name) || sa.ownGroupOnly && name != sa.name {
 			unsafe = append(unsafe, "it is a member of "+name)
 		}
 	}
 	if len(unsafe) > 0 {
-		return errcode.New(errcode.AgentAccountUnsafe).With(nil, strings.Join(unsafe, "; "))
+		return errcode.New(errcode.SystemAccountUnsafe).With(nil, sa.name+": "+strings.Join(unsafe, "; "))
 	}
 	if unchecked {
 		return ErrPasswordUnchecked
@@ -108,38 +108,38 @@ func linuxAccountShape(acct Account) error {
 	return nil
 }
 
-// errNoEntry is a database without an AgentAccount line.
+// errNoEntry is a database without the account's line.
 var errNoEntry = errors.New("no entry")
 
-// accountEntry returns the colon-separated fields of the AgentAccount line of
-// the database at path, which must have n fields.
-func accountEntry(path string, n int) ([]string, error) {
+// accountEntry returns the colon-separated fields of the line of name in the
+// database at path, which must have n fields.
+func accountEntry(path, name string, n int) ([]string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	for line := range strings.Lines(string(data)) {
 		f := strings.Split(strings.TrimRight(line, "\r\n"), ":")
-		if f[0] == AgentAccount {
+		if f[0] == name {
 			if len(f) < n {
-				return nil, fmt.Errorf("the %s entry has %d fields, want %d", AgentAccount, len(f), n)
+				return nil, fmt.Errorf("the %s entry has %d fields, want %d", name, len(f), n)
 			}
 			return f, nil
 		}
 	}
-	return nil, fmt.Errorf("%w for %s", errNoEntry, AgentAccount)
+	return nil, fmt.Errorf("%w for %s", errNoEntry, name)
 }
 
-// passwordLocked reports whether no password can unlock the account: the
-// shadow hash when the passwd field is "x", else the passwd field itself, is
-// not a crypt(3) result (shadow(5)): "!" or "*" first, or "x" as OpenWrt's
-// user_add writes. An empty one admits a login without a password. With no
-// shadow database the "x" itself is the hash (BusyBox without shadow); a
-// shadow the caller may not read is ErrPasswordUnchecked.
-func passwordLocked(passwdField string) (bool, error) {
+// passwordLocked reports whether no password can unlock the account: its hash
+// (the shadow entry's when the passwd field is "x", else the passwd field) is
+// not a crypt(3) result (shadow(5)), such as "!" or "*" first or OpenWrt
+// user_add's "x"; an empty one admits a login. Without a shadow database the
+// passwd "x" is the hash (BusyBox without shadow); a shadow the caller may not
+// read is ErrPasswordUnchecked.
+func passwordLocked(name, passwdField string) (bool, error) {
 	hash := passwdField
 	if passwdField == "x" {
-		sp, err := accountEntry(shadowPath, 2)
+		sp, err := accountEntry(shadowPath, name, 2)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 		case errors.Is(err, fs.ErrPermission):
@@ -200,8 +200,8 @@ func homeWritable(home string, uid int) (bool, error) {
 }
 
 // memberGroups returns the groups of the group database whose member list
-// names AgentAccount, and the group whose id is the primary gid.
-func memberGroups(gid int) ([]string, error) {
+// names the account name, and the group whose id is the primary gid.
+func memberGroups(name string, gid int) ([]string, error) {
 	data, err := os.ReadFile(groupPath)
 	if err != nil {
 		return nil, err
@@ -212,7 +212,7 @@ func memberGroups(gid int) ([]string, error) {
 		if len(f) < 4 {
 			continue
 		}
-		if f[2] == strconv.Itoa(gid) || slices.Contains(strings.Split(f[3], ","), AgentAccount) {
+		if f[2] == strconv.Itoa(gid) || slices.Contains(strings.Split(f[3], ","), name) {
 			names = append(names, f[0])
 		}
 	}

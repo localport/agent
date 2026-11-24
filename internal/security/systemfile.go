@@ -19,9 +19,9 @@ import (
 // that reaches the system files.
 const AgentGroup = agentaccount.Name
 
-// ErrAgentGroupMissing means the agent group does not exist on this host:
-// `localport service install` creates it.
-var ErrAgentGroupMissing = errcode.New(errcode.AgentGroupMissing)
+// ErrGroupMissing means a localport system group does not exist on this
+// host: `localport service install` creates it.
+var ErrGroupMissing = errcode.New(errcode.SystemGroupMissing)
 
 // systemOwner is the uid every system file and directory must be owned by.
 var systemOwner = 0

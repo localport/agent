@@ -305,6 +305,7 @@ func newLaunchd(t *testing.T, r *recorder) launchd {
 	return launchd{
 		plistPath: filepath.Join(dir, LaunchdLabel+".plist"),
 		logDir:    filepath.Join(dir, "log"),
+		pamDir:    t.TempDir(),
 		account:   func() (Account, error) { return Account{UID: os.Getuid(), GID: os.Getgid()}, nil },
 		run:       r.run,
 		app:       testApp(t, nil),
@@ -318,14 +319,15 @@ func TestForeignDefinitionIsRefused(t *testing.T) {
 	for name, build := range map[string]func(*testing.T, *recorder, int) (Manager, string){
 		"systemd": func(t *testing.T, r *recorder, i int) (Manager, string) {
 			s := newSystemd(t, r)
-			return s, s.paths()[i]
+			return s, s.paths()[i%len(s.paths())]
 		},
 		"launchd": func(t *testing.T, r *recorder, i int) (Manager, string) {
 			l := newLaunchd(t, r)
-			return l, l.plists()[i%2]
+			files := append(l.plists(), pamServicePaths(l.pamDir)...)
+			return l, files[i%len(files)]
 		},
 	} {
-		for i := range 3 {
+		for i := range 4 {
 			t.Run(fmt.Sprintf("%s/%d", name, i), func(t *testing.T) {
 				r := &recorder{}
 				m, path := build(t, r, i)
@@ -505,6 +507,15 @@ func TestLaunchdInstallSequence(t *testing.T) {
 	if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o750 {
 		t.Fatalf("log dir = %v, %v, want a 0750 directory", fi, err)
 	}
+	for name, content := range darwinPAMServices {
+		path := filepath.Join(l.pamDir, name)
+		if got := readFile(t, path); got != content || !hasLine([]byte(got), scriptMarker) {
+			t.Errorf("%s = %q, want %q with the marker", path, got, content)
+		}
+		if fi, err := os.Lstat(path); err != nil || fi.Mode() != 0o644 {
+			t.Errorf("%s mode = %v, %v, want 0644", path, fi, err)
+		}
+	}
 
 	// Loaded: booted out first, and bootstrapped only once launchd no
 	// longer knows the label, so the new definition loads.
@@ -580,9 +591,9 @@ func TestLaunchdUninstall(t *testing.T) {
 	if !slices.Equal(r.calls, want) {
 		t.Fatalf("commands = %q, want %q", r.calls, want)
 	}
-	for _, j := range l.jobs() {
-		if _, err := os.Stat(j.plist); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("%s still there: %v", j.plist, err)
+	for _, p := range append(l.plists(), pamServicePaths(l.pamDir)...) {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s still there: %v", p, err)
 		}
 	}
 	if _, err := os.Stat(filepath.Dir(l.app.path)); !errors.Is(err, os.ErrNotExist) {
@@ -612,6 +623,14 @@ func TestLaunchdUninstallRemovesWhatIsLeft(t *testing.T) {
 			}
 			return os.RemoveAll(filepath.Dir(l.app.path))
 		}},
+		{"PAM services alone", func(l launchd) error {
+			for _, j := range l.jobs() {
+				if err := os.Remove(j.plist); err != nil {
+					return err
+				}
+			}
+			return os.RemoveAll(filepath.Dir(l.app.path))
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &recorder{fail: notLoaded(LaunchdLabel, LaunchdLauncherLabel)}
@@ -625,9 +644,9 @@ func TestLaunchdUninstallRemovesWhatIsLeft(t *testing.T) {
 			if err := l.Uninstall(context.Background()); err != nil {
 				t.Fatalf("Uninstall = %v", err)
 			}
-			for _, j := range l.jobs() {
-				if _, err := os.Stat(j.plist); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("%s still there: %v", j.plist, err)
+			for _, p := range append(l.plists(), pamServicePaths(l.pamDir)...) {
+				if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("%s still there: %v", p, err)
 				}
 			}
 			if _, err := os.Stat(filepath.Dir(l.app.path)); !errors.Is(err, os.ErrNotExist) {

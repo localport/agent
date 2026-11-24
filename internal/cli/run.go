@@ -401,9 +401,9 @@ func deviceSpec(store *identity.Store, d config.LocalDevice, probe sessionProbe,
 	// client name only labels it in this agent's output.
 	_, prefix, _ := strings.Cut(d.Identity.Identity, ".")
 	logins := d.Logins
-	if d.RunAsAgent && d.UsesLogins() {
+	if d.SessionAccount && d.UsesLogins() {
 		// The session mint checks the login against the reported list.
-		logins = []string{launcher.AgentAccount}
+		logins = []string{launcher.SessionAccount}
 	}
 	spec = config.DeviceSpec{
 		Name:           prefix,
@@ -418,7 +418,7 @@ func deviceSpec(store *identity.Store, d config.LocalDevice, probe sessionProbe,
 		Desktop:        desktop,
 		VNCTarget:      vncTarget,
 		RDPTarget:      rdpTarget,
-		RunAsAgent:     d.RunAsAgent,
+		SessionAccount: d.SessionAccount,
 	}
 	if d.UsesLogins() {
 		spec.SessionAuth = probe.sessionAuth

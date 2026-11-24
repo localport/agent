@@ -153,11 +153,11 @@ func runLauncher(logger *log.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	s := &launcher.Server{
-		AgentUID:     uid,
-		AgentGID:     gid,
-		AgentAccount: agentAccount,
-		LoadConfig:   func() (*config.LocalConfig, error) { return config.LoadLocal(file) },
-		HelperPath:   exe,
+		AgentUID:       uid,
+		AgentGID:       gid,
+		SessionAccount: launcher.SessionAccount,
+		LoadConfig:     func() (*config.LocalConfig, error) { return config.LoadLocal(file) },
+		HelperPath:     exe,
 		Probe: func() launcher.Probe {
 			return launcher.Probe{PAM: sessionhelper.PAMAvailable(), FullDiskAccess: launcher.ReadFullDiskAccess()}
 		},

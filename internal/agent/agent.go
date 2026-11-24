@@ -223,7 +223,7 @@ func deviceOptions(device config.DeviceSpec) tunnel.Options {
 		Logins:         device.Logins,
 		Desktop:        device.Desktop,
 		SessionAuth:    device.SessionAuth,
-		RunAsAgent:     device.RunAsAgent,
+		SessionAccount: device.SessionAccount,
 		FullDiskAccess: device.FullDiskAccess,
 		// A nil interface value leaves sessions off.
 		SessionHandler:   device.SessionHandler,

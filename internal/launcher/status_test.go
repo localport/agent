@@ -400,7 +400,7 @@ func TestStatusClientTrust(t *testing.T) {
 	// With no agent group the service was never installed: unavailable.
 	t.Run("no agent group", func(t *testing.T) {
 		_, path := setup(t)
-		statusTrustedIDs = func() (uint32, uint32, error) { return 0, 0, security.ErrAgentGroupMissing }
+		statusTrustedIDs = func() (uint32, uint32, error) { return 0, 0, security.ErrGroupMissing }
 		t.Cleanup(func() { statusTrustedIDs = func() (uint32, uint32, error) { return uid, gid, nil } })
 		if err := checkStatusSocket(path); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("checkStatusSocket = %v, want ErrUnavailable", err)

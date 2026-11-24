@@ -39,3 +39,22 @@ func TestShellSpawnDecision(t *testing.T) {
 		}
 	}
 }
+
+// Only a macOS session-account session runs the service that skips the
+// login-shell check; real logins keep the login-shell rule everywhere.
+func TestPAMServiceFor(t *testing.T) {
+	for _, tc := range []struct {
+		goos           string
+		sessionAccount bool
+		want           string
+	}{
+		{"darwin", true, launcher.PAMSessionAccountService},
+		{"darwin", false, launcher.PAMService},
+		{"linux", true, launcher.PAMService},
+		{"linux", false, launcher.PAMService},
+	} {
+		if got := pamServiceFor(tc.goos, tc.sessionAccount); got != tc.want {
+			t.Errorf("pamServiceFor(%s, %v) = %q, want %q", tc.goos, tc.sessionAccount, got, tc.want)
+		}
+	}
+}

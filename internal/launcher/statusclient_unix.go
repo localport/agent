@@ -113,7 +113,7 @@ func ReadStatus(ctx context.Context) ([]byte, error) {
 // the trusted uid owns that neither group nor others can write.
 func checkStatusSocket(path string) error {
 	uid, gid, err := statusTrustedIDs()
-	if errors.Is(err, security.ErrAgentGroupMissing) {
+	if errors.Is(err, security.ErrGroupMissing) {
 		// No agent group: the service was never installed here.
 		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}

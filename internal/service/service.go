@@ -58,10 +58,10 @@ type Manager interface {
 	// service until it is started again, for a remedy an administrator runs
 	// (with sudo on Linux and macOS, elevated on Windows).
 	StopCommand() string
-	// Check refuses, with ErrForeignUnit, when a definition under the
-	// service's name exists without the ManagedBy marker. It returns the drop-in files
-	// that extend the definition (systemd only), which install accepts and
-	// lists. It changes nothing.
+	// Check refuses with ErrForeignUnit a definition under the service's name
+	// (on macOS also a PAM service file the install writes) without the
+	// ManagedBy marker. It changes nothing and returns the drop-in files that
+	// extend the definition (systemd only), which install accepts and lists.
 	Check() (dropIns []string, err error)
 	// Installed reports whether a definition recording ManagedBy exists.
 	Installed() (bool, error)

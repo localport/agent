@@ -25,7 +25,7 @@ func TestCreateAccountAfterAConcurrentGroupCreate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			lookups := 0
 			prev := lookupGroup
-			lookupGroup = func() (bool, error) { lookups++; return lookups > 1 && tc.existsAfter, nil }
+			lookupGroup = func(string) (bool, error) { lookups++; return lookups > 1 && tc.existsAfter, nil }
 			t.Cleanup(func() { lookupGroup = prev })
 
 			exists := errors.New("group already exists")
@@ -37,7 +37,7 @@ func TestCreateAccountAfterAConcurrentGroupCreate(t *testing.T) {
 				userCreated = true
 				return "", nil
 			}
-			err := createAccount(context.Background(), run, "")
+			err := createAccount(context.Background(), run, agentAccount, "")
 			if userCreated != tc.wantUserCreate || (err == nil) != tc.wantUserCreate {
 				t.Fatalf("createAccount = %v, user created %v; want user created %v", err, userCreated, tc.wantUserCreate)
 			}

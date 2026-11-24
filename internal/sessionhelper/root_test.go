@@ -68,18 +68,7 @@ func TestRootHelperForwardsAsTheLogin(t *testing.T) {
 	if err := os.Chmod(dir, 0o1777); err != nil {
 		t.Fatal(err)
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	bin, err := os.ReadFile(exe)
-	if err != nil {
-		t.Fatal(err)
-	}
-	copyExe := filepath.Join(dir, "localport-session")
-	if err := os.WriteFile(copyExe, bin, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	copyExe := runnableCopy(t, dir)
 
 	agentEnd, helperEnd, err := launcher.SocketPair()
 	if err != nil {
@@ -329,3 +318,183 @@ func TestRootHelperRunsAPAMSession(t *testing.T) {
 		t.Fatalf("helper exit: %v", err)
 	}
 }
+
+// sessionAccountTest returns the session account for a root test that runs
+// sessions as it, when LOCALPORT_TEST_SESSION_ACCOUNT is set (CI creates the
+// accounts first: the package's sysusers and postinstall on Linux,
+// TestRootSystemLayout on macOS); else it skips.
+func sessionAccountTest(t *testing.T) *user.User {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		testroot.Require(t, "needs root")
+	}
+	if os.Getenv("LOCALPORT_TEST_SESSION_ACCOUNT") == "" {
+		t.Skip("set LOCALPORT_TEST_SESSION_ACCOUNT=1 after creating the localport accounts")
+	}
+	u, err := user.Lookup(launcher.SessionAccount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+// A session_account session runs /bin/sh as the session account, with its
+// own group and only the groups every account has, although the account's
+// shell is nologin. The groups every account has are nobody's supplementary
+// groups: none on Linux; on macOS the implicit Open Directory groups
+// (everyone, localaccounts) and the groups that nest them.
+func TestRootHelperRunsTheSessionAccount(t *testing.T) {
+	u := sessionAccountTest(t)
+	req := launcher.HelperRequest{Kind: launcher.KindTerminal, Login: launcher.SessionAccount, SessionAccount: true, Cols: 80, Rows: 24, Term: "xterm"}
+	out, code := runRootTerminal(t, req, "echo WHO=$(id -u)/$(id -G) END; exit 0\n")
+	if code != 0 {
+		t.Fatalf("exit %d; output %q", code, out)
+	}
+	m := regexp.MustCompile(`WHO=(\d+)/([\d ]+) END`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("output %q: no WHO line", out)
+	}
+	groups := strings.Fields(m[2])
+	if m[1] != u.Uid || groups[0] != u.Gid {
+		t.Fatalf("output %q, want uid %s and primary group %s", out, u.Uid, u.Gid)
+	}
+	universal := everyAccountGroups(t)
+	for _, g := range groups[1:] {
+		if !slices.Contains(universal, g) {
+			t.Errorf("output %q: group %s is not one every account has (%q)", out, g, universal)
+		}
+	}
+}
+
+// everyAccountGroups are the supplementary groups NSS gives nobody, which
+// every account has.
+func everyAccountGroups(t *testing.T) []string {
+	t.Helper()
+	nobody, err := user.Lookup("nobody")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := nobody.GroupIds()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.DeleteFunc(ids, func(g string) bool { return g == nobody.Gid })
+}
+
+// No session runs as the agent account, as a login of its own or through
+// the session-account branch.
+func TestRootHelperRefusesTheAgentAccount(t *testing.T) {
+	sessionAccountTest(t)
+	for _, req := range []launcher.HelperRequest{
+		{Kind: launcher.KindTerminal, Login: launcher.AgentAccount, Cols: 80, Rows: 24, Term: "xterm"},
+		{Kind: launcher.KindTerminal, Login: launcher.AgentAccount, SessionAccount: true, Cols: 80, Rows: 24, Term: "xterm"},
+	} {
+		if code := helperRefusal(t, req); code != launcher.CodeAccountRefused {
+			t.Errorf("%+v: refusal %q, want %q", req, code, launcher.CodeAccountRefused)
+		}
+	}
+}
+
+// A session_account request for any other login is refused, although the
+// launcher refuses it first.
+func TestRootHelperSessionAccountTakesOnlyTheSessionAccount(t *testing.T) {
+	sessionAccountTest(t)
+	req := launcher.HelperRequest{Kind: launcher.KindTerminal, Login: rootLogin(t), SessionAccount: true, Cols: 80, Rows: 24, Term: "xterm"}
+	if code := helperRefusal(t, req); code != launcher.CodeAccountRefused {
+		t.Fatalf("refusal %q, want %q", code, launcher.CodeAccountRefused)
+	}
+}
+
+// A files session on a session_account device starts without a files_root,
+// although the session account has no home.
+func TestRootHelperSessionAccountFilesStart(t *testing.T) {
+	sessionAccountTest(t)
+	req := launcher.HelperRequest{Kind: launcher.KindSFTP, Login: launcher.SessionAccount, SessionAccount: true, FilesDownload: true}
+	if reply := helperReply(t, req); !reply.Started {
+		t.Fatalf("files session refused: %q", reply.Refused)
+	}
+}
+
+// helperRefusal starts the helper as the launcher does for req and returns
+// its refusal code, failing the test when it starts the session.
+func helperRefusal(t *testing.T, req launcher.HelperRequest) string {
+	t.Helper()
+	reply := helperReply(t, req)
+	if reply.Started {
+		t.Fatalf("helper started a session for %+v", req)
+	}
+	return reply.Refused
+}
+
+// helperReply starts the helper as the launcher does for req and returns
+// its reply. On return it closes the session channel, which ends a started
+// session, and waits for the helper, killing it after helperExitBound.
+func helperReply(t *testing.T, req launcher.HelperRequest) launcher.HelperReply {
+	t.Helper()
+	agentEnd, helperEnd, err := launcher.SocketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ours, theirs, err := launcher.SocketPair()
+	if err != nil {
+		_ = agentEnd.Close()
+		_ = helperEnd.Close()
+		t.Fatal(err)
+	}
+	// The session may run this binary as its login (files sessions do).
+	dir, err := os.MkdirTemp("/tmp", "lphelper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := &exec.Cmd{Path: runnableCopy(t, dir), Args: []string{"localport-session", "helper"}, Env: []string{}, Dir: "/", Stderr: os.Stderr, ExtraFiles: []*os.File{helperEnd, theirs}}
+	err = cmd.Start()
+	helperEnd.Close()
+	theirs.Close()
+	if err != nil {
+		_ = agentEnd.Close()
+		_ = ours.Close()
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = agentEnd.Close()
+		_ = ours.Close()
+		kill := time.AfterFunc(helperExitBound, func() { _ = cmd.Process.Kill() })
+		_ = cmd.Wait()
+		kill.Stop()
+	}()
+	if err := launcher.WriteHelperRequest(ours, req); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := launcher.ReadHelperReply(ours, req.Kind, nil)
+	if err != nil {
+		t.Fatalf("helper reply for %+v: %v", req, err)
+	}
+	return reply
+}
+
+// runnableCopy copies this test binary into dir as localport-session, mode
+// 0755, so a login that cannot reach the go-build directory can run it.
+func runnableCopy(t *testing.T, dir string) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "localport-session")
+	if err := os.WriteFile(path, bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// helperExitBound is how long helperReply waits for the helper to exit once
+// the session channel is closed.
+const helperExitBound = 20 * time.Second

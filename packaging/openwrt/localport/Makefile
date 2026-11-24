@@ -6,7 +6,9 @@
 # golang feed's Go packages in openwrt/packages.
 #
 # No init scripts: `localport up` writes the procd scripts for both
-# services. The package creates the system user and group localport (USERID).
+# services. The package creates the system users and same-name groups
+# localport (the agent) and localport-session (sessions of session_account
+# devices), and the group localport-status (status readers) (USERID).
 #
 
 include $(TOPDIR)/rules.mk
@@ -41,10 +43,11 @@ define Package/localport
   TITLE:=Localport agent: secure tunnels and remote access
   URL:=https://localport.io
   DEPENDS:=$(GO_ARCH_DEPENDS) +ca-bundle
-  # The package's install script creates the account with OpenWrt's default
-  # home and shell; the Linux packages use /nonexistent and nologin
-  # (packaging/nfpm/sysusers.conf).
-  USERID:=localport:localport
+  # The package's install script creates the accounts with OpenWrt's default
+  # home and shell (/var/run/<name>, /bin/false); the Linux packages use
+  # /nonexistent and nologin (packaging/nfpm/sysusers.conf). An entry with no
+  # user part creates only the group.
+  USERID:=localport:localport localport-session:localport-session :localport-status
 endef
 
 define Package/localport/description

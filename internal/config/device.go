@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/localport/agent/internal/agentaccount"
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/ports"
@@ -40,13 +41,12 @@ var ErrLoginsWithoutSession = errcode.New(errcode.LoginsWithoutSession)
 // login to run them as.
 var ErrSessionWithoutLogins = errcode.New(errcode.SessionWithoutLogins)
 
-// ErrRunAsAgentLogins refuses logins on a run_as_agent device.
-var ErrRunAsAgentLogins = errcode.New(errcode.RunAsAgentLogins)
+// ErrSessionAccountLogins refuses logins on a session_account device.
+var ErrSessionAccountLogins = errcode.New(errcode.SessionAccountLogins)
 
-// ErrRunAsAgentFiles refuses files without a files_root on a device whose
-// sessions run as the agent account, which would expose every file that
-// account can read.
-var ErrRunAsAgentFiles = errcode.New(errcode.RunAsAgentFiles)
+// ErrSessionAccountUnsupported refuses session_account on Windows, where
+// sessions log on as the login itself.
+var ErrSessionAccountUnsupported = errcode.New(errcode.SessionAccountUnsupported)
 
 // ErrDesktopWithoutTarget refuses desktop on a device without an rdp or vnc target.
 var ErrDesktopWithoutTarget = errcode.New(errcode.DesktopWithoutTarget)
@@ -123,9 +123,11 @@ type LocalDevice struct {
 	// RDP and VNC are desktop targets as HOST:PORT. Empty means none.
 	RDP string
 	VNC string
-	// RunAsAgent runs terminal and files sessions as the agent account,
-	// without PAM, for hosts with no usable login. Logins is then empty.
-	RunAsAgent bool
+	// SessionAccount runs terminal, files and forwarding sessions as the
+	// session account (agentaccount.Session), which owns nothing and belongs
+	// to no other group, for hosts with no usable login. Logins is then
+	// empty. Linux and macOS only.
+	SessionAccount bool
 	// Paused is set by `localport down`: the device service keeps the entry
 	// and holds no connection for it until `localport up` clears it.
 	Paused bool
@@ -202,7 +204,7 @@ type localDeviceFile struct {
 	FilesRoot      string   `yaml:"files_root,omitempty"`
 	RDP            string   `yaml:"rdp,omitempty"`
 	VNC            string   `yaml:"vnc,omitempty"`
-	RunAsAgent     bool     `yaml:"run_as_agent,omitempty"`
+	SessionAccount bool     `yaml:"session_account,omitempty"`
 	Paused         bool     `yaml:"paused,omitempty"`
 }
 
@@ -302,7 +304,7 @@ func decodeLocal(raw []byte, goos string) (*LocalConfig, error) {
 			FilesRoot:      d.FilesRoot,
 			RDP:            d.RDP,
 			VNC:            d.VNC,
-			RunAsAgent:     d.RunAsAgent,
+			SessionAccount: d.SessionAccount,
 			Paused:         d.Paused,
 		})
 	}
@@ -377,9 +379,9 @@ var (
 // an elevated Administrator on Windows.
 func systemWriter() bool { return security.IsSystemWriter(geteuid()) }
 
-// ensureSystemDir creates or secures the system config directory as
-// root:security.AgentGroup 0750 and returns the group's gid. A missing group is
-// security.ErrAgentGroupMissing, whose message names the install command.
+// ensureSystemDir creates or secures the system config directory
+// (root:security.AgentGroup 0750) and returns the group's gid. A missing
+// group returns security.ErrGroupMissing.
 func ensureSystemDir(f LocalConfigFile) (int, error) {
 	if !systemWriter() {
 		return 0, ErrSystemNotRoot.With(nil, f.Path)
@@ -422,7 +424,7 @@ func (c *LocalConfig) marshal() ([]byte, error) {
 			FilesRoot:      d.FilesRoot,
 			RDP:            d.RDP,
 			VNC:            d.VNC,
-			RunAsAgent:     d.RunAsAgent,
+			SessionAccount: d.SessionAccount,
 			Paused:         d.Paused,
 		}
 	}
@@ -496,6 +498,13 @@ func (d LocalDevice) validateSettings(name, goos string) error {
 	if err := validLogins(d.Logins); err != nil {
 		return errcode.InvalidConfigf("%s: %w", device, err)
 	}
+	// The agent account reaches the launcher, the keys and the run lock; the
+	// session account serves only session_account devices.
+	for _, l := range d.Logins {
+		if goos != "windows" && (l == agentaccount.Name || l == agentaccount.Session) {
+			return errcode.InvalidConfigf("%s: login %q is a localport system account", device, l)
+		}
+	}
 	for i, c := range d.Enable {
 		switch c {
 		case CapabilityTerminal, CapabilityFiles, CapabilityDesktop, CapabilityForwarding:
@@ -519,13 +528,13 @@ func (d LocalDevice) validateSettings(name, goos string) error {
 	if len(d.Logins) > 0 && !d.UsesLogins() {
 		return ErrLoginsWithoutSession.With(nil, device)
 	}
-	if d.RunAsAgent && len(d.Logins) > 0 {
-		return ErrRunAsAgentLogins.With(nil, device)
+	if d.SessionAccount && len(d.Logins) > 0 {
+		return ErrSessionAccountLogins.With(nil, device)
 	}
-	if d.RunAsAgent && slices.Contains(d.Enable, CapabilityFiles) && d.FilesRoot == "" {
-		return ErrRunAsAgentFiles.With(nil, device)
+	if d.SessionAccount && goos == "windows" {
+		return ErrSessionAccountUnsupported.With(nil, device)
 	}
-	if len(d.Logins) == 0 && d.UsesLogins() && !d.RunAsAgent {
+	if len(d.Logins) == 0 && d.UsesLogins() && !d.SessionAccount {
 		return ErrSessionWithoutLogins.With(nil, device)
 	}
 	if slices.Contains(d.Enable, CapabilityDesktop) && d.RDP == "" && d.VNC == "" {
@@ -551,7 +560,7 @@ func (d LocalDevice) validateSettings(name, goos string) error {
 func (d LocalDevice) Equal(o LocalDevice) bool {
 	return d.Identity == o.Identity && d.Host == o.Host && d.AllowPorts.String() == o.AllowPorts.String() &&
 		slices.Equal(d.Enable, o.Enable) && slices.Equal(d.Logins, o.Logins) &&
-		slices.Equal(d.PasswordLogins, o.PasswordLogins) && d.FilesRoot == o.FilesRoot && d.RDP == o.RDP && d.VNC == o.VNC && d.RunAsAgent == o.RunAsAgent &&
+		slices.Equal(d.PasswordLogins, o.PasswordLogins) && d.FilesRoot == o.FilesRoot && d.RDP == o.RDP && d.VNC == o.VNC && d.SessionAccount == o.SessionAccount &&
 		d.Paused == o.Paused
 }
 
