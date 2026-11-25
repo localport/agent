@@ -19,8 +19,7 @@ const (
 	procdInitDir         = "/etc/init.d"
 )
 
-// procd manages the device service and the session launcher as procd
-// services.
+// procd manages the device service and the session launcher.
 type procd struct {
 	initDir string
 	// ubus is the absolute path of ubus.
@@ -70,17 +69,19 @@ func (p procd) MainPID(ctx context.Context) (int, error) {
 	return 0, nil
 }
 
-// Install writes both scripts, enables them and starts them. procd restarts a
-// running instance when a start brings a changed definition; the launcher's
-// definition names its binary as a file, so an upgrade changes its checksum
-// and restarts it, and a reinstall of the same binary leaves it running.
-// procd kills an instance's cgroup whenever the instance exits, so a launcher
-// restart or stop ends the sessions it started.
+// Install writes both scripts, enables and starts them. procd restarts an
+// instance whose definition changed; the launcher's names its binary as a
+// file, so an upgrade restarts it and a same-binary reinstall does not. A
+// launcher restart or stop ends its sessions: procd kills the instance cgroup.
 func (p procd) Install(ctx context.Context, exe string) error {
 	if err := checkOwned(scriptMarker, p.paths()...); err != nil {
 		return err
 	}
-	scripts, err := procdScripts(exe)
+	session, err := sessionExecutable(exe)
+	if err != nil {
+		return err
+	}
+	scripts, err := procdScripts(exe, session)
 	if err != nil {
 		return err
 	}
@@ -143,11 +144,13 @@ func (p procd) Uninstall(ctx context.Context) error {
 	return nil
 }
 
-// procdScripts are the init scripts for the agent at exe and the launcher
-// beside it, by service name. START orders the launcher before the agent.
-func procdScripts(exe string) (map[string][]byte, error) {
-	if !systemdSafePath.MatchString(exe) {
-		return nil, ErrUnsafeExecutable.With(nil, fmt.Sprintf("%q (procd needs an absolute path of letters, digits and ._+@/-)", exe))
+// procdScripts returns the init scripts for the agent at exe and the launcher
+// at session, by service name. START orders the launcher first.
+func procdScripts(exe, session string) (map[string][]byte, error) {
+	for _, p := range []string{exe, session} {
+		if !systemdSafePath.MatchString(p) {
+			return nil, ErrUnsafeExecutable.With(nil, fmt.Sprintf("%q (procd needs an absolute path of letters, digits and ._+@/-)", p))
+		}
 	}
 	return map[string][]byte{
 		ProcdService: fmt.Appendf(nil, `#!/bin/sh /etc/rc.common
@@ -166,8 +169,9 @@ start_service() {
 	procd_set_param user %[3]s
 	procd_set_param group %[3]s
 	procd_set_param no_new_privs 1
-	# A core dump would contain the device's private keys.
-	procd_set_param limits core="0 0"
+	# A core dump would hold TLS session keys and session traffic. Each
+	# forwarded port and session holds descriptors.
+	procd_set_param limits core="0 0" nofile="%[6]d %[6]d"
 	procd_set_param respawn 3600 5 0
 	procd_set_param term_timeout %[5]d
 	procd_set_param stdout 1
@@ -180,7 +184,7 @@ start_service() {
 reload_service() {
 	procd_send_signal %[4]s '*' HUP
 }
-`, scriptMarker, exe, agentaccount.Linux, ProcdService, stopBudgetSeconds),
+`, scriptMarker, exe, agentaccount.Linux, ProcdService, stopBudgetSeconds, agentOpenFiles),
 
 		ProcdLauncherService: fmt.Appendf(nil, `#!/bin/sh /etc/rc.common
 %[1]s
@@ -201,6 +205,6 @@ start_service() {
 	procd_set_param stderr 1
 	procd_close_instance
 }
-`, scriptMarker, SessionExecutable(exe)),
+`, scriptMarker, session),
 	}, nil
 }

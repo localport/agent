@@ -50,6 +50,11 @@ const StopBudget = 30 * time.Second
 // stopBudgetSeconds is StopBudget as the integer the definitions carry.
 const stopBudgetSeconds = int(StopBudget / time.Second)
 
+// agentOpenFiles is the agent's soft and hard RLIMIT_NOFILE on the Linux
+// managers: every forwarded port, session and recording upload holds
+// descriptors, and systemd's system call filter stops Go raising its own.
+const agentOpenFiles = 65536
+
 // Manager controls the device service of one platform.
 type Manager interface {
 	// Name is the service's name in its service manager.
@@ -182,10 +187,9 @@ func managerRun(ctx context.Context, name string, args ...string) (string, error
 	return out, err
 }
 
-// Executable is the real path of the running binary, every symlink resolved:
-// the file the service definition runs and security.CheckServiceBinary
-// checks. A package manager's link is not kept, because the check must judge
-// the file that actually executes.
+// Executable is the real path of the running binary, every symlink resolved,
+// which the service definition runs and security.CheckServiceBinary checks:
+// the check judges the file that executes, not a package manager's link.
 func Executable() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -211,6 +215,33 @@ const AgentLogDir = "/var/log/localport"
 // extension (.exe on Windows), installed beside the agent executable exe.
 func SessionExecutable(exe string) string {
 	return filepath.Join(filepath.Dir(exe), "localport-session"+filepath.Ext(exe))
+}
+
+// checkSessionBinary and sessionExecutable are security.CheckServiceBinary and
+// CheckedSessionExecutable, which gives the launcher path the Linux managers
+// write; tests replace them.
+var (
+	checkSessionBinary = security.CheckServiceBinary
+	sessionExecutable  = CheckedSessionExecutable
+)
+
+// CheckedSessionExecutable returns the real path of the session launcher
+// beside exe, every symlink resolved, once security.CheckServiceBinary
+// accepts it: the launcher runs as root, so only root may be able to replace
+// it. A missing launcher is SessionLauncherMissing.
+func CheckedSessionExecutable(exe string) (string, error) {
+	path := SessionExecutable(exe)
+	real, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", errcode.New(errcode.SessionLauncherMissing).With(nil, path)
+	}
+	if err != nil {
+		return "", errcode.New(errcode.ExecutableUnknown).With(err, path)
+	}
+	if err := checkSessionBinary(real); err != nil {
+		return "", err
+	}
+	return real, nil
 }
 
 // owned reports whether path exists, refusing one without the line marker.

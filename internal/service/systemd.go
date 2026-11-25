@@ -121,7 +121,11 @@ func (s systemd) MainPID(ctx context.Context) (int, error) {
 // (try-restart), so an upgraded binary takes effect; its sessions survive
 // (KillMode=process).
 func (s systemd) Install(ctx context.Context, exe string) error {
-	files, err := systemdUnits(exe)
+	session, err := sessionExecutable(exe)
+	if err != nil {
+		return err
+	}
+	files, err := systemdUnits(exe, session)
 	if err != nil {
 		return err
 	}
@@ -199,12 +203,13 @@ func (s systemd) sequence(ctx context.Context, steps ...[]string) error {
 var systemdSafePath = regexp.MustCompile(`^/[A-Za-z0-9._+@/-]+$`)
 
 // systemdUnits are the three unit files for the agent at exe and the
-// launcher beside it (SessionExecutable), by unit name.
-func systemdUnits(exe string) (map[string][]byte, error) {
-	if !systemdSafePath.MatchString(exe) {
-		return nil, ErrUnsafeExecutable.With(nil, fmt.Sprintf("%q (systemd needs an absolute path of letters, digits and ._+@/-)", exe))
+// launcher at session (CheckedSessionExecutable), by unit name.
+func systemdUnits(exe, session string) (map[string][]byte, error) {
+	for _, p := range []string{exe, session} {
+		if !systemdSafePath.MatchString(p) {
+			return nil, ErrUnsafeExecutable.With(nil, fmt.Sprintf("%q (systemd needs an absolute path of letters, digits and ._+@/-)", p))
+		}
 	}
-	session := SessionExecutable(exe)
 	identityDir := filepath.Join(systemdDeviceDir, "identity")
 	runLock := filepath.Join(systemdDeviceDir, "run.lock")
 	return map[string][]byte{
@@ -234,6 +239,9 @@ UMask=0077
 
 # A core dump would contain the device's private keys.
 LimitCORE=0
+# Each forwarded port and session holds descriptors; the system call filter
+# below keeps Go from raising its own soft limit.
+LimitNOFILE=%[9]d
 # The agent starts no session itself: the root launcher behind
 # %[6]s does, outside this sandbox.
 NoNewPrivileges=yes
@@ -267,7 +275,7 @@ SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target
-`, systemdMarker, systemdDeviceDir, identityDir, exe, runLock, SystemdLauncherSocket, agentaccount.Linux, stopBudgetSeconds),
+`, systemdMarker, systemdDeviceDir, identityDir, exe, runLock, SystemdLauncherSocket, agentaccount.Linux, stopBudgetSeconds, agentOpenFiles),
 
 		SystemdLauncherSocket: fmt.Appendf(nil, `# localport service uninstall removes this service.
 

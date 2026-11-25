@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -66,6 +67,7 @@ func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 		func(p func() (config.LocalConfigFile, error)) func() { return func() { systemLocalConfig = p } }(systemLocalConfig),
 		func(p func() (service.Manager, error)) func() { return func() { newServiceManager = p } }(newServiceManager),
 		func(p func(string) error) func() { return func() { checkServiceBinary = p } }(checkServiceBinary),
+		func(p func(string) (string, error)) func() { return func() { checkedSessionLauncher = p } }(checkedSessionLauncher),
 		func(p func()) func() { return func() { ignoreHangup = p } }(ignoreHangup),
 		func(p func(bool, string)) func() { return func() { systemLog = p } }(systemLog),
 		func(p func(context.Context) error) func() { return func() { requestReload = p } }(requestReload),
@@ -79,6 +81,7 @@ func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 	systemLocalConfig = func() (config.LocalConfigFile, error) { return file, nil }
 	newServiceManager = func() (service.Manager, error) { return m, nil }
 	checkServiceBinary = func(string) error { return nil }
+	checkedSessionLauncher = func(exe string) (string, error) { return service.SessionExecutable(exe), nil }
 	ignoreHangup = func() {}
 	systemLog = func(bool, string) {}
 	// No foreground run serves the devices unless a test says so; the real
@@ -615,5 +618,44 @@ func TestPurgeFailureIsStoreNotPurged(t *testing.T) {
 	err := runService([]string{"uninstall", "--purge"})
 	if !errors.Is(err, errcode.New(errcode.StoreNotPurged)) || errors.Is(err, errcode.New(errcode.PurgeFailed)) {
 		t.Fatalf("uninstall --purge = %v, want AG045", err)
+	}
+}
+
+// On Linux the session launcher beside the binary runs as root: install
+// refuses one that someone other than root could replace, and one missing,
+// before it installs anything.
+func TestServiceInstallChecksTheSessionLauncher(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the launcher is checked here on Linux; macOS checks Localport.app, Windows its service install")
+	}
+	m := &fakeManager{}
+	file := asRoot(t, m)
+	if err := config.WriteLocal(file, &config.LocalConfig{Devices: []config.LocalDevice{{Identity: deviceRef("factory.gw-01")}}}, deviceRef("factory.gw-01")); err != nil {
+		t.Fatal(err)
+	}
+	for _, refusal := range []error{security.ErrUnsafeExecutable, errcode.New(errcode.SessionLauncherMissing)} {
+		checkedSessionLauncher = func(string) (string, error) { return "", refusal }
+		if err := runService([]string{"install"}); !errors.Is(err, refusal) || m.installs != 0 {
+			t.Fatalf("install with launcher refusal %v = %v (installs %d)", refusal, err, m.installs)
+		}
+	}
+}
+
+// Every privileged run re-checks the session launcher on Linux before it
+// reports running or serves a device.
+func TestPrivilegedRunChecksTheSessionLauncher(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the launcher is checked here on Linux; macOS checks Localport.app, Windows its service install")
+	}
+	file := asRoot(t, &fakeManager{})
+	writeDevices(t, file)
+	refusal := errcode.New(errcode.SessionLauncherMissing)
+	checkedSessionLauncher = func(string) (string, error) { return "", refusal }
+	running := func() { t.Error("a run refused by the launcher check reported running") }
+	// A run past the check would serve the devices until ctx ends.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := runEnrolledDevices(ctx, "test", currentInvoker(true), true, true, running); !errors.Is(err, refusal) {
+		t.Fatalf("run --service with launcher refusal = %v, want %v", err, refusal)
 	}
 }

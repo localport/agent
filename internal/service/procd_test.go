@@ -19,7 +19,7 @@ func newProcd(t *testing.T, r *recorder) procd {
 
 func TestProcdScripts(t *testing.T) {
 	unixInitOnly(t)
-	scripts, err := procdScripts(exe)
+	scripts, err := procdScripts(exe, SessionExecutable(exe))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func TestProcdScripts(t *testing.T) {
 			"\tprocd_set_param user localport",
 			"\tprocd_set_param group localport",
 			"\tprocd_set_param no_new_privs 1",
-			`	procd_set_param limits core="0 0"`,
+			`	procd_set_param limits core="0 0" nofile="65536 65536"`,
 			"\tprocd_set_param term_timeout 30",
 			"\tprocd_send_signal " + ProcdService + " '*' HUP",
 		},
@@ -57,7 +57,7 @@ func TestProcdScripts(t *testing.T) {
 	if slices.Contains(lines(scripts[ProcdLauncherService]), "\tprocd_set_param user localport") {
 		t.Error("launcher script runs as the agent account")
 	}
-	if _, err := procdScripts("/opt/$x/localport"); !errors.Is(err, ErrUnsafeExecutable) {
+	if _, err := procdScripts("/opt/$x/localport", "/usr/bin/localport-session"); !errors.Is(err, ErrUnsafeExecutable) {
 		t.Errorf("unsafe executable = %v, want ErrUnsafeExecutable", err)
 	}
 }

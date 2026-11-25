@@ -38,8 +38,7 @@ func (e *Error) With(cause error, detail string) *Error {
 	return &Error{Code: e.Code, Msg: e.Msg, Detail: detail, Err: cause}
 }
 
-// Error is the full diagnostic text, cause included, for logs and
-// --verbose: "msg: detail: cause [code]".
+// Error is the diagnostic text, cause included: "msg: detail: cause [code]".
 func (e *Error) Error() string {
 	s := e.Msg
 	if e.Detail != "" {
@@ -215,6 +214,7 @@ const (
 	InvalidArgument         Code = "AG164"
 	InvalidConfigValue      Code = "AG165"
 	UnsupportedHere         Code = "AG166"
+	SessionLauncherMissing  Code = "AG167"
 )
 
 // NewJoinCommand is the remedy for every lost or unusable device credential.
@@ -232,7 +232,7 @@ var registry = []Entry{
 	{DesktopPinsBusy, "Desktop target keys busy", "another process is changing this device's desktop target keys"},
 	{CredentialNotSaved, "Device credential not saved", "the issued device credential could not be saved in the credential store"},
 
-	{UnsafeExecutable, "Unsafe service executable", "the localport executable cannot run as the device service"},
+	{UnsafeExecutable, "Unsafe service executable", "this executable is not safe to run as the device service"},
 	{UntrustedPath, "Untrusted path", "a credential or system file path is a link, has the wrong owner, or is too open"},
 	{PackageManagerExecutable, "Package manager executable", "a localport installed by a package manager cannot run as the device service"},
 	{SessionAppInvalid, "Session app invalid", "Localport.app beside the localport executable is missing or not signed by Localport"},
@@ -343,6 +343,7 @@ var registry = []Entry{
 	{InvalidArgument, "Invalid argument", "an argument or flag value was refused"},
 	{InvalidConfigValue, "Invalid config value", "a config value was refused"},
 	{UnsupportedHere, "Not supported on this OS", "not supported on this operating system"},
+	{SessionLauncherMissing, "Session launcher missing", "localport-session is missing beside the localport executable; reinstall localport"},
 	{AccountMissing, "System account missing", "a localport system account does not exist; run sudo localport service install"},
 	{AccountNotChanged, "System account not changed", "a localport system account or group could not be created, looked up or inspected"},
 	{SystemNeedsRoot, "Needs root", "only root or an elevated Administrator changes the device config directory"},

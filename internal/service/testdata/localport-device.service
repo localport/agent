@@ -24,6 +24,9 @@ UMask=0077
 
 # A core dump would contain the device's private keys.
 LimitCORE=0
+# Each forwarded port and session holds descriptors; the system call filter
+# below keeps Go from raising its own soft limit.
+LimitNOFILE=65536
 # The agent starts no session itself: the root launcher behind
 # localport-session.socket does, outside this sandbox.
 NoNewPrivileges=yes

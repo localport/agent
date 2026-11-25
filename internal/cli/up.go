@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -278,17 +279,15 @@ type deviceService struct {
 	exe     string
 }
 
-// newServiceManager is service.Default, checkServiceBinary is
-// security.CheckServiceBinary, enrolDevice and saveIssued are the enrolment
-// and credential save of up, serveEnrolled is serveDevices and serveHeld is
-// serveHeldDevices; tests replace them.
+// Seams that tests replace, each the function it is set to.
 var (
-	newServiceManager  = service.Default
-	checkServiceBinary = security.CheckServiceBinary
-	enrolDevice        = (*identity.Client).EnrolDevice
-	saveIssued         = (*identity.Store).SaveIssued
-	serveEnrolled      = serveDevices
-	serveHeld          = serveHeldDevices
+	newServiceManager      = service.Default
+	checkServiceBinary     = security.CheckServiceBinary
+	checkedSessionLauncher = service.CheckedSessionExecutable
+	enrolDevice            = (*identity.Client).EnrolDevice
+	saveIssued             = (*identity.Store).SaveIssued
+	serveEnrolled          = serveDevices
+	serveHeld              = serveHeldDevices
 )
 
 // serviceInstallCommand installs the device service for the enrolled
@@ -368,8 +367,7 @@ func refuseManualRun(file config.LocalConfigFile, m service.Manager) error {
 
 // serviceRunLockWait is how long `run --service` waits for run.lock before it
 // reads the holder as a foreground run: a restarting service manager can
-// start the new process before the old one has released it. A variable so
-// tests can shorten it.
+// start the new process before the old one has released it. Tests shorten it.
 var serviceRunLockWait = 30 * time.Second
 
 // standbyRetry is each run.lock wait of a standing-by service; the wait
@@ -420,12 +418,11 @@ func serviceHoldsRunLock(file config.LocalConfigFile, m service.Manager) (bool, 
 	return err == nil && mainPID == holder, err
 }
 
-// holdServiceRunLock takes run.lock for `run --service`. It waits up to
+// holdServiceRunLock takes run.lock for run --service. It waits up to
 // serviceRunLockWait for a restart's previous process to exit; a lock still
-// held then belongs to a foreground run (run, up --foreground). The service
-// then logs once and waits for the lock with no deadline, taking the devices
-// over when that run ends, never restarted in a loop by its manager. The wait
-// ends with ctx (Stop on Windows; the stop signal ends it on Linux and macOS).
+// held then belongs to a foreground run, so the service logs once and waits
+// with no deadline, taking the devices over when that run ends instead of
+// being restarted in a loop by its manager. The wait ends with ctx.
 func holdServiceRunLock(ctx context.Context, file config.LocalConfigFile) (lock *os.File, release func() error, err error) {
 	lock, release, err = config.LockRunFile(ctx, file, serviceRunLockWait)
 	if !errors.Is(err, config.ErrRunLocked) {
@@ -448,12 +445,10 @@ const unsafeBinaryRemedy = `install localport into a directory only root or Admi
 // packageManagerRemedy follows a security.ErrPackageManagerExecutable refusal.
 const packageManagerRemedy = `install the device with the Localport installer (localport-setup-<version>-windows-amd64.exe, the winget installer package, or install.ps1 run elevated), then use & "$env:ProgramFiles\Localport\localport.exe" up ...`
 
-// runningExecutable is service.Executable, a variable so tests name the
-// binary a package manager installed.
+// runningExecutable is service.Executable; tests replace it.
 var runningExecutable = service.Executable
 
-// serviceExecutable is the resolved running binary, refused when a package
-// manager installed it or unless only root or Administrators can replace it.
+// serviceExecutable is the running binary after checkServiceExecutable.
 func serviceExecutable() (string, error) {
 	exe, err := runningExecutable()
 	if err != nil {
@@ -464,13 +459,22 @@ func serviceExecutable() (string, error) {
 
 // checkServiceExecutable refuses exe as the device service binary when a
 // package manager installed it or someone other than root or Administrators
-// can replace it.
+// can replace it; on Linux it checks the root session launcher beside it too.
+// Windows checks its launcher at install, macOS the signed Localport.app.
 func checkServiceExecutable(exe string) error {
 	if err := security.CheckPackageManagerBinary(exe); err != nil {
 		return errcode.WithRemedy(err, packageManagerRemedy)
 	}
 	if err := checkServiceBinary(exe); err != nil {
 		return errcode.WithRemedy(err, unsafeBinaryRemedy)
+	}
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	if _, err := checkedSessionLauncher(exe); errors.Is(err, security.ErrUnsafeExecutable) {
+		return errcode.WithRemedy(err, unsafeBinaryRemedy)
+	} else if err != nil {
+		return err
 	}
 	return nil
 }
@@ -516,10 +520,9 @@ func (s *deviceService) installLocked() error {
 	return s.manager.Install(context.Background(), s.exe)
 }
 
-// mayHaveSpent reports an enrolment failure after which the control plane may
-// have redeemed the token: anything but an APIError below 500 (a 4xx refusal
-// or a refused redirect), which it answers without redeeming, except the 409
-// for a request still in flight under the same key, which may yet redeem it.
+// mayHaveSpent reports whether the control plane may have redeemed the token
+// despite err. An APIError below 500 is answered without redeeming, except the
+// 409 for a request still in flight under the same key.
 func mayHaveSpent(err error) bool {
 	var apiErr *identity.APIError
 	return !errors.As(err, &apiErr) || apiErr.Status >= 500 || identity.InFlight(err)
@@ -529,9 +532,8 @@ func mayHaveSpent(err error) bool {
 // device's stored settings, which stay in force.
 var errMergeConflict = errcode.New(errcode.MergeConflict)
 
-// deviceNotRecorded wraps the failed config write of a newly enrolled
-// identity, whose saved credential would then be used by nothing. It adds no
-// text, so the user sees the write error as it is.
+// deviceNotRecorded marks the failed config write of a newly enrolled
+// identity, whose credential nothing would use. It adds no text.
 type deviceNotRecorded struct{ err error }
 
 func (e *deviceNotRecorded) Error() string { return e.err.Error() }
@@ -757,7 +759,6 @@ func runConfigFile(version, path string, noUI, noMux, noInspect, logRequests boo
 	})
 	defer stop()
 
-	// An edge refusal prints as its message and code (errcode.Render).
 	runErr := a.Run(ctx, renderer)
 	renderer.Shutdown()
 	return runErr

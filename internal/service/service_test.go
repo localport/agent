@@ -72,7 +72,7 @@ func unixInitOnly(t *testing.T) {
 
 func TestSystemdUnits(t *testing.T) {
 	unixInitOnly(t)
-	units, err := systemdUnits(exe)
+	units, err := systemdUnits(exe, SessionExecutable(exe))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,6 +85,7 @@ func TestSystemdUnits(t *testing.T) {
 			"ExecReload=/bin/kill -HUP $MAINPID",
 			"Restart=always",
 			"LimitCORE=0",
+			"LimitNOFILE=65536",
 			"NoNewPrivileges=yes",
 			"CapabilityBoundingSet=",
 			"ProtectSystem=strict",
@@ -154,7 +155,7 @@ var updateGolden = flag.Bool("update", false, "rewrite testdata/localport-device
 // scores with systemd-analyze security.
 func TestSystemdAgentUnitMatchesGolden(t *testing.T) {
 	unixInitOnly(t)
-	units, err := systemdUnits(exe)
+	units, err := systemdUnits(exe, SessionExecutable(exe))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +187,7 @@ func TestStopBudgetCoversTheAgentStop(t *testing.T) {
 
 func TestSystemdUnitsRefuseUnsafeExecutable(t *testing.T) {
 	for _, bad := range []string{"localport", "/opt/my tools/localport", "/opt/%h/localport", "/opt/$HOME/localport", "/opt/\"x\"/localport", "/opt/x\n/localport"} {
-		if _, err := systemdUnits(bad); !errors.Is(err, ErrUnsafeExecutable) {
+		if _, err := systemdUnits(bad, "/usr/bin/localport-session"); !errors.Is(err, ErrUnsafeExecutable) {
 			t.Errorf("systemdUnits(%q) = %v, want ErrUnsafeExecutable", bad, err)
 		}
 	}
@@ -195,10 +196,12 @@ func TestSystemdUnitsRefuseUnsafeExecutable(t *testing.T) {
 // The refusal shows the path and the characters each manager allows.
 func TestUnsafeExecutableRefusalsNameThePath(t *testing.T) {
 	const bad = "/opt/my tools/localport"
-	for name, generate := range map[string]func(string) (map[string][]byte, error){"systemd": systemdUnits, "openrc": openrcScripts, "procd": procdScripts} {
-		_, err := generate(bad)
-		if text, _ := errcode.Render(err); !errors.Is(err, ErrUnsafeExecutable) || !strings.Contains(text, bad) || !strings.Contains(text, "._+@/-") {
-			t.Errorf("%s: Render = %q, want the path and the allowed characters", name, text)
+	for name, generate := range map[string]func(string, string) (map[string][]byte, error){"systemd": systemdUnits, "openrc": openrcScripts, "procd": procdScripts} {
+		for _, paths := range [][2]string{{bad, "/usr/bin/localport-session"}, {"/usr/bin/localport", bad}} {
+			_, err := generate(paths[0], paths[1])
+			if text, _ := errcode.Render(err); !errors.Is(err, ErrUnsafeExecutable) || !strings.Contains(text, bad) || !strings.Contains(text, "._+@/-") {
+				t.Errorf("%s %q: Render = %q, want the path and the allowed characters", name, paths, text)
+			}
 		}
 	}
 }

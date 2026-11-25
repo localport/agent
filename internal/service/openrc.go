@@ -39,11 +39,8 @@ const (
 // services in the default runlevel.
 type openrc struct {
 	initDir string
-	// runlevelDir holds a directory per runlevel with a link per service in
-	// it (/etc/runlevels).
-	runlevelDir string
-	// rcService and rcUpdate are the absolute paths of rc-service and
-	// rc-update.
+	// runlevelDir holds one directory per runlevel, with a link per service.
+	runlevelDir         string
 	rcService, rcUpdate string
 	logDir              string
 	account             func() (Account, error)
@@ -66,9 +63,7 @@ func (o openrc) Check() ([]string, error) { return nil, checkOwned(scriptMarker,
 
 func (o openrc) Installed() (bool, error) { return owned(o.script(OpenRCService), scriptMarker) }
 
-// MainPID asks the agent's script for the child pid supervise-daemon
-// records. A status that reports the service not started (openrcNotRunning)
-// gives 0; any other failure is an error.
+// MainPID returns the agent pid supervise-daemon records, 0 when not started.
 func (o openrc) MainPID(ctx context.Context) (int, error) {
 	if _, err := o.run(ctx, o.rcService, OpenRCService, "status"); err != nil {
 		var cmdErr *CommandError
@@ -92,15 +87,18 @@ func (o openrc) MainPID(ctx context.Context) (int, error) {
 	return pid, nil
 }
 
-// Install writes both scripts, adds them to the default runlevel and starts
-// the launcher and (re)starts the agent. A running launcher is restarted so
-// an upgraded binary takes effect; supervise-daemon signals only its child,
-// so open sessions keep running.
+// Install writes both scripts, adds them to the default runlevel and restarts
+// both, so an upgraded binary takes effect. supervise-daemon signals only its
+// child, so open sessions keep running.
 func (o openrc) Install(ctx context.Context, exe string) error {
 	if err := checkOwned(scriptMarker, o.paths()...); err != nil {
 		return err
 	}
-	scripts, err := openrcScripts(exe)
+	session, err := sessionExecutable(exe)
+	if err != nil {
+		return err
+	}
+	scripts, err := openrcScripts(exe, session)
 	if err != nil {
 		return err
 	}
@@ -197,12 +195,14 @@ func (o openrc) runlevelsOf(name string) ([]string, error) {
 	return in, nil
 }
 
-// openrcScripts are the init scripts for the agent at exe and the launcher
-// beside it, by service name. The paths are written into the scripts as shell
-// strings without escaping, so they must match systemdSafePath.
-func openrcScripts(exe string) (map[string][]byte, error) {
-	if !systemdSafePath.MatchString(exe) {
-		return nil, ErrUnsafeExecutable.With(nil, fmt.Sprintf("%q (OpenRC needs an absolute path of letters, digits and ._+@/-)", exe))
+// openrcScripts returns the init scripts for the agent at exe and the launcher
+// at session, by service name. The paths go into the scripts unescaped, so
+// they must match systemdSafePath.
+func openrcScripts(exe, session string) (map[string][]byte, error) {
+	for _, p := range []string{exe, session} {
+		if !systemdSafePath.MatchString(p) {
+			return nil, ErrUnsafeExecutable.With(nil, fmt.Sprintf("%q (OpenRC needs an absolute path of letters, digits and ._+@/-)", p))
+		}
 	}
 	return map[string][]byte{
 		OpenRCService: fmt.Appendf(nil, `#!/sbin/openrc-run
@@ -219,8 +219,9 @@ command_args="run --service --log-file %[3]s"
 command_user="%[4]s:%[4]s"
 umask=077
 no_new_privs=yes
-# A core dump would contain the device's private keys.
-rc_ulimit="-c 0"
+# A core dump would hold TLS session keys and session traffic. Each forwarded
+# port and session holds descriptors.
+rc_ulimit="-c 0 -n %[7]d"
 respawn_delay=5
 respawn_max=0
 # SIGTERM, then SIGKILL once the agent had its stop budget to end sessions.
@@ -243,7 +244,7 @@ reload() {
 mainpid() {
 	service_get_value child_pid
 }
-`, scriptMarker, exe, openrcAgentLog, agentaccount.Linux, OpenRCLauncherService, stopBudgetSeconds),
+`, scriptMarker, exe, openrcAgentLog, agentaccount.Linux, OpenRCLauncherService, stopBudgetSeconds, agentOpenFiles),
 
 		OpenRCLauncherService: fmt.Appendf(nil, `#!/sbin/openrc-run
 %[1]s
@@ -258,6 +259,6 @@ respawn_max=0
 # Sessions are children of the launcher. supervise-daemon stops only its
 # child, so a stop or restart leaves them running, each with its own channel
 # to the agent. The launcher binds its socket itself.
-`, scriptMarker, SessionExecutable(exe), openrcLauncherLog),
+`, scriptMarker, session, openrcLauncherLog),
 	}, nil
 }
