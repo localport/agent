@@ -28,10 +28,8 @@ import (
 	"github.com/localport/agent/internal/errcode"
 )
 
-// The renewal digest is the one value the agent and the control plane must
-// compute identically. A mismatch is silent: renewal never succeeds and
-// the credential expires weeks later, so this vector is pinned here and checked
-// against the same one on the far side.
+// goldenDigest is the renewal digest the control plane's tests pin too. A
+// mismatch is silent: renewal never succeeds and the credential expires.
 const goldenDigest = "bb21b93bb7ddd5f72c67c1a2b127f99322456fd06b00242a65791b6b9cbe80ff"
 
 func TestRenewalDigestMatchesTheServerVector(t *testing.T) {
@@ -165,7 +163,6 @@ func TestSignInAndSetupTokenDoNotOverwriteEachOther(t *testing.T) {
 	if len(refs) != 2 {
 		t.Fatalf("store holds %d credentials, want 2: %+v", len(refs), refs)
 	}
-	// Both credentials are unchanged.
 	for ref, want := range map[Ref]Source{machineRef: SourceToken, personRef: SourceSSO} {
 		m, err := store.Load(ref)
 		if err != nil {
@@ -220,7 +217,6 @@ func TestReloadRefusesASwappedPrincipal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Overwrite the file with a different principal.
 	other := credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/user/0mkppnsc7lsdcv")
 	otherKeyPEM, err := other.Key.(persistentKey).marshal()
 	if err != nil {
@@ -273,8 +269,7 @@ func TestRefRefusesComponentsThatEscapeTheStore(t *testing.T) {
 	}
 }
 
-// The setup token is a bearer secret. Sending it over http is the one mistake
-// that cannot be undone afterwards, so there is no host it is allowed for.
+// A setup token sent over http cannot be recalled, so no host is exempt from https.
 func TestNewClientRefusesPlaintext(t *testing.T) {
 	for _, raw := range []string{
 		"http://api.example.com",
@@ -451,18 +446,17 @@ func TestLoginPollingIsDrivenByControlPlaneErrorCodes(t *testing.T) {
 			fmt.Fprint(w, `{"code":"SE022","error":"Polling Too Fast","message":"Polling faster than the interval"}`)
 		default:
 			w.WriteHeader(http.StatusOK)
-			fmt.Fprintf(w, `{"cert_pem":%q,"identity":"jane@acme.com"}`, certPEM)
+			fmt.Fprintf(w, `{"cert_pem":%q,"identity":"jane@acme.com","signing_root":%q}`, certPEM, encodeB64(testRootPub))
 		}
 	}))
 	defer srv.Close()
 
-	// Built directly to bypass the https check in NewClient.
 	client := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
 	// The poll floor is 5s, so the test sets its own deadline.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	material, err := client.Login(ctx, nil)
+	material, err := client.Login(ctx, nil, RootPins{})
 	if err != nil {
 		t.Fatalf("Login: %v", err)
 	}
@@ -474,9 +468,8 @@ func TestLoginPollingIsDrivenByControlPlaneErrorCodes(t *testing.T) {
 	}
 }
 
-// An error the agent does not recognise must stop the loop. Treating an unknown
-// refusal as "keep waiting" would poll a refusing endpoint until the sign-in
-// expired, with nothing on screen explaining why.
+// An unrecognised error ends the poll; waiting on it would poll a refusing
+// endpoint until the sign-in expires, with nothing on screen.
 func TestLoginStopsOnAnUnrecognisedError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -490,12 +483,11 @@ func TestLoginStopsOnAnUnrecognisedError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Built directly to bypass the https check in NewClient.
 	client := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	if _, err := client.Login(ctx, nil); err == nil {
+	if _, err := client.Login(ctx, nil, RootPins{}); err == nil {
 		t.Fatal("expected an unrecognised refusal to end the loop")
 	} else if !strings.Contains(err.Error(), "VAL001") {
 		t.Fatalf("the support code must reach the operator, got %v", err)

@@ -27,7 +27,7 @@ func (t *TicketKeys) loaded(tb testing.TB) ticketKeysRecord {
 	if err := t.Load(); err != nil {
 		tb.Fatalf("TicketKeys.Load: %v", err)
 	}
-	rec, _, _, err := t.read()
+	rec, _, err := t.read()
 	if err != nil {
 		tb.Fatalf("read session CA keys: %v", err)
 	}
@@ -70,11 +70,10 @@ func assertNoKeysIn(tb testing.TB, path string) {
 }
 
 func keySet(keys ...TicketKey) DeviceKeys {
-	return DeviceKeys{TicketKeys: keys, RecordingKey: testRecordingKey(1)}
+	return verified(DeviceKeys{Version: nextTestVersion(), TicketKeys: keys, RecordingKey: testRecordingKey(1)})
 }
 
-// testRecordingKey is a valid team recording key derived from 32 copies of
-// seed.
+// testRecordingKey is a valid team recording key derived from seed.
 func testRecordingKey(seed byte) string {
 	priv, err := hpke.MLKEM768X25519().DeriveKeyPair(bytes.Repeat([]byte{seed}, 32))
 	if err != nil {
@@ -90,7 +89,7 @@ func TestReplaceValidatesTheRecordingKey(t *testing.T) {
 	if _, _, ok := keys.RecordingKey(); ok {
 		t.Fatal("a key is held before any set")
 	}
-	if err := keys.Replace(context.Background(), keys.Generation(), keySet(tk1)); err != nil {
+	if err := keys.Replace(context.Background(), keys.HintMark(), keySet(tk1)); err != nil {
 		t.Fatal(err)
 	}
 	want, _ := base64.RawURLEncoding.DecodeString(testRecordingKey(1))
@@ -103,7 +102,7 @@ func TestReplaceValidatesTheRecordingKey(t *testing.T) {
 		"x25519 only":    base64.RawURLEncoding.EncodeToString(xwing[:32]),
 		"one byte short": base64.RawURLEncoding.EncodeToString(xwing[:len(xwing)-1]),
 	} {
-		if err := keys.Replace(context.Background(), keys.Generation(), DeviceKeys{TicketKeys: []TicketKey{tk2}, RecordingKey: key}); err == nil {
+		if err := keys.Replace(context.Background(), keys.HintMark(), verified(DeviceKeys{Version: nextTestVersion(), TicketKeys: []TicketKey{tk2}, RecordingKey: key})); err == nil {
 			t.Errorf("%s: Replace accepted it", name)
 		}
 	}
@@ -121,7 +120,7 @@ func TestReplaceValidatesTheRecordingKey(t *testing.T) {
 func TestTicketKeysLoadDropsACorruptRecordingKey(t *testing.T) {
 	store := deviceTicketKeys(t)
 	keys := store.mustTicketKeys(deviceRef)
-	if err := keys.Replace(context.Background(), keys.Generation(), keySet(tk1)); err != nil {
+	if err := keys.Replace(context.Background(), keys.HintMark(), keySet(tk1)); err != nil {
 		t.Fatal(err)
 	}
 	want, _ := base64.RawURLEncoding.DecodeString(testRecordingKey(1))
@@ -147,7 +146,7 @@ func TestTicketKeysLoadDropsACorruptRecordingKey(t *testing.T) {
 		t.Fatal("a fresh process holds the dropped recording key")
 	}
 
-	if err := fresh.Replace(context.Background(), fresh.Generation(), keySet(tk1)); err != nil {
+	if err := fresh.Replace(context.Background(), fresh.HintMark(), keySet(tk1)); err != nil {
 		t.Fatalf("Replace over the dropped key: %v", err)
 	}
 	if rec := fresh.loaded(t); rec.RecordingKey != testRecordingKey(1) {
@@ -202,10 +201,10 @@ func kidsOf(keys []TicketKey) []string {
 // Replace never merges: a kid the API set omits leaves.
 func TestReplaceDropsAKidTheSetOmits(t *testing.T) {
 	keys := deviceTicketKeys(t).mustTicketKeys(deviceRef)
-	if err := keys.Replace(context.Background(), keys.Generation(), keySet(tk1, tk2)); err != nil {
+	if err := keys.Replace(context.Background(), keys.HintMark(), keySet(tk1, tk2)); err != nil {
 		t.Fatal(err)
 	}
-	if err := keys.Replace(context.Background(), keys.Generation(), DeviceKeys{TicketKeys: []TicketKey{tk2}, RecordingKey: testRecordingKey(2)}); err != nil {
+	if err := keys.Replace(context.Background(), keys.HintMark(), verified(DeviceKeys{Version: nextTestVersion(), TicketKeys: []TicketKey{tk2}, RecordingKey: testRecordingKey(2)})); err != nil {
 		t.Fatal(err)
 	}
 	assertKIDs(t, keys, []string{"k2"}, []string{"k1"})
@@ -217,7 +216,7 @@ func TestReplaceDropsAKidTheSetOmits(t *testing.T) {
 // A malformed API set is refused whole and leaves the stored set as it was.
 func TestReplaceRefusesAMalformedSet(t *testing.T) {
 	keys := deviceTicketKeys(t).mustTicketKeys(deviceRef)
-	if err := keys.Replace(context.Background(), keys.Generation(), keySet(tk1)); err != nil {
+	if err := keys.Replace(context.Background(), keys.HintMark(), keySet(tk1)); err != nil {
 		t.Fatal(err)
 	}
 	for name, set := range map[string][]TicketKey{
@@ -226,7 +225,7 @@ func TestReplaceRefusesAMalformedSet(t *testing.T) {
 		"not base64url": {{KID: "k2", PublicKey: "+/+/"}},
 		"duplicate kid": {tk2, tk2},
 	} {
-		if err := keys.Replace(context.Background(), keys.Generation(), keySet(set...)); err == nil {
+		if err := keys.Replace(context.Background(), keys.HintMark(), keySet(set...)); err == nil {
 			t.Errorf("%s: Replace accepted it", name)
 		}
 	}
@@ -241,7 +240,7 @@ func TestTicketKeysLoad(t *testing.T) {
 	if rec := keys.loaded(t); len(rec.Keys) != 0 {
 		t.Fatalf("absent file loaded as %+v", rec)
 	}
-	if err := keys.Replace(context.Background(), keys.Generation(), keySet(tk1)); err != nil {
+	if err := keys.Replace(context.Background(), keys.HintMark(), keySet(tk1)); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(store.Dir(deviceRef), ticketKeysFile)
@@ -257,7 +256,7 @@ func TestTicketKeysLoad(t *testing.T) {
 		if err := keys.Load(); err == nil {
 			t.Errorf("%s: Load accepted it", name)
 		}
-		if err := keys.Replace(context.Background(), keys.Generation(), keySet(tk2)); err == nil {
+		if err := keys.Replace(context.Background(), keys.HintMark(), keySet(tk2)); err == nil {
 			t.Errorf("%s: Replace wrote over a file it cannot read", name)
 		}
 		assertKIDs(t, keys, []string{"k1"}, []string{"k2"})
@@ -313,7 +312,7 @@ func TestStoreRemoveDeletesTheTicketKeys(t *testing.T) {
 	if store.mustTicketKeys(deviceRef) != keys {
 		t.Fatal("two instances for one identity")
 	}
-	if err := keys.Replace(context.Background(), keys.Generation(), keySet(tk1)); err != nil {
+	if err := keys.Replace(context.Background(), keys.HintMark(), keySet(tk1)); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Remove(context.Background(), deviceRef); err != nil {
@@ -353,16 +352,17 @@ func TestConcurrentTicketKeyWriters(t *testing.T) {
 	errs := make(chan error, len(sets))
 	for i, set := range sets {
 		keys := stores[i%len(stores)]
-		wg.Go(func() { errs <- keys.Replace(context.Background(), keys.Generation(), keySet(set...)) })
+		wg.Go(func() { errs <- keys.Replace(context.Background(), keys.HintMark(), keySet(set...)) })
 	}
 	wg.Wait()
 	close(errs)
+	// A writer that reaches the lock after a newer set is refused as stale.
 	for err := range errs {
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrKeySetStale) {
 			t.Fatal(err)
 		}
 	}
-	rec, _, _, err := stores[0].read()
+	rec, _, err := stores[0].read()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,12 +383,12 @@ func TestKeyWriterInAnotherStoreWaitsForTheFileLock(t *testing.T) {
 	store := deviceTicketKeys(t)
 	a := store.mustTicketKeys(deviceRef)
 	b := (&Store{Root: store.Root}).mustTicketKeys(deviceRef)
-	if err := a.Replace(context.Background(), a.Generation(), keySet(tk1, tk2)); err != nil {
+	if err := a.Replace(context.Background(), a.HintMark(), keySet(tk1, tk2)); err != nil {
 		t.Fatal(err)
 	}
 	aRead, aProceed := holdAfterRead(a)
 	replaced := make(chan error, 1)
-	go func() { replaced <- a.Replace(context.Background(), a.Generation(), keySet(tk1, tk2, tk3)) }()
+	go func() { replaced <- a.Replace(context.Background(), a.HintMark(), keySet(tk1, tk2, tk3)) }()
 	<-aRead
 
 	// b reaches its hook only past .keys.lock. A b without the lock reaches it
@@ -396,7 +396,7 @@ func TestKeyWriterInAnotherStoreWaitsForTheFileLock(t *testing.T) {
 	// file before a wrote leaves k1 in place of k3 in the final file.
 	bRead, bProceed := holdAfterRead(b)
 	removed := make(chan error, 1)
-	go func() { removed <- b.Replace(context.Background(), b.Generation(), keySet(tk2)) }()
+	go func() { removed <- b.Replace(context.Background(), b.HintMark(), keySet(tk2)) }()
 	select {
 	case <-bRead:
 		t.Fatal("a writer read the file while another Store held .keys.lock")
@@ -410,7 +410,7 @@ func TestKeyWriterInAnotherStoreWaitsForTheFileLock(t *testing.T) {
 	if err := <-removed; err != nil {
 		t.Fatal(err)
 	}
-	rec, _, _, err := a.read()
+	rec, _, err := a.read()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,7 +440,7 @@ func writeUnreadableTicketKeys(t *testing.T, store *Store, how string) {
 			t.Fatal(err)
 		}
 	}
-	if _, _, _, err := store.mustTicketKeys(deviceRef).read(); err == nil {
+	if _, _, err := store.mustTicketKeys(deviceRef).read(); err == nil {
 		t.Fatalf("%s: ticket_keys.json still reads", how)
 	}
 }
@@ -490,8 +490,6 @@ func TestRenewalStoresTheCredentialWhenTicketKeysAreUnreadable(t *testing.T) {
 	}
 }
 
-const ticketKeysRemedy = "fix the mode of ticket_keys.json to owner-only, or remove it if it is malformed, owned by another user or not a regular file"
-
 // Load refuses a ticket_keys.json it cannot read with ErrTicketKeysUnreadable.
 func TestLoadOfAnUnreadableFileIsErrTicketKeysUnreadable(t *testing.T) {
 	for _, how := range []string{"malformed kid", "mode 0644"} {
@@ -511,7 +509,7 @@ func TestRenewalLogsAKeyFailureOtherThanReadingWithoutTheRemedy(t *testing.T) {
 	store := deviceTicketKeys(t)
 	var events []string
 	r := &Renewer{Store: store, Ref: deviceRef, OnEvent: func(e string) { events = append(events, e) }}
-	r.storeTicketKeys(context.Background(), deviceRef, 0, &Material{DeviceKeys: &DeviceKeys{TicketKeys: []TicketKey{{KID: "K!"}}}})
+	r.storeTicketKeys(context.Background(), deviceRef, 0, &Material{keySet: &keySetAnswer{}})
 	if len(events) != 1 || !strings.Contains(events[0], "session CA keys were not stored") || strings.Contains(events[0], ticketKeysRemedy) {
 		t.Fatalf("events %q: want the key failure logged once without the file remedy", events)
 	}
@@ -544,7 +542,7 @@ func TestReplaceDuringARenewal(t *testing.T) {
 		renewed <- err
 	}()
 	<-inFlight
-	if err := keys.Replace(context.Background(), keys.Generation(), keySet(tk2, tk3)); err != nil {
+	if err := keys.Replace(context.Background(), keys.HintMark(), keySet(tk2, tk3)); err != nil {
 		t.Fatalf("Replace during a renewal: %v", err)
 	}
 	assertKIDs(t, keys, []string{"k2", "k3"}, []string{"k1"})

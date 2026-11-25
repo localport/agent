@@ -462,6 +462,26 @@ func TestSSHCertRefusesAMismatchedResponse(t *testing.T) {
 	}
 }
 
+// A mint answer that fails signature verification (identity.MintSession
+// refuses it, TestMintSessionVerifiesTheSignedAnswer) writes no known_hosts,
+// URL or certificate and reports the refusal.
+func TestSSHCertWritesNothingOnAForgedMint(t *testing.T) {
+	target := newSSHTarget(t)
+	forged := func(context.Context, identity.SessionRequest) (*identity.SessionCertificate, error) {
+		return nil, identity.ErrSignedDocument.With(nil, "bad signature")
+	}
+	err := target.ensureCert(context.Background(), "pi", forged, time.Now())
+	if !errors.Is(err, identity.ErrSignedDocument) {
+		t.Fatalf("err = %v; want the verification refusal", err)
+	}
+	f := target.files("pi")
+	for _, p := range []string{f.cert, f.url, f.knownHosts} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s written: %v", filepath.Base(p), err)
+		}
+	}
+}
+
 func TestSSHConfigBlock(t *testing.T) {
 	target := newSSHTarget(t)
 	f := target.files("%r")

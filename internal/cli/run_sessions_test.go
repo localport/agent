@@ -31,10 +31,9 @@ import (
 
 // A renewed certificate acknowledged while its promotion is refused (the
 // renewal lock is held, so Store.Load does not return it) serves sessions:
-// the wired server checks session certificates against its SPKI and signs
-// the accept frame with its key. A terminal certificate for the current user
-// bound to it is accepted; one bound to another key is refused as for
-// another device.
+// the server checks session certificates against its SPKI and signs the
+// accept frame with its key. A terminal certificate bound to it is accepted;
+// one bound to another key is refused as for another device.
 func TestDeviceSessionsUseTheRegisteredCertificate(t *testing.T) {
 	sessionLauncher = probingLauncher{}
 	t.Cleanup(func() { sessionLauncher = nil })
@@ -45,7 +44,7 @@ func TestDeviceSessionsUseTheRegisteredCertificate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := keys.Replace(context.Background(), keys.Generation(), identity.DeviceKeys{TicketKeys: []identity.TicketKey{{KID: "k1", PublicKey: enc.EncodeToString(ticketKey.Public().(ed25519.PublicKey))}}}); err != nil {
+	if err := keys.Replace(context.Background(), keys.HintMark(), identity.DeviceKeys{SigningRoot: "1N81LwA_YLKU5bnQ6BkB4tG7InMEtw3c1PTMXFBCZmw", TicketKeys: []identity.TicketKey{{KID: "k1", PublicKey: enc.EncodeToString(ticketKey.Public().(ed25519.PublicKey))}}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -264,8 +263,7 @@ func TestDeviceSessionsNeedACapability(t *testing.T) {
 	}
 }
 
-// probingLauncher answers the probe that precedes a terminal session and
-// starts nothing.
+// probingLauncher answers the probe before a terminal session, starting nothing.
 type probingLauncher struct{}
 
 func (probingLauncher) Probe(context.Context) (launcher.Probe, error) {

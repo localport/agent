@@ -74,14 +74,12 @@ func (s Source) Valid() bool {
 	}
 }
 
-// Meta is the metadata stored next to the key material. APIURL records the
-// issuing control plane for renewal. Source distinguishes a sign-in from a
-// setup token and decides renewal.
+// Meta is the metadata stored next to the key material.
 type Meta struct {
 	Identity string `json:"identity"`
 	Team     string `json:"team"`
-	// TeamName is the display name in `localport identity list`. It is
-	// optional and refreshed on renewal. Team is the key.
+	// TeamName is the display name in `localport identity list`, refreshed on
+	// renewal; Team is the key.
 	TeamName string `json:"team_name,omitempty"`
 	Kind     Kind   `json:"kind"`
 	SpiffeID string `json:"spiffe_id"`
@@ -108,12 +106,16 @@ type Meta struct {
 
 	// RenewedFrom is set in pending.json only: the serial of the current
 	// credential the renewal started from. A pending credential whose parent
-	// is no longer current is ignored.
+	// is not current is ignored.
 	RenewedFrom string `json:"renewed_from,omitempty"`
+
+	// SigningRoot is a consumer credential's pinned team signing root
+	// (unpadded base64url Ed25519 key), set by setup, sign-in and workload
+	// issue. A device's pinned root is in its TicketKeys.
+	SigningRoot string `json:"signing_root,omitempty"`
 }
 
-// NextRenewal returns the renewal time and whether the credential renews. The
-// result is false when RenewAfter is nil or the source does not renew.
+// NextRenewal returns the renewal time and whether the credential renews.
 func (m Meta) NextRenewal() (time.Time, bool) {
 	if !m.Source.Renewable() || m.RenewAfter == nil {
 		return time.Time{}, false
@@ -134,14 +136,18 @@ type Material struct {
 	// after the credential is stored. It is never written to meta.json or
 	// pending.json.
 	DeviceKeys *DeviceKeys
+
+	// keySet is a device renewal's unverified key set answer; the Renewer
+	// verifies it against the stored pin before Replace.
+	keySet *keySetAnswer
 }
 
 // Store is a directory of credentials, one subdirectory per Ref.
 type Store struct {
 	Root string
-	// Base is where the security.EnsurePrivateDir walk starts, "" means Root.
-	// BaseChosen allows Base to be a symlink. True for LOCALPORT_HOME and
-	// $HOME, false for the system-wide default.
+	// Base is where the security.EnsurePrivateDir walk starts, "" meaning
+	// Root. BaseChosen allows Base to be a symlink: true for LOCALPORT_HOME
+	// and $HOME, false for the system store.
 	Base       string
 	BaseChosen bool
 
@@ -185,9 +191,9 @@ func DefaultStore() (*Store, error) {
 
 // SystemStore is the store of the device service: <dir>/identity, where dir is
 // the machine-wide config directory. LOCALPORT_HOME is ignored and nothing is
-// followed as a symlink. The identity directory belongs to the agent account
-// (on Windows the device service's SID) inside the system-owned dir, so it
-// is its own walk base and the recording spool lands in it.
+// followed as a symlink. The identity directory belongs to root (on Windows
+// its DACL grants SYSTEM and Administrators only) inside the system-owned
+// dir, so it is its own walk base; the device service cannot open it.
 func SystemStore(dir string) (*Store, error) {
 	if !filepath.IsAbs(dir) {
 		return nil, fmt.Errorf("system credential directory \"%s\" is not absolute", security.SanitizeDisplay(dir))
@@ -214,8 +220,7 @@ var ErrDeviceCredential = errcode.New(errcode.DeviceCredential)
 var (
 	// errUnreadable is a stored credential that cannot be read or used.
 	errUnreadable = errcode.New(errcode.CredentialUnreadable)
-	// errStoreUnusable is a store directory that cannot be created, read
-	// or changed.
+	// errStoreUnusable is a store directory it cannot create, read or change.
 	errStoreUnusable = errcode.New(errcode.CredentialStoreUnusable)
 )
 
@@ -253,9 +258,8 @@ type Skipped struct {
 	Reason error
 }
 
-// List returns every stored credential, sorted. The Ref is read from meta.json
-// rather than decoded back out of the path, so the directory names stay purely
-// a legibility aid.
+// List returns every stored credential, sorted, each Ref read from its
+// meta.json rather than its path.
 func (s *Store) List() ([]Ref, error) {
 	refs, _, err := s.ListWithSkipped()
 	return refs, err
@@ -392,9 +396,7 @@ func (s *Store) PurgeDevices(ctx context.Context, also func() error) ([]string, 
 	return paths, nil
 }
 
-// storeLockPath creates Root and returns the path of the store lock: every
-// holder of a credential lock holds it shared, and PurgeDevices holds it
-// exclusively.
+// storeLockPath creates Root and returns the store lock's path.
 func (s *Store) storeLockPath() (string, error) {
 	if err := s.EnsureRoot(); err != nil {
 		return "", err
@@ -522,7 +524,6 @@ func resolveIn(sel Selector, all []Ref) (Ref, error) {
 		}
 		return Ref{}, errcode.New(errcode.NoMatchingCredential).With(nil, "this machine holds:\n"+indentRefs(all))
 	default:
-		// List each candidate in full selector form.
 		return Ref{}, errcode.New(errcode.CredentialsAmbiguous).With(nil, "candidates:\n"+indentRefs(found))
 	}
 }
@@ -544,6 +545,23 @@ func (s *Store) Load(ref Ref) (*Material, error) {
 		return nil, errUnreadable.With(err, ref.String())
 	}
 	return m, nil
+}
+
+// PinnedRoot returns the pinned signing root in ref's meta.json, or "" when
+// no credential is stored for ref.
+func (s *Store) PinnedRoot(ref Ref) (string, error) {
+	dir := s.dir(ref)
+	if err := s.trusted(dir); err != nil {
+		return "", errUnreadable.With(err, ref.String())
+	}
+	meta, err := readMeta(filepath.Join(dir, metaFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", errUnreadable.With(err, ref.String())
+	}
+	return meta.SigningRoot, nil
 }
 
 // loadMaterial reads the key and certificate files meta names.
@@ -669,8 +687,7 @@ func completeMeta(m *Material) (Ref, error) {
 	if !ref.valid() {
 		return Ref{}, fmt.Errorf("certificate yields an unusable credential ref (%+v)", ref)
 	}
-	// Identity fields come from the certificate and override the caller's
-	// values.
+	// The certificate's identity overrides the caller's values.
 	m.Meta.Team, m.Meta.Kind, m.Meta.Identity = ref.Team, ref.Kind, ref.Identity
 	m.Meta.SpiffeID = SpiffeURI(leaf)
 	m.Meta.Serial = leaf.SerialNumber.Text(16)
@@ -692,7 +709,6 @@ func completeMeta(m *Material) (Ref, error) {
 	return ref, nil
 }
 
-// ensureCredentialDir creates ref's credential directory and returns it.
 func (s *Store) ensureCredentialDir(ref Ref) (string, error) {
 	dir := s.dir(ref)
 	base, follow := s.StateRoot()
@@ -753,8 +769,7 @@ func (s *Store) sweep(dir string, keep ...string) {
 	}
 }
 
-// validPathComponent reports whether s is safe as a filename inside a
-// credential directory.
+// validPathComponent reports whether s is safe as a credential file name.
 func validPathComponent(s string) bool {
 	if s == "" || s == "." || s == ".." {
 		return false
@@ -785,8 +800,7 @@ func (m *Material) TLSCertificate() (*tls.Certificate, error) {
 	if len(cert.Certificate) == 0 {
 		return nil, errors.New("credential holds no certificate")
 	}
-	// Check the key matches the leaf. A mismatch otherwise fails as an opaque
-	// bad_certificate alert.
+	// A mismatched key would fail later as an opaque bad_certificate alert.
 	signer, ok := m.Key.(interface{ Public() crypto.PublicKey })
 	if !ok {
 		return nil, errors.New("credential key cannot report its public half")
@@ -805,8 +819,7 @@ func (m *Material) TLSCertificate() (*tls.Certificate, error) {
 	return cert, nil
 }
 
-// readMeta opens meta.json with the same checks as the key file. It selects
-// the key and certificate files and the renewal source.
+// readMeta reads and validates a metadata file, checked as the key file is.
 func readMeta(path string) (Meta, error) {
 	raw, err := security.ReadPrivateFile(path)
 	if err != nil {

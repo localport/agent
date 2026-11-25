@@ -37,16 +37,16 @@ type deviceTokenResponse struct {
 	CertPEM    string `json:"cert_pem"`
 	CAChainPEM string `json:"ca_chain_pem"`
 	TeamName   string `json:"team_name"`
+	RootAnswer
 }
 
-// LoginPrompt is what the caller shows the human while polling. The complete
-// URI prefills the code; the bare one plus the code work when the browser is on
-// another device. Neither skips the approval screen.
+// LoginPrompt is the sign-in text the caller shows while Login polls.
 type LoginPrompt struct {
 	UserCode string
-	// VerificationURI never carries the code.
+	// VerificationURI never carries the code; the user types it there.
 	VerificationURI string
-	// VerificationURIComplete carries it (RFC 8628 §3.3.1).
+	// VerificationURIComplete carries the code (RFC 8628 §3.3.1) and still
+	// leads to the approval screen.
 	VerificationURIComplete string
 }
 
@@ -62,10 +62,8 @@ const (
 	slowDownStep = 5 * time.Second
 )
 
-// hostname answers "which box am I approving" on the approval screen.
-// Self-asserted and shown only; nothing gates on it, and an empty string is
-// fine. The mDNS `.local` suffix is dropped, since macOS reports it for a
-// machine whose owner calls it by the bare name.
+// hostname is the machine name the approval screen shows, without the mDNS
+// ".local" suffix macOS reports. Display only: nothing checks it.
 func hostname() string {
 	name, err := os.Hostname()
 	if err != nil {
@@ -74,8 +72,6 @@ func hostname() string {
 	return trimHostname(name)
 }
 
-// trimHostname removes the mDNS suffix and nothing else. Split out so the rule
-// is testable off a Mac.
 func trimHostname(name string) string {
 	if trimmed := strings.TrimSuffix(name, ".local"); trimmed != "" {
 		return trimmed
@@ -115,9 +111,11 @@ func onSite(host, site string) bool {
 	return host == site || strings.HasSuffix(host, "."+site)
 }
 
-// Login runs the device flow and returns the credential. onPrompt is called
-// once with the user code, before polling starts.
-func (c *Client) Login(ctx context.Context, onPrompt func(LoginPrompt)) (*Material, error) {
+// Login signs in with the RFC 8628 device flow, which needs no inbound port
+// and works over SSH, and returns a consumer credential that does not renew.
+// onPrompt is called once before polling starts. The team signing root is
+// checked against pins and pinned in the returned Meta.
+func (c *Client) Login(ctx context.Context, onPrompt func(LoginPrompt), pins RootPins) (*Material, error) {
 	kp, err := newKeyPair("")
 	if err != nil {
 		return nil, err
@@ -151,8 +149,7 @@ func (c *Client) Login(ctx context.Context, onPrompt func(LoginPrompt)) (*Materi
 
 	interval := time.Duration(start.Interval) * time.Second
 	if interval < time.Second {
-		// The server sets the interval. The floor prevents a busy loop on a
-		// zero or missing value.
+		// The RFC 8628 §3.2 default; a zero interval would busy-loop.
 		interval = 5 * time.Second
 	}
 	deadline := time.Now().Add(time.Duration(start.ExpiresIn) * time.Second)
@@ -169,8 +166,7 @@ func (c *Client) Login(ctx context.Context, onPrompt func(LoginPrompt)) (*Materi
 	// the same certificate.
 	pollKey := newIdempotencyKey()
 
-	// Recorded so an expiry after transport errors is reported as
-	// unreachable, not as unapproved.
+	// Lets an expiry after transport errors read as unreachable, not unapproved.
 	var lastUnreachable error
 
 	for {
@@ -196,16 +192,23 @@ func (c *Client) Login(ctx context.Context, onPrompt func(LoginPrompt)) (*Materi
 			if tok.CertPEM == "" {
 				return nil, errAnswer.With(nil, "no certificate")
 			}
-			// No renew_after. A sign-in does not renew.
-			return consumerOnly(c.assemble(kp.key, issuedMaterial{
+			// No renew_after: signing in again is the renewal.
+			m, err := consumerOnly(c.assemble(kp.key, issuedMaterial{
 				CertPEM:  tok.CertPEM,
 				ChainPEM: tok.CAChainPEM,
 				Source:   SourceSSO,
 				TeamName: tok.TeamName,
 			}))
+			if err != nil {
+				return nil, err
+			}
+			if err := pins.pin(m, tok.RootAnswer); err != nil {
+				return nil, err
+			}
+			return m, nil
 		}
 
-		// Branch on the server error code. A proxy can also return 428.
+		// Branch on the error code, not the status: a proxy can also answer 428.
 		switch code := errorCode(err); {
 		case code == codeSlowDown:
 			lastUnreachable = nil
@@ -214,14 +217,14 @@ func (c *Client) Login(ctx context.Context, onPrompt func(LoginPrompt)) (*Materi
 		case code == codeAuthorizationPending:
 			lastUnreachable = nil
 		case Retryable(err):
-			// Retryable failure. The code stays valid, so keep polling.
+			// The device code is still valid: poll again under the same key.
 			lastUnreachable = err
 			continue
 		default:
 			// Refused as unknown, denied, consumed or expired.
 			return nil, err
 		}
-		// A pending or slow_down answer is recorded and ends this poll.
+		// The control plane recorded this poll; the next one takes a new key.
 		pollKey = newIdempotencyKey()
 	}
 }

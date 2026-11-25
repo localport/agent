@@ -14,16 +14,14 @@ const (
 	// credential another process renewed, re-evaluates on a bounded schedule.
 	maxSleep = 6 * time.Hour
 
-	// The life left after renew_after is the retry budget: the control plane
-	// names it at least an hour before expiry for a setup-token certificate,
-	// and an expired device certificate still renews, so a failure backs off
-	// in minutes.
+	// Retries back off in minutes: a setup-token certificate's renew_after
+	// leaves at least an hour before expiry, and an expired device
+	// certificate still renews.
 	minRetry = time.Minute
 	maxRetry = time.Hour
 
-	// minInterval floors the gap between two renewal attempts, successful or
-	// not. The loop otherwise sleeps only while renew_after is in the future,
-	// so a certificate issued already past it would renew with no pause at all.
+	// minInterval floors the gap between renewal attempts, so a certificate
+	// issued already past its renew_after does not renew in a tight loop.
 	minInterval = time.Minute
 )
 
@@ -41,8 +39,8 @@ type Renewer struct {
 	// schedule; a device stops retrying an expired certificate while a refusal
 	// stands.
 	OnRefused func(error)
-	// OnRemoved, optional, receives a renewal the control plane refused with
-	// SE018 or SE041: the device no longer exists. The loop then ends.
+	// OnRemoved, optional, receives a refusal that says the device was
+	// deleted; the loop then ends.
 	OnRemoved func(*RemovedError)
 
 	// client replaces NewClient(APIURL) in RenewOnce and RenewPending. Tests set it to reach
@@ -50,7 +48,6 @@ type Renewer struct {
 	client *Client
 }
 
-// lock takes the credential's renewal lock without blocking.
 func (r *Renewer) lock() (release func(), held bool, err error) {
 	return r.Store.tryLock(r.Ref)
 }
@@ -61,9 +58,8 @@ func (r *Renewer) log(format string, args ...any) {
 	}
 }
 
-// ErrRenewalInProgress means another writer, in this or another process, holds
-// this credential's renewal lock. The caller waits rather than renewing
-// alongside it.
+// ErrRenewalInProgress means another writer, in any process, holds the
+// credential's renewal lock; wait rather than renew beside it.
 var ErrRenewalInProgress = errcode.New(errcode.RenewalInProgress)
 
 // RenewOnce renews unconditionally and stores the result. A device credential
@@ -100,7 +96,7 @@ func (r *Renewer) RenewOnce(ctx context.Context) (*Material, error) {
 // renewLocked renews cur through client and stores the result. The caller
 // holds the renewal lock.
 func (r *Renewer) renewLocked(ctx context.Context, client *Client, cur *Material) (*Material, error) {
-	generation := r.keyGeneration()
+	hintMark := r.keyHintMark()
 	next, err := client.Renew(ctx, cur)
 	if err != nil {
 		return nil, removedError(err, cur)
@@ -115,38 +111,46 @@ func (r *Renewer) renewLocked(ctx context.Context, client *Client, cur *Material
 	if err != nil {
 		return nil, err
 	}
-	r.storeTicketKeys(ctx, ref, generation, next)
+	r.storeTicketKeys(ctx, ref, hintMark, next)
 	return next, nil
 }
 
-// keyGeneration is the hint generation of the identity's session CA keys,
-// read before a renewal request so the renewed set settles only earlier
-// hints. It is 0 for an identity that holds no session CA keys.
-func (r *Renewer) keyGeneration() uint64 {
+// keyHintMark is the hint mark of the identity's session CA keys, read
+// before a renewal request so the renewed set settles only earlier hints. It
+// is 0 for an identity that holds no session CA keys.
+func (r *Renewer) keyHintMark() uint64 {
 	keys, err := r.Store.TicketKeys(r.Ref)
 	if err != nil {
 		return 0
 	}
-	return keys.Generation()
+	return keys.HintMark()
 }
 
-// storeTicketKeys stores a device renewal's key set in the identity's
-// TicketKeys. The credential is already stored, so a failure is logged and
-// the renewal still succeeds; the next renewal or key refresh stores the set
-// once ticket_keys.json is readable. Only ErrTicketKeysUnreadable is logged
-// with the file remedy. The caller holds the renewal lock, which may be held
-// while taking the key lock.
-func (r *Renewer) storeTicketKeys(ctx context.Context, ref Ref, generation uint64, next *Material) {
-	if next.DeviceKeys == nil {
+// storeTicketKeys verifies a device renewal's key set against the identity's
+// stored pin and stores it in its TicketKeys. The credential is already
+// stored, so a failure is logged and the renewal still succeeds; the next
+// renewal or key refresh stores the set once ticket_keys.json is readable.
+// Only ErrTicketKeysUnreadable is logged with the file remedy. The caller
+// holds the renewal lock, which may be held while taking the key lock.
+func (r *Renewer) storeTicketKeys(ctx context.Context, ref Ref, hintMark uint64, next *Material) {
+	if next.keySet == nil {
 		return
 	}
 	keys, err := r.Store.TicketKeys(ref)
+	var pin string
 	if err == nil {
-		err = keys.Replace(ctx, generation, *next.DeviceKeys)
+		pin, err = keys.Pin()
+	}
+	var set *DeviceKeys
+	if err == nil {
+		set, err = next.keySet.verify(ref, pin, nil, time.Now())
+	}
+	if err == nil {
+		err = keys.Replace(ctx, hintMark, *set)
 	}
 	switch {
 	case errors.Is(err, ErrTicketKeysUnreadable):
-		r.log("identity: renewed %s, but its session CA keys were not stored: %v; fix the mode of ticket_keys.json to owner-only, or remove it if it is malformed, owned by another user or not a regular file, and the next key fetch or renewal writes the set", ref, err)
+		r.log("identity: renewed %s, but its session CA keys were not stored: %v; %s", ref, err, ticketKeysRemedy)
 	case err != nil:
 		r.log("identity: renewed %s, but its session CA keys were not stored: %v", ref, err)
 	}
@@ -181,7 +185,7 @@ func (r *Renewer) RenewPending(ctx context.Context) (*Material, error) {
 			return nil, err
 		}
 	}
-	generation := r.keyGeneration()
+	hintMark := r.keyHintMark()
 	next, err := client.Renew(ctx, pending)
 	if err != nil {
 		// The refused certificate is the pending one; Forget matches it.
@@ -191,7 +195,7 @@ func (r *Renewer) RenewPending(ctx context.Context) (*Material, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.storeTicketKeys(ctx, ref, generation, next)
+	r.storeTicketKeys(ctx, ref, hintMark, next)
 	r.log("identity: renewed %s from its pending certificate, valid until %s", next.Meta.Identity, next.Meta.NotAfter.Format(time.RFC3339))
 	return next, nil
 }
@@ -262,8 +266,6 @@ func (r *Renewer) Run(ctx context.Context) {
 			continue
 		}
 
-		// Between attempts, not before the first: a certificate issued already
-		// past its renew_after would otherwise renew in a tight loop.
 		if since := time.Since(lastAttempt); !lastAttempt.IsZero() && since < minInterval {
 			if !sleepCtx(ctx, minInterval-since) {
 				return
@@ -277,14 +279,12 @@ func (r *Renewer) Run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			// Not retryable, and the wait above never blocks, so retrying would
-			// poll a refusing server flat out.
+			// Every later attempt would get the same answer.
 			if errors.Is(err, ErrNotRenewable) {
 				r.log("identity: %v", err)
 				return
 			}
-			// Another writer is producing the certificate this cycle wanted.
-			// Queueing behind it is the burst the lock exists to prevent.
+			// Another writer is renewing; the next cycle reads its result.
 			if errors.Is(err, ErrRenewalInProgress) {
 				if !sleepCtx(ctx, minInterval) {
 					return
@@ -299,12 +299,8 @@ func (r *Renewer) Run(ctx context.Context) {
 			if r.OnRefused != nil && definitiveRefusal(err) {
 				r.OnRefused(err)
 			}
-			// A failure is retried and the certificate stays in use: the
-			// control plane names a setup-token certificate's renew_after at
-			// least an hour before expiry, and an expired device certificate
-			// still renews at the device route. A Retry-After longer than the
-			// backoff is waited out, up to maxRetry. Either wait is jittered
-			// so devices behind one address do not return in step.
+			// The certificate stays in use while the renewal retries. A longer
+			// Retry-After is waited out, up to maxRetry.
 			base := backoff
 			if asked, ok := serverRetryAfter(err); ok && asked > base {
 				base = min(asked, maxRetry)

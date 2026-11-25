@@ -4,21 +4,26 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
 )
 
-// `localport login` signs a person in with the device flow, which needs no
-// localhost callback and so works over SSH, and stores a short-lived
-// certificate. It does not renew; running it again issues a new one.
+// runLogin signs a person in with the OAuth device flow, which works over SSH,
+// and stores a short-lived certificate that does not renew.
 func runLogin(args []string) error {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	apiURL := fs.String("api", "", "control plane base URL (default "+identity.DefaultAPIURL+")")
+	fingerprint := fs.String("fingerprint", "", "team signing root fingerprint the answer must match (or "+teamFingerprintEnv+")")
 	fs.Usage = usageLogin
 	if err := fs.Parse(args); err != nil {
 		return errcode.UsageError(err)
+	}
+	pin, err := teamFingerprint(*fingerprint)
+	if err != nil {
+		return err
 	}
 
 	client, err := identity.NewClient(resolveAPIURL(*apiURL))
@@ -39,13 +44,12 @@ func runLogin(args []string) error {
 	defer cancel()
 
 	material, err := client.Login(ctx, func(p identity.LoginPrompt) {
-		// Printed to stderr so stdout stays pipeable. The prefilled link comes
-		// first. The bare address and code serve a browser on another device,
-		// and the code lets the user match the approval screen.
+		// stderr keeps stdout pipeable. The bare address and code serve a
+		// browser on another device and let the user match the approval screen.
 		fmt.Fprintf(os.Stderr, "\n  Open %s\n", p.VerificationURIComplete)
 		fmt.Fprintf(os.Stderr, "  or go to %s and enter  %s\n\n", p.VerificationURI, p.UserCode)
 		fmt.Fprintf(os.Stderr, "  Waiting for you to sign in...\n")
-	})
+	}, identity.RootPins{Fingerprint: pin, Store: store})
 	if err != nil {
 		return err
 	}
@@ -56,11 +60,27 @@ func runLogin(args []string) error {
 
 	fmt.Fprintf(os.Stderr, "\n  signed in\n")
 	printCredential(store, ref, material.Meta)
-	// The certificate expires in hours and does not renew. Print the expiry.
+	if root, err := identity.ParseRootKey(material.Meta.SigningRoot); err == nil {
+		fmt.Fprintf(os.Stderr, "  team root  %s (compare with the dashboard team settings)\n", identity.Pin(root))
+	}
 	fmt.Fprintf(os.Stderr, "  renews     never; run `localport login` again when it expires\n")
 	fmt.Fprintf(os.Stderr, "\n  next: localport access <device>-<fleet>.<region>.localport.dev -L 5020:502\n")
 	fmt.Fprintf(os.Stderr, "        one -L per port, <local>:<device>. The device's allowed ports are in the dashboard.\n")
 	return nil
+}
+
+// teamFingerprintEnv sets the team signing root fingerprint for login and the
+// CI workload identity when --fingerprint is not given.
+const teamFingerprintEnv = "LOCALPORT_TEAM_FINGERPRINT"
+
+// teamFingerprint returns the configured team fingerprint, flag before
+// environment, lowercased; empty when neither is set.
+func teamFingerprint(flagValue string) (string, error) {
+	value := strings.ToLower(firstNonEmpty(flagValue, os.Getenv(teamFingerprintEnv)))
+	if value != "" && !identity.ValidPin(value) {
+		return "", errcode.InvalidArgf("the team fingerprint must be 64 hex digits (--fingerprint or %s)", teamFingerprintEnv)
+	}
+	return value, nil
 }
 
 func usageLogin() {
@@ -68,12 +88,19 @@ func usageLogin() {
 
 Sign in and receive a short-lived client certificate for reaching devices.
 
-Prints a code, you approve it in the dashboard in any browser, and the
-certificate lands on this machine. Nothing needs to be copied here first,
-so it works over SSH into a jump box.
+Prints a link and a code to approve in any browser; the certificate is then
+stored on this machine. Nothing is copied here first, so it works over SSH.
 
 Flags:
-  --api <url>   control plane base URL (advanced)
+  --fingerprint <hex>   team signing root fingerprint from the dashboard team
+                        settings; the sign-in is refused unless the control
+                        plane's root matches it (or `+teamFingerprintEnv+`)
+  --api <url>           control plane base URL (advanced)
+
+The first sign-in trusts the team signing root the control plane sends and
+prints its fingerprint. Later sign-ins accept only that root or a rotation it
+signed. Any other root is refused with its fingerprint: check it in the
+dashboard team settings and accept it with --fingerprint <new>.
 
 The certificate expires in hours. Run this again when it does.
 For a machine that should renew itself, use `+"`localport setup`"+` instead.

@@ -124,8 +124,7 @@ var testKeys = DeviceKeys{
 	RecordingKey: testRecordingKey(1),
 }
 
-// testTicketKey is a valid session CA key whose Ed25519 seed is 32 copies of
-// seed.
+// testTicketKey is a valid session CA key derived from seed.
 func testTicketKey(kid string, seed byte) TicketKey {
 	priv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, ed25519.SeedSize))
 	return TicketKey{KID: kid, PublicKey: base64.RawURLEncoding.EncodeToString(priv.Public().(ed25519.PublicKey))}
@@ -144,7 +143,7 @@ func TestEnrolDeviceRoundTrip(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatal(err)
 		}
-		if body.JoinToken != "lpj_secret" {
+		if body.JoinToken != testJoinToken {
 			t.Errorf("join_token = %q", body.JoinToken)
 		}
 		if r.Header.Get("Authorization") != "" {
@@ -159,13 +158,14 @@ func TestEnrolDeviceRoundTrip(t *testing.T) {
 			"device_host":       "gw-01.factory.eu.localport.dev",
 			"region":            "eu",
 			"renew_after":       time.Now().Add(20 * 24 * time.Hour).UTC().Format(time.RFC3339),
-			"keys":              testKeys,
+			"key_set":           signedKeySet(enrolRef, nil, versioned(testKeys)).KeySet,
+			"signing_root":      encodeB64(testRootPub),
 		})
 	}))
 	defer srv.Close()
 	client := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
 
-	m, err := client.EnrolDevice(context.Background(), " lpj_secret\n", 0, nil)
+	m, err := client.EnrolDevice(context.Background(), " "+testJoinToken+"\n", 0, nil)
 	if err != nil {
 		t.Fatalf("EnrolDevice: %v", err)
 	}
@@ -225,19 +225,8 @@ func TestEnrolDeviceRefusesAResponseThatDisagreesWithItsCertificate(t *testing.T
 	}))
 	defer srv.Close()
 	client := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
-	if _, err := client.EnrolDevice(context.Background(), "lpj_x", 0, nil); err == nil {
+	if _, err := client.EnrolDevice(context.Background(), testJoinToken, 0, nil); err == nil {
 		t.Fatal("a response naming another device must be refused")
-	}
-}
-
-// A renewal or enrolment response with a null or absent ticket_keys stores no
-// set; an empty array is a valid one.
-func TestIssuedKeysRefusesANullSet(t *testing.T) {
-	if issuedKeys(nil) != nil || issuedKeys(&DeviceKeys{RecordingKey: testRecordingKey(1)}) != nil {
-		t.Fatal("a null set was accepted")
-	}
-	if k := issuedKeys(&DeviceKeys{TicketKeys: []TicketKey{}}); k == nil {
-		t.Fatal("an empty set was refused")
 	}
 }
 
@@ -259,7 +248,8 @@ func enrolWith(t *testing.T, override map[string]any) (*Material, error) {
 			"device_host":       "gw-01.factory.eu.localport.dev",
 			"region":            "eu",
 			"renew_after":       time.Now().Add(40 * time.Minute).UTC().Format(time.RFC3339),
-			"keys":              testKeys,
+			"key_set":           signedKeySet(enrolRef, nil, versioned(testKeys)).KeySet,
+			"signing_root":      encodeB64(testRootPub),
 		}
 		for k, v := range override {
 			if v == nil {
@@ -271,7 +261,7 @@ func enrolWith(t *testing.T, override map[string]any) (*Material, error) {
 		writeJSON(t, w, resp)
 	}))
 	t.Cleanup(srv.Close)
-	return (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).EnrolDevice(context.Background(), "lpj_x", 0, nil)
+	return (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).EnrolDevice(context.Background(), testJoinToken, 0, nil)
 }
 
 // The device host and region come off the network and name what the agent
@@ -302,37 +292,47 @@ func TestEnrolDeviceRefusesAnInvalidHostOrRegion(t *testing.T) {
 	}
 }
 
-// A null or absent session CA key set is not stored, as FetchDeviceKeys refuses
-// it; an empty one is a valid set.
-func TestEnrolDeviceStoresNoNullKeySet(t *testing.T) {
-	for name, keys := range map[string]any{"absent": nil, "null": map[string]any{"ticket_keys": nil}} {
-		m, err := enrolWith(t, map[string]any{"keys": keys})
-		if err != nil || m.DeviceKeys != nil {
-			t.Fatalf("%s: %v, keys %+v; want enrolment without keys", name, err, m.DeviceKeys)
+// An enrolment answer without a key set is refused, since the pinned root is
+// stored with it; an empty set is a valid one.
+func TestEnrolDeviceRefusesAnAnswerWithoutAKeySet(t *testing.T) {
+	for name, set := range map[string]any{"absent": nil, "null": "null"} {
+		override := map[string]any{"key_set": set}
+		if set == "null" {
+			override["key_set"] = (*SignedDocument)(nil)
+		}
+		if m, err := enrolWith(t, override); !errors.Is(err, ErrNoTicketKeys) {
+			t.Fatalf("%s: %+v, %v; want ErrNoTicketKeys", name, m, err)
 		}
 	}
-	m, err := enrolWith(t, map[string]any{"keys": map[string]any{"ticket_keys": []TicketKey{}}})
-	if err != nil || m.DeviceKeys == nil || m.DeviceKeys.TicketKeys == nil {
-		t.Fatalf("empty set: %v, keys %+v; want an empty set", err, m.DeviceKeys)
+	m, err := enrolWith(t, map[string]any{"key_set": signedKeySet(enrolRef, nil, DeviceKeys{}).KeySet})
+	if err != nil || m.DeviceKeys == nil || m.DeviceKeys.TicketKeys == nil || m.DeviceKeys.SigningRoot != encodeB64(testRootPub) {
+		t.Fatalf("empty set: %v, keys %+v; want an empty set under the test root", err, m.DeviceKeys)
 	}
 }
 
-// savedDevice stores a device credential whose certificate is valid over
-// [notBefore, notAfter].
+// savedDevice stores a device credential valid over [notBefore, notAfter].
 func savedDevice(t *testing.T, ca *testCA, notBefore, notAfter time.Time) (*Store, *ecdsa.PrivateKey) {
 	t.Helper()
 	key := testKey(t)
 	renewAfter := notBefore.Add(notAfter.Sub(notBefore) * 2 / 3)
 	store := &Store{Root: t.TempDir()}
-	if _, err := store.Save(context.Background(), Material{
+	ref, err := store.Save(context.Background(), Material{
 		CertPEM: ca.sign(t, &key.PublicKey, notBefore, notAfter),
 		Key:     fileKey{key},
 		Meta: Meta{
 			APIURL: "https://api.localport.io", Source: SourceToken, RenewAfter: &renewAfter,
 			Device: &DeviceInfo{Host: "gw-01.factory.eu.localport.dev", Region: "eu"},
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
+	}
+	// A device holds the root its enrolment pinned.
+	if ref.Kind == KindDevice {
+		keys := store.mustTicketKeys(ref)
+		if err := keys.Replace(context.Background(), 0, verified(DeviceKeys{Version: nextTestVersion()})); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return store, key
 }
@@ -386,9 +386,10 @@ func renewServerWith(t *testing.T, ca *testCA, oldKey *ecdsa.PrivateKey, overrid
 			t.Error("renewal proof does not verify with the old key")
 		}
 		resp := map[string]any{
-			"cert_pem":    string(ca.signCSR(t, body.CSRPEM, time.Now().Add(-time.Minute), time.Now().Add(30*24*time.Hour))),
-			"renew_after": time.Now().Add(20 * 24 * time.Hour).UTC().Format(time.RFC3339),
-			"keys":        testKeys,
+			"cert_pem":     string(ca.signCSR(t, body.CSRPEM, time.Now().Add(-time.Minute), time.Now().Add(30*24*time.Hour))),
+			"renew_after":  time.Now().Add(20 * 24 * time.Hour).UTC().Format(time.RFC3339),
+			"key_set":      signedKeySet(mustRefFromCert(t, leaf), nil, versioned(testKeys)).KeySet,
+			"signing_root": encodeB64(testRootPub),
 		}
 		for k, v := range override {
 			if v == nil {
@@ -938,7 +939,7 @@ func TestEnrolDeviceRefusesACertificateForAnotherKey(t *testing.T) {
 	}))
 	defer srv.Close()
 	client := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
-	if _, err := client.EnrolDevice(context.Background(), "lpj_x", 0, nil); err == nil {
+	if _, err := client.EnrolDevice(context.Background(), testJoinToken, 0, nil); err == nil {
 		t.Fatal("a certificate for another key must be refused")
 	}
 }

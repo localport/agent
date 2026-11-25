@@ -215,6 +215,9 @@ const (
 	InvalidConfigValue      Code = "AG165"
 	UnsupportedHere         Code = "AG166"
 	SessionLauncherMissing  Code = "AG167"
+	SignedDocumentInvalid   Code = "AG168"
+	SigningRootUntrusted    Code = "AG169"
+	KeySetStale             Code = "AG170"
 )
 
 // NewJoinCommand is the remedy for every lost or unusable device credential.
@@ -344,6 +347,9 @@ var registry = []Entry{
 	{InvalidConfigValue, "Invalid config value", "a config value was refused"},
 	{UnsupportedHere, "Not supported on this OS", "not supported on this operating system"},
 	{SessionLauncherMissing, "Session launcher missing", "localport-session is missing beside the localport executable; reinstall localport"},
+	{SignedDocumentInvalid, "Signed answer invalid", "a signed answer from the control plane does not verify"},
+	{SigningRootUntrusted, "Team signing root not trusted", "the control plane's team signing root is not the pinned one and no valid rotation chain leads to it"},
+	{KeySetStale, "Key set older than stored", "the control plane sent a key set older than the one this device holds"},
 	{AccountMissing, "System account missing", "a localport system account does not exist; run sudo localport service install"},
 	{AccountNotChanged, "System account not changed", "a localport system account or group could not be created, looked up or inspected"},
 	{SystemNeedsRoot, "Needs root", "only root or an elevated Administrator changes the device config directory"},

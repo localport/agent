@@ -22,8 +22,8 @@ import (
 )
 
 // joinTokenPrefix starts every join token the dashboard issues; it tells
-// `up <join-token>` from `up <device>`.
-const joinTokenPrefix = "lpj_"
+// `up <join-token>` from `up <device>`. identity.TokenPin checks the rest.
+const joinTokenPrefix = identity.JoinTokenPrefix
 
 // runUp enrols this machine as a fleet device with a single-use join token
 // and records it in the local config. As root or an elevated Administrator it
@@ -247,12 +247,11 @@ func runUp(version string, args []string) (retErr error) {
 	return serveEnrolled(context.Background(), version, store, []config.LocalDevice{inForce}, *noUI, *noMux, nil)
 }
 
-// storeEnrolledKeys writes the enrolment's key set (session CA keys and
-// recording key). The credential is already stored, so a failure warns and
-// enrolment goes on: the device accepts no session until ticket_keys.json
-// loads, and an identity.KeyRefresher fetch (run for every device that serves
-// sessions) or a renewal after the file is readable again writes the set. Only
-// identity.ErrTicketKeysUnreadable gets the file remedy.
+// storeEnrolledKeys writes the enrolment's verified key set and pinned team
+// signing root. The credential is already stored, so a failure only warns: the
+// device accepts no session until ticket_keys.json loads, and a later key
+// fetch or renewal writes the set once the file is readable. A file without a
+// pinned root is beyond both, so that warning names a new join command.
 func storeEnrolledKeys(store *identity.Store, ref identity.Ref, set *identity.DeviceKeys) {
 	if set == nil {
 		return
@@ -263,10 +262,10 @@ func storeEnrolledKeys(store *identity.Store, ref identity.Ref, set *identity.De
 		return
 	}
 	// Enrolment runs before the device registers, so no hint is held yet.
-	err = keys.Replace(context.Background(), keys.Generation(), *set)
+	err = keys.Replace(context.Background(), keys.HintMark(), *set)
 	switch {
 	case errors.Is(err, identity.ErrTicketKeysUnreadable):
-		fmt.Fprintf(os.Stderr, "  warning: the device's session keys were not saved to %s: %s\n  the device accepts no session until that file loads; fix its mode to owner-only, or remove it if it is malformed, owned by another user or not a regular file, and the next key fetch or renewal writes the set\n", keys.Path(), userText(err))
+		fmt.Fprintf(os.Stderr, "  warning: the device's session keys were not saved to %s: %s\n  the device accepts no session until that file loads. Make it owner-only and the next key fetch or renewal writes it; if it is malformed, owned by another user or not a regular file, remove it, %s and enrol the device again\n", keys.Path(), userText(err), errcode.NewJoinCommand)
 	case err != nil:
 		fmt.Fprintf(os.Stderr, "  warning: the device's session keys were not saved to %s: %s\n", keys.Path(), userText(err))
 	}

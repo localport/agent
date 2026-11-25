@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -136,10 +137,9 @@ func newRefresherFixture(t *testing.T, client *Client, seed ...TicketKey) *refre
 	t.Helper()
 	store := deviceTicketKeys(t)
 	keys := store.mustTicketKeys(deviceRef)
-	if len(seed) > 0 {
-		if err := keys.Replace(context.Background(), keys.Generation(), keySet(seed...)); err != nil {
-			t.Fatal(err)
-		}
+	// An empty seed still pins the test root, as enrolment does.
+	if err := keys.Replace(context.Background(), keys.HintMark(), keySet(seed...)); err != nil {
+		t.Fatal(err)
 	}
 	f := &refresherFixture{store: store, clock: newFakeKeyClock(), keys: keys, done: make(chan struct{})}
 	f.r = &KeyRefresher{
@@ -166,12 +166,18 @@ func (f *refresherFixture) run(t *testing.T) {
 	})
 }
 
-// keysHandler answers /v1/devices/keys with set and counts requests.
+// keysHandler answers /v1/devices/keys with set, signed by the test root for
+// the request's nonce under a new version, and counts requests.
 func keysHandler(hits *atomic.Int32, set DeviceKeys) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
+		var body struct {
+			Nonce string `json:"nonce"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		set.Version = nextTestVersion()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"keys": set})
+		_ = json.NewEncoder(w).Encode(keySetFields(deviceRef, mustB64(body.Nonce), set))
 	}
 }
 
@@ -182,14 +188,14 @@ func newServer(t *testing.T, h http.HandlerFunc) *httptest.Server {
 	return srv
 }
 
-// The digest is built here byte by byte as the control plane builds it:
-// context, the bucket as 8 bytes big-endian, then the serial's hex text.
+// The digest is built byte by byte as the control plane builds it: context,
+// the nonce as a u32 length and its bytes, then the serial's hex text.
 func TestDeviceKeysDigestMatchesTheServerConstruction(t *testing.T) {
 	msg := []byte("localport-device-keys-v1")
-	msg = append(msg, 0, 0, 0, 0, 0x01, 0xBA, 0x81, 0x40) // 29000000
+	msg = append(msg, 0, 0, 0, 3, 'n', 'o', 'n')
 	msg = append(msg, "beef"...)
 	want := sha256.Sum256(msg)
-	if got := deviceKeysDigest(29000000, "beef"); !bytes.Equal(got, want[:]) {
+	if got := deviceKeysDigest([]byte("non"), "beef"); !bytes.Equal(got, want[:]) {
 		t.Fatalf("digest = %x, want %x", got, want)
 	}
 }
@@ -206,9 +212,12 @@ func TestFetchDeviceKeysSendsTheCertificateAndASignedProof(t *testing.T) {
 		}
 		var body struct {
 			CertPEM   string `json:"cert_pem"`
+			Nonce     string `json:"nonce"`
 			Signature string `json:"signature"`
 		}
-		dec := json.NewDecoder(r.Body)
+		raw, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&body); err != nil {
 			t.Errorf("body: %v", err)
@@ -225,19 +234,21 @@ func TestFetchDeviceKeysSendsTheCertificateAndASignedProof(t *testing.T) {
 		if err != nil {
 			t.Errorf("signature is not standard base64: %v", err)
 		}
-		serial, bucket := leaf.SerialNumber.Text(16), time.Now().Unix()/60
-		if !ecdsa.VerifyASN1(&key.PublicKey, deviceKeysDigest(bucket, serial), sig) &&
-			!ecdsa.VerifyASN1(&key.PublicKey, deviceKeysDigest(bucket-1, serial), sig) {
+		nonce, err := decodeB64(body.Nonce)
+		if err != nil || len(nonce) != keyFetchNonceSize {
+			t.Errorf("nonce %q is not 32 bytes of unpadded base64url", body.Nonce)
+		}
+		if !ecdsa.VerifyASN1(&key.PublicKey, deviceKeysDigest(nonce, leaf.SerialNumber.Text(16)), sig) {
 			t.Error("signature does not verify over the device keys digest")
 		}
 		keysHandler(new(atomic.Int32), testKeys)(w, r)
 	})
 
-	got, err := (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).FetchDeviceKeys(context.Background(), cur)
+	got, err := (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).FetchDeviceKeys(context.Background(), cur, testRootPin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(*got, testKeys) {
+	if !reflect.DeepEqual(got.TicketKeys, testKeys.TicketKeys) || got.RecordingKey != testKeys.RecordingKey || got.SigningRoot != encodeB64(testRootPub) {
 		t.Fatalf("keys = %+v, want %+v", *got, testKeys)
 	}
 }
@@ -254,14 +265,15 @@ func TestFetchDeviceKeysRefusesAResponseWithoutKeys(t *testing.T) {
 		srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(body))
 		})
-		return (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).FetchDeviceKeys(context.Background(), cur)
+		return (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).FetchDeviceKeys(context.Background(), cur, testRootPin)
 	}
-	for _, body := range []string{`{}`, `{"keys":null}`, `{"keys":{}}`, `{"keys":{"ticket_keys":null,"recording_key":"r"}}`} {
+	for _, body := range []string{`{}`, `{"key_set":null}`} {
 		if _, err := fetch(body); !errors.Is(err, ErrNoTicketKeys) {
 			t.Errorf("FetchDeviceKeys(%s) = %v, want ErrNoTicketKeys", body, err)
 		}
 	}
-	got, err := fetch(`{"keys":{"ticket_keys":[],"recording_key":"r"}}`)
+	srv := newServer(t, keysHandler(new(atomic.Int32), DeviceKeys{}))
+	got, err := (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).FetchDeviceKeys(context.Background(), cur, testRootPin)
 	if err != nil || got.TicketKeys == nil || len(got.TicketKeys) != 0 {
 		t.Fatalf("FetchDeviceKeys(empty set) = %+v, %v, want an empty set", got, err)
 	}
@@ -457,8 +469,8 @@ func TestKeyRefresherOnEventMayCallRefreshNow(t *testing.T) {
 	}
 }
 
-// A Replace failure is a failed fetch: it keeps the stored set, names the file
-// remedy and backs off.
+// An unreadable file holds no usable pin: the refresh fails before any fetch,
+// keeps the stored set, names the file remedy and backs off.
 func TestKeyRefresherReplaceFailureBacksOffWithTheRemedy(t *testing.T) {
 	var hits atomic.Int32
 	f := startKeyRefresher(t, newServer(t, keysHandler(&hits, keySet(tk2))), tk1)
@@ -471,21 +483,22 @@ func TestKeyRefresherReplaceFailureBacksOffWithTheRemedy(t *testing.T) {
 		t.Fatalf("RefreshNow = %v, want ErrTicketKeysUnreadable with the remedy", err)
 	}
 	assertBackoff(t, within(t, f.clock.armed), minKeyRetry)
-	if hits.Load() != 1 {
-		t.Fatalf("fetches = %d, want 1", hits.Load())
+	if hits.Load() != 0 {
+		t.Fatalf("fetches = %d, want 0", hits.Load())
 	}
 }
 
-// An unreadable ticket_keys.json at start counts as empty: Run fetches at once,
-// the store fails and the backoff paces the retries.
+// An unreadable ticket_keys.json at start counts as empty: Run refreshes at
+// once, the refresh fails on the file before any fetch, and the backoff paces
+// the retries.
 func TestKeyRefresherFetchesAtStartWhenTheFileIsUnreadable(t *testing.T) {
 	var hits atomic.Int32
 	f := startKeyRefresher(t, newServer(t, keysHandler(&hits, keySet(tk2))))
 	writeUnreadableTicketKeys(t, f.store, "malformed kid")
 	f.run(t)
 	assertBackoff(t, within(t, f.clock.armed), minKeyRetry)
-	if hits.Load() != 1 {
-		t.Fatalf("fetches = %d, want 1", hits.Load())
+	if hits.Load() != 0 {
+		t.Fatalf("fetches = %d, want 0", hits.Load())
 	}
 	if err := f.r.RefreshNow(context.Background()); !errors.Is(err, ErrTicketKeysUnreadable) {
 		t.Fatalf("RefreshNow inside the floor = %v, want the failed store's ErrTicketKeysUnreadable", err)

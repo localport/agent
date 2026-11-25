@@ -221,11 +221,12 @@ func testRecordingKey(t *testing.T) string {
 // completes. Only a ticket_keys.json it cannot read gets the file remedy.
 func TestUpWritesTheEnrolledTicketKeysAndWarnsWhenItCannot(t *testing.T) {
 	usable := identity.DeviceKeys{
+		SigningRoot:  "1N81LwA_YLKU5bnQ6BkB4tG7InMEtw3c1PTMXFBCZmw",
 		TicketKeys:   []identity.TicketKey{{KID: "k1", PublicKey: base64.RawURLEncoding.EncodeToString(make([]byte, ed25519.PublicKeySize))}},
 		RecordingKey: testRecordingKey(t),
 	}
 	unusable := identity.DeviceKeys{TicketKeys: []identity.TicketKey{{KID: "K!"}}}
-	const remedy = "fix its mode to owner-only, or remove it if it is malformed, owned by another user or not a regular file, and the next key fetch or renewal writes the set"
+	const remedy = "Make it owner-only and the next key fetch or renewal writes it; if it is malformed, owned by another user or not a regular file, remove it, " + errcode.NewJoinCommand + " and enrol the device again"
 	for _, c := range []struct {
 		name     string
 		set      identity.DeviceKeys

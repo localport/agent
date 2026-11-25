@@ -13,8 +13,7 @@ import (
 	"time"
 )
 
-// idempotencyKeySyntax is a Structured Field String holding the base32 text
-// of crypto/rand.Text.
+// idempotencyKeySyntax matches crypto/rand.Text in a Structured Field String.
 var idempotencyKeySyntax = regexp.MustCompile(`^"[A-Z2-7]{26}"$`)
 
 // One MintSession call keeps its key across a body read failure after a 2xx
@@ -23,7 +22,7 @@ var idempotencyKeySyntax = regexp.MustCompile(`^"[A-Z2-7]{26}"$`)
 func TestIdempotencyKeyIsKeptAcrossRetriesAndNewPerCall(t *testing.T) {
 	cur := credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/user/ana")
 	want := SessionCertificate{Certificate: "ssh-ed25519-cert-v01@openssh.com AAAA", URL: "wss://edge/v1/session", HostKey: "ecdsa-sha2-nistp256 AAAA", DeviceHost: "gw-01-factory.eu.localport.dev"}
-	full, err := json.Marshal(want)
+	full, err := json.Marshal(signedMintFor(t, &cur, want))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,8 +53,7 @@ func TestIdempotencyKeyIsKeptAcrossRetriesAndNewPerCall(t *testing.T) {
 			w.WriteHeader(http.StatusConflict)
 			_ = json.NewEncoder(w).Encode(map[string]string{"code": codeIdempotencyInFlight, "message": "in flight"})
 		default:
-			// Attempt 3 is the stored-result replay; attempt 4 is the next
-			// call.
+			// Attempt 3 is the stored-result replay, attempt 4 the next call.
 			_, _ = w.Write(full)
 		}
 	})
@@ -114,15 +112,15 @@ func TestEveryCreatingCallResendsItsKey(t *testing.T) {
 		call       func(t *testing.T, c *Client) error
 	}{
 		{"enrol", "/v1/devices/enrol", func(t *testing.T, c *Client) error {
-			_, err := c.EnrolDevice(context.Background(), "jt", time.Minute, nil)
+			_, err := c.EnrolDevice(context.Background(), testJoinToken, time.Minute, nil)
 			return err
 		}},
 		{"setup token", "/v1/mtls/certs", func(t *testing.T, c *Client) error {
-			_, err := c.RedeemSetupToken(context.Background(), "st", time.Minute, nil)
+			_, err := c.RedeemSetupToken(context.Background(), testSetupToken, time.Minute, nil)
 			return err
 		}},
 		{"workload token", "/v1/mtls/certs", func(t *testing.T, c *Client) error {
-			_, err := c.ExchangeWorkloadToken(context.Background(), "wt")
+			_, err := c.ExchangeWorkloadToken(context.Background(), "wt", "")
 			return err
 		}},
 		{"renew", "/v1/mtls/certs/renew", func(t *testing.T, c *Client) error {

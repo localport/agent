@@ -44,24 +44,32 @@ type SessionCertificate struct {
 	DeviceHost string `json:"device_host"`
 }
 
+// mintAnswer is POST /v1/sessions: the plain fields, which the dashboard
+// reads, and the signed mint document that carries the same values.
+type mintAnswer struct {
+	Signed *SignedDocument `json:"signed"`
+	RootAnswer
+}
+
 type mintSessionBody struct {
-	DeviceHost      string `json:"device_host"`
-	Kind            string `json:"kind"`
-	Login           string `json:"login"`
-	ClientSSHPubKey string `json:"client_ssh_pubkey"`
-	CertChain       string `json:"cert_chain"`
-	Timestamp       int64  `json:"timestamp"`
-	// ResumeCertificate is omitted on a fresh request.
+	DeviceHost        string `json:"device_host"`
+	Kind              string `json:"kind"`
+	Login             string `json:"login"`
+	ClientSSHPubKey   string `json:"client_ssh_pubkey"`
+	CertChain         string `json:"cert_chain"`
+	Timestamp         int64  `json:"timestamp"`
 	ResumeCertificate string `json:"resume_certificate,omitempty"`
 	Sig               string `json:"sig"`
 }
 
-// MintSession asks POST /v1/sessions for a session certificate. The request
-// carries cur's certificate and its key's signature over sessionRequestDigest,
-// which the control plane accepts within a minute of its clock. Transport
-// failures, 5xx and 429 are retried within DefaultRetryBudget; other refusals
-// return at once as an *APIError. A device credential returns
-// ErrDeviceCredential.
+// MintSession asks POST /v1/sessions for a session certificate, signing
+// sessionRequestDigest with cur's key; the control plane accepts the signature
+// within a minute of its clock. Transport failures, 5xx and 429 are retried
+// within DefaultRetryBudget; other refusals return an *APIError, and a device
+// credential ErrDeviceCredential. The answer's signing root must be cur's
+// pinned root or chain from it, and its signed mint document must verify under
+// that root, else ErrSigningRootUntrusted or ErrSignedDocument. The result
+// holds the document's values.
 func (c *Client) MintSession(ctx context.Context, cur *Material, req SessionRequest) (*SessionCertificate, error) {
 	if cur.Meta.Kind == KindDevice {
 		return nil, ErrDeviceCredential.With(nil, security.SanitizeDisplay(cur.Meta.Identity))
@@ -80,7 +88,7 @@ func (c *Client) MintSession(ctx context.Context, cur *Material, req SessionRequ
 		ResumeCertificate: req.ResumeCertificate,
 	}
 	// Sign per attempt, since a retry can cross a minute boundary.
-	var resp SessionCertificate
+	var resp mintAnswer
 	key := newIdempotencyKey()
 	if err := retry(ctx, DefaultRetryBudget, nil, func() error {
 		body.Timestamp = time.Now().Unix()
@@ -89,23 +97,59 @@ func (c *Client) MintSession(ctx context.Context, cur *Material, req SessionRequ
 			return fmt.Errorf("sign session request: %w", signErr)
 		}
 		body.Sig = base64.StdEncoding.EncodeToString(sig)
-		resp = SessionCertificate{}
+		resp = mintAnswer{}
 		return c.post(ctx, "/v1/sessions", "", key, body, &resp)
 	}); err != nil {
 		return nil, err
 	}
-	if resp.Certificate == "" || resp.URL == "" || resp.HostKey == "" {
+	sc, err := resp.verify(cur.Meta, leaf.SerialNumber.Text(16), time.Now())
+	if err != nil {
+		return nil, err
+	}
+	if sc.Certificate == "" || sc.URL == "" || sc.HostKey == "" {
 		return nil, errAnswer.With(nil, "the session certificate answer has no certificate, URL or host key")
 	}
-	return &resp, nil
+	return sc, nil
 }
 
-// sessionRequestDigest is SHA-256(sessionRequestContext || canonical request ||
-// minute bucket): each of device_host, kind, login, client_ssh_pubkey,
-// cert_chain, timestamp (decimal) and, only when set, resume_certificate as a
-// 4-byte big-endian length and its bytes, then timestamp/60 as 8 bytes
-// big-endian. Without resume_certificate the field adds nothing to the
-// digest.
+// verify checks the mint answer against meta's pinned root and returns the
+// signed document's values; serial is the consumer certificate's.
+func (a mintAnswer) verify(meta Meta, serial string, now time.Time) (*SessionCertificate, error) {
+	if meta.SigningRoot == "" {
+		return nil, ErrSigningRootUntrusted.With(nil, "this credential pinned no team signing root; sign in or run setup again")
+	}
+	pinned, err := ParseRootKey(meta.SigningRoot)
+	if err != nil {
+		return nil, err
+	}
+	root, err := a.Walk(meta.Team, Pin(pinned), now)
+	if err != nil {
+		return nil, err
+	}
+	if a.Signed == nil {
+		return nil, ErrSignedDocument.With(nil, KindMint+": the answer is not signed")
+	}
+	payload, err := VerifySigned(root, *a.Signed, KindMint, meta.Team, serial, now)
+	if err != nil {
+		return nil, err
+	}
+	f := NewFields(payload)
+	sc := &SessionCertificate{
+		Certificate: string(f.Field()),
+		URL:         string(f.Field()),
+		HostKey:     string(f.Field()),
+		DeviceHost:  string(f.Field()),
+	}
+	if err := f.Done(); err != nil {
+		return nil, ErrSignedDocument.With(err, KindMint+": payload")
+	}
+	return sc, nil
+}
+
+// sessionRequestDigest is SHA-256 over sessionRequestContext; then device_host,
+// kind, login, client_ssh_pubkey, cert_chain, the decimal timestamp and, when
+// set, resume_certificate, each as a 4-byte big-endian length and its bytes;
+// then timestamp/60 as 8 bytes big-endian.
 func sessionRequestDigest(b mintSessionBody) []byte {
 	h := sha256.New()
 	h.Write([]byte(sessionRequestContext))

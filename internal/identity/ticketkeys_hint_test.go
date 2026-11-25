@@ -12,12 +12,11 @@ import (
 	"time"
 )
 
-// hintedKeys is a device's session CA key store holding set, with a settable
-// clock.
+// hintedKeys is a device's session CA key store holding set, on a settable clock.
 func hintedKeys(t *testing.T, set ...TicketKey) (*TicketKeys, *time.Time) {
 	t.Helper()
 	keys := deviceTicketKeys(t).mustTicketKeys(deviceRef)
-	if err := keys.Replace(context.Background(), keys.Generation(), keySet(set...)); err != nil {
+	if err := keys.Replace(context.Background(), keys.HintMark(), keySet(set...)); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Unix(1_800_000_000, 0)
@@ -29,7 +28,7 @@ func hintedKeys(t *testing.T, set ...TicketKey) (*TicketKeys, *time.Time) {
 // set requested before the hint, such as a fetch already in flight, does not.
 func TestHintRefusesAHeldKidUntilALaterSetSettlesIt(t *testing.T) {
 	keys, _ := hintedKeys(t, tk1, tk2)
-	before := keys.Generation()
+	before := keys.HintMark()
 	if added, err := keys.Hint([]string{"k1"}); err != nil || !added {
 		t.Fatalf("Hint = %v, %v; want added", added, err)
 	}
@@ -40,7 +39,7 @@ func TestHintRefusesAHeldKidUntilALaterSetSettlesIt(t *testing.T) {
 	}
 	assertKIDs(t, keys, []string{"k2"}, []string{"k1"})
 
-	if err := keys.Replace(context.Background(), keys.Generation(), keySet(tk1, tk2)); err != nil {
+	if err := keys.Replace(context.Background(), keys.HintMark(), keySet(tk1, tk2)); err != nil {
 		t.Fatal(err)
 	}
 	assertKIDs(t, keys, []string{"k1", "k2"}, nil)
@@ -112,7 +111,7 @@ func TestHintNeverReachesTheFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), `"k1"`) || strings.Contains(string(raw), "revoked") {
+	if !strings.Contains(string(raw), `"k1"`) || !strings.Contains(string(raw), `"revoked_kids": []`) {
 		t.Fatalf("ticket_keys.json after a hint: %s", raw)
 	}
 	other := (&Store{Root: keys.store.Root}).mustTicketKeys(deviceRef)
@@ -194,7 +193,7 @@ func TestRenewalStartedBeforeAHintDoesNotSettleIt(t *testing.T) {
 	ca := newTestCA(t)
 	store, oldKey := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
 	keys := store.mustTicketKeys(deviceRef)
-	if err := keys.Replace(context.Background(), keys.Generation(), testKeys); err != nil {
+	if err := keys.Replace(context.Background(), keys.HintMark(), verified(versioned(testKeys))); err != nil {
 		t.Fatal(err)
 	}
 	srv, _ := renewServer(t, ca, oldKey, func() {
@@ -217,7 +216,7 @@ func TestRenewalStartedBeforeAHintDoesNotSettleIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertKIDs(t, keys, nil, []string{"k1"})
-	if err := keys.Replace(context.Background(), keys.Generation(), testKeys); err != nil {
+	if err := keys.Replace(context.Background(), keys.HintMark(), verified(versioned(testKeys))); err != nil {
 		t.Fatal(err)
 	}
 	assertKIDs(t, keys, []string{"k1"}, nil)

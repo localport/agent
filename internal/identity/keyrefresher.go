@@ -15,10 +15,9 @@ const (
 	// learns a rotated or revoked kid without re-registering or renewing.
 	keyRefreshInterval = 6 * time.Hour
 
-	// keyRefreshFloor is the least time between two fetch starts that
-	// RefreshNow allows. A session certificate signed by an unknown CA key
-	// calls RefreshNow, so the floor bounds what a stream of them costs the
-	// control plane.
+	// keyRefreshFloor is the least time between fetch starts RefreshNow
+	// allows, so a stream of session certificates signed by an unknown CA key
+	// costs the control plane one fetch per floor.
 	keyRefreshFloor = 5 * time.Minute
 
 	// A failed fetch retries after minKeyRetry, doubling to maxKeyRetry.
@@ -26,8 +25,7 @@ const (
 	maxKeyRetry = 30 * time.Minute
 )
 
-// ErrKeyRefresherStopped means RefreshNow was called while Run is not running,
-// before it starts or after it returns.
+// ErrKeyRefresherStopped means RefreshNow or Start ran after Run returned.
 var ErrKeyRefresherStopped = errors.New("session CA key refresher is not running")
 
 // KeyRefresher keeps one device identity's session CA key set current from POST
@@ -47,8 +45,8 @@ type KeyRefresher struct {
 	Ref   Ref
 	// OnEvent receives one line per notable transition. Optional.
 	OnEvent func(string)
-	// OnRemoved, optional, receives a fetch the control plane refused with
-	// SE018 or SE041: the device no longer exists. Called without mu held.
+	// OnRemoved, optional, receives a refusal that says the device was
+	// deleted. Called without mu held.
 	OnRemoved func(*RemovedError)
 
 	// client replaces NewClient(APIURL). Tests set it to reach an httptest
@@ -335,14 +333,18 @@ func (r *KeyRefresher) fetch(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	generation := keys.Generation()
-	set, err := client.FetchDeviceKeys(ctx, cur)
+	hintMark := keys.HintMark()
+	pin, err := keys.Pin()
+	if err != nil {
+		return errcode.WithRemedy(err, ticketKeysRemedy)
+	}
+	set, err := client.FetchDeviceKeys(ctx, cur, pin)
 	if err != nil {
 		return removedError(err, cur)
 	}
-	if err := keys.Replace(ctx, generation, *set); err != nil {
+	if err := keys.Replace(ctx, hintMark, *set); err != nil {
 		if errors.Is(err, ErrTicketKeysUnreadable) {
-			return errcode.WithRemedy(err, "fix the mode of ticket_keys.json to owner-only, or remove it if it is malformed, owned by another user or not a regular file")
+			return errcode.WithRemedy(err, ticketKeysRemedy)
 		}
 		return err
 	}
@@ -355,9 +357,8 @@ func refreshWait() time.Duration {
 	return keyRefreshInterval - keyRefreshInterval/10 + jitter(keyRefreshInterval/5)
 }
 
-// backoffWait is a backoff step d with ±20 % jitter. The spread grows with d,
-// so devices that failed together in an outage do not retry together even at
-// maxKeyRetry.
+// backoffWait is backoff step d with ±20 % jitter. The spread grows with d,
+// so devices that failed together do not retry together, even at maxKeyRetry.
 func backoffWait(d time.Duration) time.Duration {
 	return d - d/5 + jitter(2*d/5)
 }

@@ -2,11 +2,13 @@ package identity
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/security"
 )
 
@@ -19,44 +21,118 @@ type DeviceInfo struct {
 	Region string `json:"region"`
 }
 
-// DeviceKeys mirrors the control plane's DeviceKeys: the session CA keys
-// and the team's recording public key. The device keeps them in its
-// TicketKeys, never in meta.json.
+// DeviceKeys is a verified team key set: session CA keys and their revoked
+// kids, the recording key, the receipt keys that sign recording answers, and
+// the signing root it verified under. Keys are unpadded base64url. A device
+// stores it in TicketKeys, never in meta.json.
 type DeviceKeys struct {
-	TicketKeys   []TicketKey `json:"ticket_keys"`
-	RecordingKey string      `json:"recording_key"`
+	Version      uint64
+	SigningRoot  string
+	TicketKeys   []TicketKey
+	RevokedKIDs  []string
+	RecordingKey string
+	ReceiptKeys  []TicketKey
+
+	// walkedFrom is the pin verification started from. TicketKeys.Replace
+	// accepts a new signing root only when walkedFrom is the stored root's pin.
+	walkedFrom string
 }
 
-// TicketKey is one session CA key (an SSH user certificate signer).
+// validate refuses a set with an unusable key, kid or signing root.
+func (k *DeviceKeys) validate() error {
+	if _, err := parseTicketKeys(k.TicketKeys, ticketKIDPattern); err != nil {
+		return fmt.Errorf("session CA keys: %w", err)
+	}
+	if _, err := parseTicketKeys(k.ReceiptKeys, receiptKIDPattern); err != nil {
+		return fmt.Errorf("receipt keys: %w", err)
+	}
+	if _, err := parseRecordingKey(k.RecordingKey); err != nil {
+		return fmt.Errorf("recording key: %w", err)
+	}
+	for _, kid := range k.RevokedKIDs {
+		if !ticketKIDPattern.MatchString(kid) {
+			return fmt.Errorf("revoked kid %q is not a kid", security.SanitizeDisplay(kid))
+		}
+	}
+	if k.SigningRoot != "" {
+		if _, err := ParseRootKey(k.SigningRoot); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TicketKey is a session CA or receipt public key with its kid.
 type TicketKey struct {
 	KID       string `json:"kid"`
 	PublicKey string `json:"public_key"`
 }
 
-// enrolResponse is POST /v1/devices/enrol.
+// enrolResponse is the answer to POST /v1/devices/enrol.
 type enrolResponse struct {
-	CertPEM          string     `json:"cert_pem"`
-	CAChainPEM       string     `json:"ca_chain_pem"`
-	TeamID           string     `json:"team_id"`
-	TunnelIdentifier string     `json:"tunnel_identifier"`
-	Prefix           string     `json:"prefix"`
-	DeviceHost       string     `json:"device_host"`
-	Region           string     `json:"region"`
-	RenewAfter       string     `json:"renew_after"`
-	Keys             DeviceKeys `json:"keys"`
+	CertPEM          string `json:"cert_pem"`
+	CAChainPEM       string `json:"ca_chain_pem"`
+	TeamID           string `json:"team_id"`
+	TunnelIdentifier string `json:"tunnel_identifier"`
+	Prefix           string `json:"prefix"`
+	DeviceHost       string `json:"device_host"`
+	Region           string `json:"region"`
+	RenewAfter       string `json:"renew_after"`
+	keySetAnswer
 }
 
-// EnrolDevice redeems a single-use join token for a device credential. The key
-// is generated here and only its CSR is sent. The token is not written to
-// disk. budget bounds retries against an unreachable control plane; refusals
-// are not retried, and a token the server redeemed before a lost response is
-// refused on the retry.
+// Token prefixes and secret lengths. A join token is
+// lpj_<52 lowercase base32>_<pin>, a setup token lps_<32 base62>_<pin>.
+const (
+	JoinTokenPrefix   = "lpj_"
+	SetupTokenPrefix  = "lps_"
+	joinSecretLength  = 52
+	setupSecretLength = 32
+)
+
+// TokenPin returns the team signing root pin a join or setup token carries.
+// A token that does not follow its grammar returns ok false.
+func TokenPin(token string) (pin string, ok bool) {
+	var rest string
+	var secretLen int
+	var secretByte func(byte) bool
+	switch {
+	case strings.HasPrefix(token, JoinTokenPrefix):
+		rest = token[len(JoinTokenPrefix):]
+		secretLen, secretByte = joinSecretLength, func(c byte) bool { return (c >= 'a' && c <= 'z') || (c >= '2' && c <= '7') }
+	case strings.HasPrefix(token, SetupTokenPrefix):
+		rest = token[len(SetupTokenPrefix):]
+		secretLen, secretByte = setupSecretLength, func(c byte) bool {
+			return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		}
+	default:
+		return "", false
+	}
+	if len(rest) != secretLen+1+2*sha256.Size || rest[secretLen] != '_' {
+		return "", false
+	}
+	for i := range secretLen {
+		if !secretByte(rest[i]) {
+			return "", false
+		}
+	}
+	pin = rest[secretLen+1:]
+	return pin, ValidPin(pin)
+}
+
+// EnrolDevice exchanges a single-use join token for a device credential. It
+// waits out an unreachable control plane within budget, never retries a
+// refusal, and refuses an answer not signed under the token's pinned root.
 func (c *Client) EnrolDevice(
 	ctx context.Context, joinToken string, budget time.Duration, onWait RetryNotice,
 ) (*Material, error) {
 	joinToken = strings.TrimSpace(joinToken)
 	if joinToken == "" {
 		return nil, errors.New("join token required")
+	}
+	pin, ok := TokenPin(joinToken)
+	if !ok || !strings.HasPrefix(joinToken, JoinTokenPrefix) {
+		return nil, errcode.New(errcode.NotJoinToken).With(nil, "the join token does not follow the lpj_<secret>_<pin> form")
 	}
 	kp, err := newKeyPair("")
 	if err != nil {
@@ -77,9 +153,8 @@ func (c *Client) EnrolDevice(
 	if resp.CertPEM == "" {
 		return nil, errAnswer.With(nil, "no certificate for the CSR")
 	}
-	// DNS names compare without case; the host is stored lowercase. A fleet
-	// without a public domain has no device host. The shown value is the one
-	// received, so redaction matches an echo.
+	// Hosts are stored lowercase; a fleet without a public domain has none.
+	// Errors echo the raw value so redaction still matches an echoed token.
 	host := resp.DeviceHost
 	resp.DeviceHost = lowerASCII(host)
 	if resp.DeviceHost != "" && !validDeviceHost(resp.DeviceHost) {
@@ -99,10 +174,7 @@ func (c *Client) EnrolDevice(
 	if err != nil {
 		return nil, err
 	}
-	// A missing set stays nil; KeyRefresher fetches one once the device runs.
-	m.DeviceKeys = issuedKeys(&resp.Keys)
-	// The response's description of the device must match the certificate,
-	// which must carry the key generated above.
+	// The certificate must carry our key and name the device the answer names.
 	want := Ref{Team: resp.TeamID, Kind: KindDevice, Identity: resp.TunnelIdentifier + "." + resp.Prefix}
 	if err := checkIssued(m, want); err != nil {
 		return nil, err
@@ -110,21 +182,13 @@ func (c *Client) EnrolDevice(
 	if err := deviceRenews(m); err != nil {
 		return nil, err
 	}
+	// The pinned root is stored only with a key set, so one is required.
+	if m.DeviceKeys, err = resp.verify(want, pin, nil, time.Now()); err != nil {
+		return nil, errcode.WithRemedy(err, "the device was not enrolled; "+errcode.NewJoinCommand)
+	}
 	return m, nil
 }
 
-// issuedKeys is the key set of an enrolment or renewal response, or nil when
-// the response carries none or a null ticket_keys: storing that would drop
-// every key the device holds, so it is refused as FetchDeviceKeys refuses it.
-// An empty ticket_keys array is a valid set.
-func issuedKeys(keys *DeviceKeys) *DeviceKeys {
-	if keys == nil || keys.TicketKeys == nil {
-		return nil
-	}
-	return keys
-}
-
-// maxRegionLength bounds a region name, a single DNS label.
 const maxRegionLength = 48
 
 // ValidRegion reports whether s is a region name: one DNS label of lowercase
@@ -134,8 +198,7 @@ func ValidRegion(s string) bool {
 	return validLabel(s, maxRegionLength)
 }
 
-// validDeviceHost reports whether s is a lowercase DNS hostname of at most 253
-// bytes whose labels are at most 63 bytes.
+// validDeviceHost reports whether s is a lowercase multi-label DNS name.
 func validDeviceHost(s string) bool {
 	if len(s) > 253 {
 		return false

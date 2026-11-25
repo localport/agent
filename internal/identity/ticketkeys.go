@@ -34,52 +34,61 @@ var ErrTicketKeysUnreadable = errcode.New(errcode.TicketKeysUnreadable)
 // skipped, and the next Replace (key fetch or renewal) writes a valid one.
 var ErrRecordingKeyDropped = errors.New("the stored team recording key does not parse and was skipped")
 
+// ticketKeysRemedy is the remedy of an unreadable ticket_keys.json. The file
+// holds the pinned team signing root, so a lost file needs a new enrolment.
+const ticketKeysRemedy = "make ticket_keys.json owner-only; if it is malformed, owned by another user or not a regular file, " + errcode.NewJoinCommand + " and enrol the device again"
+
 // keysLockWait bounds the wait for .keys.lock. Its holders do file I/O only.
 const keysLockWait = 10 * time.Second
 
 // ticketKIDPattern is the kid grammar of the control plane's session CA keys.
 var ticketKIDPattern = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 
+// receiptKIDPattern is the kid grammar of a team receipt key: the key's id, a
+// canonical lowercase UUID.
+var receiptKIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
 // ErrNotDeviceIdentity means a session CA key store was asked for a ref that is
 // not a valid device identity; only devices hold session CA keys.
 var ErrNotDeviceIdentity = errors.New("only a device identity holds session CA keys")
 
-// TicketKeys is a device identity's session CA keys (the SSH user certificate
-// signers) and its team's recording key, kept in ticket_keys.json beside
-// meta.json. Only the control plane changes the stored set (Replace, from
-// enrolment, renewal and KeyRefresher's fetch); a kid absent from its set is
-// revoked.
+// ErrKeySetStale means a key set carries a lower version than the stored one.
+var ErrKeySetStale = errcode.New(errcode.KeySetStale)
+
+// TicketKeys is a device identity's team key set in ticket_keys.json beside
+// meta.json: the session CA keys that sign SSH user certificates, revoked
+// kids, the recording key, receipt keys, the set's version and the pinned
+// team signing root. Only verified sets replace it; a kid absent from the set
+// or revoked is refused. A stored set stays in use after its document
+// expires: expiry applies at receipt only.
 //
-// The edge names kids it saw revoked in each RegisterAck. The edge relays them
-// without authority over the key set, so they are hints kept in memory only
-// (Hint): a hinted kid is refused until a set the control plane sent after
-// the hint settles it, or for at most suspectTTL. Ordering uses a generation
-// counter: a caller reads Generation before its request, and Replace settles
-// only the hints given at or before that generation.
+// Kids the edge reports revoked in a RegisterAck are hints kept in memory
+// only, since the edge has no authority over the set: a hinted kid is refused
+// until a control plane set requested after the hint settles it, or for at
+// most suspectTTL. A caller reads HintMark before its request, and Replace
+// settles only the hints given at or before it.
 //
-// Writers hold writeMu, then the file lock .keys.lock, and re-read the file
-// under both, so writers in this process and in others never lose a write.
-// A caller holding .renew.lock may take the key lock; nothing holding the key
-// lock takes .renew.lock. The key lock is never held across network I/O: its
-// holders do file I/O only.
+// Writers hold writeMu, then .keys.lock, and re-read the file under both, so
+// writers in any process never lose a write. A holder of .renew.lock may take
+// .keys.lock, never the reverse.
 //
-// Obtain it with Store.TicketKeys; each Store holds one instance per identity
-// directory, so a process shares locks and memory only through one Store.
+// Get it from Store.TicketKeys: one instance per identity directory and
+// Store, so a process shares locks and memory only through one Store.
 type TicketKeys struct {
 	store *Store
 	ref   Ref
 	dir   string
 
-	// writeMu queues this process's writers, so they wait on it instead of
-	// polling .keys.lock every lockPollInterval toward the keysLockWait bound.
+	// writeMu queues this process's writers, so they do not poll .keys.lock.
 	writeMu sync.Mutex
 
 	// mu guards the in-memory view below. It is never held across I/O.
 	mu           sync.RWMutex
 	keys         map[string]ed25519.PublicKey
+	receiptKeys  map[string]ed25519.PublicKey
 	recordingKey heldRecordingKey
 	suspects     map[string]suspect
-	generation   uint64
+	hintSeq      uint64
 	// now replaces time.Now. Tests set it.
 	now func() time.Time
 
@@ -90,15 +99,26 @@ type TicketKeys struct {
 
 // ticketKeysRecord is ticket_keys.json.
 type ticketKeysRecord struct {
+	Version      uint64      `json:"version"`
+	SigningRoot  string      `json:"signing_root"`
 	Keys         []TicketKey `json:"keys"`
+	RevokedKIDs  []string    `json:"revoked_kids"`
 	RecordingKey string      `json:"recording_key"`
+	ReceiptKeys  []TicketKey `json:"receipt_keys"`
 }
 
 // A suspect is a held kid the edge named revoked: when it was last hinted and
-// the generation of that hint.
+// the hint sequence number of that hint.
 type suspect struct {
-	at         time.Time
-	generation uint64
+	at  time.Time
+	seq uint64
+}
+
+// heldKeys is the decoded record: session CA keys without the revoked kids,
+// receipt keys and the recording key.
+type heldKeys struct {
+	ca, receipt map[string]ed25519.PublicKey
+	recording   heldRecordingKey
 }
 
 const (
@@ -133,12 +153,13 @@ func (s *Store) TicketKeys(ref Ref) (*TicketKeys, error) {
 		s.ticketKeys = make(map[string]*TicketKeys)
 	}
 	tk := &TicketKeys{
-		store:    s,
-		ref:      ref,
-		dir:      dir,
-		keys:     map[string]ed25519.PublicKey{},
-		suspects: map[string]suspect{},
-		now:      time.Now,
+		store:       s,
+		ref:         ref,
+		dir:         dir,
+		keys:        map[string]ed25519.PublicKey{},
+		receiptKeys: map[string]ed25519.PublicKey{},
+		suspects:    map[string]suspect{},
+		now:         time.Now,
 	}
 	s.ticketKeys[dir] = tk
 	return tk, nil
@@ -165,7 +186,7 @@ func (s *Store) forgetTicketKeys(dir string) {
 func (t *TicketKeys) Load() error {
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
-	_, pubs, recKey, err := t.read()
+	_, held, err := t.read()
 	dropped := errors.Is(err, ErrRecordingKeyDropped)
 	if err != nil && !dropped {
 		return err
@@ -175,11 +196,38 @@ func (t *TicketKeys) Load() error {
 	}
 	t.mu.Lock()
 	if dropped {
-		recKey = t.recordingKey
+		held.recording = t.recordingKey
 	}
-	t.publishLocked(pubs, recKey)
+	t.publishLocked(held)
 	t.mu.Unlock()
 	return err
+}
+
+// Pin returns the pin of the stored team signing root, read from the file;
+// it is empty when no root is stored. Key fetch and renewal verify their
+// answers from it.
+func (t *TicketKeys) Pin() (string, error) {
+	rec, _, err := t.read()
+	if err != nil && !errors.Is(err, ErrRecordingKeyDropped) {
+		return "", err
+	}
+	if rec.SigningRoot == "" {
+		return "", nil
+	}
+	root, err := ParseRootKey(rec.SigningRoot)
+	if err != nil {
+		return "", err
+	}
+	return Pin(root), nil
+}
+
+// ReceiptKey returns the receipt public key kid names in the held set. It
+// reads memory only and is safe for concurrent use.
+func (t *TicketKeys) ReceiptKey(kid string) (ed25519.PublicKey, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	pub, ok := t.receiptKeys[kid]
+	return pub, ok
 }
 
 // RecordingKey returns a copy of the team recording public key (the bytes of
@@ -223,12 +271,12 @@ func (t *TicketKeys) CAKeys() []ed25519.PublicKey {
 	return keys
 }
 
-// Generation returns the hint generation. Read it before a request whose key
-// set is passed to Replace.
-func (t *TicketKeys) Generation() uint64 {
+// HintMark returns the hint sequence number. Read it before a request whose
+// key set is passed to Replace. It is not the key set's version.
+func (t *TicketKeys) HintMark() uint64 {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.generation
+	return t.hintSeq
 }
 
 // Hint records kids the edge named revoked. A kid not in the held set is
@@ -243,12 +291,12 @@ func (t *TicketKeys) Hint(kids []string) (added bool, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
-	t.generation++
+	t.hintSeq++
 	for _, kid := range kids {
 		if _, held := t.keys[kid]; !held {
 			continue
 		}
-		t.suspects[kid] = suspect{at: now, generation: t.generation}
+		t.suspects[kid] = suspect{at: now, seq: t.hintSeq}
 		added = true
 	}
 	for len(t.suspects) > maxSuspects {
@@ -263,21 +311,25 @@ func (t *TicketKeys) Hint(kids []string) (added bool, err error) {
 	return added, nil
 }
 
-// Replace makes set the identity's key set and recording key and settles the
-// hints given at or before generation, which the caller read before it
-// requested set. It never merges: a kid absent from set leaves. A set with an
-// unusable session CA key or recording key is refused whole and the held set
-// and key stay. ctx bounds the wait for another writer.
-func (t *TicketKeys) Replace(ctx context.Context, generation uint64, set DeviceKeys) error {
-	if _, err := parseTicketKeys(set.TicketKeys); err != nil {
-		return errAnswer.With(err, "session CA keys")
+// Replace makes set, from a verified answer (keySetAnswer.verify), the
+// identity's key set and settles the hints given at or before hintMark, read
+// before set was requested. It never merges: a kid absent from set leaves.
+// It keeps the held set and refuses a set with an unusable key, kid or root
+// (errcode.ControlPlaneAnswer), with no root or a root that is not the stored one
+// and was not verified from its pin (ErrSigningRootUntrusted), or with a
+// lower version (ErrKeySetStale). An equal version under the same root writes
+// nothing. It waits up to keysLockWait, and ctx, for another writer.
+func (t *TicketKeys) Replace(ctx context.Context, hintMark uint64, set DeviceKeys) error {
+	if err := set.validate(); err != nil {
+		return errAnswer.With(err, "key set")
 	}
-	if _, err := parseRecordingKey(set.RecordingKey); err != nil {
-		return errAnswer.With(err, "recording key")
+	if set.SigningRoot == "" {
+		return ErrSigningRootUntrusted.With(nil, "the key set names no signing root")
 	}
-	rec := ticketKeysRecord{Keys: set.TicketKeys, RecordingKey: set.RecordingKey}
-	if rec.Keys == nil {
-		rec.Keys = []TicketKey{}
+	rec := recordOf(set)
+	held, err := decodeRecord(rec)
+	if err != nil {
+		return errAnswer.With(err, "key set")
 	}
 
 	t.writeMu.Lock()
@@ -289,73 +341,126 @@ func (t *TicketKeys) Replace(ctx context.Context, generation uint64, set DeviceK
 	defer release()
 
 	// A dropped recording key is what this write repairs.
-	cur, _, _, err := t.read()
-	if err != nil && !errors.Is(err, ErrRecordingKeyDropped) {
+	cur, curHeld, err := t.read()
+	dropped := errors.Is(err, ErrRecordingKeyDropped)
+	if err != nil && !dropped {
 		return err
 	}
 	if t.afterRead != nil {
 		t.afterRead()
 	}
-	pubs, err := parseTicketKeys(rec.Keys)
-	if err != nil {
-		return err
-	}
-	recKey, err := parseRecordingKey(rec.RecordingKey)
-	if err != nil {
-		return err
-	}
-	if !sameRecord(cur, rec) {
-		if err := writeTicketKeys(t.dir, rec); err != nil {
+	if cur.SigningRoot != "" && cur.SigningRoot != set.SigningRoot {
+		root, err := ParseRootKey(cur.SigningRoot)
+		if err != nil {
 			return err
 		}
+		if set.walkedFrom != Pin(root) {
+			return ErrSigningRootUntrusted.With(nil, "the key set's signing root does not chain from the stored one")
+		}
+	}
+	if set.Version < cur.Version {
+		return ErrKeySetStale.With(nil, fmt.Sprintf("version %d is older than the stored %d", set.Version, cur.Version))
+	}
+	// Versions count content changes, so an equal version is the held set.
+	if !dropped && cur.SigningRoot == set.SigningRoot && cur.Version == set.Version {
+		held = curHeld
+	} else if err := writeTicketKeys(t.dir, rec); err != nil {
+		return err
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.publishLocked(pubs, recKey)
+	t.publishLocked(held)
 	for kid, s := range t.suspects {
-		if _, held := pubs[kid]; !held || s.generation <= generation {
+		if _, kept := held.ca[kid]; !kept || s.seq <= hintMark {
 			delete(t.suspects, kid)
 		}
 	}
 	return nil
 }
 
-// publishLocked makes pubs and recKey the in-memory view. The caller holds mu.
-func (t *TicketKeys) publishLocked(pubs map[string]ed25519.PublicKey, recKey heldRecordingKey) {
-	t.keys = pubs
-	t.recordingKey = recKey
+// recordOf is the file record of set; absent lists are stored empty.
+func recordOf(set DeviceKeys) ticketKeysRecord {
+	return ticketKeysRecord{
+		Version:      set.Version,
+		SigningRoot:  set.SigningRoot,
+		Keys:         nonNil(set.TicketKeys),
+		RevokedKIDs:  nonNil(set.RevokedKIDs),
+		RecordingKey: set.RecordingKey,
+		ReceiptKeys:  nonNil(set.ReceiptKeys),
+	}
+}
+
+func nonNil[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
+// publishLocked makes held the in-memory view. The caller holds mu.
+func (t *TicketKeys) publishLocked(held heldKeys) {
+	t.keys = held.ca
+	t.receiptKeys = held.receipt
+	t.recordingKey = held.recording
 }
 
 // read returns the validated file and its decoded keys; an absent file is an
-// empty record with no recording key. The directory passes the same trust
-// checks as the credential's. Every refusal wraps ErrTicketKeysUnreadable. A
-// recording key that does not parse is not a refusal: the record and session
-// CA keys come back with no recording key and an error wrapping
-// ErrRecordingKeyDropped.
-func (t *TicketKeys) read() (ticketKeysRecord, map[string]ed25519.PublicKey, heldRecordingKey, error) {
+// empty record. The directory passes the credential's trust checks. Every
+// refusal wraps ErrTicketKeysUnreadable; a recording key that does not parse
+// instead returns the rest with an error wrapping ErrRecordingKeyDropped.
+func (t *TicketKeys) read() (ticketKeysRecord, heldKeys, error) {
+	empty := heldKeys{ca: map[string]ed25519.PublicKey{}, receipt: map[string]ed25519.PublicKey{}}
 	if err := t.store.trusted(t.dir); err != nil {
-		return ticketKeysRecord{}, nil, heldRecordingKey{}, ErrTicketKeysUnreadable.With(err, "")
+		return ticketKeysRecord{}, heldKeys{}, ErrTicketKeysUnreadable.With(err, "")
 	}
 	raw, err := security.ReadPrivateFile(filepath.Join(t.dir, ticketKeysFile))
 	if errors.Is(err, fs.ErrNotExist) {
-		return ticketKeysRecord{}, map[string]ed25519.PublicKey{}, heldRecordingKey{}, nil
+		return ticketKeysRecord{}, empty, nil
 	}
 	if err != nil {
-		return ticketKeysRecord{}, nil, heldRecordingKey{}, ErrTicketKeysUnreadable.With(err, "")
+		return ticketKeysRecord{}, heldKeys{}, ErrTicketKeysUnreadable.With(err, "")
 	}
 	var rec ticketKeysRecord
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return ticketKeysRecord{}, nil, heldRecordingKey{}, ErrTicketKeysUnreadable.With(err, "parse")
+		return ticketKeysRecord{}, heldKeys{}, ErrTicketKeysUnreadable.With(err, "parse")
 	}
-	pubs, err := parseTicketKeys(rec.Keys)
+	held, err := decodeRecord(rec)
+	if errors.Is(err, ErrRecordingKeyDropped) {
+		return rec, held, err
+	}
 	if err != nil {
-		return ticketKeysRecord{}, nil, heldRecordingKey{}, ErrTicketKeysUnreadable.With(err, "")
+		return ticketKeysRecord{}, heldKeys{}, ErrTicketKeysUnreadable.With(err, "")
 	}
-	recKey, err := parseRecordingKey(rec.RecordingKey)
+	return rec, held, nil
+}
+
+// decodeRecord decodes and checks rec. A recording key that does not parse
+// returns the other keys and an error wrapping ErrRecordingKeyDropped.
+func decodeRecord(rec ticketKeysRecord) (heldKeys, error) {
+	ca, err := parseTicketKeys(rec.Keys, ticketKIDPattern)
 	if err != nil {
-		return rec, pubs, heldRecordingKey{}, fmt.Errorf("%w: %w", ErrRecordingKeyDropped, err)
+		return heldKeys{}, err
 	}
-	return rec, pubs, recKey, nil
+	receipt, err := parseTicketKeys(rec.ReceiptKeys, receiptKIDPattern)
+	if err != nil {
+		return heldKeys{}, fmt.Errorf("receipt keys: %w", err)
+	}
+	for _, kid := range rec.RevokedKIDs {
+		if !ticketKIDPattern.MatchString(kid) {
+			return heldKeys{}, fmt.Errorf("revoked kid %q is not a kid", security.SanitizeDisplay(kid))
+		}
+		delete(ca, kid)
+	}
+	if rec.SigningRoot != "" {
+		if _, err := ParseRootKey(rec.SigningRoot); err != nil {
+			return heldKeys{}, err
+		}
+	}
+	held := heldKeys{ca: ca, receipt: receipt}
+	if held.recording, err = parseRecordingKey(rec.RecordingKey); err != nil {
+		return held, fmt.Errorf("%w: %w", ErrRecordingKeyDropped, err)
+	}
+	return held, nil
 }
 
 func writeTicketKeys(dir string, rec ticketKeysRecord) error {
@@ -366,20 +471,20 @@ func writeTicketKeys(dir string, rec ticketKeysRecord) error {
 	return security.WritePrivateFileAtomic(filepath.Join(dir, ticketKeysFile), append(raw, '\n'))
 }
 
-// parseTicketKeys decodes keys and refuses a malformed kid, a public key that
-// is not 32 bytes of unpadded base64url, and a duplicate kid.
-func parseTicketKeys(keys []TicketKey) (map[string]ed25519.PublicKey, error) {
+// parseTicketKeys decodes keys, refusing a duplicate kid, a kid kidPattern
+// does not match, or a key that is not 32 bytes of unpadded base64url.
+func parseTicketKeys(keys []TicketKey, kidPattern *regexp.Regexp) (map[string]ed25519.PublicKey, error) {
 	pubs := make(map[string]ed25519.PublicKey, len(keys))
 	for _, k := range keys {
-		if !ticketKIDPattern.MatchString(k.KID) {
-			return nil, fmt.Errorf("session CA key kid %q is not a kid", security.SanitizeDisplay(k.KID))
+		if !kidPattern.MatchString(k.KID) {
+			return nil, fmt.Errorf("key kid %q is not a kid", security.SanitizeDisplay(k.KID))
 		}
 		if _, dup := pubs[k.KID]; dup {
-			return nil, fmt.Errorf("session CA key kid %q appears twice", k.KID)
+			return nil, fmt.Errorf("key kid %q appears twice", k.KID)
 		}
 		raw, err := base64.RawURLEncoding.Strict().DecodeString(k.PublicKey)
 		if err != nil || len(raw) != ed25519.PublicKeySize {
-			return nil, fmt.Errorf("session CA key %q is not an Ed25519 public key", k.KID)
+			return nil, fmt.Errorf("key %q is not an Ed25519 public key", k.KID)
 		}
 		pubs[k.KID] = ed25519.PublicKey(raw)
 	}
@@ -400,8 +505,4 @@ func parseRecordingKey(encoded string) (heldRecordingKey, error) {
 		return heldRecordingKey{}, errors.New("recording key is not an X-Wing public key")
 	}
 	return heldRecordingKey{raw: raw, sum: sha256.Sum256(raw)}, nil
-}
-
-func sameRecord(a, b ticketKeysRecord) bool {
-	return a.RecordingKey == b.RecordingKey && slices.Equal(a.Keys, b.Keys)
 }

@@ -1825,8 +1825,13 @@ of backups and configuration management.
   key-<serial>.pem    P-256 private key, generated locally, never transmitted
   meta.json           identity, team, team_name, kind, spiffe_id, source, api_url,
                       serial, not_after, the cert and key file names, and
-                      renew_after only when the credential renews
-  ticket_keys.json    device only: { keys: [{ kid, public_key }], recording_key },
+                      renew_after only when the credential renews; a
+                      consumer credential adds signing_root, its pinned team
+                      signing root (see "Team signing root")
+  ticket_keys.json    device only: { version, signing_root, keys: [{ kid,
+                      public_key }], revoked_kids, recording_key,
+                      receipt_keys: [{ kid, public_key }] }, the verified team
+                      key set and pinned team signing root;
                       the session CA keys (SSH user certificate signers) the
                       device pins
   desktop_pins.json   device only: { <kind>: { target, key_sha256 } }, the
@@ -1972,29 +1977,84 @@ machine that is not permanently connected should run `localport identity renew`
 from a daily timer instead. The previous certificate stays valid until its own
 expiry, so rollover overlaps.
 
+### Team signing root
+
+Every key set, rotation and session certificate answer verifies to the team's
+Ed25519 signing root (`internal/identity/signed.go`). A signed document is
+`field(kind) field(team_id) field(subject) i64(issued_unix) i64(expires_unix)
+field(payload)`, where `field` is a 4-byte big-endian length and the bytes and
+integers are big-endian; the wire form is `{ "document", "signature" }`
+(unpadded base64url; a recording answer adds `kid`) and the signature is
+Ed25519 over the document bytes. Verification refuses a bad signature,
+trailing bytes at any level, another kind, team or subject, `issued` more than
+60 s ahead of the local clock and `expires` more than 60 s behind it (AG168).
+Kinds: `localport key-set v1` (subject the device ref
+`<team>/device/<identity>`, payload `field(nonce) u64(version)
+field(recording_key)`, then lists of ticket keys `field(kid) field(pub)`,
+revoked kids `field(kid)` and receipt keys `field(kid) field(pub)`, each a
+4-byte count first; a ticket kid matches `^[a-z0-9-]{1,32}$` and a receipt
+kid is the receipt key's id, a canonical lowercase UUID), `localport mint v1` (subject the consumer certificate
+serial in lowercase hex, payload `field(certificate) field(url)
+field(host_key) field(device_host)`), `localport root-rotation v1` (empty
+subject, signed by the old root, payload `field(old_pub) field(new_pub)`).
+The recording kinds `localport recording-request v1`, `localport
+recording-receipt v1` and `localport recording-refusal v1` are in "Session
+recording", request signatures and signed answers.
+
+The pin or fingerprint of a root is lowercase hex SHA-256 of its 32 key
+bytes. Answers carry `signing_root` (unpadded base64url) and `root_chain`,
+rotation documents oldest first. The walk starts at the pinned root: a
+document whose old key has the current pin is verified with that key and moves
+the pin to its new key; the walk must end at `signing_root`, else AG169. Pins
+come from the join token (devices, stored in `ticket_keys.json`), the setup
+token `lps_<32 base62>_<pin>` (sent as `pin` with the redemption), or, for
+`localport login` and the CI workload identity, a configured fingerprint
+(`--fingerprint`, `LOCALPORT_TEAM_FINGERPRINT`) or else first use. A sign-in
+for a credential already stored needs its pinned root or a chain from it.
+Consumer credentials store the root in `meta.json` `signing_root`; a
+consumer renewal keeps it, or moves it along a chain the answer carries.
+`localport login` prints the fingerprint.
+
+`POST /v1/sessions` answers add `signed` (a `localport mint v1` document),
+`signing_root` and `root_chain` beside the plain fields. The CLI verifies the
+answer from the credential's pinned root before it writes known_hosts or the
+certificate, and uses the document's values.
+
 ### Device enrolment and rollover
 
 `localport up <join-token>` checks or creates the store directory, then
-spends a single-use join token at
+spends a single-use join token `lpj_<52 lowercase base32>_<pin>` at
 `POST /v1/devices/enrol { join_token, csr_pem }` and stores a `device`
-credential. A device identity is `<tunnelIdentifier>.<prefix>`; each half
+credential. The pin travels inside the token, whose stored hash binds it. A token outside that grammar is refused before any request. A device identity is `<tunnelIdentifier>.<prefix>`; each half
 follows the component grammar above, and the credential lives in
 `<team>/device-<tunnelIdentifier>.<prefix>/`. Its `meta.json` adds `device`:
-the device host and its region. The session CA keys and the recording key
-in the enrolment and renewal responses replace the set in `ticket_keys.json`;
-the control plane lists unrevoked keys only, so a kid absent from a set is
-revoked. The set is written after the credential is stored; a failure to write
-it is reported and never fails or undoes the credential write.
+the device host and its region. The enrolment and renewal answers carry
+`key_set` (a signed `localport key-set v1` document), `signing_root` and
+`root_chain` (see "Team signing root"). At enrolment the root must be the
+token's pin or chain from it, else the credential is refused (AG169) and
+nothing is stored; a renewal's set verifies from the root stored in
+`ticket_keys.json`. A verified set replaces the stored one; a kid absent from
+it or listed in `revoked_kids` is refused. A lower `version` than the stored
+one is refused (AG170) and an equal one writes nothing. A stored set stays in
+use after its document's expiry. The set is written after the credential is
+stored; a failure to write or verify a renewal's set is reported and never
+fails or undoes the credential write. An enrolment answer without `key_set`
+is refused (AG003), since the pinned root is stored with it. A token whose pin
+names neither the team's current root nor a root rotated away within 90 days
+is refused `409` `SE042` before it is spent; a new join command carries the
+current pin. Setup tokens (`lps_<secret>_<pin>`) are refused the same way.
 
 A device also fetches the set on its own at
-`POST /v1/devices/keys { cert_pem, signature }`: `cert_pem` is its current
-certificate and `signature` is standard base64 of its key's signature over
-SHA-256(`"localport-device-keys-v1"` || the Unix minute as 8 bytes big-endian
-|| the certificate serial in lowercase hex). The control plane accepts the
-minute before and after its own. The response is `{ keys: { ticket_keys,
-recording_key } }`, and it replaces the set the same way. A response whose
-`keys` or `keys.ticket_keys` is absent or null is refused rather than stored
-as empty; an empty `ticket_keys` array is a valid set. The refresher
+`POST /v1/devices/keys { cert_pem, nonce, signature }`: `cert_pem` is its
+current certificate, `nonce` is 32 fresh random bytes (unpadded base64url) per
+attempt, and `signature` is standard base64 of its key's signature over
+SHA-256(`"localport-device-keys-v1"` || the nonce's length as 4 bytes
+big-endian || the nonce || the certificate serial in lowercase hex). The
+response is `{ key_set, signing_root, root_chain }`; the signed set must
+repeat the attempt's nonce (a replayed answer fails with AG168) and verify from
+the stored root, and it replaces the set the same way. A response without
+`key_set` is refused (AG003); an empty ticket key list is a valid set. An
+unreadable `ticket_keys.json` holds no usable pin, so no fetch is sent. The refresher
 (`internal/identity/keyrefresher.go`) fetches once at start when the stored set
 is empty, then every 6 hours with ±10 % jitter, on demand, and after a
 revocation hint, at most once per 5 minutes, with concurrent requests sharing

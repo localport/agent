@@ -58,7 +58,7 @@ func TestDeviceFullDiskAccessFollowsTheLauncher(t *testing.T) {
 		t.Fatal(err)
 	}
 	pub := base64.RawURLEncoding.EncodeToString(ticketKey.Public().(ed25519.PublicKey))
-	if err := keys.Replace(context.Background(), keys.Generation(), identity.DeviceKeys{TicketKeys: []identity.TicketKey{{KID: "k1", PublicKey: pub}}}); err != nil {
+	if err := keys.Replace(context.Background(), keys.HintMark(), identity.DeviceKeys{SigningRoot: "1N81LwA_YLKU5bnQ6BkB4tG7InMEtw3c1PTMXFBCZmw", TicketKeys: []identity.TicketKey{{KID: "k1", PublicKey: pub}}}); err != nil {
 		t.Fatal(err)
 	}
 

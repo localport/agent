@@ -11,8 +11,7 @@ import (
 	"testing"
 )
 
-// The control plane's tests pin the same vector, so a change on either side
-// fails.
+// The control plane's tests pin the same vector: a change on either side fails.
 func TestSessionRequestDigestGoldenVector(t *testing.T) {
 	got := sessionRequestDigest(mintSessionBody{
 		DeviceHost: "gw-01-factory.eu.localport.dev", Kind: "ssh", Login: "pi",
@@ -54,7 +53,7 @@ func TestMintSessionSendsASignedRequest(t *testing.T) {
 		if !ecdsa.VerifyASN1(leaf.PublicKey.(*ecdsa.PublicKey), sessionRequestDigest(body), sig) {
 			t.Error("sig does not verify over the session request digest")
 		}
-		_ = json.NewEncoder(w).Encode(want)
+		_ = json.NewEncoder(w).Encode(signedMintFor(t, &cur, want))
 	})
 	got, err := (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).MintSession(context.Background(), &cur, SessionRequest{
 		DeviceHost: want.DeviceHost, Kind: "ssh", Login: "pi", ClientSSHPubKey: "ssh-ed25519 AAAA",

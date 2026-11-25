@@ -14,8 +14,8 @@ import (
 // A server that echoes the request's secret must not put it into any
 // rendering of the error, while the typed refusal stays matchable.
 func TestServerEchoOfTheSecretIsRedactedAtTheSource(t *testing.T) {
-	const setupToken = "lps_setup_0123456789abcdef"
-	const joinToken = "4815162342"
+	setupToken := testSetupToken
+	joinToken := testJoinToken
 	cases := []struct {
 		name string
 		call func(c *Client) error

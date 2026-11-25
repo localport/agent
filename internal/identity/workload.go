@@ -36,14 +36,12 @@ const (
 	githubRequestTokenEnv = "ACTIONS_ID_TOKEN_REQUEST_TOKEN"
 )
 
-// FetchWorkloadToken obtains an OIDC token for audience from the current CI
-// platform.
+// FetchWorkloadToken obtains an OIDC token for audience from the CI platform.
 func FetchWorkloadToken(ctx context.Context, audience string) (string, error) {
 	if strings.TrimSpace(audience) == "" {
 		return "", fmt.Errorf("an OIDC audience is required (set --audience or %s)", AudienceEnv)
 	}
 
-	// An explicit token overrides detection and supports any platform.
 	if token := strings.TrimSpace(os.Getenv(TokenEnv)); token != "" {
 		return token, nil
 	}
@@ -119,8 +117,10 @@ func fetchGitHubActionsToken(ctx context.Context, audience string) (string, erro
 }
 
 // ExchangeWorkloadToken exchanges a platform token for a short-lived
-// certificate. Nothing is written to disk.
-func (c *Client) ExchangeWorkloadToken(ctx context.Context, token string) (*Material, error) {
+// certificate, written nowhere. The returned Meta pins the answer's signing
+// root: with fingerprint set the root must be that one or chain from it;
+// without, it is trusted on first use.
+func (c *Client) ExchangeWorkloadToken(ctx context.Context, token, fingerprint string) (*Material, error) {
 	kp, err := newKeyPair("")
 	if err != nil {
 		return nil, err
@@ -139,13 +139,20 @@ func (c *Client) ExchangeWorkloadToken(ctx context.Context, token string) (*Mate
 	if resp.CertPEM == "" {
 		return nil, errAnswer.With(nil, "no certificate for the CSR")
 	}
-	return c.assemble(kp.key, issuedMaterial{
+	m, err := c.assemble(kp.key, issuedMaterial{
 		CertPEM:    resp.CertPEM,
 		ChainPEM:   resp.CAChainPEM,
 		Source:     SourceOIDC,
 		RenewAfter: resp.RenewAfter,
 		TeamName:   resp.TeamName,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if err := (RootPins{Fingerprint: fingerprint}).pin(m, resp.RootAnswer); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 // workloadTokenHeader must match the server's constant. A workload token is a

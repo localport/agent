@@ -28,7 +28,7 @@ import (
 	"github.com/localport/agent/internal/security"
 )
 
-// DefaultAPIURL is the control plane. `--api` and LOCALPORT_API_URL override it
+// DefaultAPIURL is the control plane; `--api` and APIURLEnv override it.
 const DefaultAPIURL = "https://api.localport.io"
 
 // APIURLEnv is the environment override for DefaultAPIURL.
@@ -67,45 +67,35 @@ func NewClient(baseURL string) (*Client, error) {
 	return &Client{BaseURL: raw, HTTP: newHTTPClient()}, nil
 }
 
-// newHTTPClient builds the control plane client with a TLS 1.3 minimum, since
-// requests carry the setup token and the renewal proof. It clones the default
-// transport to keep proxy settings, timeouts and pooling.
-//
-// CheckRedirect returns a 3xx as is. Following it would resend the request and
-// its credential headers to the Location host.
+// newHTTPClient clones the default transport, keeping its proxy settings and
+// pooling, with a TLS 1.3 minimum. Redirects are returned, not followed:
+// following one would resend the credential headers to the Location host.
 func newHTTPClient() *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13}
 	return &http.Client{Timeout: requestTimeout, Transport: tr, CheckRedirect: noRedirect}
 }
 
-// noRedirect stops the client at the first 3xx and returns that response.
 func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
-// isRedirect reports whether status is 3xx.
 func isRedirect(status int) bool { return status >= 300 && status < 400 }
 
-// errorEnvelope is the control plane error body. It holds a support code, a
-// type label and a sanitized message.
+// errorEnvelope is the control plane error body: code, type label, message.
 type errorEnvelope struct {
 	Code    string `json:"code"`
 	Error   string `json:"error"`
 	Message string `json:"message"`
 }
 
-// APIError is a failed control-plane call. Typed so a caller branches on the
-// server's code rather than on message text, which changes.
+// APIError is a control plane call answered with an error status.
 type APIError struct {
 	// Path is the endpoint that failed.
-	Path string
-	// Status is the HTTP status code.
+	Path   string
 	Status int
 	// Code is the server's error code, for quoting in a support conversation.
-	Code string
-	// Message is the human-readable text.
+	Code    string
 	Message string
-	// retryAfter is the server's Retry-After, 0 when absent. Read through
-	// RetryAfter() so that convention has one reader.
+	// retryAfter is the server's Retry-After, 0 when absent.
 	retryAfter time.Duration
 }
 
@@ -265,7 +255,7 @@ func retry(ctx context.Context, budget time.Duration, onWait RetryNotice, fn fun
 		if err == nil {
 			return nil
 		}
-		// Check ctx. See Retryable.
+		// Retryable cannot tell a cancelled ctx from a client timeout.
 		if ctx.Err() != nil {
 			return err
 		}
@@ -441,19 +431,18 @@ const deviceKeysContext = "localport-device-keys-v1"
 // key the device holds, so it is refused; an empty array is a valid set.
 var ErrNoTicketKeys = errcode.New(errcode.NoTicketKeys)
 
-// deviceKeysResponse is POST /v1/devices/keys.
-type deviceKeysResponse struct {
-	Keys *DeviceKeys `json:"keys"`
-}
+const keyFetchNonceSize = 32
 
-// FetchDeviceKeys fetches the device's session CA key set and its
-// team's recording key from POST /v1/devices/keys. The request carries cur's
-// certificate and its key's signature over deviceKeysDigest, which the control
-// plane accepts within a minute of its clock. Transport failures, 5xx and 429
-// are retried within DefaultRetryBudget; other refusals return at once as an
-// *APIError. A material that is not a device returns ErrNotDeviceIdentity, and
-// a response without a session CA key set returns ErrNoTicketKeys.
-func (c *Client) FetchDeviceKeys(ctx context.Context, cur *Material) (*DeviceKeys, error) {
+// FetchDeviceKeys fetches the device's signed team key set from POST
+// /v1/devices/keys and verifies it against pin, the identity's stored root
+// pin (TicketKeys.Pin). Each attempt carries a fresh random nonce and cur's
+// key's signature over deviceKeysDigest; the signed set must repeat the
+// nonce, so a replayed answer is refused. Transport failures, 5xx and 429 are
+// retried within DefaultRetryBudget; other refusals return at once as an
+// *APIError. A material that is not a device returns ErrNotDeviceIdentity, an
+// answer without a key set ErrNoTicketKeys, and one that does not verify
+// ErrSignedDocument or ErrSigningRootUntrusted.
+func (c *Client) FetchDeviceKeys(ctx context.Context, cur *Material, pin string) (*DeviceKeys, error) {
 	if cur.Meta.Kind != KindDevice {
 		return nil, fmt.Errorf("%w: %s", ErrNotDeviceIdentity, security.SanitizeDisplay(cur.Meta.Identity))
 	}
@@ -464,35 +453,38 @@ func (c *Client) FetchDeviceKeys(ctx context.Context, cur *Material) (*DeviceKey
 	serial := leaf.SerialNumber.Text(16)
 	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}))
 
-	// Sign per attempt, since a retry can cross a minute boundary.
-	var resp deviceKeysResponse
+	var resp keySetAnswer
+	nonce := make([]byte, keyFetchNonceSize)
 	if err := retry(ctx, DefaultRetryBudget, nil, func() error {
-		sig, signErr := cur.Key.Sign(rand.Reader, deviceKeysDigest(time.Now().Unix()/60, serial), crypto.SHA256)
+		if _, err := rand.Read(nonce); err != nil {
+			return fmt.Errorf("key fetch nonce: %w", err)
+		}
+		sig, signErr := cur.Key.Sign(rand.Reader, deviceKeysDigest(nonce, serial), crypto.SHA256)
 		if signErr != nil {
 			return fmt.Errorf("sign key fetch: %w", signErr)
 		}
-		resp = deviceKeysResponse{}
+		resp = keySetAnswer{}
 		return c.post(ctx, "/v1/devices/keys", "", "", map[string]string{
 			"cert_pem":  certPEM,
+			"nonce":     encodeB64(nonce),
 			"signature": base64.StdEncoding.EncodeToString(sig),
 		}, &resp)
 	}); err != nil {
 		return nil, err
 	}
-	if resp.Keys == nil || resp.Keys.TicketKeys == nil {
-		return nil, ErrNoTicketKeys
-	}
-	return resp.Keys, nil
+	ref := Ref{Team: cur.Meta.Team, Kind: KindDevice, Identity: cur.Meta.Identity}
+	return resp.verify(ref, pin, nonce, time.Now())
 }
 
-// deviceKeysDigest is SHA-256(deviceKeysContext || bucket as 8 bytes
-// big-endian || serial in lowercase hex), the control plane's construction.
-func deviceKeysDigest(bucket int64, serial string) []byte {
+// deviceKeysDigest is SHA-256(deviceKeysContext || u32 length of nonce ||
+// nonce || serial in lowercase hex), the control plane's construction.
+func deviceKeysDigest(nonce []byte, serial string) []byte {
 	h := sha256.New()
 	h.Write([]byte(deviceKeysContext))
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], uint64(bucket))
-	h.Write(b[:])
+	var n [4]byte
+	binary.BigEndian.PutUint32(n[:], uint32(len(nonce)))
+	h.Write(n[:])
+	h.Write(nonce)
 	h.Write([]byte(serial))
 	return h.Sum(nil)
 }

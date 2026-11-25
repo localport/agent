@@ -44,7 +44,7 @@ func TestLoginRefusesAStartWithoutVerificationAddresses(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			prompted := false
-			_, err := c.Login(ctx, func(LoginPrompt) { prompted = true })
+			_, err := c.Login(ctx, func(LoginPrompt) { prompted = true }, RootPins{})
 			var coded *errcode.Error
 			if !errors.As(err, &coded) || coded.Code != errcode.ControlPlaneAnswer || prompted || polled.Load() {
 				t.Fatalf("Login = %v (prompted %v, polled %v), want AG127 before the prompt", err, prompted, polled.Load())

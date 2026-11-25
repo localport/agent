@@ -44,7 +44,7 @@ func TestServerValueInAnUnusableAnswerIsHiddenByDefault(t *testing.T) {
 	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"cert_pem":"PEM","device_host":"bad_host.example"}`))
 	})
-	_, err := (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).EnrolDevice(context.Background(), "jt", 0, nil)
+	_, err := (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).EnrolDevice(context.Background(), testJoinToken, 0, nil)
 	wantCode(t, err, errcode.ControlPlaneAnswer)
 	if text, _ := errcode.Render(err); strings.Contains(text, "bad_host") || !strings.Contains(text, "invalid device host") {
 		t.Fatalf("Render = %q, want the fixed detail without the server value", text)

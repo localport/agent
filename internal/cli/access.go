@@ -33,6 +33,7 @@ func runAccess(args []string) error {
 		identityArg = fs.String("identity", "", "credential to present: `<identity>`, <team>/<identity> or <team>/<kind>/<identity>")
 		audience    = fs.String("audience", "", "OIDC audience for a CI workload identity (or "+identity.AudienceEnv+")")
 		apiURL      = fs.String("api", "", "control plane base URL (CI identity only; default "+identity.DefaultAPIURL+")")
+		fingerprint = fs.String("fingerprint", "", "team signing root fingerprint the CI identity's answer must match, from the dashboard team settings (CI identity only; or "+teamFingerprintEnv+")")
 	)
 	// -L is repeatable, one listener per device port.
 	var forwards stringList
@@ -116,8 +117,7 @@ func runAccess(args []string) error {
 	)
 	switch src {
 	case credentialWorkload:
-		// Exchange the CI platform token for a short-lived in-memory certificate.
-		tlsCfg, source, err = workloadTLSConfig(ctx, *audience, *apiURL, deviceAddr, deviceHost)
+		tlsCfg, source, err = workloadTLSConfig(ctx, *audience, *apiURL, *fingerprint, deviceAddr, deviceHost)
 	case credentialStored:
 		tlsCfg, source, err = identityTLSConfig(ctx, chosen, deviceAddr, deviceHost)
 	case credentialFile:
@@ -177,8 +177,7 @@ const (
 	credentialFile
 )
 
-// pickCredentialSource resolves the flags to one source. The resolve and
-// config steps both call it so they agree.
+// pickCredentialSource resolves the credential flags to one source.
 func pickCredentialSource(pemFile, p12File, audience string) (credentialSource, error) {
 	fileNamed := pemFile != "" || p12File != ""
 	// Both flags name a credential. Picking one would present a principal the
@@ -206,10 +205,8 @@ func (l *stringList) Set(value string) error {
 	return nil
 }
 
-// identityTLSConfig presents the stored credential and keeps it fresh. The
-// certificate comes through a callback rather than being copied into the
-// config, so a renewal by this process or by `localport identity renew` is
-// picked up on the next handshake without a restart.
+// identityTLSConfig presents the stored credential through a callback, so the
+// next handshake uses a renewal by this process or `localport identity renew`.
 func identityTLSConfig(ctx context.Context, ref identity.Ref, remote, serverName string) (*tls.Config, string, error) {
 	store, err := currentInvoker(false).store()
 	if err != nil {
@@ -251,9 +248,14 @@ func firstNonEmpty(vals ...string) string {
 
 // workloadTLSConfig exchanges the CI platform token for a certificate held in
 // memory for the life of the process. Nothing is written and nothing renews.
-func workloadTLSConfig(ctx context.Context, audience, apiURL, remote, serverName string) (*tls.Config, string, error) {
+// fingerprint (or teamFingerprintEnv) makes the answer's signing root strict.
+func workloadTLSConfig(ctx context.Context, audience, apiURL, fingerprint, remote, serverName string) (*tls.Config, string, error) {
 	if audience == "" {
 		audience = strings.TrimSpace(os.Getenv(identity.AudienceEnv))
+	}
+	pin, err := teamFingerprint(fingerprint)
+	if err != nil {
+		return nil, "", err
 	}
 
 	token, err := identity.FetchWorkloadToken(ctx, audience)
@@ -264,7 +266,7 @@ func workloadTLSConfig(ctx context.Context, audience, apiURL, remote, serverName
 	if err != nil {
 		return nil, "", err
 	}
-	material, err := client.ExchangeWorkloadToken(ctx, token)
+	material, err := client.ExchangeWorkloadToken(ctx, token, pin)
 	if err != nil {
 		// The platform token is a bearer credential. Keep it out of CI logs.
 		return nil, "", security.RedactError(err, token)
@@ -316,7 +318,7 @@ func runAccessFromConfig(path string) error {
 
 		var tlsCfg *tls.Config
 		if entry.UsesIdentity() {
-			// Not interactive. This loop builds one session per entry.
+			// Never prompts: a config run may have no one watching.
 			var ref identity.Ref
 			if ref, err = resolveCredential(store, entry.Identity, false, true); err == nil {
 				tlsCfg, _, err = identityTLSConfig(ctx, ref, deviceAddr, deviceHost)
@@ -444,8 +446,8 @@ func resolveP12Password(inline, filePath, envName string) (string, error) {
 	return noteWeakPassword(v), nil
 }
 
-// noteWeakPassword warns and continues. Archives from other issuers follow
-// their own password policy.
+// noteWeakPassword warns about a short password but accepts it, since other
+// issuers set their own policy.
 func noteWeakPassword(p string) string {
 	if len(p) > 0 && len(p) < minPasswordLength {
 		fmt.Fprintf(os.Stderr, "  warning: PKCS#12 password is under %d characters\n", minPasswordLength)
