@@ -6,18 +6,21 @@ import (
 )
 
 // System files are the root-owned device config directory and the files in it
-// that root writes and the unprivileged agent account reads through group
-// AgentGroup (localport, _localport on macOS): the directory is
-// root:AgentGroup 0750, agent.yaml root:AgentGroup 0640, run.lock
-// root:AgentGroup 0660 and the config lock root-only (the directory
-// agent.yaml.lock.d 0700 with a 0600 marker). Every
-// check runs on a descriptor opened without following a symlink, as for the
-// private files. Windows has the same set guarded by DACLs instead
-// (systemfile_windows.go); the gid arguments are unused there.
+// that the agent account, sole member of AgentGroup, reads through the group:
+// the directory 0750, agent.yaml 0640 and run.lock 0660, all root:AgentGroup
+// (the device service runs as the agent account and takes the run lock), and
+// the root-only config lock (agent.yaml.lock.d 0700 with a 0600 marker).
+// StatusGroup reaches none of them. Every check runs on a descriptor opened
+// without following a symlink. Windows guards the same set with DACLs
+// (systemfile_windows.go) and ignores the gid arguments.
 
 // AgentGroup is the group of the agent account, the only group besides root
 // that reaches the system files.
 const AgentGroup = agentaccount.Name
+
+// StatusGroup is the status-reader group: its members may read the device
+// status from the launcher's status socket and reach nothing else.
+const StatusGroup = agentaccount.Status
 
 // ErrGroupMissing means a localport system group does not exist on this
 // host: `localport service install` creates it.

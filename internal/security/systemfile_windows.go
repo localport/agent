@@ -28,14 +28,15 @@ const (
 	// SystemRunLockPerm selects the run.lock DACL: the service reads and
 	// writes it, so it can lock it and record its PID.
 	SystemRunLockPerm os.FileMode = 0o660
-	// SystemConfigLockPerm selects the agent.yaml.lock DACL: SYSTEM and
-	// Administrators only.
+	// SystemConfigLockPerm selects the agent.yaml.lock DACL: SYSTEM and Administrators only.
 	SystemConfigLockPerm os.FileMode = 0o600
 )
 
-// AgentGroupID is 0: Windows has no agent group; the DACLs name the device
-// service's SID.
+// AgentGroupID is 0: Windows has no agent group; DACLs name the device service SID.
 func AgentGroupID() (int, error) { return 0, nil }
+
+// StatusGroupID is 0: Windows grants status reads by DACL.
+func StatusGroupID() (int, error) { return 0, nil }
 
 // IsSystemWriter reports whether this process writes the system files: an
 // elevated Administrator or SYSTEM. The euid argument is unused.
@@ -280,10 +281,9 @@ func AdoptSystemFile(path string) error {
 }
 
 // OpenSystemLock opens or creates the lock file path and sets its owner and
-// DACL for perm (SystemRunLockPerm or SystemConfigLockPerm) through the
-// handle. A lock holds no trusted content, so one left by an earlier layout
-// is taken over. While the handle is open the file cannot be deleted
-// (lockFileShare).
+// DACL for perm (SystemRunLockPerm or SystemConfigLockPerm) through the handle.
+// A lock holds no trusted content, so one with another owner or DACL is taken
+// over. The file cannot be deleted while the handle is open (lockFileShare).
 func OpenSystemLock(path string, _ int, perm os.FileMode) (*os.File, error) {
 	rights, _ := lockRights(perm)
 	sa, sd, err := systemSecurityAttributes(rights, false)

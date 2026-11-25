@@ -26,18 +26,23 @@ const (
 )
 
 // AgentGroupID returns the gid of AgentGroup, or ErrGroupMissing.
-func AgentGroupID() (int, error) {
-	g, err := user.LookupGroup(AgentGroup)
+func AgentGroupID() (int, error) { return groupID(AgentGroup) }
+
+// StatusGroupID returns the gid of StatusGroup, or ErrGroupMissing.
+func StatusGroupID() (int, error) { return groupID(StatusGroup) }
+
+func groupID(name string) (int, error) {
+	g, err := user.LookupGroup(name)
 	if err != nil {
 		var unknown user.UnknownGroupError
 		if errors.As(err, &unknown) {
-			return 0, ErrGroupMissing.With(nil, AgentGroup)
+			return 0, ErrGroupMissing.With(nil, name)
 		}
-		return 0, errcode.New(errcode.AccountNotChanged).With(err, "look up group "+AgentGroup)
+		return 0, errcode.New(errcode.AccountNotChanged).With(err, "look up group "+name)
 	}
 	gid, err := strconv.Atoi(g.Gid)
 	if err != nil {
-		return 0, errcode.New(errcode.AccountNotChanged).With(nil, fmt.Sprintf("group %s has a non-numeric gid %q", AgentGroup, g.Gid))
+		return 0, errcode.New(errcode.AccountNotChanged).With(nil, fmt.Sprintf("group %s has a non-numeric gid %q", name, g.Gid))
 	}
 	return gid, nil
 }
@@ -129,8 +134,7 @@ func ReadSystemFile(path string) ([]byte, error) {
 }
 
 // WriteSystemFileAtomic is WritePrivateFileAtomic for a system file: the
-// temporary sibling is set root:gid 0640 through its descriptor before the
-// rename.
+// temporary sibling is set root:gid 0640 through its descriptor before the rename.
 func WriteSystemFileAtomic(path string, data []byte, gid int) error {
 	tmp := path + ".tmp"
 	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {

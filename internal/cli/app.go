@@ -10,8 +10,8 @@ import (
 	"github.com/localport/agent/internal/security"
 )
 
-// App is the top-level CLI router. It dispatches `localport <command> …`
-// invocations and also accepts the flat tunnel form (`localport http 8080`).
+// App runs `localport <command>` and the flat tunnel form
+// (`localport http 8080`).
 type App struct {
 	version string
 	commit  string
@@ -37,8 +37,7 @@ func userText(err error) string {
 	return text
 }
 
-// ErrorText is the final error of a command as main prints it: userText,
-// and a pointer to --verbose when a cause was left out.
+// ErrorText is userText for main, pointing to --verbose when a cause is hidden.
 func (a *App) ErrorText(err error) string {
 	if verbose {
 		return err.Error()
@@ -132,7 +131,7 @@ Commands:
   run       Run every device enrolled on this machine
   set       Change what an enrolled device allows
   service   Install or remove the device service (service install|uninstall)
-  status    Show the device service, and to root or the agent group the devices
+  status    Show the device service and the state of its devices
   access    Reach a fleet device's ports through your client certificate
   ssh       Open an SSH session on a fleet device with the system ssh
   ssh-config  Print ssh_config lines so ssh, scp, sftp and rsync reach devices

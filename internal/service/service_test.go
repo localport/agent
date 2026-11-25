@@ -118,7 +118,7 @@ func TestSystemdUnits(t *testing.T) {
 			"ListenStream=" + launcher.LinuxStatusSocketPath,
 			"FileDescriptorName=status",
 			"SocketUser=root",
-			"SocketGroup=localport",
+			"SocketGroup=localport-status",
 			"SocketMode=0660",
 			"Service=" + SystemdLauncherService,
 			"WantedBy=sockets.target",
@@ -303,12 +303,13 @@ func TestSystemdInstallRefusesAForeignLauncherUnitFirst(t *testing.T) {
 func newLaunchd(t *testing.T, r *recorder) launchd {
 	dir := t.TempDir()
 	return launchd{
-		plistPath: filepath.Join(dir, LaunchdLabel+".plist"),
-		logDir:    filepath.Join(dir, "log"),
-		pamDir:    t.TempDir(),
-		account:   func() (Account, error) { return Account{UID: os.Getuid(), GID: os.Getgid()}, nil },
-		run:       r.run,
-		app:       testApp(t, nil),
+		plistPath:   filepath.Join(dir, LaunchdLabel+".plist"),
+		logDir:      filepath.Join(dir, "log"),
+		pamDir:      t.TempDir(),
+		account:     func() (Account, error) { return Account{UID: os.Getuid(), GID: os.Getgid()}, nil },
+		statusGroup: func() (int, error) { return 402, nil },
+		run:         r.run,
+		app:         testApp(t, nil),
 	}
 }
 
@@ -451,12 +452,12 @@ func TestLaunchdPlists(t *testing.T) {
 		}
 	}
 
-	session, err := launchdLauncherPlist("/opt/a&b/localport-session", 401)
+	session, err := launchdLauncherPlist("/opt/a&b/localport-session", 401, 402)
 	if err != nil {
 		t.Fatal(err)
 	}
 	strs = plistStrings(t, session)
-	for _, want := range []string{LaunchdLauncherLabel, "/opt/a&b/localport-session", "launcher", launchdLauncherLog, launchdSocketName, launcher.DarwinSocketPath, launchdStatusSocketName, launcher.DarwinStatusSocketPath, "401", "432"} {
+	for _, want := range []string{LaunchdLauncherLabel, "/opt/a&b/localport-session", "launcher", launchdLauncherLog, launchdSocketName, launcher.DarwinSocketPath, launchdStatusSocketName, launcher.DarwinStatusSocketPath, "401", "402", "432"} {
 		if !slices.Contains(strs, want) {
 			t.Errorf("launcher plist lacks %q in %q", want, strs)
 		}
@@ -468,7 +469,7 @@ func TestLaunchdPlists(t *testing.T) {
 	if _, err := launchdAgentPlist("bin/localport"); !errors.Is(err, ErrUnsafeExecutable) {
 		t.Errorf("relative executable = %v, want ErrUnsafeExecutable", err)
 	}
-	if _, err := launchdLauncherPlist("bin/localport-session", 401); !errors.Is(err, ErrUnsafeExecutable) {
+	if _, err := launchdLauncherPlist("bin/localport-session", 401, 402); !errors.Is(err, ErrUnsafeExecutable) {
 		t.Errorf("relative launcher = %v, want ErrUnsafeExecutable", err)
 	}
 }

@@ -149,10 +149,11 @@ func TestStatusPublisherMustBeTheAgent(t *testing.T) {
 	}
 }
 
-// Root, the agent account and members of the agent group read the document;
-// anyone else is closed without a byte.
+// Root, the agent account and members of the status group read the
+// document; anyone else, a member of the agent group included, is closed
+// without a byte.
 func TestStatusReaderAuthorization(t *testing.T) {
-	const agentUID, agentGID = 450, 450
+	const agentUID, agentGID, statusGID = 450, 450, 452
 	for _, c := range []struct {
 		name  string
 		uid   uint32
@@ -160,13 +161,14 @@ func TestStatusReaderAuthorization(t *testing.T) {
 		reads bool
 	}{
 		{"root", 0, []uint32{0}, true},
-		// Outside the agent group, so only the uid admits it.
+		// Outside the status group, so only the uid admits it.
 		{"agent account", agentUID, []uint32{20}, true},
-		{"agent group member", 501, []uint32{20, agentGID}, true},
+		{"status group member", 501, []uint32{20, statusGID}, true},
+		{"agent group member", 501, []uint32{20, agentGID}, false},
 		{"other account", 501, []uint32{20, 12}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			s := &Server{AgentUID: agentUID, AgentGID: agentGID, Log: t.Logf}
+			s := &Server{AgentUID: agentUID, StatusGID: statusGID, Log: t.Logf}
 			s.peerGroups = func(*net.UnixConn) (uint32, []uint32, error) { return c.uid, c.gids, nil }
 			s.status.claim()
 			s.status.set([]byte("doc"))
@@ -179,9 +181,8 @@ func TestStatusReaderAuthorization(t *testing.T) {
 	}
 }
 
-// A peer credential cut short at peerGroupsMax without the agent group is
-// decided by GroupMember; a shorter one is complete and GroupMember is never
-// asked.
+// A peer credential cut at peerGroupsMax without the status group is decided
+// by GroupMember; a shorter one is complete and GroupMember is not asked.
 func TestStatusReaderBeyondTheCredentialGroups(t *testing.T) {
 	const agentUID, agentGID = 450, 450
 	full := make([]uint32, min(peerGroupsMax, 64))
@@ -204,7 +205,7 @@ func TestStatusReaderBeyondTheCredentialGroups(t *testing.T) {
 				t.Skip("this platform's credential lists every group")
 			}
 			var asked atomic.Bool
-			s := &Server{AgentUID: agentUID, AgentGID: agentGID, Log: t.Logf,
+			s := &Server{AgentUID: agentUID, StatusGID: agentGID, Log: t.Logf,
 				GroupMember: func(uid, gid uint32) (bool, error) {
 					asked.Store(true)
 					return uid == 501 && gid == agentGID && c.member, nil
@@ -240,7 +241,7 @@ func TestStatusReaderCap(t *testing.T) {
 // A reader over the cap is closed at accept without a byte, though it is
 // authorized and a document is held.
 func TestStatusReaderCapAtAccept(t *testing.T) {
-	s := &Server{AgentUID: 450, AgentGID: 450, Log: t.Logf}
+	s := &Server{AgentUID: 450, StatusGID: 450, Log: t.Logf}
 	s.peerGroups = func(*net.UnixConn) (uint32, []uint32, error) { return 0, []uint32{0}, nil }
 	s.status.claim()
 	s.status.set([]byte("doc"))
@@ -314,7 +315,7 @@ func TestReadStatusRefusesAnOversizedAnswer(t *testing.T) {
 }
 
 // checkStatusSocket accepts only a socket, not a link, of the trusted owner
-// and agent group with mode 0660 or narrower, in a directory of the trusted
+// and status group with mode 0660 or narrower, in a directory of the trusted
 // owner that group and others cannot write.
 func TestStatusClientTrust(t *testing.T) {
 	// A socket takes its directory's group on macOS, so the trusted group is

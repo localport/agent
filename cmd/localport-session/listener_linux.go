@@ -20,13 +20,12 @@ import (
 var errNoStatusSocket = errors.New("systemd passed no socket named " + fdNameStatus)
 
 // listeners returns the launcher socket and the status endpoint: the sockets
-// systemd passed (localport-session.socket and localport-status.socket,
-// matched by FileDescriptorName), or both bound by the launcher itself
-// (OpenRC, procd): inside a root-owned 0750 directory of group gid, mode
-// 0660, created with the umask set before bind so it is never wider. Only
+// systemd passed, matched by FileDescriptorName, or both bound here (OpenRC,
+// procd) by bindSocket, the launcher socket for agentGID and the status
+// endpoint for statusGID. Their modes and groups are the access control. Only
 // the launcher socket is required: without the status endpoint status is nil
 // and statusErr says why.
-func listeners(gid uint32) (session, status *net.UnixListener, statusErr, err error) {
+func listeners(agentGID, statusGID uint32) (session, status *net.UnixListener, statusErr, err error) {
 	fds, err := systemdFDs(os.Getenv("LISTEN_PID"), os.Getenv("LISTEN_FDS"), os.Getenv("LISTEN_FDNAMES"), os.Getpid())
 	if err != nil {
 		return nil, nil, nil, err
@@ -45,10 +44,16 @@ func listeners(gid uint32) (session, status *net.UnixListener, statusErr, err er
 		status, statusErr = passedListener(fd, "localport-status.socket")
 		return session, status, statusErr, nil
 	}
-	if session, err = bindSocket(launcher.SocketPath, gid); err != nil {
+	return bindListeners(launcher.SocketPath, launcher.StatusSocketPath, agentGID, statusGID)
+}
+
+// bindListeners binds the session socket for agentGID and the status socket
+// for statusGID, as listeners does without systemd.
+func bindListeners(sessionPath, statusPath string, agentGID, statusGID uint32) (session, status *net.UnixListener, statusErr, err error) {
+	if session, err = bindSocket(sessionPath, agentGID); err != nil {
 		return nil, nil, nil, err
 	}
-	status, statusErr = bindSocket(launcher.StatusSocketPath, gid)
+	status, statusErr = bindSocket(statusPath, statusGID)
 	return session, status, statusErr, nil
 }
 
@@ -69,7 +74,7 @@ func passedListener(fd int, name string) (*net.UnixListener, error) {
 
 func bindSocket(path string, gid uint32) (*net.UnixListener, error) {
 	dir := filepath.Dir(path)
-	if err := os.Mkdir(dir, 0o750); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
 		return nil, err
 	}
 	fi, err := os.Lstat(dir)
@@ -80,10 +85,10 @@ func bindSocket(path string, gid uint32) (*net.UnixListener, error) {
 	if !fi.IsDir() || st.Uid != 0 {
 		return nil, fmt.Errorf("%s is not a root-owned directory", dir)
 	}
-	if err := os.Chown(dir, 0, int(gid)); err != nil {
+	if err := os.Chown(dir, 0, 0); err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(dir, 0o750); err != nil {
+	if err := os.Chmod(dir, 0o755); err != nil {
 		return nil, err
 	}
 	// Only the launcher binds here; a leftover socket is from its last run.

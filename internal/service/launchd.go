@@ -66,7 +66,9 @@ type launchd struct {
 	pamDir string
 	// account resolves the agent account's ids (LookupAccount).
 	account func() (Account, error)
-	run     runner
+	// statusGroup resolves the status group's gid (security.StatusGroupID).
+	statusGroup func() (int, error)
+	run         runner
 	// app is the launcher bundle the launcher plist runs.
 	app sessionApp
 }
@@ -78,7 +80,7 @@ type job struct {
 
 func (l launchd) Name() string { return LaunchdLabel }
 
-// StopCommand unloads the job: KeepAlive restarts a job only killed or stopped.
+// StopCommand unloads the job; KeepAlive would restart a killed or stopped one.
 func (l launchd) StopCommand() string { return "launchctl bootout " + target(LaunchdLabel) }
 
 func (l launchd) jobs() []job {
@@ -130,9 +132,9 @@ func (l launchd) Check() ([]string, error) {
 
 func (l launchd) Installed() (bool, error) { return owned(l.plistPath, plistMarker) }
 
-// Install installs the launcher bundle beside exe, writes the PAM services the
-// helper runs and both plists, and boots each daemon out and in again, the
-// launcher first so the agent's first session finds its socket.
+// Install installs the launcher bundle beside exe, writes both plists and
+// boots each daemon out and in again, the launcher first so the agent's first
+// session finds its socket.
 func (l launchd) Install(ctx context.Context, exe string) error {
 	if err := l.checkOwnedFiles(); err != nil {
 		return err
@@ -141,11 +143,15 @@ func (l launchd) Install(ctx context.Context, exe string) error {
 	if err != nil {
 		return err
 	}
+	statusGID, err := l.statusGroup()
+	if err != nil {
+		return err
+	}
 	plists := map[string][]byte{}
 	if plists[LaunchdLabel], err = launchdAgentPlist(exe); err != nil {
 		return err
 	}
-	if plists[LaunchdLauncherLabel], err = launchdLauncherPlist(l.app.executable(), acct.GID); err != nil {
+	if plists[LaunchdLauncherLabel], err = launchdLauncherPlist(l.app.executable(), acct.GID, statusGID); err != nil {
 		return err
 	}
 	if err := prepareLogDir(l.logDir, acct); err != nil {
@@ -231,8 +237,8 @@ func (l launchd) Uninstall(ctx context.Context) error {
 	return l.app.uninstall()
 }
 
-// MainPID reads the `state =` and `pid =` lines of launchctl print. A label
-// launchd does not know, or one in any state but running, reports 0.
+// MainPID returns the agent's pid from launchctl print, 0 when launchd does
+// not know the job or it is not running.
 func (l launchd) MainPID(ctx context.Context) (int, error) {
 	out, err := l.run(ctx, launchctlPath, "print", target(LaunchdLabel))
 	switch {
@@ -262,8 +268,7 @@ func (l launchd) MainPID(ctx context.Context) (int, error) {
 	return pid, nil
 }
 
-// loaded reports whether launchd knows label; print exits
-// launchctlNotFound for one it does not, and any other failure is an error.
+// loaded reports whether launchd knows label.
 func (l launchd) loaded(ctx context.Context, label string) (bool, error) {
 	_, err := l.run(ctx, launchctlPath, "print", target(label))
 	switch {
@@ -405,9 +410,9 @@ func launchdAgentPlist(exe string) ([]byte, error) {
 }
 
 // launchdLauncherPlist is the launcher's daemon definition: root, with the
-// launcher socket and the status endpoint launchd binds root:gid 0660
-// (SockPathMode is decimal).
-func launchdLauncherPlist(session string, gid int) ([]byte, error) {
+// launcher socket launchd binds root:agentGID 0660 and the status endpoint
+// root:statusGID 0660 (SockPathMode is decimal).
+func launchdLauncherPlist(session string, agentGID, statusGID int) ([]byte, error) {
 	program, err := xmlPath(session)
 	if err != nil {
 		return nil, err
@@ -455,6 +460,6 @@ func launchdLauncherPlist(session string, gid int) ([]byte, error) {
   <true/>
 </dict>
 </plist>
-`, plistMarker, LaunchdLauncherLabel, program, launchdLauncherLog, launchdSocketName, launcher.DarwinSocketPath, gid,
-		launchdStatusSocketName, launcher.DarwinStatusSocketPath, gid), nil
+`, plistMarker, LaunchdLauncherLabel, program, launchdLauncherLog, launchdSocketName, launcher.DarwinSocketPath, agentGID,
+		launchdStatusSocketName, launcher.DarwinStatusSocketPath, statusGID), nil
 }

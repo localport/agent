@@ -24,6 +24,7 @@ import (
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/logfile"
+	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/sessionhelper"
 )
 
@@ -138,6 +139,10 @@ func runLauncher(logger *log.Logger) error {
 	if err != nil {
 		return fmt.Errorf("the agent account %s: %w", agentAccount, err)
 	}
+	statusGID, err := security.StatusGroupID()
+	if err != nil {
+		return fmt.Errorf("the status group %s: %w", security.StatusGroup, err)
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -146,7 +151,7 @@ func runLauncher(logger *log.Logger) error {
 	if err != nil {
 		return err
 	}
-	ln, statusLn, statusErr, err := listeners(gid)
+	ln, statusLn, statusErr, err := listeners(gid, uint32(statusGID))
 	if err != nil {
 		return err
 	}
@@ -154,7 +159,7 @@ func runLauncher(logger *log.Logger) error {
 	defer stop()
 	s := &launcher.Server{
 		AgentUID:       uid,
-		AgentGID:       gid,
+		StatusGID:      uint32(statusGID),
 		SessionAccount: launcher.SessionAccount,
 		LoadConfig:     func() (*config.LocalConfig, error) { return config.LoadLocal(file) },
 		HelperPath:     exe,

@@ -30,7 +30,7 @@ const (
 // entries (launch_activate_socket(3)); launchd owns their paths, owners and
 // modes. Only the launcher socket is required: without the status endpoint
 // status is nil and statusErr says why.
-func listeners(uint32) (session, status *net.UnixListener, statusErr, err error) {
+func listeners(_, _ uint32) (session, status *net.UnixListener, statusErr, err error) {
 	if session, err = activatedSocket(launchdSocketName); err != nil {
 		return nil, nil, nil, err
 	}
@@ -68,6 +68,5 @@ func activatedSocket(key string) (*net.UnixListener, error) {
 	return ul, nil
 }
 
-// sessionFullDiskAccess is the launcher's per-request Full Disk Access
-// reading (launcher.Server.FullDiskAccess).
+// sessionFullDiskAccess reads Full Disk Access for each session request.
 var sessionFullDiskAccess = launcher.ReadFullDiskAccess

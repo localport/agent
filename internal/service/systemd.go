@@ -92,8 +92,7 @@ func (s systemd) Check() (dropIns []string, err error) {
 
 func (s systemd) Installed() (bool, error) { return owned(s.unitPath, systemdMarker) }
 
-// MainPID reads MainPID and ActiveState; a unit in any state but active
-// (activating, deactivating, auto-restart, failed, inactive) reports 0.
+// MainPID returns the agent's process id, or 0 unless the unit is active.
 func (s systemd) MainPID(ctx context.Context) (int, error) {
 	out, err := s.run(ctx, s.systemctl, "show", "-p", "MainPID,ActiveState", SystemdUnit)
 	if err != nil {
@@ -309,7 +308,7 @@ Service=%[4]s
 
 [Install]
 WantedBy=sockets.target
-`, systemdMarker, launcher.LinuxStatusSocketPath, agentaccount.Linux, SystemdLauncherService),
+`, systemdMarker, launcher.LinuxStatusSocketPath, agentaccount.StatusLinux, SystemdLauncherService),
 
 		SystemdLauncherService: fmt.Appendf(nil, `# localport service uninstall removes this service.
 

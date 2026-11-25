@@ -52,30 +52,25 @@ const statusReadTimeout = 3 * time.Second
 
 // ErrStatusUntrusted refuses a status endpoint that is not the launcher's: a
 // link or anything other than a socket, a socket not owned by root and the
-// agent group or open to others, or a directory root does not own or its
+// status group or open to others, or a directory root does not own or its
 // group or others may write.
 var ErrStatusUntrusted = errors.New("the status endpoint is not the launcher's")
 
 // ErrStatusDenied is the status endpoint refusing this account: only root,
-// the agent account and members of the agent group may read it.
+// the agent account and members of the status group may read it.
 var ErrStatusDenied = errors.New("this account may not read the device status")
 
 // statusSocket is StatusSocketPath; tests point it at their own socket.
 var statusSocket = StatusSocketPath
 
-// statusTrustedIDs are the owner uid and group gid the endpoint must have;
-// tests replace it.
+// statusTrustedIDs are the owner uid and group gid the endpoint must have:
+// root and the status group; tests replace it.
 var statusTrustedIDs = func() (uid, gid uint32, err error) {
-	gid, err = agentGroup()
-	return 0, gid, err
-}
-
-func agentGroup() (uint32, error) {
-	gid, err := security.AgentGroupID()
+	g, err := security.StatusGroupID()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return uint32(gid), nil
+	return 0, uint32(g), nil
 }
 
 // ReadStatus reads the status document from the launcher's status endpoint
@@ -109,12 +104,12 @@ func ReadStatus(ctx context.Context) ([]byte, error) {
 }
 
 // checkStatusSocket refuses unless path is a socket (no link) owned by the
-// trusted uid with the agent group and mode 0660 or narrower, in a directory
+// trusted uid with the status group and mode 0660 or narrower, in a directory
 // the trusted uid owns that neither group nor others can write.
 func checkStatusSocket(path string) error {
 	uid, gid, err := statusTrustedIDs()
 	if errors.Is(err, security.ErrGroupMissing) {
-		// No agent group: the service was never installed here.
+		// No status group: the service was never installed here.
 		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	if err != nil {

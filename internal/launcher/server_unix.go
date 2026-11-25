@@ -25,8 +25,8 @@ type Server struct {
 	// AgentUID is the only peer uid the launcher serves on its request
 	// socket, and the only publisher of the status document.
 	AgentUID uint32
-	// AgentGID is the agent group: its members, root and AgentUID read the status.
-	AgentGID uint32
+	// StatusGID is the status group, whose members read the status.
+	StatusGID uint32
 	// SessionAccount is the session account's name, the login of every
 	// session of a session_account device.
 	SessionAccount string
@@ -58,7 +58,7 @@ type Server struct {
 }
 
 // ServeStatus serves the status document on ln until ctx ends: to root, the
-// agent account and members of the agent group, by the kernel's record of
+// agent account and members of the status group, by the kernel's record of
 // the peer; anyone else is closed without a byte. The socket's mode admits
 // the same set; this check holds if the mode is ever wider.
 func (s *Server) ServeStatus(ctx context.Context, ln *net.UnixListener) error {
@@ -110,8 +110,8 @@ func (s *Server) serveStatusReader(conn *net.UnixConn) {
 		s.Log("launcher: status reader credentials: %v", err)
 		return
 	}
-	if uid != 0 && uid != s.AgentUID && !slices.Contains(gids, s.AgentGID) && !s.listedMember(uid, len(gids)) {
-		s.Log("launcher: refused a status reader of uid %d: not root, the agent account or the agent group", uid)
+	if uid != 0 && uid != s.AgentUID && !slices.Contains(gids, s.StatusGID) && !s.listedMember(uid, len(gids)) {
+		s.Log("launcher: refused a status reader of uid %d: not root, the agent account or the status group", uid)
 		return
 	}
 	if err := s.status.writeTo(conn); err != nil {
@@ -119,14 +119,14 @@ func (s *Server) serveStatusReader(conn *net.UnixConn) {
 	}
 }
 
-// listedMember asks GroupMember whether uid is in the agent group, for a
+// listedMember asks GroupMember whether uid is in the status group, for a
 // peer credential of n groups that a platform limit may have cut short
 // (peerGroupsMax). False when GroupMember is unset or fails, which is logged.
 func (s *Server) listedMember(uid uint32, n int) bool {
 	if s.GroupMember == nil || n < peerGroupsMax {
 		return false
 	}
-	member, err := s.GroupMember(uid, s.AgentGID)
+	member, err := s.GroupMember(uid, s.StatusGID)
 	if err != nil {
 		s.Log("launcher: status reader group membership: %v", err)
 		return false
@@ -259,8 +259,8 @@ func (s *Server) handle(ctx context.Context, conn *net.UnixConn) {
 	s.run(ctx, conn, hreq, channel)
 }
 
-// readFullDiskAccess is the reading a request of kind gets: taken now for a
-// terminal, exec or sftp request where the platform has the state, else empty.
+// readFullDiskAccess takes the reading for a request of a sessionKind where
+// the platform has the state; it is empty otherwise.
 func (s *Server) readFullDiskAccess(kind string) string {
 	if s.FullDiskAccess == nil || !sessionKind(kind) {
 		return ""
