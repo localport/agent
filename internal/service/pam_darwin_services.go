@@ -41,15 +41,25 @@ func pamServicePaths(dir string) []string {
 	return []string{filepath.Join(dir, launcher.PAMService), filepath.Join(dir, launcher.PAMSessionAccountService)}
 }
 
-// writePAMServices writes the macOS PAM services the session helper runs into
-// dir, root:wheel 0644 with scriptMarker. A file without the marker is refused
-// before any is written.
+// writePAMServices writes darwinPAMServices into dir, root:wheel 0644 with
+// scriptMarker; a file without the marker is refused before any is written,
+// and a file that already holds its service, mode and owner is not rewritten.
 func writePAMServices(dir string) error {
 	if err := checkOwned(scriptMarker, pamServicePaths(dir)...); err != nil {
 		return err
 	}
 	for name, content := range darwinPAMServices {
-		if err := writeOwned(filepath.Join(dir, name), scriptMarker, []byte(content)); err != nil {
+		path := filepath.Join(dir, name)
+		// macOS asks the terminal for "administer your computer" consent on
+		// every write under /etc/pam.d, so an unchanged file is left alone.
+		current, err := fileCurrent(path, []byte(content), 0o644)
+		if err != nil {
+			return err
+		}
+		if current {
+			continue
+		}
+		if err := writeOwned(path, scriptMarker, []byte(content)); err != nil {
 			return err
 		}
 	}
