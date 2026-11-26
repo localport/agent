@@ -55,8 +55,8 @@ type fakeLauncher struct {
 	confined  bool
 	home      string
 	wholeDisk bool
-	// hold, when set, makes Start wait for it to close after announcing the
-	// request on starting; helperDone receives, when it has room, when a
+	// With hold set, Start announces each request on starting and waits for
+	// hold to close. helperDone gets a value, when it has room, as each
 	// helper's channel ends.
 	hold       chan struct{}
 	starting   chan struct{}
@@ -1153,8 +1153,7 @@ func TestLauncherRefusalFailsTheRequest(t *testing.T) {
 }
 
 // A Files or shell refusal for Full Disk Access names its own code, passes
-// the launcher's reading on, and closes the channel after the reason, so a
-// client waiting for stderr's end reads it.
+// the launcher's reading on, and ends the channel after the reason.
 func TestFullDiskAccessRefusalClosesTheChannel(t *testing.T) {
 	readings := make(chan string, 4)
 	f := newSSHFixture(t, func(c *ServerConfig) { c.OnFullDiskAccess = func(r string) { readings <- r } })
@@ -1495,19 +1494,25 @@ type captureClient struct {
 	segments map[string][]recording.Segment
 }
 
-func (c *captureClient) keep(id string, seg recording.Segment) {
+// keep stores seg and returns the receipt for it: the count and chain of the
+// segments up to seg, which arrive in index order.
+func (c *captureClient) keep(id string, seg recording.Segment) recording.Result {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.segments == nil {
 		c.segments = map[string][]recording.Segment{}
 	}
 	// A retried or spooled segment arrives again under its index.
-	if slices.ContainsFunc(c.segments[id], func(s recording.Segment) bool { return s.Index == seg.Index }) {
-		return
+	if !slices.ContainsFunc(c.segments[id], func(s recording.Segment) bool { return s.Index == seg.Index }) {
+		seg.Object = bytes.Clone(seg.Object)
+		c.segments[id] = append(c.segments[id], seg)
+		slices.SortFunc(c.segments[id], func(a, b recording.Segment) int { return int(a.Index) - int(b.Index) })
 	}
-	seg.Object = bytes.Clone(seg.Object)
-	c.segments[id] = append(c.segments[id], seg)
-	slices.SortFunc(c.segments[id], func(a, b recording.Segment) int { return int(a.Index) - int(b.Index) })
+	var chain []byte
+	for _, s := range c.segments[id][:seg.Index+1] {
+		chain = recording.ChainStep(chain, s.Hash)
+	}
+	return recording.Result{Segments: seg.Index + 1, Chain: chain}
 }
 
 // plaintext decrypts recording id once its final segment arrived, waiting
@@ -1534,7 +1539,7 @@ func (c *captureClient) OpenFailed(_ context.Context, f recording.FailedOpen) (r
 	if c.failedOpens != nil {
 		c.failedOpens <- f
 	}
-	return recording.Result{Status: "incomplete"}, nil
+	return recording.Result{}, nil
 }
 
 func (c *captureClient) Open(ctx context.Context, id, sessionID string, wrappedDEK, _, cert []byte, channels int32) (recording.Result, error) {
@@ -1556,16 +1561,15 @@ func (c *captureClient) Open(ctx context.Context, id, sessionID string, wrappedD
 	if c.refuse != nil {
 		return recording.Result{}, c.refuse
 	}
-	return recording.Result{Status: "recording"}, nil
+	return recording.Result{}, nil
 }
 
-func (c *captureClient) Complete(context.Context, string, []byte, recording.Completion) (recording.Result, error) {
-	return recording.Result{Status: "complete"}, nil
+func (c *captureClient) Complete(_ context.Context, _ string, _ []byte, done recording.Completion) (recording.Result, error) {
+	return recording.Result{Segments: done.Segments, Chain: done.FinalHash}, nil
 }
 
 func (c *captureClient) PutSegment(_ context.Context, id string, seg recording.Segment) (recording.Result, error) {
-	c.keep(id, seg)
-	return recording.Result{Status: "recording", Segments: seg.Index + 1}, nil
+	return c.keep(id, seg), nil
 }
 
 func (c *captureClient) PutSpooledSegment(_ context.Context, id string, load func() (recording.Segment, error)) (recording.Result, error) {
@@ -1573,8 +1577,7 @@ func (c *captureClient) PutSpooledSegment(_ context.Context, id string, load fun
 	if err != nil {
 		return recording.Result{}, err
 	}
-	c.keep(id, seg)
-	return recording.Result{Status: "recording", Segments: seg.Index + 1}, nil
+	return c.keep(id, seg), nil
 }
 
 // recordingFixture is an ssh fixture with an uploader on a temporary spool

@@ -9,7 +9,6 @@ import (
 	"time"
 )
 
-// Failed open queue bounds.
 const (
 	maxFailedOpens       = 64
 	failedOpenLifetime   = 10 * time.Minute
@@ -26,7 +25,7 @@ type FailedOpen struct {
 	Certificate []byte
 	// Reason is ReasonSpoolFull, ReasonDiskLow or ReasonRecordingFailed.
 	Reason string
-	// Channels is the stream's cumulative recorded start count, 0 for none.
+	// Channels counts the recorded channels started on the connection.
 	Channels int32
 }
 
@@ -112,8 +111,9 @@ func (u *Uploader) sendFailedOpen(ctx context.Context, f FailedOpen) (Result, er
 	return c.OpenFailed(ctx, f)
 }
 
-// applyFailedOpenLocked removes an answered report, drops a refused one and
-// backs off the rest: no mux, a transport failure, busy or unavailable.
+// applyFailedOpenLocked removes an answered report, drops one with a signed
+// refusal and backs off the rest: no mux, a transport failure, an unsigned
+// refusal, busy or unavailable.
 func (u *Uploader) applyFailedOpenLocked(r result) {
 	f := r.failed
 	f.busy = false
@@ -126,15 +126,14 @@ func (u *Uploader) applyFailedOpenLocked(r result) {
 	}
 	var ref *Refusal
 	refused := errors.As(r.err, &ref)
-	if r.err == nil || (refused && ref.Code != CodeBusy && ref.Code != CodeUnavailable) {
+	if r.err == nil || (refused && ref.Signed && ref.Code != CodeBusy && ref.Code != CodeUnavailable) {
 		if r.err != nil {
 			u.logFailedOpenDropped(f.FailedOpen, ref.Code)
 		}
 		u.failed = slices.Delete(u.failed, i, i+1)
 		return
 	}
-	// Full jitter, as backoffLocked: reports queued together do not retry in
-	// step.
+	// Full jitter, as in backoffLocked, so reports queued together spread out.
 	limit := min(minBackoff<<min(f.attempt, 5), failedOpenMaxBackoff)
 	wait := minBackoff + u.jitter(limit-minBackoff+1)
 	f.attempt++

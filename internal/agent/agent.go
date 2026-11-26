@@ -16,9 +16,8 @@ import (
 type Agent struct {
 	cfg *config.Config
 
-	// KeepIdle keeps Run running with no tunnel left, until ctx ends, and
-	// makes it return nil, so the device service idles; OnDeviceEnd handles
-	// each end. Set before Run.
+	// KeepIdle keeps Run running with no tunnel left until ctx ends, then
+	// returns nil instead of the tunnels' errors. Set before Run.
 	KeepIdle bool
 	// OnDeviceEnd, optional, receives each device tunnel whose Run returned an
 	// error, after it returned. It runs on that tunnel's goroutine and must
@@ -40,7 +39,6 @@ type Agent struct {
 	// ctx and handler are Run's, for the tunnels Apply starts.
 	ctx     context.Context
 	handler tunnel.EventHandler
-	// started is closed once Run holds ctx; Apply refuses before that.
 	started chan struct{}
 }
 
@@ -60,13 +58,11 @@ func (a *Agent) Started() <-chan struct{} { return a.started }
 // Run starts every endpoint with handler and blocks until all return, or with
 // KeepIdle until ctx ends and all return.
 //
-// handler is a parameter because the renderer reads a.Tunnels and is built
-// after the Agent, and each tunnel copies the handler at construction.
+// handler is passed here, not to New, because the renderer reads a.Tunnels
+// and is built after the Agent; each tunnel copies it at construction.
 func (a *Agent) Run(ctx context.Context, handler tunnel.EventHandler) error {
-	// One network monitor for the agent. A host network change makes every
-	// tunnel probe its edge link, which detects a dead connection in seconds
-	// instead of after the ~75s idle timeout. Event driven on Linux, BSD and
-	// macOS, polled elsewhere.
+	// A host network change makes every tunnel probe its edge link, so a dead
+	// connection is found in seconds instead of after the idle timeout.
 	mon := netmon.New(nil)
 	go mon.Run(ctx)
 	go func() {
@@ -125,12 +121,11 @@ func (a *Agent) Run(ctx context.Context, handler tunnel.EventHandler) error {
 	return errors.Join(a.runErrs...)
 }
 
-// Apply stops the device tunnels in stop, waits until each has returned, then
-// calls build and starts one tunnel per spec it returns, returning them in
-// order. build runs after the stopped tunnels have released what they held,
-// so a replacement may open the same per-device state. Apply runs while Run
-// runs and keeps Run from returning meanwhile. After Run has returned it stops
-// and starts nothing and returns ErrNotRunning.
+// Apply stops the tunnels in stop, waits for each to return, then starts one
+// device tunnel per spec build returns and returns them in order. build runs
+// after the stopped tunnels released their per-device state, so a replacement
+// may reopen it. Run does not return while Apply runs. Before Run starts or
+// after it returned, Apply changes nothing and returns ErrNotRunning.
 func (a *Agent) Apply(stop []*tunnel.Tunnel, build func() []config.DeviceSpec) ([]*tunnel.Tunnel, error) {
 	a.mu.Lock()
 	if a.ctx == nil || a.done {
@@ -229,6 +224,7 @@ func deviceOptions(device config.DeviceSpec) tunnel.Options {
 		SessionHandler:   device.SessionHandler,
 		ClipboardNotices: device.ClipboardNotices,
 		HintRevoked:      device.HintRevoked,
+		RecordingAnswers: device.RecordingAnswers,
 		OnStatus:         device.OnStatus,
 		FlushRecordings:  device.FlushRecordings,
 	}
@@ -247,8 +243,7 @@ func (a *Agent) Stop() {
 	}
 }
 
-// Tunnels returns a snapshot of the running tunnels. The TUI polls
-// ActiveConnections through it.
+// Tunnels returns a snapshot of the running tunnels.
 func (a *Agent) Tunnels() []*tunnel.Tunnel {
 	a.mu.Lock()
 	defer a.mu.Unlock()

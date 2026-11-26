@@ -15,7 +15,7 @@ import (
 
 // CloseRecordingFailed ends a Strict connection whose recording failed: a
 // segment could not be sealed or handed over, the terminal output waited
-// strictBackpressure for queue space, or the recorder panicked.
+// the strictBackpressure timeout for queue space, or the recorder panicked.
 const CloseRecordingFailed = "recording_failed"
 
 // CloseRecordingRequired ends a connection whose resume names a recording that
@@ -35,8 +35,8 @@ const (
 	recordingFailed
 )
 
-// recordingStateOf is the state of a start that attempted a recording or not
-// and holds rec, nil when it runs unrecorded.
+// recordingStateOf classifies a start by its recorder, nil when unrecorded, and
+// whether it attempted a recording.
 func recordingStateOf(rec *sessionRecorder, attempted bool) recordingState {
 	switch {
 	case rec != nil && rec.failedByError():
@@ -240,6 +240,10 @@ type recEvent struct {
 	data       []byte
 	cols, rows uint16
 	status     uint32
+	// termType and command describe an evStart: the PTY's TERM (empty
+	// without one) and an exec's command line (nil for other kinds).
+	termType string
+	command  *string
 }
 
 // recClose is how a recording ends; recOpen while it runs.
@@ -285,9 +289,10 @@ func (r *sessionRecorder) failedC() <-chan struct{} {
 	return r.failed
 }
 
-// start begins the asciicast at at with a cols x rows terminal.
-func (r *sessionRecorder) start(at time.Time, cols, rows uint16) {
-	r.enqueue(recEvent{kind: evStart, at: at, cols: cols, rows: rows})
+// start begins the asciicast with a cols x rows terminal; termType and
+// command are as on recEvent.
+func (r *sessionRecorder) start(at time.Time, cols, rows uint16, termType string, command *string) {
+	r.enqueue(recEvent{kind: evStart, at: at, cols: cols, rows: rows, termType: termType, command: command})
 }
 
 // output queues a copy of p. When the queue holds recorderQueueBytes, a
@@ -558,7 +563,7 @@ func (r *sessionRecorder) record(st *recorderState, ev recEvent) bool {
 	switch ev.kind {
 	case evStart:
 		if st.w == nil {
-			st.w = recording.NewWriter(ev.at, ev.cols, ev.rows)
+			st.w = recording.NewWriter(ev.at, ev.cols, ev.rows, ev.termType, ev.command)
 			st.seg = recording.NewSegmenter(st.w.Header())
 		}
 		return true
@@ -652,8 +657,8 @@ func (r *sessionRecorder) seal(plaintext []byte, final bool) bool {
 	return true
 }
 
-// stop ends the recording early at the segments the handoff took,
-// completing it incomplete with reason, and discards the DEK.
+// stop ends the recording as incomplete with reason at the segments the
+// handoff took, and discards the DEK.
 func (r *sessionRecorder) stop(reason string) {
 	r.sealer.Discard()
 	if err := r.handoff.End(recording.Completion{

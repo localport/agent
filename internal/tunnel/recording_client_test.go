@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -24,7 +26,6 @@ import (
 
 const testRecordingID = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
 
-// testSessionID is the connection the test recording belongs to.
 const testSessionID = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60"
 
 // testCertificate stands for the session certificate an open carries.
@@ -102,10 +103,6 @@ func (s *recordingEdge) expectNone(t *testing.T) {
 	}
 }
 
-func answerOK(recordingRequest) (int, string) {
-	return http.StatusOK, `{"status":"open","segments":0,"chain":""}`
-}
-
 func testDeviceKey(t *testing.T) (*ecdsa.PrivateKey, *identity.Presentation) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -119,7 +116,7 @@ func testDeviceKey(t *testing.T) (*ecdsa.PrivateKey, *identity.Presentation) {
 // registered with presented, and returns the mux's stop function.
 func startRecordingTunnel(t *testing.T, edge *fakeSessionEdge, presented *identity.Presentation) (*Tunnel, func()) {
 	t.Helper()
-	tn := sessionDeviceTunnel(Options{SessionHandler: newStreamEchoHandler(), Capabilities: []string{"terminal"}})
+	tn := sessionDeviceTunnel(Options{SessionHandler: newStreamEchoHandler(), Capabilities: []string{"terminal"}, RecordingAnswers: testAnswerKeys(nil)})
 	tn.mu.Lock()
 	tn.sessionID, tn.edgeAddr, tn.presented = "s1", "connect.eu.localport.dev:443", presented
 	tn.dialer = &bindingDialer{edge: edge, purposes: make(chan string, 16)}
@@ -158,19 +155,40 @@ func testSegment(index uint32) recording.Segment {
 	return recording.Segment{Index: index, Object: obj, Hash: [32]byte{byte(index), 0xee}}
 }
 
+// verifyRequestSignature checks that r carries the conn key's signature over
+// the recording-request document of testRecordingID with payload, issued at
+// the time r names.
+func verifyRequestSignature(t *testing.T, key *ecdsa.PrivateKey, r recordingRequest, payload []byte) {
+	t.Helper()
+	sig, issued := requestSignatureOf(t, r)
+	if d := time.Since(time.Unix(issued, 0)); d < -time.Minute || d > time.Minute {
+		t.Fatalf("%s issued %d, not now", r.path, issued)
+	}
+	doc := identity.EncodeDocument(identity.Document{
+		Kind: identity.KindRecordingRequest, Team: testTeam, Subject: testRecordingID,
+		Issued: issued, Expires: issued + 300, Payload: payload,
+	})
+	sum := sha256.Sum256(doc)
+	if !ecdsa.VerifyASN1(&key.PublicKey, sum[:], sig) {
+		t.Fatalf("%s request signature does not verify over its request document", r.path)
+	}
+}
+
 // Open, segment and complete reach the edge with the contract's method, path,
-// headers and body, signed with the conn's key, and their 200s parse.
+// headers and body, carry the conn key's proof and request signatures, and
+// their signed receipts parse.
 func TestRecordingRequestsOnTheWire(t *testing.T) {
 	edge := newFakeSessionEdge(t)
 	chain := bytes.Repeat([]byte{0x11}, 32)
+	segChain := bytes.Repeat([]byte{0x22}, 32)
 	rec := newRecordingEdge(func(r recordingRequest) (int, string) {
 		switch r.path {
 		case recordingOpenPath:
-			return http.StatusOK, `{"status":"open","segments":2,"chain":"` + base64.RawURLEncoding.EncodeToString(chain) + `"}`
+			return http.StatusOK, receiptBody(t, r, 2, chain, false)
 		case recordingSegmentPath:
-			return http.StatusOK, `{"status":"open","segments":8}`
+			return http.StatusOK, receiptBody(t, r, 8, segChain, false)
 		}
-		return http.StatusOK, `{"status":"complete","segments":8}`
+		return http.StatusOK, receiptBody(t, r, 8, chain, true)
 	})
 	edge.recording = rec.serve
 	key, presented := testDeviceKey(t)
@@ -185,28 +203,31 @@ func TestRecordingRequestsOnTheWire(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if res.Status != "open" || res.Segments != 2 || !bytes.Equal(res.Chain, chain) {
+	if res.Segments != 2 || !bytes.Equal(res.Chain, chain) {
 		t.Fatalf("Open = %+v", res)
 	}
 	r := rec.expect(t)
 	if r.method != http.MethodPost || r.path != recordingOpenPath || r.header.Get(recordingIDHeader) != testRecordingID {
 		t.Fatalf("open request %s %s id %q", r.method, r.path, r.header.Get(recordingIDHeader))
 	}
-	var open map[string]string
-	if err := json.Unmarshal(r.body, &open); err != nil || len(open) != 4 {
+	var open map[string]any
+	if err := json.Unmarshal(r.body, &open); err != nil || len(open) != 6 {
 		t.Fatalf("open body %s: %v", r.body, err)
 	}
 	if open["wrapped_dek"] != base64.RawURLEncoding.EncodeToString(wrapped) ||
 		open["certificate"] != base64.RawURLEncoding.EncodeToString(testCertificate) || open["session_id"] != testSessionID {
 		t.Fatalf("wrapped_dek = %q certificate = %q session_id = %q", open["wrapped_dek"], open["certificate"], open["session_id"])
 	}
-	if !verifySignature(t, key, recording.OpenDigest(testRecordingID, testSessionID, wrapped, keySum), open["signature"]) {
+	openSig := signatureOf(t, r)
+	if !verifySignature(t, key, recording.OpenDigest(testRecordingID, testSessionID, wrapped, keySum), openSig) {
 		t.Fatal("open signature does not verify against the open digest")
 	}
+	openSigDER, _ := base64.RawURLEncoding.DecodeString(openSig)
+	verifyRequestSignature(t, key, r, recording.OpenRequest(testSessionID, wrapped, testCertificate, openSigDER))
 
 	seg := testSegment(7)
 	res, err = c.PutSegment(ctx, testRecordingID, seg)
-	if err != nil || res.Status != "open" || res.Segments != 8 || res.Chain != nil {
+	if err != nil || res.Segments != 8 || !bytes.Equal(res.Chain, segChain) {
 		t.Fatalf("PutSegment = %+v, %v", res, err)
 	}
 	r = rec.expect(t)
@@ -216,13 +237,14 @@ func TestRecordingRequestsOnTheWire(t *testing.T) {
 		!bytes.Equal(r.body, seg.Object) {
 		t.Fatalf("segment request %s %s headers %v body %x", r.method, r.path, r.header, r.body)
 	}
+	verifyRequestSignature(t, key, r, recording.SegmentRequest(7, uint32(len(seg.Object)), seg.Hash[:]))
 
 	done := recording.Completion{
 		Segments: 8, FinalHash: chain, EndedAt: time.Unix(1767225600, 0),
 		Incomplete: true, Final: false, Reason: recording.ReasonSpoolFull,
 	}
 	res, err = c.Complete(ctx, testRecordingID, wrapped, done)
-	if err != nil || res.Status != "complete" || res.Segments != 8 {
+	if err != nil || res.Segments != 8 || !bytes.Equal(res.Chain, chain) {
 		t.Fatalf("Complete = %+v, %v", res, err)
 	}
 	r = rec.expect(t)
@@ -230,7 +252,7 @@ func TestRecordingRequestsOnTheWire(t *testing.T) {
 		t.Fatalf("complete request %s %s", r.method, r.path)
 	}
 	var complete map[string]any
-	if err := json.Unmarshal(r.body, &complete); err != nil || len(complete) != 7 {
+	if err := json.Unmarshal(r.body, &complete); err != nil || len(complete) != 9 {
 		t.Fatalf("complete body %s: %v", r.body, err)
 	}
 	want := map[string]any{
@@ -246,13 +268,15 @@ func TestRecordingRequestsOnTheWire(t *testing.T) {
 	if !verifySignature(t, key, recording.CompleteDigest(testRecordingID, wrapped, done), sig) {
 		t.Fatal("complete signature does not verify against the complete digest")
 	}
+	completeSigDER, _ := base64.RawURLEncoding.DecodeString(sig)
+	verifyRequestSignature(t, key, r, recording.CompleteRequest(done, completeSigDER))
 }
 
 // A renewal while the mux is up leaves its conns signing with the key they
 // presented; the next control session's mux signs with the new key.
 func TestRecordingSignerFollowsTheConnCertificate(t *testing.T) {
 	edge := newFakeSessionEdge(t)
-	rec := newRecordingEdge(answerOK)
+	rec := newRecordingEdge(newHonestAtlas(t))
 	edge.recording = rec.serve
 	oldKey, oldPresented := testDeviceKey(t)
 	newKey, newPresented := testDeviceKey(t)
@@ -264,11 +288,7 @@ func TestRecordingSignerFollowsTheConnCertificate(t *testing.T) {
 		if _, err := c.Open(context.Background(), testRecordingID, testSessionID, wrapped, keySum, testCertificate, 0); err != nil {
 			t.Fatalf("Open: %v", err)
 		}
-		var body map[string]string
-		if err := json.Unmarshal(rec.expect(t).body, &body); err != nil {
-			t.Fatal(err)
-		}
-		return body
+		return map[string]string{"signature": signatureOf(t, rec.expect(t))}
 	}
 
 	tn, stop := startRecordingTunnel(t, edge, oldPresented)
@@ -319,6 +339,7 @@ func TestRecordingClientIsUnpublishedWhenTheConnDrops(t *testing.T) {
 	m.sleep = func(ctx context.Context, _ time.Duration) bool { <-ctx.Done(); return false }
 	key, _ := testDeviceKey(t)
 	m.signer = key
+	m.answers = testAnswerKeys(nil)
 	m.start()
 	t.Cleanup(m.stop)
 	edge.expectAccept(t)
@@ -351,7 +372,7 @@ func TestRecordingClientWithoutAMuxIsATypedError(t *testing.T) {
 func startHeldRecordingClient(t *testing.T) (*recordingEdge, *RecordingClient, func()) {
 	t.Helper()
 	edge := newFakeSessionEdge(t)
-	rec := newRecordingEdge(answerOK)
+	rec := newRecordingEdge(newHonestAtlas(t))
 	rec.hold = true
 	edge.recording = rec.serve
 	_, presented := testDeviceKey(t)
@@ -534,48 +555,138 @@ func TestRecordingAnswersAreClassified(t *testing.T) {
 		recording.CodeOutOfOrder, recording.CodeMismatch, recording.CodeClosed, recording.CodeLimit,
 		recording.CodeQuota, recording.CodeBusy, recording.CodeStorage, recording.CodeUnavailable,
 	}
+	var refreshes atomic.Int32
+	c := &RecordingClient{keys: testAnswerKeys(&refreshes), now: time.Now}
+	reqSig := []byte("request signature of this attempt")
+	want := pendingAnswer{id: testRecordingID, proof: recording.RequestProof{Signature: reqSig}, index: 3}
+	otherPriv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, ed25519.SeedSize))
+	chain := bytes.Repeat([]byte{0x33}, 32)
+	receipt := func(priv ed25519.PrivateKey, kid, id string, sig, payload []byte) string {
+		sd := signedAnswer(priv, kid, identity.KindRecordingReceipt, id, sig, payload)
+		return answerJSON(t, map[string]any{"status": "recording", "segments": 4, "receipt": sd})
+	}
+	refusal := func(priv ed25519.PrivateKey, kid, id string, sig []byte, code string, index uint32) string {
+		sd := signedAnswer(priv, kid, identity.KindRecordingRefusal, id, sig, refusalPayload(code, index))
+		return answerJSON(t, map[string]any{"code": code, "retry_after": 42, "refusal": sd})
+	}
+
+	res, err := c.parseAnswer(t.Context(), http.StatusOK, []byte(receipt(testReceiptPriv, testReceiptKID, testRecordingID, reqSig, receiptPayload(4, chain, false))), want)
+	if err != nil || res.Segments != 4 || !bytes.Equal(res.Chain, chain) {
+		t.Fatalf("signed receipt = %+v, %v", res, err)
+	}
+
 	for _, code := range codes {
 		status, _ := recording.Status(code)
-		body := `{"code":"` + code + `"}`
-		if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
-			body = `{"code":"` + code + `","retry_after":42}`
-		}
-		_, err := parseRecordingAnswer(status, []byte(body), false)
-		var refusal *recording.Refusal
-		if !errors.As(err, &refusal) || refusal.Code != code || refusal.Status != status {
-			t.Fatalf("%s at %d = %v, want a refusal", code, status, err)
-		}
-		if strings.Contains(body, "retry_after") != (refusal.RetryAfter == 42*time.Second) {
-			t.Fatalf("%s retry after = %v", code, refusal.RetryAfter)
+		for _, signed := range []bool{true, false} {
+			body := `{"code":"` + code + `","retry_after":42}`
+			if signed {
+				body = refusal(testReceiptPriv, testReceiptKID, testRecordingID, reqSig, code, 3)
+			}
+			_, err := c.parseAnswer(t.Context(), status, []byte(body), want)
+			var ref *recording.Refusal
+			if !errors.As(err, &ref) || ref.Code != code || ref.Status != status || ref.Signed != signed || ref.RetryAfter != 42*time.Second {
+				t.Fatalf("%s at %d signed %v = %+v, want that refusal", code, status, signed, err)
+			}
 		}
 	}
 
+	// A refusal that does not verify for this request is an unsigned one.
+	for name, body := range map[string]string{
+		"forged":              refusal(otherPriv, testReceiptKID, testRecordingID, reqSig, recording.CodeNotFound, 3),
+		"unbound":             refusal(testReceiptPriv, testReceiptKID, testRecordingID, []byte("another attempt"), recording.CodeNotFound, 3),
+		"other recording":     refusal(testReceiptPriv, testReceiptKID, "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c", reqSig, recording.CodeNotFound, 3),
+		"other index":         refusal(testReceiptPriv, testReceiptKID, testRecordingID, reqSig, recording.CodeNotFound, 2),
+		"unknown kid":         refusal(testReceiptPriv, "rk-2", testRecordingID, reqSig, recording.CodeNotFound, 3),
+		"unknown signed code": refusal(testReceiptPriv, testReceiptKID, testRecordingID, reqSig, "recording_mystery", 3),
+	} {
+		t.Run("refusal "+name, func(t *testing.T) {
+			_, err := c.parseAnswer(t.Context(), http.StatusNotFound, []byte(strings.Replace(body, `"code":"recording_mystery"`, `"code":"recording_not_found"`, 1)), want)
+			var ref *recording.Refusal
+			if !errors.As(err, &ref) || ref.Signed {
+				t.Fatalf("err = %v, want an unsigned refusal", err)
+			}
+		})
+	}
+
 	for _, tc := range []struct {
-		name      string
-		status    int
-		body      string
-		wantChain bool
+		name   string
+		status int
+		body   string
 	}{
-		{"408 read deadline", http.StatusRequestTimeout, `{"code":"recording_bad_request"}`, false},
-		{"unknown code", http.StatusServiceUnavailable, `{"code":"recording_mystery","retry_after":5}`, false},
-		{"code at another status", http.StatusBadRequest, `{"code":"recording_busy"}`, false},
-		{"refusal not json", http.StatusBadGateway, `bad gateway`, false},
-		{"negative retry", http.StatusTooManyRequests, `{"code":"recording_quota","retry_after":-1}`, false},
-		{"200 not json", http.StatusOK, `ok`, false},
-		{"200 without status", http.StatusOK, `{"segments":1}`, false},
-		{"open without chain", http.StatusOK, `{"status":"open","segments":0}`, true},
-		{"chain padded", http.StatusOK, `{"status":"open","segments":1,"chain":"` + base64.URLEncoding.EncodeToString(make([]byte, 32)) + `"}`, true},
-		{"chain short", http.StatusOK, `{"status":"open","segments":1,"chain":"` + base64.RawURLEncoding.EncodeToString(make([]byte, 31)) + `"}`, true},
-		{"chain with no segments", http.StatusOK, `{"status":"open","segments":0,"chain":"` + base64.RawURLEncoding.EncodeToString(make([]byte, 32)) + `"}`, true},
-		{"no chain with segments", http.StatusOK, `{"status":"open","segments":3,"chain":""}`, true},
+		{"408 read deadline", http.StatusRequestTimeout, `{"code":"recording_bad_request"}`},
+		{"unknown code", http.StatusServiceUnavailable, `{"code":"recording_mystery","retry_after":5}`},
+		{"code at another status", http.StatusBadRequest, `{"code":"recording_busy"}`},
+		{"refusal not json", http.StatusBadGateway, `bad gateway`},
+		{"negative retry", http.StatusTooManyRequests, `{"code":"recording_quota","retry_after":-1}`},
+		{"200 not json", http.StatusOK, `ok`},
+		{"200 unsigned", http.StatusOK, `{"status":"open","segments":1,"chain":"` + base64.RawURLEncoding.EncodeToString(chain) + `"}`},
+		{"receipt forged", http.StatusOK, receipt(otherPriv, testReceiptKID, testRecordingID, reqSig, receiptPayload(4, chain, false))},
+		{"receipt unbound", http.StatusOK, receipt(testReceiptPriv, testReceiptKID, testRecordingID, []byte("another attempt"), receiptPayload(4, chain, false))},
+		{"receipt of another recording", http.StatusOK, receipt(testReceiptPriv, testReceiptKID, "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c", reqSig, receiptPayload(4, chain, false))},
+		{"receipt of a final operation", http.StatusOK, receipt(testReceiptPriv, testReceiptKID, testRecordingID, reqSig, receiptPayload(4, chain, true))},
+		{"chain short", http.StatusOK, receipt(testReceiptPriv, testReceiptKID, testRecordingID, reqSig, receiptPayload(4, chain[:31], false))},
+		{"chain with no segments", http.StatusOK, receipt(testReceiptPriv, testReceiptKID, testRecordingID, reqSig, receiptPayload(0, chain, false))},
+		{"no chain with segments", http.StatusOK, receipt(testReceiptPriv, testReceiptKID, testRecordingID, reqSig, receiptPayload(4, nil, false))},
+		{"trailing bytes", http.StatusOK, receipt(testReceiptPriv, testReceiptKID, testRecordingID, reqSig, append(receiptPayload(4, chain, false), 0))},
+		{"refusal as receipt", http.StatusOK, answerJSON(t, map[string]any{"receipt": signedAnswer(testReceiptPriv, testReceiptKID, identity.KindRecordingRefusal, testRecordingID, reqSig, refusalPayload(recording.CodeNotFound, 3))})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := parseRecordingAnswer(tc.status, []byte(tc.body), tc.wantChain)
-			var refusal *recording.Refusal
-			if !errors.Is(err, recording.ErrTransport) || errors.As(err, &refusal) {
+			_, err := c.parseAnswer(t.Context(), tc.status, []byte(tc.body), want)
+			var ref *recording.Refusal
+			if !errors.Is(err, recording.ErrTransport) || errors.As(err, &ref) {
 				t.Fatalf("err = %v, want a transport failure", err)
 			}
 		})
+	}
+
+	// A receipt signed by a receipt key the held set does not list is no
+	// answer and asks for a key fetch, as a rotation does.
+	before := refreshes.Load()
+	if _, err := c.parseAnswer(t.Context(), http.StatusOK, []byte(receipt(testReceiptPriv, "rk-2", testRecordingID, reqSig, receiptPayload(4, chain, false))), want); !errors.Is(err, recording.ErrTransport) {
+		t.Fatalf("unknown kid = %v, want a transport failure", err)
+	}
+	if refreshes.Load() != before+1 {
+		t.Fatalf("refreshes %d, want %d", refreshes.Load(), before+1)
+	}
+}
+
+// After a rotation the control plane signs with a receipt key the held set
+// lacks: the answer verifies once the key fetch it waits for adds that kid.
+func TestRecordingAnswerVerifiesUnderAReceiptKeyTheFetchAdds(t *testing.T) {
+	rotatedPriv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{8}, ed25519.SeedSize))
+	var fetched atomic.Bool
+	keys := &recording.AnswerKeys{
+		Team: testTeam,
+		ReceiptKey: func(kid string) (ed25519.PublicKey, bool) {
+			if kid != "rk-2" || !fetched.Load() {
+				return nil, false
+			}
+			return rotatedPriv.Public().(ed25519.PublicKey), true
+		},
+		Refresh: func(ctx context.Context) error {
+			if _, ok := ctx.Deadline(); !ok {
+				t.Error("key fetch for an unknown kid has no deadline")
+			}
+			fetched.Store(true)
+			return nil
+		},
+	}
+	c := &RecordingClient{keys: keys, now: time.Now}
+	reqSig := []byte("request signature of this attempt")
+	want := pendingAnswer{id: testRecordingID, proof: recording.RequestProof{Signature: reqSig}, index: 3}
+	chain := bytes.Repeat([]byte{0x33}, 32)
+
+	receipt := answerJSON(t, map[string]any{"receipt": signedAnswer(rotatedPriv, "rk-2", identity.KindRecordingReceipt, testRecordingID, reqSig, receiptPayload(4, chain, false))})
+	if res, err := c.parseAnswer(t.Context(), http.StatusOK, []byte(receipt), want); err != nil || res.Segments != 4 {
+		t.Fatalf("receipt under the fetched kid = %+v, %v", res, err)
+	}
+
+	fetched.Store(false)
+	refusal := answerJSON(t, map[string]any{"code": recording.CodeNotFound, "refusal": signedAnswer(rotatedPriv, "rk-2", identity.KindRecordingRefusal, testRecordingID, reqSig, refusalPayload(recording.CodeNotFound, 3))})
+	_, err := c.parseAnswer(t.Context(), http.StatusNotFound, []byte(refusal), want)
+	var ref *recording.Refusal
+	if !errors.As(err, &ref) || !ref.Signed {
+		t.Fatalf("refusal under the fetched kid = %v, want a signed refusal", err)
 	}
 }
 

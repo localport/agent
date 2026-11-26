@@ -7,7 +7,7 @@ import (
 )
 
 func TestSegmenterHeaderOnSegmentZeroOnly(t *testing.T) {
-	w := NewWriter(testStart, 80, 24)
+	w := NewWriter(testStart, 80, 24, "", nil)
 	s := NewSegmenter(w.Header())
 	if s.Flush() != nil {
 		t.Fatal("a segment with only the header was cut")
@@ -62,7 +62,7 @@ func TestSegmenterCutsAtInterval(t *testing.T) {
 }
 
 func TestSegmenterCutsAtSize(t *testing.T) {
-	w := NewWriter(testStart, 80, 24)
+	w := NewWriter(testStart, 80, 24, "", nil)
 	header := w.Header()
 	s := NewSegmenter(header)
 	var all, out []byte
@@ -111,7 +111,7 @@ func TestSegmenterLargeEventStartsNewSegment(t *testing.T) {
 }
 
 func TestSegmenterLongLineSplitWithinBound(t *testing.T) {
-	w := NewWriter(testStart, 80, 24)
+	w := NewWriter(testStart, 80, 24, "", nil)
 	s := NewSegmenter(w.Header())
 	var segs [][]byte
 	for _, l := range w.Output(testStart, bytes.Repeat([]byte("z"), 600<<10)) {

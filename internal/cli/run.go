@@ -175,7 +175,6 @@ var openRunControl = func() (reloads reloadSource, stop func(), err error) {
 // only before this point (controlReloads), and on Unix the service's SIGHUP
 // never takes its default exit.
 func serveHeldDevices(ctx context.Context, version string, who invoker, file config.LocalConfigFile, noUI, noMux bool, reloads reloadSource) error {
-	// The connection closes before run.lock is released.
 	board := status.NewBoard(os.Getpid())
 	stopPublishing := startPublishing(ctx, board)
 	defer stopPublishing()
@@ -206,7 +205,7 @@ func serveHeldDevices(ctx context.Context, version string, who invoker, file con
 // listenControl is launcher.ListenControl; tests replace it.
 var listenControl = launcher.ListenControl
 
-// openStatus opens the launcher's status publication; tests replace it.
+// openStatus publishes to the installed launcher; tests replace it.
 var openStatus status.Opener = launcher.DefaultClient().OpenStatus
 
 // startPublishing runs status.Publish for board and returns a function that
@@ -337,9 +336,8 @@ func serveDevicesOn(parent context.Context, version string, store *identity.Stor
 	return runErr
 }
 
-// runOutliving runs each of runs on its own goroutine with a context of its
-// own, and returns the stop that cancels it and waits for every run to
-// return; stop is idempotent.
+// runOutliving runs each of runs on its own goroutine and returns a stop that
+// cancels them and waits for all to return.
 func runOutliving(runs ...func(context.Context)) (stop func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
@@ -359,13 +357,12 @@ var errNoDeviceStarts = errcode.New(errcode.NoDeviceStarts)
 // local address so a served device dials no real edge.
 var resolveEdge = config.ResolveEdge
 
-// devicesRunning, when set, runs in serveDevices once every loop that
-// outlives the devices has started, just before the devices run. Tests set
-// it; nil otherwise.
+// devicesRunning, set by tests, runs once the loops that outlive the devices
+// have started, just before the devices run.
 var devicesRunning func()
 
-// runnerServing, when set, receives the runner and agent where devicesRunning
-// runs. Tests set it to queue device ends; nil otherwise.
+// runnerServing, set by tests to queue device ends, receives the runner and
+// agent at the same point.
 var runnerServing func(*deviceRunner, *agent.Agent)
 
 // deviceSpec builds the runtime spec of one enrolled device from its local
@@ -426,8 +423,7 @@ func deviceSpec(store *identity.Store, d config.LocalDevice, probe sessionProbe,
 	return spec, m.Meta.Source.Renewable(), nil
 }
 
-// deviceSessionState is what serving one device's sessions holds for the run:
-// the refresher that keeps its CA keys current and its sessions lock.
+// deviceSessionState holds a device's sessions lock while it serves sessions.
 type deviceSessionState struct {
 	refresher *identity.KeyRefresher
 	lock      *session.SessionsLock
@@ -496,6 +492,7 @@ func deviceSessions(store *identity.Store, ref identity.Ref, spec *config.Device
 	}
 	refresher := &identity.KeyRefresher{Store: store, Ref: ref, OnEvent: logEvent}
 	spec.HintRevoked = hintRevoked(keys, refresher, logEvent)
+	spec.RecordingAnswers = &recording.AnswerKeys{Team: ref.Team, ReceiptKey: keys.ReceiptKey, Refresh: refresher.RefreshNow}
 	spec.SessionHandler = session.NewServer(session.ServerConfig{
 		Prefix:         spec.Name,
 		Certificate:    spec.Credential.RegisteredCertificate,

@@ -16,22 +16,24 @@ var ErrNoSessionMux = errors.New("recording: no session mux is up")
 // caller keeps the entry and retries with backoff.
 var ErrTransport = errors.New("recording: request failed in transport")
 
-// Refusal is a refusal the edge answered with a known recording code at that
-// code's status. RetryAfter is zero when the body carries none.
+// Refusal is an answer carrying a known recording code at that code's status.
+// Signed marks a refusal the control plane signed for this request
+// (AnswerKeys.Refusal). The edge may have made an unsigned one, so it only
+// delays the retry and its RetryAfter stays zero.
 type Refusal struct {
 	Status     int
 	Code       string
 	RetryAfter time.Duration
+	Signed     bool
 }
 
 func (r *Refusal) Error() string {
 	return fmt.Sprintf("recording refused: %s (%d)", r.Code, r.Status)
 }
 
-// Result is a 200 answer. Chain is set on an open only, empty when the server
-// holds no segment.
+// Result is the content of a verified receipt (AnswerKeys.Receipt): the
+// segments the server holds and their chain, nil when it holds none.
 type Result struct {
-	Status   string
 	Segments uint32
 	Chain    []byte
 }
@@ -46,7 +48,7 @@ const MaxCertificate = 8 << 10
 type Client interface {
 	// Open sends the open of recording id of connection sessionID with the
 	// connection's certificate (Meta.SessionID, Meta.Certificate). channels,
-	// when positive, is the stream's cumulative recorded start count.
+	// when positive, counts the recorded channels started on that connection.
 	Open(ctx context.Context, id, sessionID string, wrappedDEK, keySHA256, certificate []byte, channels int32) (Result, error)
 	// OpenFailed reports that recording id never started, on the background
 	// control slot, signed over the failure and its reason.

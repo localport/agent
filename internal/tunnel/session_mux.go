@@ -19,36 +19,25 @@ import (
 	"time"
 
 	"github.com/localport/agent/internal/proto"
+	"github.com/localport/agent/internal/recording"
 )
 
 // SessionHandler serves the session streams of a device's session mux. One
-// handler serves every control session of the tunnel: each session mux calls
-// Shutdown when its control session ends, and the next control session's mux
-// calls Serve again on the same handler.
-//
-// Serve runs on its own goroutine per stream and must return once the stream
-// fails. id is the stream's session id from the edge's notice (the bytes of the
-// session's UUID, which the recordings of channels opened on it name), serial
-// the serial of the SSH user certificate the edge admitted for it, and
-// clientAddr the client's `ip:port` as the edge saw it, empty when the edge did
-// not report one. Serve reports refusedUnread when it closed the stream without
-// reading or writing it. The session mux closes stream after Serve returns,
-// first delivering what Serve wrote unless it refused the stream unread.
-// Shutdown ends the sessions the handler holds when it is called and must
-// return once ctx ends. It is not terminal: Serve may be called again after
-// Shutdown returns, for the next control session. No stream of the stopping mux
-// is handed to Serve once Shutdown has been called, but a Serve started just
-// before may still be running when Shutdown begins.
-//
-// LiveSessions returns the number of sessions the handler serves now; a
-// certificate rollover that is not forced waits while it is above zero.
-//
-// RecordingClientUp is called each time the mux publishes the recording
-// client of a new conn; it must not block.
+// handler serves every control session of the tunnel: each mux calls Shutdown
+// when its control session ends, and the next one calls Serve again.
 type SessionHandler interface {
+	// Serve runs on its own goroutine per stream and must return once the
+	// stream fails. id is the session id from the edge's notice (the session
+	// UUID's bytes, which its channels' recordings name), serial the admitted
+	// SSH user certificate's serial, and clientAddr the client's `ip:port` as
+	// the edge saw it, or empty. refusedUnread reports a stream closed without
+	// reading or writing it; otherwise the mux delivers what Serve wrote
+	// before it closes the stream.
 	Serve(stream net.Conn, id [16]byte, serial uint64, clientAddr string) (refusedUnread bool)
 	Shutdown(ctx context.Context) error
 	LiveSessions() int
+	// RecordingClientUp is called each time the mux publishes a new conn's
+	// recording client. It must not block.
 	RecordingClientUp()
 }
 
@@ -136,10 +125,9 @@ func isSessionCapability(c string) bool {
 	return false
 }
 
-// startSessionMux starts the session mux of the current control session and
-// returns its stop function. It ignores ctx cancellation: only the stop
-// function ends the mux, so the handler's Shutdown runs before the conn
-// closes.
+// startSessionMux starts the current control session's session mux and
+// returns its stop function. Only that function ends the mux, not ctx, so the
+// handler's Shutdown runs before the conn closes.
 func (t *Tunnel) startSessionMux(ctx context.Context) func() {
 	if !t.sessionMuxEnabled() {
 		return func() {}
@@ -148,7 +136,7 @@ func (t *Tunnel) startSessionMux(ctx context.Context) func() {
 	// Read under one lock, so the mux binds the session of this registration
 	// with the dialer and client certificate that registered it. The dialer
 	// presents presented.Certificate on every dial, and its key signs the
-	// recording open and complete requests sent over this mux.
+	// recording requests sent over this mux.
 	t.mu.RLock()
 	addr, session, dialer, presented := t.edgeAddr, t.sessionID, t.dialer, t.presented
 	t.mu.RUnlock()
@@ -165,6 +153,7 @@ func (t *Tunnel) startSessionMux(ctx context.Context) func() {
 		}
 		m.signer = signer
 	}
+	m.answers = t.opts.RecordingAnswers
 	if notices := t.opts.ClipboardNotices; notices != nil {
 		identifier := t.Identity()
 		// The mux is unpublished before it stops, so the flush is handed the
@@ -179,9 +168,8 @@ func (t *Tunnel) startSessionMux(ctx context.Context) func() {
 	}
 }
 
-// sessionMux keeps a device's session mux up for one control session. It
-// redials a failed bind or a dropped conn with capped, fully jittered backoff
-// until stop.
+// sessionMux keeps a device's session mux up for one control session,
+// redialling a failed bind or dropped conn with capped full-jitter backoff.
 type sessionMux struct {
 	label   string
 	handler SessionHandler
@@ -189,6 +177,9 @@ type sessionMux struct {
 	// signer is the key of the certificate every dial presents. Without one
 	// the mux publishes no recording client. Set before start.
 	signer crypto.Signer
+	// answers verifies the recording answers; without it the mux publishes no
+	// recording client. Set before start.
+	answers *recording.AnswerKeys
 
 	// rec is the recording client of the current conn, nil while no conn's
 	// accept stream is up.
@@ -335,7 +326,7 @@ func (t *Tunnel) drainReadingControl(ctx context.Context, readerDone bool) *prot
 			}
 			if msgType == proto.MsgHeartbeat {
 				// The edge drops a control connection silent past its read
-				// deadline, which would cut the drain short.
+				// deadline, which would end the drain early.
 				if hb, _ := proto.ParseHeartbeat(body); hb != nil {
 					_ = pc.SendHeartbeatAck(hb.Timestamp)
 				}
@@ -434,10 +425,9 @@ func sessionMuxBackoffCeiling(attempt int) time.Duration {
 }
 
 // serve runs one bound conn: it holds the accept stream and opens a session
-// stream per notice until the conn or the accept stream ends, or the mux
-// stops. It returns after the conn is closed and every stream open it started
-// has returned. The bool reports whether the edge answered the accept stream
-// with 200.
+// stream per notice until the conn or accept stream ends or the mux stops,
+// and returns once the conn is closed and every open it started returned. The
+// bool reports whether the edge answered the accept stream with 200.
 func (m *sessionMux) serve(conn net.Conn) (bool, error) {
 	connCtx, cancel := context.WithCancel(m.ctx)
 	// The watcher closes the conn when serve returns or the mux's own context
@@ -476,10 +466,10 @@ func (m *sessionMux) serve(conn net.Conn) (bool, error) {
 	clip := newClipboardClient(connCtx, cc)
 	m.clip.Store(clip)
 	defer m.clip.CompareAndSwap(clip, nil)
-	if m.signer != nil {
+	if m.signer != nil && m.answers != nil {
 		// Unpublished before cc closes; a request already holding the client
 		// fails as a transport error once the conn is gone.
-		rc := newRecordingClient(connCtx, cc, m.signer)
+		rc := newRecordingClient(connCtx, cc, m.signer, m.answers)
 		m.rec.Store(rc)
 		defer m.rec.CompareAndSwap(rc, nil)
 		m.handler.RecordingClientUp()
@@ -661,13 +651,11 @@ func newSessionClientConn(ctx context.Context, conn net.Conn) (*http.ClientConn,
 }
 
 // sessionStream is one session stream as a net.Conn: Read from the response
-// body, Write to the request body.
-//
-// Not net.Conn deadline semantics: an expired deadline closes the stream, and
-// every later call fails with os.ErrDeadlineExceeded. Close resets the stream
-// at once; CloseWrite half-closes it (END_STREAM after every written byte), so
-// a caller that must deliver its last bytes calls CloseWrite and reads to EOF
-// before Close.
+// body, Write to the request body. Deadlines differ from net.Conn: an expired
+// one closes the stream and every later call fails with
+// os.ErrDeadlineExceeded. Close resets the stream at once; to deliver its last
+// bytes a caller calls CloseWrite (END_STREAM after every written byte) and
+// reads to EOF before Close.
 type sessionStream struct {
 	body   io.ReadCloser
 	writer *io.PipeWriter

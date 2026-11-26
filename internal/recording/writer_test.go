@@ -45,7 +45,7 @@ func parseEvent(t *testing.T, line []byte) (int64, string, string) {
 // A files-log event is an "f" line whose data is the event's JSON as a
 // string, timed like every other event.
 func TestWriterFileEvent(t *testing.T) {
-	w := NewWriter(testStart, 80, 24)
+	w := NewWriter(testStart, 80, 24, "", nil)
 	event := `{"op":"read","path":"/srv/\"a\"","bytes":12,"result":"ok"}`
 	ms, code, data := parseEvent(t, w.File(testStart.Add(1500*time.Millisecond), []byte(event)))
 	if ms != 1500 || code != "f" || data != event {
@@ -56,16 +56,34 @@ func TestWriterFileEvent(t *testing.T) {
 	}
 }
 
+// The header carries term.type for a PTY and command for every exec (empty
+// for the login shell on pipes), so a player tells a session without a PTY
+// (bare LF output) apart.
 func TestWriterHeader(t *testing.T) {
-	w := NewWriter(testStart, 120, 40)
-	want := `{"version":3,"term":{"cols":120,"rows":40},"timestamp":1767225600}` + "\n"
-	if got := string(w.Header()); got != want {
-		t.Fatalf("Header = %q, want %q", got, want)
+	cmd := func(s string) *string { return &s }
+	for _, tc := range []struct {
+		name, termType string
+		command        *string
+		want           string
+	}{
+		{"neither", "", nil, `{"version":3,"term":{"cols":120,"rows":40},"timestamp":1767225600}`},
+		{"pty shell", "xterm-256color", nil, `{"version":3,"term":{"cols":120,"rows":40,"type":"xterm-256color"},"timestamp":1767225600}`},
+		{"exec without pty", "", cmd(`ls -l "/srv"`), `{"version":3,"term":{"cols":120,"rows":40},"timestamp":1767225600,"command":"ls -l \"/srv\""}`},
+		{"login shell on pipes", "", cmd(""), `{"version":3,"term":{"cols":120,"rows":40},"timestamp":1767225600,"command":""}`},
+		{"exec with pty", "vt100", cmd("top"), `{"version":3,"term":{"cols":120,"rows":40,"type":"vt100"},"timestamp":1767225600,"command":"top"}`},
+		{"invalid utf-8 command", "", cmd("echo \xff"), `{"version":3,"term":{"cols":120,"rows":40},"timestamp":1767225600,"command":"echo ` + "�" + `"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := string(NewWriter(testStart, 120, 40, tc.termType, tc.command).Header())
+			if got != tc.want+"\n" {
+				t.Fatalf("Header = %q, want %q", got, tc.want+"\n")
+			}
+		})
 	}
 }
 
 func TestWriterIntervalErrorDiffusion(t *testing.T) {
-	w := NewWriter(testStart, 80, 24)
+	w := NewWriter(testStart, 80, 24, "", nil)
 	rng := rand.New(rand.NewPCG(1, 2))
 	at := testStart
 	var sum int64
@@ -83,7 +101,7 @@ func TestWriterIntervalErrorDiffusion(t *testing.T) {
 }
 
 func TestWriterClockStepBack(t *testing.T) {
-	w := NewWriter(testStart, 80, 24)
+	w := NewWriter(testStart, 80, 24, "", nil)
 	l1 := w.Output(testStart.Add(2*time.Second), []byte("a"))[0]
 	l2 := w.Output(testStart.Add(time.Second), []byte("b"))[0]
 	l3 := w.Output(testStart.Add(3*time.Second), []byte("c"))[0]
@@ -98,7 +116,7 @@ func TestWriterClockStepBack(t *testing.T) {
 }
 
 func TestWriterInvalidUTF8(t *testing.T) {
-	w := NewWriter(testStart, 80, 24)
+	w := NewWriter(testStart, 80, 24, "", nil)
 	lines := w.Output(testStart, []byte("a\xffb\xc3\x28<&>\x00"))
 	if len(lines) != 1 {
 		t.Fatalf("got %d lines, want 1", len(lines))
@@ -110,7 +128,7 @@ func TestWriterInvalidUTF8(t *testing.T) {
 }
 
 func TestWriterSplitRuneAcrossOutputs(t *testing.T) {
-	w := NewWriter(testStart, 80, 24)
+	w := NewWriter(testStart, 80, 24, "", nil)
 	euro := []byte("€") // e2 82 ac
 	first := w.Output(testStart, append([]byte("a"), euro[:2]...))
 	second := w.Output(testStart.Add(time.Millisecond), euro[2:])
@@ -132,7 +150,7 @@ func TestWriterSplitRuneAcrossOutputs(t *testing.T) {
 }
 
 func TestWriterResizeAndExit(t *testing.T) {
-	w := NewWriter(testStart, 80, 24)
+	w := NewWriter(testStart, 80, 24, "", nil)
 	ms, code, data := parseEvent(t, w.Resize(testStart.Add(1500*time.Millisecond), 132, 50))
 	if ms != 1500 || code != "r" || data != "132x50" {
 		t.Fatalf("resize = %d %q %q", ms, code, data)
@@ -152,7 +170,7 @@ func TestWriterResizeAndExit(t *testing.T) {
 
 // A Windows status above MaxInt32 (0xC0000005) is recorded unsigned.
 func TestWriterExitFullUint32(t *testing.T) {
-	w := NewWriter(testStart, 80, 24)
+	w := NewWriter(testStart, 80, 24, "", nil)
 	lines := w.Exit(testStart, 3221225477)
 	if _, code, data := parseEvent(t, lines[0]); code != "x" || data != "3221225477" {
 		t.Fatalf("exit = %q %q, want x 3221225477", code, data)
@@ -160,9 +178,8 @@ func TestWriterExitFullUint32(t *testing.T) {
 }
 
 func TestWriterSplitsLongOutput(t *testing.T) {
-	w := NewWriter(testStart, 80, 24)
-	// Control bytes expand sixfold in JSON, so 150 Ki of them needs many
-	// events.
+	w := NewWriter(testStart, 80, 24, "", nil)
+	// JSON escapes a control byte to six bytes, so this spans many events.
 	data := bytes.Repeat([]byte("\x01é"), 150<<10)
 	lines := w.Output(testStart.Add(time.Second), data)
 	if len(lines) < 2 {

@@ -28,8 +28,8 @@ const (
 	// CloseLauncherUnavailable: the launcher could not be reached.
 	CloseLauncherUnavailable = "launcher_unavailable"
 	// CloseFilesNarrowed: a resume admitted the connection under a
-	// certificate whose files@localport.io no longer allows what this SFTP
-	// channel's file server was started with.
+	// certificate whose files@localport.io allows less than what this SFTP
+	// channel's file server started with.
 	CloseFilesNarrowed  = "files_narrowed"
 	CodeLoginNotAllowed = "login_not_allowed"
 	CodeKindDisabled    = "kind_disabled"
@@ -123,7 +123,7 @@ type channel struct {
 
 	stopped atomic.Bool
 	// halted is closed by end; it releases an output tap waiting on a full
-	// Strict recording queue. Made with the channel.
+	// Strict recording queue.
 	halted     chan struct{}
 	endOnce    sync.Once
 	readerDone chan struct{}
@@ -234,6 +234,20 @@ func (ch *channel) handle(req *ssh.Request) bool {
 	return false
 }
 
+// recordedTerminal is what a channel's recording header says about its
+// terminal: the pty-req TERM when a PTY serves the session (never for SFTP),
+// and for an exec its command line ("" for the login shell on pipes), nil for
+// other kinds. A player reads a command without a TERM as output with bare LF.
+func recordedTerminal(kind string, pty *ptyRequest, command string) (termType string, recCommand *string) {
+	if pty != nil && kind != launcher.KindSFTP {
+		termType = pty.Term
+	}
+	if kind == launcher.KindExec {
+		recCommand = &command
+	}
+	return termType, recCommand
+}
+
 func validSize(cols, rows uint32) bool {
 	return cols >= 1 && cols <= maxTerminalSize && rows >= 1 && rows <= maxTerminalSize
 }
@@ -259,6 +273,7 @@ func (ch *channel) start(kind, command string) bool {
 		req.Cols, req.Rows, req.Term = int(ch.pty.Cols), int(ch.pty.Rows), ch.pty.Term
 		cols, rows = uint16(ch.pty.Cols), uint16(ch.pty.Rows)
 	}
+	termType, recCommand := recordedTerminal(kind, ch.pty, command)
 	rec, ok := ch.openRecording()
 	if !ok {
 		return false
@@ -319,7 +334,7 @@ func (ch *channel) start(kind, command string) bool {
 	ch.helper, ch.session, ch.started, ch.rec, ch.kind = ours, sess, true, rec, kind
 	ch.readerDone = make(chan struct{})
 	ch.mu.Unlock()
-	rec.start(time.Now(), cols, rows)
+	rec.start(time.Now(), cols, rows, termType, recCommand)
 	if kind == launcher.KindExec {
 		// The command line is the files log's exec entry; "" is the login
 		// shell on pipes. Validated by the exec request's bound.

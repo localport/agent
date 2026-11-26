@@ -19,8 +19,8 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-// fakeHandoff records what the recorder hands over; refuse, when set,
-// answers each Segment from its index on.
+// fakeHandoff records what the recorder hands over; with refuse set it fails
+// every Segment from index refuseAt on.
 type fakeHandoff struct {
 	mu       sync.Mutex
 	segs     []recording.Segment
@@ -80,15 +80,13 @@ func newTestRecorder(t *testing.T, policy string, h recordingHandoff) (*sessionR
 	return newSessionRecorder(h, sealer, policy == RecPolicyStrict, t.Logf), priv
 }
 
-// decryptRecording opens every segment of the recording testRecordingID
-// and returns the asciicast text.
+// decryptRecording returns the asciicast text of recording testRecordingID.
 func decryptRecording(t *testing.T, priv hpke.PrivateKey, wrapped []byte, segs []recording.Segment) string {
 	t.Helper()
 	return decryptRecordingID(t, priv, testRecordingID, wrapped, segs)
 }
 
-// decryptRecordingID opens every segment of recording id with the shared
-// parameters and returns the asciicast text.
+// decryptRecordingID returns the asciicast text of recording id.
 func decryptRecordingID(t *testing.T, priv hpke.PrivateKey, id string, wrapped []byte, segs []recording.Segment) string {
 	t.Helper()
 	dek, err := hpke.Open(priv, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), append([]byte("localport-recording-v1"), id...), wrapped)
@@ -113,8 +111,7 @@ func decryptRecordingID(t *testing.T, priv hpke.PrivateKey, id string, wrapped [
 		if err != nil {
 			t.Fatalf("segment %d: %v", s.Index, err)
 		}
-		// The payload's length, the payload, zeros (recording package tests
-		// check the padding).
+		// A 4-byte length, the payload, then zero padding.
 		plain := padded[4 : 4+binary.BigEndian.Uint32(padded)]
 		if s.Object[1] == recording.CodecDeflate {
 			if plain, err = io.ReadAll(flate.NewReader(bytes.NewReader(plain))); err != nil {
@@ -126,13 +123,12 @@ func decryptRecordingID(t *testing.T, priv hpke.PrivateKey, id string, wrapped [
 	return out.String()
 }
 
-// A recorded session decrypts to an asciicast whose lines parse: the header,
-// output, resize and exit; the last segment carries the final flag and the
-// complete is not incomplete.
+// A recorded session decrypts to an asciicast of header, output, resize and
+// exit lines; the last segment is final and the completion clean.
 func TestRecorderRecordsADecryptableSession(t *testing.T) {
 	h := &fakeHandoff{}
 	r, priv := newTestRecorder(t, RecPolicyBestEffort, h)
-	r.start(time.Now(), 80, 24)
+	r.start(time.Now(), 80, 24, "", nil)
 	r.output([]byte("hello\r\n"), nil)
 	r.resize(100, 30)
 	r.exit(0)
@@ -157,12 +153,38 @@ func TestRecorderRecordsADecryptableSession(t *testing.T) {
 	}
 }
 
+// The channel's recording header names a PTY's TERM and an exec's command
+// line ("" for the login shell on pipes); SFTP and forwards name neither.
+func TestRecordedTerminal(t *testing.T) {
+	pty := &ptyRequest{Term: "xterm-256color"}
+	for _, tc := range []struct {
+		name, kind string
+		pty        *ptyRequest
+		command    string
+		wantTerm   string
+		wantCmd    *string
+	}{
+		{"shell with pty", launcher.KindTerminal, pty, "", "xterm-256color", nil},
+		{"exec without pty", launcher.KindExec, nil, "uname -a", "", new("uname -a")},
+		{"login shell on pipes", launcher.KindExec, nil, "", "", new("")},
+		{"exec with pty", launcher.KindExec, pty, "top", "xterm-256color", new("top")},
+		{"sftp after a pty-req", launcher.KindSFTP, pty, "", "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			term, cmd := recordedTerminal(tc.kind, tc.pty, tc.command)
+			if term != tc.wantTerm || (cmd == nil) != (tc.wantCmd == nil) || (cmd != nil && *cmd != *tc.wantCmd) {
+				t.Fatalf("recordedTerminal = %q, %v; want %q, %v", term, cmd, tc.wantTerm, tc.wantCmd)
+			}
+		})
+	}
+}
+
 // A files-log event is recorded in order with the output as an "f" event
-// whose data is the event's JSON.
+// whose data is the event's JSON; the start's command reaches the header.
 func TestRecorderRecordsFileEvents(t *testing.T) {
 	h := &fakeHandoff{}
 	r, priv := newTestRecorder(t, RecPolicyBestEffort, h)
-	r.start(time.Now(), 80, 24)
+	r.start(time.Now(), 80, 24, "", new("uname -a"))
 	event := `{"op":"exec","command":"uname -a"}`
 	r.file([]byte(event), nil)
 	r.output([]byte("Linux\r\n"), nil)
@@ -173,15 +195,21 @@ func TestRecorderRecordsFileEvents(t *testing.T) {
 	if len(lines) != 4 {
 		t.Fatalf("asciicast %q: want header, f, o, x", text)
 	}
+	var header struct {
+		Term    map[string]any `json:"term"`
+		Command *string        `json:"command"`
+	}
+	if err := json.Unmarshal(lines[0], &header); err != nil || header.Command == nil || *header.Command != "uname -a" || header.Term["type"] != nil {
+		t.Fatalf("header %q: want command \"uname -a\" and no term type", lines[0])
+	}
 	var ev []any
 	if err := json.Unmarshal(lines[1], &ev); err != nil || len(ev) != 3 || ev[1] != "f" || ev[2] != event {
 		t.Fatalf("line %q: want the f event %s", lines[1], event)
 	}
 }
 
-// A session that ends with nothing buffered still seals a final segment:
-// an empty plaintext, the 22-byte object (version, codec, the 4-byte
-// length, tag).
+// A session that ends with nothing buffered still seals a final segment, a
+// 22-byte object: version, codec, a sealed 4-byte zero length and its tag.
 func TestRecorderSealsAnEmptyFinalSegment(t *testing.T) {
 	h := &fakeHandoff{}
 	r, _ := newTestRecorder(t, RecPolicyBestEffort, h)
@@ -207,7 +235,7 @@ func TestRecorderStopsOnASpoolRefusal(t *testing.T) {
 		t.Run(c.policy+"/"+c.reason, func(t *testing.T) {
 			h := &fakeHandoff{refuseAt: 1, refuse: c.refuse}
 			r, _ := newTestRecorder(t, c.policy, h)
-			r.start(time.Now(), 80, 24)
+			r.start(time.Now(), 80, 24, "", nil)
 			big := bytes.Repeat([]byte("x"), recording.MaxLine/2)
 			for range 8 {
 				r.output(big, nil)
@@ -241,7 +269,7 @@ func TestRecorderStopsOnASpoolRefusal(t *testing.T) {
 func TestRecorderAbortDiscardsTheDEK(t *testing.T) {
 	h := &fakeHandoff{}
 	r, _ := newTestRecorder(t, RecPolicyBestEffort, h)
-	r.start(time.Now(), 80, 24)
+	r.start(time.Now(), 80, 24, "", nil)
 	r.output([]byte("hello"), nil)
 	r.abort()
 	if !h.aborted {
@@ -296,7 +324,7 @@ func stallRecorder(t *testing.T, policy string) (*sessionRecorder, *stallHandoff
 		r.end()
 		<-r.exited
 	})
-	r.start(time.Now(), 80, 24)
+	r.start(time.Now(), 80, 24, "", nil)
 	chunk := bytes.Repeat([]byte("x"), launcher.MaxFrameData/4)
 	for range recording.MaxPlaintext/len(chunk) + 1 {
 		r.output(chunk, nil)
@@ -415,7 +443,7 @@ func TestRecorderKeepsOrderAndTimesThroughABacklog(t *testing.T) {
 	r, priv := newTestRecorder(t, RecPolicyBestEffort, h)
 	t.Cleanup(h.unblock)
 	began := time.Now()
-	r.start(began, 80, 24)
+	r.start(began, 80, 24, "", nil)
 	r.output(bytes.Repeat([]byte("x"), recording.MaxPlaintext), nil)
 	select {
 	case <-h.entered:
@@ -468,7 +496,7 @@ func TestRecorderEndIsBoundedOnAStalledHandoff(t *testing.T) {
 	h := newStallHandoff()
 	r, _ := newTestRecorder(t, RecPolicyBestEffort, h)
 	t.Cleanup(h.unblock)
-	r.start(time.Now(), 80, 24)
+	r.start(time.Now(), 80, 24, "", nil)
 	r.output([]byte("hello"), nil)
 	ended := make(chan time.Duration, 1)
 	began := time.Now()
@@ -522,7 +550,7 @@ func (h *panicHandoff) Segment(recording.Segment) error { panic("test handoff") 
 func TestRecorderPanicIsAHandoffFailure(t *testing.T) {
 	h := &panicHandoff{}
 	r, _ := newTestRecorder(t, RecPolicyStrict, h)
-	r.start(time.Now(), 80, 24)
+	r.start(time.Now(), 80, 24, "", nil)
 	r.output(bytes.Repeat([]byte("x"), recording.MaxPlaintext), nil)
 	select {
 	case <-r.failedC():
@@ -573,7 +601,7 @@ func TestRecorderEndsWithAnEndMarker(t *testing.T) {
 	h := &fakeHandoff{}
 	r, priv := newTestRecorder(t, RecPolicyBestEffort, h)
 	began := time.Now()
-	r.start(began, 80, 24)
+	r.start(began, 80, 24, "", nil)
 	r.output([]byte("hello\r\n"), nil)
 	time.Sleep(50 * time.Millisecond)
 	before := time.Since(began).Round(time.Millisecond).Milliseconds()
@@ -599,7 +627,7 @@ func TestRecorderEndsWithAnEndMarker(t *testing.T) {
 func TestRecorderFlushesThePartialSequenceBeforeTheEndMarker(t *testing.T) {
 	h := &fakeHandoff{}
 	r, priv := newTestRecorder(t, RecPolicyBestEffort, h)
-	r.start(time.Now(), 80, 24)
+	r.start(time.Now(), 80, 24, "", nil)
 	r.output([]byte("a\xe2\x82"), nil)
 	r.end()
 	events := recordedEvents(t, decryptRecording(t, priv, r.sealer.WrappedDEK(), h.segs))
@@ -614,10 +642,10 @@ func TestRecorderEndMarkerCutsAFullSegment(t *testing.T) {
 	h := &fakeHandoff{}
 	r, priv := newTestRecorder(t, RecPolicyBestEffort, h)
 	began := time.Now()
-	r.start(began, 80, 24)
+	r.start(began, 80, 24, "", nil)
 	// An ASCII output line under a second in is its data plus 15 bytes;
 	// the two outputs leave 5 bytes, fewer than the marker line needs.
-	header := len(recording.NewWriter(began, 80, 24).Header())
+	header := len(recording.NewWriter(began, 80, 24, "", nil).Header())
 	r.output(bytes.Repeat([]byte("x"), recording.MaxLine-15), nil)
 	r.output(bytes.Repeat([]byte("y"), 108-header), nil)
 	r.end()

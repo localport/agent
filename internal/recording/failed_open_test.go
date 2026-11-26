@@ -100,7 +100,19 @@ func TestFailedOpenStopsOnARefusal(t *testing.T) {
 	f.edge.expectNone(t)
 }
 
-// A report the edge can no longer attest is dropped ten minutes after queuing.
+// An unsigned refusal, which the edge can make, is no answer: the report
+// stays and is sent again.
+func TestFailedOpenKeepsTheReportOnAnUnsignedRefusal(t *testing.T) {
+	f := startUploader(t, false)
+	f.u.ReportFailedOpen(testFailedOpen(spoolID1))
+	f.edge.expect(t, "failed", spoolID1, 0).reply <- edgeReply{err: &Refusal{Status: http.StatusGone, Code: CodeClosed}}
+	waitFailedBackoff(t, f)
+	f.clock.Advance(time.Second)
+	ok(f.edge.expect(t, "failed", spoolID1, 0), 0)
+	waitFor(t, "queue empty", func() bool { return failedQueueLen(f) == 0 })
+}
+
+// A report is dropped failedOpenLifetime after it was queued.
 func TestFailedOpenExpires(t *testing.T) {
 	f := startUploader(t, false)
 	f.edge.up.Store(false)

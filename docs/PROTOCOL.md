@@ -1304,7 +1304,11 @@ again. Code: `internal/recording/`, `internal/session/recorder.go`,
 
 Format: the plaintext is asciicast v3, one JSON line per event (header, then `o`
 output, `r` resize, `f` file activity, `p` port forward, `x` exit and `m`
-marker events; an `sftp` channel's header has the default size, 80 by 24). A
+marker events; an `sftp` channel's header has the default size, 80 by 24). The
+header's `term.type` is the pty-req TERM of a channel with a PTY, left out
+otherwise; its `command` is an `exec` channel's command line (`""` for a login
+shell on pipes), left out for every other channel. A player renders LF as a new
+line only for a header with `command` and no `term.type`. A
 recording whose shell did not exit (an `sftp` or forwards recording, a channel
 closed by the client) ends with the marker `end` at the time the channel
 closed, so its length is the channel's; a recording stopped early (spool full,
@@ -1389,10 +1393,47 @@ are unpadded base64url.
 
 | Request | Body | `200` answer |
 | ------- | ---- | ------------ |
-| `POST /v1/recording/open` | `{"wrapped_dek","signature","certificate","session_id"}` (`session_id` the canonical UUID of the stream the connection runs on, a resume stream's after a resume; only an open while the mux carries that stream can create the recording, a later one reopens it and a missing recording is `recording_not_found`) | `{"status","segments","chain"}`: the segments the server holds and its chain over them (empty with 0 segments) |
-| `POST /v1/recording/open`, header `Localport-Recording-Failed: <reason>` (a failed open: `spool_full`, `disk_low` or `recording_failed`) | `{"wrapped_dek":"","signature","certificate","session_id"}`, signed over the failed open digest | `{"status","segments"}`; moves a recording that never started to `incomplete` with the reason, creating it when it does not exist and the session is attested; a repeat answers `200`, any other recording state `recording_closed` |
-| `PUT /v1/recording/segment`, headers `Localport-Segment-Index` (decimal, no sign or leading zeros) and `Localport-Segment-Sha256` (unpadded base64url of `h_i`) | the segment object, 22 to 270354 bytes | `{"status","segments"}`; a segment already stored answers `200` like a fresh one |
-| `POST /v1/recording/complete` | `{"segments","final_hash","ended_at","incomplete","final","reason","signature"}` | `{"status","segments"}` |
+| `POST /v1/recording/open` | `{"wrapped_dek","signature","certificate","session_id","request_signature","issued_unix"}` (`session_id` the canonical UUID of the stream the connection runs on, a resume stream's after a resume; only an open while the mux carries that stream can create the recording, a later one reopens it and a missing recording is `recording_not_found`) | `{"status","segments","chain","receipt"}`: the receipt states the segments the server holds and its chain over them (empty with 0 segments) |
+| `POST /v1/recording/open`, header `Localport-Recording-Failed: <reason>` (a failed open: `spool_full`, `disk_low` or `recording_failed`) | `{"wrapped_dek":"","signature","certificate","session_id","request_signature","issued_unix"}`, signed over the failed open digest | `{"status","segments","receipt"}`, the receipt's final flag set; moves a recording that never started to `incomplete` with the reason, creating it when it does not exist and the session is attested; a repeat answers `200`, any other recording state `recording_closed` |
+| `PUT /v1/recording/segment`, headers `Localport-Segment-Index` (decimal, no sign or leading zeros), `Localport-Segment-Sha256` (unpadded base64url of `h_i`), `Localport-Request-Signature` (unpadded base64url) and `Localport-Request-Issued` (decimal Unix seconds) | the segment object, 22 to 270354 bytes | `{"status","segments","receipt"}`; a segment already stored answers `200` like a fresh one |
+| `POST /v1/recording/complete` | `{"segments","final_hash","ended_at","incomplete","final","reason","signature","request_signature","issued_unix"}` | `{"status","segments","receipt"}`, the receipt's final flag set |
+
+Request signatures and signed answers: every attempt of every request carries
+a fresh `request_signature`, the device key's ECDSA P-256 ASN.1 signature over
+the SHA-256 of a `localport recording-request v1` document (see "Team signing
+root" for the encoding): team the device's team, subject the recording id,
+issued `issued_unix`, expires issued + 300, payload `field(op)` then the op's
+fields:
+
+- `open`: `field(session_id) field(wrapped_dek) field(certificate) field(proof_signature)`
+- `failed_open`: `field(session_id) field(reason) field(proof_signature)`
+- `segment`: `u32(index) u32(size) field(sha256)`
+- `complete`: `u32(segments) field(final_hash) i64(ended_at) u8(incomplete) u8(final) field(reason) field(proof_signature)`
+
+`proof_signature` is the raw bytes of the request's `signature` field; the
+document is never sent, both sides build it. The control plane checks it
+before it reads or writes the recording, then signs every answer with a team
+receipt key listed in the device's key set, as `receipt` on a `200` and
+`refusal` beside `code` on a refusal: `{ "document", "signature", "kid" }`.
+A `localport recording-receipt v1` document has payload `field(request)
+u32(segments) field(chain) u8(final)`, a `localport recording-refusal v1`
+document `field(request) field(code) u32(index)`; `request` is the SHA-256 of
+that attempt's request signature bytes, `index` the segment index of a segment
+request and 0 otherwise, and both name the recording id as subject
+(`internal/recording/answer.go`). The agent acts on an answer only when it
+verifies under a receipt key of the stored set, names the recording, binds
+that attempt's request signature and, for a receipt, carries the operation's
+final flag (set on a complete and a failed open). An answer signed by a kid
+the stored set does not list waits up to 3 seconds for a key fetch and is
+verified once more against the fetched set. Anything else, every
+refusal the edge decides included, is no answer: a `200` without a valid
+receipt is a transport failure, and a refusal without a valid signed refusal
+only delays the retry, by its `retry_after` when it has one. A segment receipt
+is acted on only when its count is the segment's index plus one and its chain
+equals the local chain over the segments up to it; a complete receipt only
+when its count and chain equal the completion's `segments` and `final_hash`.
+A receipt that differs is logged, deletes nothing, and delivery repeats `open`
+to learn the server's state.
 
 Every open a live channel or forwards start sends, normal or failed, carries
 `Localport-Recording-Session` (the session's canonical UUID) and
@@ -1406,13 +1447,15 @@ Each recorded start reports its outcome: one open, and one failed open when the
 start fails before or after that open. A failed open never delays the channel.
 It is queued in memory (at most 64, the oldest dropped), kept across a mux loss,
 retried with backoff from 1 s to 30 s on `recording_busy`,
-`recording_unavailable`, a transport failure or no mux, ended by any other
-refusal, and dropped 10 minutes after queuing.
+`recording_unavailable`, an unsigned refusal, a transport failure or no mux,
+ended by any other signed refusal, and dropped 10 minutes after queuing.
 
-A refusal is `{"code","retry_after"}`, `retry_after` in seconds on `429` and
-`503` only (5 on a `503` without one). The agent counts a refusal only with a
-known code at that code's status; anything else, `408` included, is a transport
-failure. Each request, the wait for its stream slot included, has a deadline of
+A refusal is `{"code","retry_after","refusal"}`, `retry_after` in seconds on
+`429` and `503` only (5 on a `503` without one). A signed refusal counts with
+its signed code. Without one, the agent counts a refusal only with a known code
+at that code's status, as unsigned; anything else, `408` included, is a
+transport failure. The table below applies to signed refusals; an unsigned one
+backs off with `retry_after` as the floor and keeps the entry. Each request, the wait for its stream slot included, has a deadline of
 30 s plus its body length at 64 KiB/s; one that passes it is a transport
 failure.
 

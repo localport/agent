@@ -3,6 +3,7 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"sync/atomic"
 	"testing"
@@ -15,7 +16,7 @@ import (
 // wrapped DEK, and is signed over the failure.
 func TestRecordingOpenFailedCarriesItsSignedReasonAndCount(t *testing.T) {
 	edge := newFakeSessionEdge(t)
-	rec := newRecordingEdge(answerOK)
+	rec := newRecordingEdge(newHonestAtlas(t))
 	edge.recording = rec.serve
 	key, presented := testDeviceKey(t)
 	tn, _ := startRecordingTunnel(t, edge, presented)
@@ -32,23 +33,26 @@ func TestRecordingOpenFailedCarriesItsSignedReasonAndCount(t *testing.T) {
 		r.header.Get(recordingSessionHeader) != testSessionID || r.header.Get(sessionChannelsHeader) != "3" {
 		t.Fatalf("failed open %s headers %v", r.path, r.header)
 	}
-	var body map[string]string
+	var body map[string]any
 	if err := json.Unmarshal(r.body, &body); err != nil {
 		t.Fatalf("body %s: %v", r.body, err)
 	}
 	if body["wrapped_dek"] != "" || body["session_id"] != testSessionID {
 		t.Fatalf("body %v", body)
 	}
-	if !verifySignature(t, key, recording.OpenFailedDigest(testRecordingID, testSessionID, keySum, recording.ReasonDiskLow), body["signature"]) {
+	sig := signatureOf(t, r)
+	if !verifySignature(t, key, recording.OpenFailedDigest(testRecordingID, testSessionID, keySum, recording.ReasonDiskLow), sig) {
 		t.Fatal("the failed open is not signed over its reason")
 	}
+	der, _ := base64.RawURLEncoding.DecodeString(sig)
+	verifyRequestSignature(t, key, r, recording.FailedOpenRequest(testSessionID, recording.ReasonDiskLow, der))
 }
 
 // A live open carries the count; an open without one, as after a restart,
 // carries neither header.
 func TestRecordingOpenCarriesTheChannelCountOnlyWhenItHasOne(t *testing.T) {
 	edge := newFakeSessionEdge(t)
-	rec := newRecordingEdge(answerOK)
+	rec := newRecordingEdge(newHonestAtlas(t))
 	edge.recording = rec.serve
 	_, presented := testDeviceKey(t)
 	tn, _ := startRecordingTunnel(t, edge, presented)

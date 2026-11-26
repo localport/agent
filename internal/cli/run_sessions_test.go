@@ -74,6 +74,10 @@ func TestDeviceSessionsUseTheRegisteredCertificate(t *testing.T) {
 	}
 	defer state.unshare()
 	defer state.lock.Close()
+	// Recording answers verify for the device's team, under its held key set.
+	if a := spec.RecordingAnswers; a == nil || a.Team != sessionsRef.Team || a.ReceiptKey == nil || a.Refresh == nil {
+		t.Fatalf("RecordingAnswers = %+v, want the device team's receipt keys", a)
+	}
 
 	const serial = 77
 	mint := func(spki []byte) ssh.Signer {

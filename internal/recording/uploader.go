@@ -53,24 +53,21 @@ type UploaderConfig struct {
 	// Client returns the recording client of the live session mux of the
 	// device with identifier (Meta.Identifier), or ErrNoSessionMux.
 	Client func(identifier string) (Client, error)
-	// Configured reports whether the device with identifier (Meta.Identifier,
-	// known from the local config before any registration) is still
-	// configured on this agent.
+	// Configured reports whether identifier's device is in the local config.
 	Configured func(identifier string) bool
 	// Log receives drop and spool failure lines; nil means slog.Default().
 	Log *slog.Logger
 }
 
 // Uploader delivers recordings: open, segments in index order, complete, one
-// request in flight per recording. Each entry has its own next-attempt time
-// and the entry due first is served. Segments unacknowledged after AckTimeout
-// or handed over while no mux is up go to the spool. Run owns every request
-// goroutine; the handoff methods are safe for concurrent use.
+// request in flight per recording, the entry due first served first.
+// Segments unacknowledged after AckTimeout, or handed over while no mux is
+// up, go to the spool. Run owns every request goroutine; the handoff methods
+// are safe for concurrent use.
 //
-// Lock order: an entry's io lock, then mu. No spool call runs with mu held:
-// Run performs the spool work its decisions queue after releasing mu, and a
-// handoff writes with only its own entry's io lock held, so one recording's
-// disk I/O never delays another recording's handoff.
+// Lock order: an entry's io lock, then mu. No spool call runs under mu: Run
+// does its queued spool work after releasing mu, and a handoff writes under
+// its entry's io lock only, so one recording's disk I/O never delays another.
 type Uploader struct {
 	spool      *Spool
 	client     func(string) (Client, error)
@@ -167,8 +164,7 @@ type result struct {
 	err    error
 }
 
-// NewUploader returns an uploader; Resume hands it the spool's entries and
-// Run starts its delivery.
+// NewUploader returns an Uploader; call Resume, then Run.
 func NewUploader(cfg UploaderConfig) *Uploader {
 	log := cfg.Log
 	if log == nil {
@@ -201,15 +197,13 @@ func NewUploader(cfg UploaderConfig) *Uploader {
 	}
 }
 
-// Resume takes over the entries of the spool's start-up scan; call it once,
-// before Run. Each entry repeats its open to learn the server's segments and
-// chain, sends its spooled segments from the server's count on and
-// completes; one without complete fields completes incomplete with reason
-// agent_restart, or final when its final segment was the last delivered. A
-// segment file at the sealed count, written by a crash before its meta write,
-// is adopted with the hash of its content, as is each contiguous one after
-// it. Any other segment file below the acknowledged count or past the sealed
-// count is removed.
+// Resume takes over the spool's start-up scan; call it once, before Run. Each
+// entry repeats its open to learn the server's count and chain, sends its
+// spooled segments from that count on, then completes. An entry without
+// complete fields completes final when its final segment was the last
+// delivered, else incomplete with agent_restart. Segment files from the sealed
+// count on, left by a crash before their meta write, are adopted while
+// contiguous; other files outside Acked..Sealed-1 are removed.
 func (u *Uploader) Resume(scan Scan) {
 	now := u.now()
 	for _, en := range scan.Entries {
@@ -256,20 +250,17 @@ func (u *Uploader) adoptSegment(e *upload, idx uint32) bool {
 	return true
 }
 
-// Handoff is the recorder's side of one recording: segments in index order,
-// then End.
+// Handoff is the recorder's side of one recording: segments in index order, then End.
 type Handoff struct {
 	u *Uploader
 	e *upload
 }
 
-// BeginOpen writes m as the entry's meta.json, hands the recording over and
-// sends the open now, ahead of any open or complete the uploader has not
-// started on that device: the first open creates the recording from
-// m.Certificate, which verifies only within its short validity, so a queued
-// open could come too late. m carries no segment yet. On failure it removes
-// the entry and returns the error; the caller decides whether the session
-// runs unrecorded.
+// BeginOpen writes m, without segments, as the entry's meta.json, hands the
+// recording over and sends the open at once, ahead of any open or complete
+// the uploader has not started on that device: the first open creates the
+// recording from m.Certificate, which is valid only briefly. On failure it
+// removes the entry and returns the error.
 func (u *Uploader) BeginOpen(ctx context.Context, m Meta) (*Handoff, error) {
 	if m.Sealed != 0 || m.Acked != 0 || m.Complete != nil {
 		return nil, fmt.Errorf("%w: begin with segments or completion", ErrHandoff)
@@ -398,8 +389,8 @@ func (h *Handoff) Segment(seg Segment) error {
 }
 
 // End hands over the complete fields; done.Segments is the count of segments
-// handed over. A recording the uploader dropped, or completed early because a
-// segment was lost, returns ErrNoEntry.
+// handed over. A recording the uploader dropped, or cut because a segment was
+// lost, returns ErrNoEntry.
 func (h *Handoff) End(done Completion) error {
 	u, e := h.u, h.e
 	e.io.Lock()
@@ -807,6 +798,11 @@ func (u *Uploader) applyLocked(r result) {
 		u.backoffLocked(e, 0)
 		return
 	}
+	if !ref.Signed {
+		// The edge may have made it: no answer, the data stays.
+		u.backoffLocked(e, ref.RetryAfter)
+		return
+	}
 	switch ref.Status {
 	case http.StatusNotFound, http.StatusGone, http.StatusRequestEntityTooLarge:
 		u.dropLocked(e, slog.LevelWarn, "recording dropped by the server", ref.Code)
@@ -841,10 +837,18 @@ func (u *Uploader) acceptLocked(e *upload, r result) {
 		u.resyncLocked(e, r.res)
 		return
 	case opComplete:
-		u.removeEntryLocked(e)
+		if done := e.meta.Complete; done != nil && r.res.Segments == done.Segments && bytes.Equal(r.res.Chain, done.FinalHash) {
+			u.removeEntryLocked(e)
+			return
+		}
+		u.receiptMismatchLocked(e, r)
 		return
 	}
 	if r.index == e.meta.Acked {
+		if r.res.Segments != r.index+1 || !bytes.Equal(r.res.Chain, e.nextChain()) {
+			u.receiptMismatchLocked(e, r)
+			return
+		}
 		u.ackLocked(e)
 	}
 	e.meta.LastAcceptedAt = now
@@ -875,9 +879,8 @@ func (u *Uploader) resumeLocked(e *upload, res Result) {
 	m.Hashes = nil
 }
 
-// resyncLocked moves the entry to the server's segment count after an open:
-// what the server holds is dropped and delivery resumes at its count, after
-// checking that its chain matches the hashes held for that range.
+// resyncLocked acknowledges the segments an open reports the server holds,
+// after checking its chain against the hashes held for them.
 func (u *Uploader) resyncLocked(e *upload, res Result) {
 	m := &e.meta
 	if res.Segments > m.Sealed || res.Segments < m.Acked {
@@ -900,13 +903,12 @@ func (u *Uploader) resyncLocked(e *upload, res Result) {
 	}
 }
 
-// cutLocked completes the entry at its acknowledged count when the segment to
-// send next was lost (a crash before it reached the spool, or a spooled file
-// that failed its read-back, see errSegmentLost) or a resumed entry has no
-// complete fields. That is incomplete, unless the crash came after the final
-// segment was delivered: then only End's meta write is missing and the
-// recording is whole. The segments past that count are dropped with the entry
-// once complete is accepted.
+// cutLocked completes the entry at its acknowledged count when the next
+// segment to send was lost (errSegmentLost, or a crash before it reached the
+// spool) or a resumed entry has no complete fields. The completion is
+// incomplete unless the crash came after the final segment was delivered,
+// when only End's meta write is missing. Segments past the count go with the
+// entry once complete is accepted.
 func (u *Uploader) cutLocked(e *upload, now time.Time) {
 	m := &e.meta
 	if m.Acked < m.Sealed {
@@ -934,15 +936,31 @@ func (u *Uploader) cutLocked(e *upload, now time.Time) {
 	e.cut = true
 }
 
+// receiptMismatchLocked keeps the data of a verified receipt whose count or
+// chain is not the local one at that request, and learns the server's state
+// through the next open.
+func (u *Uploader) receiptMismatchLocked(e *upload, r result) {
+	u.log.Warn("recording receipt does not match the local chain",
+		slog.String("recording", e.meta.ID), slog.Uint64("index", uint64(r.index)), slog.Uint64("segments", uint64(r.res.Segments)))
+	e.opened = false
+	u.backoffLocked(e, 0)
+}
+
+// nextChain is the chain over the acknowledged segments and segment
+// meta.Acked, which must be sealed.
+func (e *upload) nextChain() []byte {
+	chain := e.meta.AckedChain
+	if len(chain) == 0 {
+		chain = nil
+	}
+	return ChainStep(chain, [32]byte(e.meta.Hashes[0]))
+}
+
 // ackLocked records the server's acknowledgement of segment meta.Acked.
 func (u *Uploader) ackLocked(e *upload) {
 	m := &e.meta
 	idx := m.Acked
-	chain := m.AckedChain
-	if len(chain) == 0 {
-		chain = nil
-	}
-	m.AckedChain = ChainStep(chain, [32]byte(m.Hashes[0]))
+	m.AckedChain = e.nextChain()
 	m.Hashes = m.Hashes[1:]
 	m.Acked++
 	if ms, ok := e.mem[idx]; ok {
@@ -965,11 +983,11 @@ func (u *Uploader) backoffLocked(e *upload, floor time.Duration) {
 	e.next = u.now().Add(d)
 }
 
-// spill writes the entry's segments marked spilling (with all, every segment in
-// memory) to the spool, then its meta. A refused write pins the segment in
-// memory. It runs on Run's goroutine (or after Run's requests ended), so no
-// acknowledgement or cut changes mem during the writes, and the entry's io lock
-// keeps its handoffs out.
+// spill writes the entry's segments marked spilling, or with all every
+// in-memory segment, to the spool, then its meta; a refused write pins the
+// segment in memory. It runs on Run's goroutine or after Run's requests
+// ended, so no ack or cut changes mem during the writes, and the entry's io
+// lock keeps handoffs out.
 func (u *Uploader) spill(e *upload, all bool) {
 	e.io.Lock()
 	defer e.io.Unlock()

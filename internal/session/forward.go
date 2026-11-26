@@ -64,10 +64,9 @@ var unixForwardSupported = runtime.GOOS != "windows"
 var errForwardRecording = errors.New(CodeRecordingUnavailable)
 
 // forwardEvent is one "p" event of a connection's forwards recording. Op is
-// listen or unlisten for a remote listener, open or close for one forwarded
-// connection. Result is "ok" or the refusal's code on listen and open; In
-// and Out (bytes from the client toward the target, and back) are set on
-// close only.
+// listen or unlisten for a remote listener, open or close for a forwarded
+// connection. Result is "ok" or the refusal code on listen and open; In and
+// Out, the bytes toward the target and back, are set on close.
 type forwardEvent struct {
 	Op     string `json:"op"`
 	Dir    string `json:"dir"`
@@ -97,10 +96,9 @@ type remoteListener struct {
 	ready chan struct{}
 }
 
-// forwarder is one connection's port forwarding: its networking helper,
-// started at the first allowed forward and owned by the connection, its
-// forwards recording, and its remote listeners. Lock order: conn.mu, then
-// Server.mu.
+// forwarder is one connection's port forwarding: the networking helper,
+// started at the first allowed forward, the forwards recording and the remote
+// listeners. Lock order: conn.mu, then Server.mu.
 type forwarder struct {
 	c  *conn
 	sc *ssh.ServerConn
@@ -268,7 +266,7 @@ func (f *forwarder) ensure() (*launcher.ForwardClient, error) {
 	}
 	f.client, f.session, f.rec, f.recAttempted = client, sess, rec, attempted
 	c.mu.Unlock()
-	rec.start(time.Now(), defaultCols, defaultRows)
+	rec.start(time.Now(), defaultCols, defaultRows, "", nil)
 	f.wg.Go(func() { f.watch(client, rec) })
 	return client, nil
 }
@@ -364,9 +362,9 @@ func (f *forwarder) untrack(fc launcher.ForwardConn) {
 	f.c.mu.Unlock()
 }
 
-// end runs when the connection's end is decided: it cancels dials in flight
-// and ends the helper, which closes its listeners. Relays end as the SSH
-// connection closes.
+// end runs once the connection's end is decided. It cancels dials in flight
+// and ends the helper, which closes its listeners; each relay ends when the
+// SSH connection closes.
 func (f *forwarder) end() {
 	f.endOnce.Do(func() {
 		close(f.stop)
@@ -492,8 +490,7 @@ func (f *forwarder) local(nc ssh.NewChannel) {
 	})
 }
 
-// relayAndRecord relays one forward and records its close with the bytes
-// each way.
+// relayAndRecord relays one forward and records its close with the byte counts.
 func (f *forwarder) relayAndRecord(ch ssh.Channel, fc launcher.ForwardConn, closeEv forwardEvent) {
 	var in, out int64
 	if f.track(fc, closeEv.Dir == "remote") {
@@ -596,8 +593,7 @@ func (f *forwarder) listen(r *ssh.Request) (bool, []byte) {
 		(*hook)(f, l)
 	}
 	c.mu.Lock()
-	// A resume may have disallowed remote forwarding since the request was
-	// checked.
+	// A resume may have disallowed remote forwarding after the check above.
 	denied := !f.allowed(true)
 	full = c.ended || f.countListeners() >= maxRemoteListeners
 	if !full && !denied {
@@ -643,7 +639,7 @@ func (f *forwarder) listenerAddr(l *remoteListener, bound uint16) string {
 	return net.JoinHostPort(host, strconv.Itoa(int(bound)))
 }
 
-// forget removes l from the listener table; false when it was not there.
+// forget removes l from f.listeners; false when it was not there.
 func (f *forwarder) forget(l *remoteListener) bool {
 	f.c.mu.Lock()
 	defer f.c.mu.Unlock()
@@ -657,9 +653,8 @@ func (f *forwarder) forget(l *remoteListener) bool {
 	return found
 }
 
-// cancelListen serves a cancel request: the listener named by the bind
-// address and port (the bound one for a port 0 request) or by the path
-// closes.
+// cancelListen closes the listener a cancel request names by bind address and
+// port (the bound port for a port 0 request) or by path.
 func (f *forwarder) cancelListen(r *ssh.Request) bool {
 	var key string
 	if r.Type == reqCancelTCPIPForward {
@@ -765,9 +760,8 @@ func (a activityWriter) Write(p []byte) (int, error) {
 }
 
 // relay copies between an SSH forward channel and its connection until both
-// directions ended (each end's EOF half-closes the other) or either fails,
-// then closes both. in counts bytes from the client toward the target, out
-// bytes back.
+// directions end (each EOF half-closes the other) or either fails, then closes
+// both. in counts the bytes toward the target, out the bytes back.
 func (c *conn) relay(ch ssh.Channel, fc launcher.ForwardConn) (in, out int64) {
 	done := make(chan struct{})
 	go func() {

@@ -13,7 +13,7 @@ import (
 // decrypt and inflate every segment, and parse the concatenated asciicast.
 func TestRecordedSessionDecrypts(t *testing.T) {
 	sealer, priv := newTestSealer(t)
-	w := NewWriter(testStart, 80, 24)
+	w := NewWriter(testStart, 80, 24, "", nil)
 	seg := NewSegmenter(w.Header())
 	var plains [][]byte
 	add := func(at time.Time, lines ...[]byte) {

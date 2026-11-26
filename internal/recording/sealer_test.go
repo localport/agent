@@ -8,7 +8,6 @@ import (
 	"crypto/hpke"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -22,7 +21,6 @@ import (
 
 const testID = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
 
-// testSessionID is the connection the test recordings belong to.
 const testSessionID = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60"
 
 // newTestSealer returns a sealer for testID and the team private key its
@@ -65,10 +63,9 @@ func sealRaw(t *testing.T, dek []byte, index uint32, final bool, codec byte, pad
 
 var errBadPadding = errors.New("bad padded payload")
 
-// openSegment decrypts obj with dek as segment index with the given final
-// flag, building nonce and AAD from the contract, checks the padded payload
-// (length within it, padme size, zero padding) and returns the inflated
-// plaintext.
+// openSegment decrypts obj as segment index with the contract's nonce and
+// AAD, checks the padded payload (length, padme size, zero padding) and
+// returns the inflated plaintext.
 func openSegment(t *testing.T, dek []byte, index uint32, final bool, obj []byte) ([]byte, error) {
 	t.Helper()
 	if len(obj) < 2+chacha20poly1305.Overhead || obj[0] != 2 {
@@ -380,13 +377,9 @@ func TestSignVerifies(t *testing.T) {
 	s, _ := newTestSealer(t)
 	sum := s.KeySHA256()
 	digest := OpenDigest(s.ID(), testSessionID, s.WrappedDEK(), sum[:])
-	sig, err := Sign(key, digest)
+	der, err := Sign(key, digest)
 	if err != nil {
 		t.Fatal(err)
-	}
-	der, err := base64.RawURLEncoding.DecodeString(sig)
-	if err != nil {
-		t.Fatalf("signature is not unpadded base64url: %v", err)
 	}
 	if !ecdsa.VerifyASN1(&key.PublicKey, digest, der) {
 		t.Fatal("signature does not verify against the digest")

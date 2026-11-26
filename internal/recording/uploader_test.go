@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,18 +73,45 @@ func (c *fakeClock) Advance(d time.Duration) {
 }
 
 // fakeEdge is an in-memory Client: every request waits for the test's reply.
+// It keeps the hash of each segment sent, so ok answers a receipt with the
+// chain an honest server holds.
 type fakeEdge struct {
 	up    atomic.Bool
 	calls chan *edgeCall
+
+	mu     sync.Mutex
+	hashes map[string]map[uint32][32]byte
+	// held is what answerOpen said the server holds of a recording.
+	held map[string]Result
+}
+
+// chain is the chain over id's first n segments: those answerOpen said the
+// server holds, then those the edge received; nil when one is missing.
+func (f *fakeEdge) chain(id string, n uint32) []byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var chain []byte
+	start := uint32(0)
+	if h, ok := f.held[id]; ok && h.Segments <= n {
+		chain, start = h.Chain, h.Segments
+	}
+	for i := start; i < n; i++ {
+		h, ok := f.hashes[id][i]
+		if !ok {
+			return nil
+		}
+		chain = ChainStep(chain, h)
+	}
+	return chain
 }
 
 type edgeCall struct {
-	op    string
-	id    string
-	index uint32
-	hash  [32]byte
-	done  Completion
-	// reason is the reason a failed open reports.
+	edge   *fakeEdge
+	op     string
+	id     string
+	index  uint32
+	hash   [32]byte
+	done   Completion
 	reason string
 	reply  chan edgeReply
 }
@@ -101,7 +129,19 @@ func (f *fakeEdge) lookup(string) (Client, error) {
 }
 
 func (f *fakeEdge) do(ctx context.Context, c *edgeCall) (Result, error) {
+	c.edge = f
 	c.reply = make(chan edgeReply, 1)
+	if c.op == "segment" || c.op == "spooled" {
+		f.mu.Lock()
+		if f.hashes == nil {
+			f.hashes = map[string]map[uint32][32]byte{}
+		}
+		if f.hashes[c.id] == nil {
+			f.hashes[c.id] = map[uint32][32]byte{}
+		}
+		f.hashes[c.id][c.index] = c.hash
+		f.mu.Unlock()
+	}
 	select {
 	case f.calls <- c:
 	case <-ctx.Done():
@@ -166,12 +206,19 @@ func (f *fakeEdge) expectNone(t *testing.T) {
 	}
 }
 
+// ok answers c with the receipt an honest server signs: segments and the
+// chain over them (a complete's own final hash).
 func ok(c *edgeCall, segments uint32) {
-	c.reply <- edgeReply{res: Result{Status: "ok", Segments: segments}}
+	res := Result{Segments: segments, Chain: c.edge.chain(c.id, segments)}
+	if c.op == "complete" {
+		res.Chain = c.done.FinalHash
+	}
+	c.reply <- edgeReply{res: res}
 }
 
+// refuse answers c with a signed refusal.
 func refuse(c *edgeCall, status int, code string, retryAfter time.Duration) {
-	c.reply <- edgeReply{err: &Refusal{Status: status, Code: code, RetryAfter: retryAfter}}
+	c.reply <- edgeReply{err: &Refusal{Status: status, Code: code, RetryAfter: retryAfter, Signed: true}}
 }
 
 type uploaderFixture struct {
@@ -455,8 +502,7 @@ func TestUploaderClientUpWakesEntriesWaitingForTheMux(t *testing.T) {
 	ok(f.edge.expect(t, "spooled", spoolID1, 0), 1)
 }
 
-// A request of each kind the edge never answers ends at its deadline and
-// backs off.
+// Each request kind the edge never answers ends at its deadline and backs off.
 func TestUploaderRequestEndsAtItsDeadline(t *testing.T) {
 	short := func(u *Uploader) { u.requestTimeout = func(int) time.Duration { return 300 * time.Millisecond } }
 	t.Run("open", func(t *testing.T) {
@@ -547,7 +593,7 @@ func TestUploaderOutOfOrderResyncsThroughOpen(t *testing.T) {
 	f.waitBackoff(t, spoolID1)
 	f.clock.Advance(minBackoff)
 	open := f.edge.expect(t, "open", spoolID1, 0)
-	open.reply <- edgeReply{res: Result{Status: "ok", Segments: 1, Chain: chainOf(segs[0])}}
+	open.reply <- edgeReply{res: Result{Segments: 1, Chain: chainOf(segs[0])}}
 	ok(f.edge.expect(t, "segment", spoolID1, 1), 2)
 	ok(f.edge.expect(t, "segment", spoolID1, 2), 3)
 }
@@ -562,7 +608,7 @@ func TestUploaderOpenOfANewRecordingWithSegmentsFails(t *testing.T) {
 		errc <- err
 	}()
 	open := f.edge.expect(t, "open", spoolID1, 0)
-	open.reply <- edgeReply{res: Result{Status: "ok", Segments: 1, Chain: chainOf(testSeg(0, 64))}}
+	open.reply <- edgeReply{res: Result{Segments: 1, Chain: chainOf(testSeg(0, 64))}}
 	if err := <-errc; err == nil {
 		t.Fatal("BeginOpen accepted an open that answered segments")
 	}
@@ -571,20 +617,108 @@ func TestUploaderOpenOfANewRecordingWithSegmentsFails(t *testing.T) {
 	}
 }
 
-func TestUploaderRefusalsDropTheEntry(t *testing.T) {
-	cases := []struct {
+// dropRefusals are the signed refusals that drop an entry.
+var dropRefusals = []struct {
+	status int
+	code   string
+}{
+	{http.StatusNotFound, CodeNotFound},
+	{http.StatusGone, CodeClosed},
+	{http.StatusRequestEntityTooLarge, CodeLimit},
+	{http.StatusBadRequest, CodeBadRequest},
+	{http.StatusUnauthorized, CodeProofInvalid},
+	{http.StatusConflict, CodeMismatch},
+	{http.StatusConflict, CodeConflict},
+}
+
+// An unsigned refusal, which the edge can make, is no answer: on every drop
+// path, and on out-of-order, the entry and its segment stay and the same
+// request is sent again.
+func TestUploaderUnsignedRefusalsKeepTheEntry(t *testing.T) {
+	cases := append(slices.Clone(dropRefusals), struct {
 		status int
 		code   string
-	}{
-		{http.StatusNotFound, CodeNotFound},
-		{http.StatusGone, CodeClosed},
-		{http.StatusRequestEntityTooLarge, CodeLimit},
-		{http.StatusBadRequest, CodeBadRequest},
-		{http.StatusUnauthorized, CodeProofInvalid},
-		{http.StatusConflict, CodeMismatch},
-		{http.StatusConflict, CodeConflict},
-	}
+	}{http.StatusConflict, CodeOutOfOrder})
 	for _, tc := range cases {
+		t.Run(tc.code, func(t *testing.T) {
+			f := startUploader(t, false)
+			h := f.begin(t, spoolID1, PolicyBestEffort)
+			handSegment(t, h, testSeg(0, 64))
+			f.edge.expect(t, "segment", spoolID1, 0).reply <- edgeReply{err: &Refusal{Status: tc.status, Code: tc.code}}
+			f.waitBackoff(t, spoolID1)
+			if f.entryGone(spoolID1) {
+				t.Fatal("an unsigned refusal dropped the entry")
+			}
+			f.clock.Advance(minBackoff)
+			ok(f.edge.expect(t, "segment", spoolID1, 0), 1)
+			handSegment(t, h, testSeg(1, 64))
+		})
+	}
+}
+
+// Behind an edge that answers every request with an unsigned refusal, the
+// segments stay until the spool cap refuses the next one with ErrSpoolFull,
+// which ends a Strict session (session TestRecorderStopsOnASpoolRefusal).
+func TestUploaderLyingEdgeFillsTheSpoolToItsCap(t *testing.T) {
+	f := startUploader(t, false)
+	h := f.begin(t, spoolID1, PolicyStrict)
+	handSegment(t, h, testSeg(0, 64))
+	f.edge.expect(t, "segment", spoolID1, 0).reply <- edgeReply{err: &Refusal{Status: http.StatusNotFound, Code: CodeNotFound}}
+	f.waitBackoff(t, spoolID1)
+	f.clock.Advance(AckTimeout)
+	waitFor(t, "unanswered segment spooled", func() bool { return f.spooled(spoolID1, 0) })
+	if err := f.spool.CreateEntry(testMeta(spoolID2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.spool.WriteSegment(spoolID2, Segment{Index: 0, Object: make([]byte, SpoolCap-f.spool.Used())}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Segment(testSeg(1, 64)); !errors.Is(err, ErrSpoolFull) {
+		t.Fatalf("Segment at the spool cap = %v, want ErrSpoolFull", err)
+	}
+	if !f.spooled(spoolID1, 0) || f.entryGone(spoolID1) {
+		t.Fatal("the unanswered segment left the spool")
+	}
+}
+
+// A verified receipt whose count or chain is not the local one at that
+// request deletes nothing: the segment stays, delivery learns the server's
+// state through open and sends the segment again.
+func TestUploaderSegmentReceiptMustMatchTheLocalChain(t *testing.T) {
+	for name, res := range map[string]Result{
+		"lower count":  {},
+		"higher count": {Segments: 2, Chain: chainOf(testSeg(0, 64), testSeg(1, 64))},
+		"other chain":  {Segments: 1, Chain: chainOf(testSeg(1, 64))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := startUploader(t, false)
+			h := f.begin(t, spoolID1, PolicyBestEffort)
+			handSegment(t, h, testSeg(0, 64))
+			f.edge.expect(t, "segment", spoolID1, 0).reply <- edgeReply{res: res}
+			f.waitBackoff(t, spoolID1)
+			f.clock.Advance(minBackoff)
+			answerOpen(f.edge.expect(t, "open", spoolID1, 0), 0, nil)
+			ok(f.edge.expect(t, "segment", spoolID1, 0), 1)
+		})
+	}
+}
+
+// A verified complete receipt for another count or final hash keeps the entry.
+func TestUploaderCompleteReceiptMustMatchTheCompletion(t *testing.T) {
+	f := startUploader(t, false)
+	h := f.begin(t, spoolID1, PolicyBestEffort)
+	if err := h.End(Completion{EndedAt: fixtureStart, Final: true}); err != nil {
+		t.Fatal(err)
+	}
+	f.edge.expect(t, "complete", spoolID1, 0).reply <- edgeReply{res: Result{Segments: 1, Chain: chainOf(testSeg(0, 64))}}
+	f.waitBackoff(t, spoolID1)
+	if f.entryGone(spoolID1) {
+		t.Fatal("a complete receipt for another count removed the entry")
+	}
+}
+
+func TestUploaderRefusalsDropTheEntry(t *testing.T) {
+	for _, tc := range dropRefusals {
 		t.Run(tc.code, func(t *testing.T) {
 			f := startUploader(t, false)
 			h := f.begin(t, spoolID1, PolicyBestEffort)
@@ -789,8 +923,16 @@ func seedEntry(t *testing.T, m Meta, spooled ...Segment) string {
 	return dir
 }
 
+// answerOpen answers an open with the server's segments and chain, which the
+// edge's later receipts build on.
 func answerOpen(c *edgeCall, segments uint32, chain []byte) {
-	c.reply <- edgeReply{res: Result{Status: "open", Segments: segments, Chain: chain}}
+	c.edge.mu.Lock()
+	if c.edge.held == nil {
+		c.edge.held = map[string]Result{}
+	}
+	c.edge.held[c.id] = Result{Segments: segments, Chain: chain}
+	c.edge.mu.Unlock()
+	c.reply <- edgeReply{res: Result{Segments: segments, Chain: chain}}
 }
 
 func wantCompletion(t *testing.T, c *edgeCall, want Completion) {
@@ -836,8 +978,7 @@ func TestUploaderRestartRemovesSegmentsItCannotAdopt(t *testing.T) {
 	})
 }
 
-// The final segment is on disk, and named final in the meta, before it can be
-// sent.
+// The final segment is spooled, and named final in the meta, before it is sent.
 func TestUploaderSpoolsTheFinalSegmentBeforeSendingIt(t *testing.T) {
 	f := startUploader(t, false)
 	h := f.begin(t, spoolID1, PolicyBestEffort)

@@ -7,7 +7,6 @@ import (
 	"crypto/hpke"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -103,7 +102,6 @@ func NewSealer(id string, teamPublicKey []byte) (*Sealer, error) {
 	return &Sealer{id: id, dek: dek, wrappedDEK: wrapped, keySHA256: sha256.Sum256(teamPublicKey)}, nil
 }
 
-// ID returns the recording id.
 func (s *Sealer) ID() string { return s.id }
 
 // WrappedDEK returns the HPKE-wrapped DEK. Callers must not modify it.
@@ -112,7 +110,6 @@ func (s *Sealer) WrappedDEK() []byte { return s.wrappedDEK }
 // KeySHA256 returns SHA-256 of the team public key the DEK was wrapped to.
 func (s *Sealer) KeySHA256() [sha256.Size]byte { return s.keySHA256 }
 
-// Sealed returns the number of segments sealed so far.
 func (s *Sealer) Sealed() uint32 { return s.next }
 
 // FinalHash returns the chain value of the last sealed segment, empty when
@@ -167,9 +164,8 @@ func (s *Sealer) Discard() {
 	s.zw, s.deflated = nil, bytes.Buffer{}
 }
 
-// compress returns raw deflate of plaintext at level 6, or plaintext with
-// CodecNone when deflate is not smaller. The deflate output is valid until
-// the next call.
+// compress returns raw deflate of plaintext, or plaintext with CodecNone when
+// deflate is not smaller. The deflate output is valid until the next call.
 func (s *Sealer) compress(plaintext []byte) (byte, []byte, error) {
 	s.deflated.Reset()
 	if s.zw == nil {
@@ -287,14 +283,13 @@ func CompleteDigest(id string, wrappedDEK []byte, c Completion) []byte {
 }
 
 // Sign signs digest with signer (the key of the certificate the carrying
-// session mux presented) and returns the ASN.1 DER signature in unpadded
-// base64url, the wire form of the "signature" field.
-func Sign(signer crypto.Signer, digest []byte) (string, error) {
+// session mux presented) and returns the ASN.1 DER signature.
+func Sign(signer crypto.Signer, digest []byte) ([]byte, error) {
 	sig, err := signer.Sign(rand.Reader, digest, crypto.SHA256)
 	if err != nil {
-		return "", fmt.Errorf("recording: sign: %w", err)
+		return nil, fmt.Errorf("recording: sign: %w", err)
 	}
-	return base64.RawURLEncoding.EncodeToString(sig), nil
+	return sig, nil
 }
 
 func lengthPrefixed(dst, b []byte) []byte {

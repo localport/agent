@@ -9,6 +9,7 @@ import (
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/ports"
+	"github.com/localport/agent/internal/recording"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/tunnel"
 
@@ -91,6 +92,9 @@ type DeviceSpec struct {
 	ClipboardNotices *tunnel.ClipboardNotices
 	// HintRevoked receives the session CA key ids a RegisterAck names revoked.
 	HintRevoked func(kids []string)
+	// RecordingAnswers verifies the device's signed recording answers; nil
+	// sends no recording.
+	RecordingAnswers *recording.AnswerKeys
 	// OnStatus receives the device tunnel's status on every change; it must not block.
 	OnStatus func(tunnel.Status)
 	// FlushRecordings waits for the device's recordings to reach the server

@@ -47,7 +47,7 @@ var b64 = base64.RawURLEncoding
 func recordVectorSession(t *testing.T) recordingVectors {
 	t.Helper()
 	sealer, priv := newTestSealer(t)
-	w := NewWriter(testStart, 80, 24)
+	w := NewWriter(testStart, 80, 24, "xterm-256color", nil)
 	seg := NewSegmenter(w.Header())
 	var plains [][]byte
 	add := func(at time.Time, lines ...[]byte) {

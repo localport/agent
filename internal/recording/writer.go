@@ -13,26 +13,28 @@ import (
 // never exceeds MaxPlaintext.
 const MaxLine = MaxPlaintext - 128
 
-// Writer encodes a session channel as asciicast v3 lines. It records output,
-// resize, exit, marker, files-log ("f") and port forward ("p") events only;
-// input has no entry point. Event times come from the caller, so tests drive it
-// with a fake clock. A Writer is not safe for concurrent use.
+// Writer encodes a session channel as asciicast v3 lines: output, resize,
+// exit, marker, files-log ("f") and port forward ("p") events. Input is never
+// recorded. A Writer is not safe for concurrent use.
 type Writer struct {
 	start      time.Time
 	cols, rows uint16
-	// emittedMs is the sum of every interval written so far. Each interval
-	// is the rounded real elapsed time minus this sum, so rounding errors do
-	// not accumulate (error diffusion).
+	// emittedMs is the sum of the intervals written. Each interval is the
+	// rounded elapsed time minus it, so rounding errors do not accumulate.
 	emittedMs int64
-	// partial holds the bytes of a UTF-8 sequence cut at the end of the last
-	// Output, joined to the next one.
-	partial []byte
+	// partial holds a UTF-8 sequence cut at the end of the last Output.
+	partial  []byte
+	termType string
+	command  *string
 }
 
-// NewWriter returns a Writer for a session that started at start with a
-// terminal of cols x rows.
-func NewWriter(start time.Time, cols, rows uint16) *Writer {
-	return &Writer{start: start, cols: cols, rows: rows}
+// NewWriter returns a Writer for a session started at start on a cols x rows
+// terminal. termType is the pty-req TERM, empty without a PTY; command is an
+// exec's command line ("" for a login shell on pipes), nil for other kinds.
+// The header carries both so a player can tell an exec's bare-LF output from
+// a terminal session.
+func NewWriter(start time.Time, cols, rows uint16, termType string, command *string) *Writer {
+	return &Writer{start: start, cols: cols, rows: rows, termType: termType, command: command}
 }
 
 // Header returns the asciicast v3 header line that opens segment 0.
@@ -41,8 +43,16 @@ func (w *Writer) Header() []byte {
 	b = strconv.AppendUint(b, uint64(w.cols), 10)
 	b = append(b, `,"rows":`...)
 	b = strconv.AppendUint(b, uint64(w.rows), 10)
+	if w.termType != "" {
+		b = append(b, `,"type":`...)
+		b = append(b, jsonString([]byte(w.termType))...)
+	}
 	b = append(b, `},"timestamp":`...)
 	b = strconv.AppendInt(b, w.start.Unix(), 10)
+	if w.command != nil {
+		b = append(b, `,"command":`...)
+		b = append(b, jsonString([]byte(*w.command))...)
+	}
 	return append(b, "}\n"...)
 }
 
@@ -103,9 +113,8 @@ func (w *Writer) File(at time.Time, event []byte) []byte {
 	return eventLine(w.interval(at), 'f', jsonString(event))
 }
 
-// Forward returns the "p" line of one port forward event at at: an asciicast
-// v3 extension event whose data is the event's JSON object as a string. The
-// caller passes a validated event; forwarded bytes are never recorded.
+// Forward returns the "p" line of a validated port forward event, encoded as
+// File encodes its event. Forwarded bytes are never recorded.
 func (w *Writer) Forward(at time.Time, event []byte) []byte {
 	return eventLine(w.interval(at), 'p', jsonString(event))
 }
@@ -162,8 +171,7 @@ func incompleteTail(b []byte) int {
 	return len(b)
 }
 
-// eventLine formats [interval, "code", data] with the interval in seconds at
-// millisecond precision.
+// eventLine formats [interval, "code", data] with the interval in seconds, three decimals.
 func eventLine(ms int64, code byte, jsonData []byte) []byte {
 	b := make([]byte, 0, len(jsonData)+24)
 	b = append(b, '[')

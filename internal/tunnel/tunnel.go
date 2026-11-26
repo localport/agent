@@ -25,6 +25,7 @@ import (
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/ports"
 	"github.com/localport/agent/internal/proto"
+	"github.com/localport/agent/internal/recording"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/transport"
 
@@ -41,10 +42,9 @@ const (
 	sessionDrainTimeout   = 5 * time.Second
 	maxBackoff            = 30 * time.Second
 	maxRedirectHops       = 5
-	// controlStableAfter is how long a control session stays up before its
-	// end starts the reconnect backoff over, as the muxes do
-	// (sessionMuxStableAfter): an edge that accepts each registration and
-	// drops it at once is redialled at a growing backoff.
+	// controlStableAfter is how long a control session must stay up for its
+	// end to reset the reconnect backoff, as with the muxes, so an edge that
+	// drops each registration at once is redialled at a growing backoff.
 	controlStableAfter = sessionMuxStableAfter
 
 	// copyBufferSize is the per-direction proxy buffer, the io.Copy default.
@@ -144,8 +144,8 @@ type Info struct {
 // The label argument of every method is the tunnel's EventKey: the device
 // identity of a device tunnel, the label of a tunnel.
 type EventHandler interface {
-	// OnStart runs once when Run starts, before any other event of the
-	// tunnel, naming the display label of the EventKey key.
+	// OnStart runs once when Run starts, before any other event, with the
+	// display label of key.
 	OnStart(key, label string)
 	OnStateChange(label string, from, to State)
 	OnConnected(label string, info Info)
@@ -183,9 +183,7 @@ type RequestInfo struct {
 	StartedAt time.Time
 }
 
-// ActiveConn is a snapshot of one live edge↔local proxy. The byte counts
-// are loaded from atomics, so a snapshot taken mid-transfer reflects the
-// bytes seen up to that instant.
+// ActiveConn is a snapshot of one live connection between edge and local service.
 type ActiveConn struct {
 	ID        string
 	Local     string
@@ -267,6 +265,9 @@ type Options struct {
 	// HintRevoked receives RegisterAck.revoked_ticket_kids of a successful
 	// registration. It runs on Run's goroutine and must not block.
 	HintRevoked func(kids []string)
+	// RecordingAnswers verifies the device's signed recording answers. Without
+	// it the session mux publishes no recording client.
+	RecordingAnswers *recording.AnswerKeys
 	// OnStatus receives the tunnel's status on every change. It runs on the
 	// tunnel's goroutines and must not block.
 	OnStatus func(Status)
@@ -299,8 +300,7 @@ type Tunnel struct {
 	sleep func(context.Context, time.Duration) bool
 	// after times the reconnect and hinted refusal waits; tests replace it.
 	after func(time.Duration) <-chan time.Time
-	// rolloverEvery is how often a device session checks for a pending
-	// certificate to register with.
+	// rolloverEvery is rolloverCheckInterval; tests shorten it.
 	rolloverEvery time.Duration
 
 	state   atomic.Int32
@@ -742,8 +742,7 @@ func (t *Tunnel) closeActiveConns() {
 	}
 }
 
-// ackReceived, when set, runs after a successful RegisterAck and before the
-// cancellation check; tests stop the tunnel there.
+// ackReceived is a test hook run after a successful RegisterAck, before the cancellation check.
 var ackReceived func(xctx context.Context)
 
 // connect dials the edge and exchanges Register and RegisterAck, following up
@@ -869,7 +868,7 @@ func (t *Tunnel) connect(ctx context.Context, attempt int) error {
 			if presented != nil {
 				t.opts.Credential.Registered(presented)
 			}
-			// Close connections to ports the new session no longer serves.
+			// Close connections to ports this session does not serve.
 			t.closeConnsForPorts(closedPorts)
 			t.hintRevokedTicketKeys(ack.RevokedTicketKids)
 			return nil
@@ -964,10 +963,10 @@ func (t *Tunnel) liveSessions() int {
 }
 
 // runSession serves one registered session and returns when it ends,
-// reporting whether its loops all returned within sessionDrainTimeout (the
-// receive loop no longer reads the connection). sessionDone is a parameter
-// because Run replaces t.disconnected on each iteration. The local wait group
-// covers the session loops. Data goroutines end through closeActiveConns.
+// reporting whether every loop returned within sessionDrainTimeout, so the
+// receive loop stopped reading the connection. sessionDone is passed in
+// because Run replaces t.disconnected each iteration. closeActiveConns ends
+// the data goroutines.
 func (t *Tunnel) runSession(ctx context.Context, sessionDone <-chan struct{}) bool {
 	var loops sync.WaitGroup
 	loops.Go(func() { t.heartbeatLoop(sessionDone) })
@@ -1106,6 +1105,8 @@ func (t *Tunnel) interruptReader() {
 	raw := t.raw
 	t.mu.RUnlock()
 	if raw != nil {
+		// Not closed on failure: the session closes raw after its mux. The
+		// reader then wakes at the bounded deadline it set before its Recv.
 		_ = raw.SetReadDeadline(time.Now())
 	}
 }
@@ -1167,7 +1168,6 @@ func (t *Tunnel) dispatch(msgType proto.MessageType, body []byte, sessionDone <-
 			_ = c.SendHeartbeatAck(hb.Timestamp)
 		}
 
-	// SetActive is a no-op. The edge handles fanout routing.
 	case proto.MsgHeartbeatAck, proto.MsgSetActive:
 		// Edge liveness and dispatch hints. No action.
 
@@ -1615,8 +1615,7 @@ func (t *Tunnel) setState(s State) bool {
 	// with the old Since.
 	t.statusMu.Lock()
 	old := State(t.state.Load())
-	// Once stopped, never transition back to a transient state. This keeps
-	// late-arriving events from re-arming a tunnel that should stay dead.
+	// A stopped tunnel stays stopped, whatever event arrives late.
 	if old == s || old == StateStopped {
 		t.statusMu.Unlock()
 		return false
@@ -1840,14 +1839,13 @@ func (t *Tunnel) registerPayload(nonce string) *proto.RegisterPayload {
 	t.registeredFDA = fda
 	t.mu.Unlock()
 	return &proto.RegisterPayload{
-		Token:        t.opts.Token,
-		Kind:         t.opts.Kind,
-		Protocol:     t.opts.Protocol,
-		ClientName:   t.opts.ClientName,
-		AllowedPorts: wirePortRanges(t.opts.AllowPorts),
-		Timestamp:    time.Now().Unix(),
-		Nonce:        nonce,
-		// GOOS/GOARCH of the build, for example "darwin/arm64".
+		Token:           t.opts.Token,
+		Kind:            t.opts.Kind,
+		Protocol:        t.opts.Protocol,
+		ClientName:      t.opts.ClientName,
+		AllowedPorts:    wirePortRanges(t.opts.AllowPorts),
+		Timestamp:       time.Now().Unix(),
+		Nonce:           nonce,
 		AgentVersion:    t.opts.AgentVersion,
 		AgentOS:         runtime.GOOS + "/" + runtime.GOARCH,
 		ResumeSessionID: resumeID,

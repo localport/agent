@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -13,11 +12,11 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/recording"
 )
 
-// Recording request targets and headers on the session mux (PROTOCOL.md,
-// recording wire).
+// Recording requests on the session mux (docs/PROTOCOL.md, "Session recording").
 const (
 	recordingOpenPath     = "/v1/recording/open"
 	recordingSegmentPath  = "/v1/recording/segment"
@@ -27,11 +26,12 @@ const (
 	recordingSegmentIndexHeader  = "Localport-Segment-Index"
 	recordingSegmentSHA256Header = "Localport-Segment-Sha256"
 	recordingFailedHeader        = "Localport-Recording-Failed"
+	requestSignatureHeader       = "Localport-Request-Signature"
+	requestIssuedHeader          = "Localport-Request-Issued"
 	recordingSessionHeader       = "Localport-Recording-Session"
 	sessionChannelsHeader        = "Localport-Session-Channels"
 
-	// recordingMaxResponse bounds every recording response body the agent
-	// reads.
+	// recordingMaxResponse bounds each recording response body read.
 	recordingMaxResponse = 4 << 10
 
 	// In-flight requests per conn, within the edge's 22 streams: 2 segment
@@ -44,13 +44,16 @@ const (
 )
 
 // RecordingClient sends recording requests on one session mux conn and
-// implements recording.Client. Open and complete are signed when sent with
-// the key of the certificate that conn presented. Its slots belong to the
-// conn: a request waiting for one returns recording.ErrNoSessionMux once
+// implements recording.Client. Each attempt carries a request signature made
+// with the key of the certificate that conn presented, and only an answer the
+// control plane signed for that attempt (keys) counts. Its slots belong to
+// the conn: a request waiting for one returns recording.ErrNoSessionMux once
 // the conn is gone. Safe for concurrent use.
 type RecordingClient struct {
 	cc     *http.ClientConn
 	signer crypto.Signer
+	keys   *recording.AnswerKeys
+	now    func() time.Time
 	closed <-chan struct{}
 
 	// open is held by opens only, so a complete cannot delay a live open.
@@ -62,10 +65,12 @@ type RecordingClient struct {
 
 var _ recording.Client = (*RecordingClient)(nil)
 
-func newRecordingClient(connCtx context.Context, cc *http.ClientConn, signer crypto.Signer) *RecordingClient {
+func newRecordingClient(connCtx context.Context, cc *http.ClientConn, signer crypto.Signer, keys *recording.AnswerKeys) *RecordingClient {
 	return &RecordingClient{
 		cc:         cc,
 		signer:     signer,
+		keys:       keys,
+		now:        time.Now,
 		closed:     connCtx.Done(),
 		open:       make(chan struct{}, recordingOpenSlots),
 		background: make(chan struct{}, recordingBackgroundSlots),
@@ -86,20 +91,43 @@ func (t *Tunnel) RecordingClient() (*RecordingClient, error) {
 }
 
 type recordingOpenBody struct {
-	WrappedDEK  string `json:"wrapped_dek"`
-	Signature   string `json:"signature"`
-	Certificate string `json:"certificate,omitempty"`
-	SessionID   string `json:"session_id"`
+	WrappedDEK       string `json:"wrapped_dek"`
+	Signature        string `json:"signature"`
+	Certificate      string `json:"certificate,omitempty"`
+	SessionID        string `json:"session_id"`
+	RequestSignature string `json:"request_signature"`
+	IssuedUnix       int64  `json:"issued_unix"`
 }
 
 type recordingCompleteBody struct {
-	Segments   uint32 `json:"segments"`
-	FinalHash  string `json:"final_hash"`
-	EndedAt    int64  `json:"ended_at"`
-	Incomplete bool   `json:"incomplete"`
-	Final      bool   `json:"final"`
-	Reason     string `json:"reason"`
-	Signature  string `json:"signature"`
+	Segments         uint32 `json:"segments"`
+	FinalHash        string `json:"final_hash"`
+	EndedAt          int64  `json:"ended_at"`
+	Incomplete       bool   `json:"incomplete"`
+	Final            bool   `json:"final"`
+	Reason           string `json:"reason"`
+	Signature        string `json:"signature"`
+	RequestSignature string `json:"request_signature"`
+	IssuedUnix       int64  `json:"issued_unix"`
+}
+
+// pendingAnswer is what a request's answer must bind and state: the attempt's
+// request proof, the segment index a refusal names (0 except on a segment)
+// and the final flag of its receipt (set for a complete and a failed open).
+type pendingAnswer struct {
+	id    string
+	proof recording.RequestProof
+	index uint32
+	final bool
+}
+
+// signRequest signs one attempt of a request of recording id with payload.
+func (c *RecordingClient) signRequest(id string, payload []byte, index uint32, final bool) (pendingAnswer, error) {
+	proof, err := recording.SignRequest(c.signer, c.keys.Team, id, c.now(), payload)
+	if err != nil {
+		return pendingAnswer{}, fmt.Errorf("sign recording request: %w", err)
+	}
+	return pendingAnswer{id: id, proof: proof, index: index, final: final}, nil
 }
 
 // Open sends the signed open of recording id of connection sessionID.
@@ -112,16 +140,22 @@ func (c *RecordingClient) Open(ctx context.Context, id, sessionID string, wrappe
 	if err != nil {
 		return recording.Result{}, fmt.Errorf("sign recording open: %w", err)
 	}
+	want, err := c.signRequest(id, recording.OpenRequest(sessionID, wrappedDEK, certificate, sig), 0, false)
+	if err != nil {
+		return recording.Result{}, err
+	}
 	body, err := json.Marshal(recordingOpenBody{
-		WrappedDEK:  base64.RawURLEncoding.EncodeToString(wrappedDEK),
-		Signature:   sig,
-		Certificate: base64.RawURLEncoding.EncodeToString(certificate),
-		SessionID:   sessionID,
+		WrappedDEK:       base64.RawURLEncoding.EncodeToString(wrappedDEK),
+		Signature:        base64.RawURLEncoding.EncodeToString(sig),
+		Certificate:      base64.RawURLEncoding.EncodeToString(certificate),
+		SessionID:        sessionID,
+		RequestSignature: base64.RawURLEncoding.EncodeToString(want.proof.Signature),
+		IssuedUnix:       want.proof.IssuedUnix,
 	})
 	if err != nil {
 		return recording.Result{}, err
 	}
-	return c.sendControl(ctx, c.open, recordingOpenPath, id, body, true, channelHeaders(sessionID, channels))
+	return c.sendControl(ctx, c.open, recordingOpenPath, want, body, channelHeaders(sessionID, channels))
 }
 
 // OpenFailed sends the signed report that recording id never started: an open
@@ -132,10 +166,16 @@ func (c *RecordingClient) OpenFailed(ctx context.Context, f recording.FailedOpen
 	if err != nil {
 		return recording.Result{}, fmt.Errorf("sign recording failed open: %w", err)
 	}
+	want, err := c.signRequest(f.ID, recording.FailedOpenRequest(f.SessionID, f.Reason, sig), 0, true)
+	if err != nil {
+		return recording.Result{}, err
+	}
 	body, err := json.Marshal(recordingOpenBody{
-		Signature:   sig,
-		Certificate: base64.RawURLEncoding.EncodeToString(f.Certificate),
-		SessionID:   f.SessionID,
+		Signature:        base64.RawURLEncoding.EncodeToString(sig),
+		Certificate:      base64.RawURLEncoding.EncodeToString(f.Certificate),
+		SessionID:        f.SessionID,
+		RequestSignature: base64.RawURLEncoding.EncodeToString(want.proof.Signature),
+		IssuedUnix:       want.proof.IssuedUnix,
 	})
 	if err != nil {
 		return recording.Result{}, err
@@ -145,11 +185,11 @@ func (c *RecordingClient) OpenFailed(ctx context.Context, f recording.FailedOpen
 		headers = http.Header{}
 	}
 	headers.Set(recordingFailedHeader, f.Reason)
-	return c.sendControl(ctx, c.background, recordingOpenPath, f.ID, body, false, headers)
+	return c.sendControl(ctx, c.background, recordingOpenPath, want, body, headers)
 }
 
-// channelHeaders carries a live start's cumulative channel count; nil for an
-// open that has none.
+// channelHeaders returns the headers of a live start's channel count, nil
+// when channels is not positive.
 func channelHeaders(sessionID string, channels int32) http.Header {
 	if channels <= 0 {
 		return nil
@@ -166,19 +206,25 @@ func (c *RecordingClient) Complete(ctx context.Context, id string, wrappedDEK []
 	if err != nil {
 		return recording.Result{}, fmt.Errorf("sign recording complete: %w", err)
 	}
+	want, err := c.signRequest(id, recording.CompleteRequest(done, sig), 0, true)
+	if err != nil {
+		return recording.Result{}, err
+	}
 	body, err := json.Marshal(recordingCompleteBody{
-		Segments:   done.Segments,
-		FinalHash:  base64.RawURLEncoding.EncodeToString(done.FinalHash),
-		EndedAt:    done.EndedAt.Unix(),
-		Incomplete: done.Incomplete,
-		Final:      done.Final,
-		Reason:     done.Reason,
-		Signature:  sig,
+		Segments:         done.Segments,
+		FinalHash:        base64.RawURLEncoding.EncodeToString(done.FinalHash),
+		EndedAt:          done.EndedAt.Unix(),
+		Incomplete:       done.Incomplete,
+		Final:            done.Final,
+		Reason:           done.Reason,
+		Signature:        base64.RawURLEncoding.EncodeToString(sig),
+		RequestSignature: base64.RawURLEncoding.EncodeToString(want.proof.Signature),
+		IssuedUnix:       want.proof.IssuedUnix,
 	})
 	if err != nil {
 		return recording.Result{}, err
 	}
-	return c.sendControl(ctx, c.background, recordingCompletePath, id, body, false, nil)
+	return c.sendControl(ctx, c.background, recordingCompletePath, want, body, nil)
 }
 
 // PutSegment sends a live session's segment of recording id.
@@ -209,6 +255,10 @@ func (c *RecordingClient) putSegment(ctx context.Context, id string, seg recordi
 		return recording.Result{}, err
 	}
 	defer release()
+	want, err := c.signRequest(id, recording.SegmentRequest(seg.Index, uint32(len(seg.Object)), seg.Hash[:]), seg.Index, false)
+	if err != nil {
+		return recording.Result{}, err
+	}
 	req, err := newSessionMuxRequest(ctx, http.MethodPut, recordingSegmentPath, bytes.NewReader(seg.Object))
 	if err != nil {
 		return recording.Result{}, err
@@ -216,10 +266,12 @@ func (c *RecordingClient) putSegment(ctx context.Context, id string, seg recordi
 	req.Header.Set(recordingIDHeader, id)
 	req.Header.Set(recordingSegmentIndexHeader, strconv.FormatUint(uint64(seg.Index), 10))
 	req.Header.Set(recordingSegmentSHA256Header, base64.RawURLEncoding.EncodeToString(seg.Hash[:]))
-	return c.roundTrip(req, false)
+	req.Header.Set(requestSignatureHeader, base64.RawURLEncoding.EncodeToString(want.proof.Signature))
+	req.Header.Set(requestIssuedHeader, strconv.FormatInt(want.proof.IssuedUnix, 10))
+	return c.roundTrip(req, want)
 }
 
-func (c *RecordingClient) sendControl(ctx context.Context, slots chan struct{}, path, id string, body []byte, wantChain bool, headers http.Header) (recording.Result, error) {
+func (c *RecordingClient) sendControl(ctx context.Context, slots chan struct{}, path string, want pendingAnswer, body []byte, headers http.Header) (recording.Result, error) {
 	release, err := c.acquire(ctx, slots)
 	if err != nil {
 		return recording.Result{}, err
@@ -232,8 +284,8 @@ func (c *RecordingClient) sendControl(ctx context.Context, slots chan struct{}, 
 	for name, values := range headers {
 		req.Header[name] = values
 	}
-	req.Header.Set(recordingIDHeader, id)
-	return c.roundTrip(req, wantChain)
+	req.Header.Set(recordingIDHeader, want.id)
+	return c.roundTrip(req, want)
 }
 
 // acquire takes a slot of slots, waiting until one frees, ctx ends or the
@@ -249,7 +301,7 @@ func (c *RecordingClient) acquire(ctx context.Context, slots chan struct{}) (fun
 	}
 }
 
-func (c *RecordingClient) roundTrip(req *http.Request, wantChain bool) (recording.Result, error) {
+func (c *RecordingClient) roundTrip(req *http.Request, want pendingAnswer) (recording.Result, error) {
 	resp, err := c.cc.RoundTrip(req)
 	if err != nil {
 		return recording.Result{}, fmt.Errorf("%w: %w", recording.ErrTransport, err)
@@ -262,48 +314,41 @@ func (c *RecordingClient) roundTrip(req *http.Request, wantChain bool) (recordin
 	if len(raw) > recordingMaxResponse {
 		return recording.Result{}, fmt.Errorf("%w: answer %d over %d bytes", recording.ErrTransport, resp.StatusCode, recordingMaxResponse)
 	}
-	return parseRecordingAnswer(resp.StatusCode, raw, wantChain)
+	return c.parseAnswer(req.Context(), resp.StatusCode, raw, want)
 }
 
-// parseRecordingAnswer classifies an answer. A refusal counts only when it
-// carries a known code at that code's status, so a 408 is a transport failure
-// the uploader retries, not a 400 refusal that drops the recording.
-func parseRecordingAnswer(status int, raw []byte, wantChain bool) (recording.Result, error) {
+// parseAnswer classifies an answer. A 200 counts only through its signed
+// receipt for want. A refusal carries a known code at that code's status, so
+// a 408 is a transport failure, not a 400 refusal; it is Signed only through
+// its signed refusal for want, and otherwise only delays the retry.
+func (c *RecordingClient) parseAnswer(ctx context.Context, status int, raw []byte, want pendingAnswer) (recording.Result, error) {
+	now := c.now()
 	if status == http.StatusOK {
 		var a struct {
-			Status   string  `json:"status"`
-			Segments uint32  `json:"segments"`
-			Chain    *string `json:"chain"`
+			Receipt *identity.SignedDocument `json:"receipt"`
 		}
-		if json.Unmarshal(raw, &a) != nil || a.Status == "" {
+		if json.Unmarshal(raw, &a) != nil {
 			return recording.Result{}, fmt.Errorf("%w: unreadable 200 answer", recording.ErrTransport)
 		}
-		res := recording.Result{Status: a.Status, Segments: a.Segments}
-		if wantChain {
-			if a.Chain == nil {
-				return recording.Result{}, fmt.Errorf("%w: open answer without chain", recording.ErrTransport)
-			}
-			chain, err := base64.RawURLEncoding.Strict().DecodeString(*a.Chain)
-			if err != nil || (a.Segments == 0) != (len(chain) == 0) || (len(chain) != 0 && len(chain) != sha256.Size) {
-				return recording.Result{}, fmt.Errorf("%w: open answer with a malformed chain", recording.ErrTransport)
-			}
-			res.Chain = chain
-		}
-		return res, nil
+		return c.keys.Receipt(ctx, a.Receipt, want.id, want.proof, want.final, now)
 	}
 	var r struct {
-		Code       string `json:"code"`
-		RetryAfter uint32 `json:"retry_after"`
+		Code       string                   `json:"code"`
+		RetryAfter uint32                   `json:"retry_after"`
+		Refusal    *identity.SignedDocument `json:"refusal"`
 	}
 	if json.Unmarshal(raw, &r) != nil {
 		return recording.Result{}, fmt.Errorf("%w: unreadable %d answer", recording.ErrTransport, status)
 	}
-	if want, ok := recording.Status(r.Code); !ok || want != status {
+	retryAfter := time.Duration(r.RetryAfter) * time.Second
+	if r.Refusal != nil {
+		if ref, err := c.keys.Refusal(ctx, r.Refusal, want.id, want.proof, want.index, now); err == nil {
+			ref.RetryAfter = retryAfter
+			return recording.Result{}, ref
+		}
+	}
+	if code, ok := recording.Status(r.Code); !ok || code != status {
 		return recording.Result{}, fmt.Errorf("%w: edge answered %d with code %q", recording.ErrTransport, status, r.Code)
 	}
-	return recording.Result{}, &recording.Refusal{
-		Status:     status,
-		Code:       r.Code,
-		RetryAfter: time.Duration(r.RetryAfter) * time.Second,
-	}
+	return recording.Result{}, &recording.Refusal{Status: status, Code: r.Code, RetryAfter: retryAfter}
 }

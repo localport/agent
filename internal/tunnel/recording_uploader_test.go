@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
-	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -64,15 +63,7 @@ func signatureOf(t *testing.T, r recordingRequest) string {
 // open and complete signed with the new certificate's key.
 func TestRecordingUploaderResumesAfterRenewal(t *testing.T) {
 	edge := newFakeSessionEdge(t)
-	rec := newRecordingEdge(func(r recordingRequest) (int, string) {
-		switch r.path {
-		case recordingOpenPath:
-			return http.StatusOK, `{"status":"open","segments":0,"chain":""}`
-		case recordingSegmentPath:
-			return http.StatusOK, `{"status":"open","segments":1}`
-		}
-		return http.StatusOK, `{"status":"complete","segments":1}`
-	})
+	rec := newRecordingEdge(newHonestAtlas(t))
 	edge.recording = rec.serve
 	oldKey, oldPresented := testDeviceKey(t)
 	newKey, newPresented := testDeviceKey(t)
