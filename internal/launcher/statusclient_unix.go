@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -80,19 +81,66 @@ var statusTrustedIDs = func() (uid, gid uint32, err error) {
 // the endpoint does not exist or does not answer, ErrStatusDenied that this
 // account may not reach it.
 func ReadStatus(ctx context.Context) ([]byte, error) {
-	if err := checkStatusSocket(statusSocket); err != nil {
-		return nil, err
-	}
 	ctx, cancel := context.WithTimeout(ctx, statusReadTimeout)
 	defer cancel()
-	conn, err := (Client{Path: statusSocket}).dial(ctx)
-	if errors.Is(err, fs.ErrPermission) {
-		return nil, ErrStatusDenied
-	}
+	conn, err := dialStatus(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
+	return readStatusDocument(conn)
+}
+
+// DialStatus opens the status endpoint as ReadStatus does and returns the
+// connection as a file, for root to hand to the agent account's process,
+// which the endpoint's mode shuts out. The launcher checked this process's
+// credentials at accept and writes the reply at once; ReadStatusFrom reads
+// it. The caller owns the file.
+func DialStatus(ctx context.Context) (*os.File, error) {
+	ctx, cancel := context.WithTimeout(ctx, statusReadTimeout)
+	defer cancel()
+	conn, err := dialStatus(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	f, err := conn.File()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	return f, nil
+}
+
+// ReadStatusFrom reads the status document from a connection DialStatus
+// opened, with ReadStatus's size and time limits, and closes f.
+func ReadStatusFrom(f *os.File) ([]byte, error) {
+	conn, err := net.FileConn(f)
+	f.Close()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(statusReadTimeout)); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	return readStatusDocument(conn)
+}
+
+// dialStatus connects to the status endpoint after checkStatusSocket.
+func dialStatus(ctx context.Context) (*net.UnixConn, error) {
+	if err := checkStatusSocket(statusSocket); err != nil {
+		return nil, err
+	}
+	conn, err := (Client{Path: statusSocket}).dial(ctx)
+	if errors.Is(err, fs.ErrPermission) {
+		return nil, ErrStatusDenied
+	}
+	return conn, err
+}
+
+// readStatusDocument reads one status document of at most MaxStatusFrame
+// bytes until the launcher closes the connection.
+func readStatusDocument(conn io.Reader) ([]byte, error) {
 	raw, err := io.ReadAll(io.LimitReader(conn, MaxStatusFrame+1))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)

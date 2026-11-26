@@ -55,19 +55,6 @@ func printStatusHeader(ctx context.Context, w io.Writer) error {
 	return nil
 }
 
-// runRootStatus is status for root on the system layout: root prints the
-// header, then runs the rest as the agent account, which owns the device
-// keys (printStatusDevices in the agent child).
-func runRootStatus(args []string) error {
-	if len(args) > 1 {
-		return runAsAgentAccount(args, os.Stdin, os.Stdout)
-	}
-	if err := printStatusHeader(context.Background(), os.Stdout); err != nil {
-		return err
-	}
-	return runAsAgentAccount(args, os.Stdin, os.Stdout)
-}
-
 // printStatusDevices prints the config, its devices and the launcher's state
 // to an account that can read the system config, and the status document's
 // devices alone to one that cannot.
@@ -269,6 +256,12 @@ func describeRow(row *status.Device) string {
 // statusReaders names who may read the device status.
 const statusReaders = "root or group " + security.StatusGroup + "; an elevated prompt on Windows"
 
+// rootStatusError is root's reason the status endpoint could not be read,
+// which root's status passes to the agent account's part.
+type rootStatusError string
+
+func (e rootStatusError) Error() string { return string(e) }
+
 // statusUnavailable explains a failed status read.
 func statusUnavailable(err error) string {
 	switch {
@@ -278,6 +271,9 @@ func statusUnavailable(err error) string {
 		return "this account may not read the device status (" + statusReaders + ")"
 	case errors.Is(err, launcher.ErrUnavailable):
 		return "status unavailable: the session launcher is not running"
+	}
+	if fromRoot, ok := errors.AsType[rootStatusError](err); ok {
+		return string(fromRoot)
 	}
 	return "status unavailable: " + userText(err)
 }

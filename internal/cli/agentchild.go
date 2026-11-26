@@ -40,23 +40,21 @@ var asAgentChild bool
 // agentChildCommands are the commands a child runs whole, with root's argv,
 // and the store parts of root commands: enrol of `up <join-token>`, purge of
 // `service uninstall --purge`, set-pins of `set`, devices of `up`, `down` and
-// `set`.
-var agentChildCommands = []string{"run", "status", "identity", "login", "setup", "access", "enrol", "purge", "set-pins", "devices"}
+// `set`, status-devices of `status`.
+var agentChildCommands = []string{"run", "status", "identity", "login", "setup", "access", "enrol", "purge", "set-pins", "devices", statusDevicesCommand}
 
 // storePartCommands are the agentChildCommands that are a part of a root
 // command, never a command of their own.
-var storePartCommands = []string{"enrol", "purge", "set-pins", "devices"}
+var storePartCommands = []string{"enrol", "purge", "set-pins", "devices", statusDevicesCommand}
 
-// needsAgentChild reports whether this process is root and file is the
-// system config, so the store must be reached through the agent account.
-// Never on Windows (no euid 0): the elevated Administrator writes the
-// identity directory directly with a DACL that grants the device service.
+// needsAgentChild reports whether root works on the system config, so devices
+// are served and agent state written through the agent account. Never on
+// Windows: the elevated Administrator writes the state directory itself.
 func needsAgentChild(file config.LocalConfigFile) bool {
 	return file.System && agentChildRoot()
 }
 
-// agentChildRoot is euid 0. The package's tests pin it to false, so they keep
-// the in-process path under any euid.
+// agentChildRoot reports euid 0; tests pin it false to stay in process.
 var agentChildRoot = func() bool { return os.Geteuid() == 0 }
 
 // currentEUID is os.Geteuid; tests set the euid runAgentChild sees.
@@ -99,6 +97,8 @@ func runAgentChild(app *App, args []string) error {
 		return runSetPinsChild(args[1:])
 	case "devices":
 		return runDevicesChild(os.Stdout)
+	case statusDevicesCommand:
+		return runStatusDevicesChild(args[1:])
 	}
 	return app.Run(args)
 }
@@ -153,8 +153,7 @@ func enrolInStore(store *identity.Store, req enrolRequest) (enrolResult, error) 
 	}
 	material, err := enrolDevice(client, ctx, req.JoinToken, req.Wait, notice)
 	if err != nil {
-		// The error may quote the request. Keep the token out of terminals and
-		// logs.
+		// The error may quote the request; keep the token out of terminals and logs.
 		err = security.RedactError(err, req.JoinToken)
 		if mayHaveSpent(err) {
 			return enrolResult{}, errcode.WithRemedy(err, "if the control plane redeemed the token before this failure, "+joinTokenSpent)
@@ -282,8 +281,6 @@ func purgeStore(store *identity.Store) error {
 	return nil
 }
 
-// removeEmptyTeamDirs removes the team directories of root that hold
-// nothing any more.
 func removeEmptyTeamDirs(root string) error {
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -311,8 +308,7 @@ func removeEmptyTeamDirs(root string) error {
 	return nil
 }
 
-// keyFingerprint is the SHA-256 of the leaf certificate's public key, as
-// `sha256:<hex>`.
+// keyFingerprint returns the SHA-256 of the leaf's public key as `sha256:<hex>`.
 func keyFingerprint(certPEM []byte) (string, error) {
 	block, _ := pem.Decode(certPEM)
 	if block == nil || block.Type != "CERTIFICATE" {
@@ -327,8 +323,7 @@ func keyFingerprint(certPEM []byte) (string, error) {
 }
 
 // printFingerprints prints the key fingerprint of each device whose
-// credential this process can read: the agent account (the status child) or
-// the owner of a user store.
+// credential this process can read: root, which owns the system store.
 func printFingerprints(w io.Writer, devices []config.LocalDevice) {
 	store, err := currentInvoker(false).store()
 	if err != nil {

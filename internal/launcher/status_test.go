@@ -457,3 +457,64 @@ func must(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
+
+// fakeStatusEndpoint serves answer to each reader of a socket at a fresh
+// path that checkStatusSocket trusts, and returns the path.
+func fakeStatusEndpoint(t *testing.T, answer []byte) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "lp-hand-")
+	must(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	must(t, os.Chmod(dir, 0o755))
+	path := filepath.Join(dir, "status.sock")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	must(t, err)
+	t.Cleanup(func() { ln.Close() })
+	must(t, os.Chmod(path, 0o660))
+	prevPath, prevIDs := statusSocket, statusTrustedIDs
+	gid := socketGroup(t)
+	statusSocket = path
+	statusTrustedIDs = func() (uint32, uint32, error) { return uint32(os.Getuid()), gid, nil }
+	t.Cleanup(func() { statusSocket, statusTrustedIDs = prevPath, prevIDs })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = conn.Write(answer)
+			conn.Close()
+		}
+	}()
+	return path
+}
+
+// A connection DialStatus opened carries the document to whoever holds the
+// descriptor, after the socket's mode has shut every new reader out: root
+// hands it to the agent account, which the mode refuses.
+func TestDialStatusHandsTheDocumentOver(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root connects to any socket")
+	}
+	path := fakeStatusEndpoint(t, []byte("document"))
+	f, err := DialStatus(ctx(t))
+	must(t, err)
+	must(t, os.Chmod(path, 0))
+	if _, err := ReadStatus(ctx(t)); !errors.Is(err, ErrStatusDenied) {
+		t.Fatalf("a new reader after the mode changed: %v, want ErrStatusDenied", err)
+	}
+	raw, err := ReadStatusFrom(f)
+	if err != nil || string(raw) != "document" {
+		t.Fatalf("ReadStatusFrom = %q, %v; want the document", raw, err)
+	}
+}
+
+// ReadStatusFrom keeps ReadStatus's size limit.
+func TestReadStatusFromRefusesAnOversizedAnswer(t *testing.T) {
+	fakeStatusEndpoint(t, make([]byte, MaxStatusFrame+1))
+	f, err := DialStatus(ctx(t))
+	must(t, err)
+	if _, err := ReadStatusFrom(f); !errors.Is(err, ErrStatusFrame) {
+		t.Fatalf("ReadStatusFrom of %d bytes = %v, want ErrStatusFrame", MaxStatusFrame+1, err)
+	}
+}
