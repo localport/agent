@@ -137,8 +137,8 @@ func (u *Uploader) applyFailedOpenLocked(r result) {
 	limit := min(minBackoff<<min(f.attempt, 5), failedOpenMaxBackoff)
 	wait := minBackoff + u.jitter(limit-minBackoff+1)
 	f.attempt++
-	if refused {
-		wait = max(wait, ref.RetryAfter)
+	if refused && ref.Signed {
+		wait = max(wait, min(ref.RetryAfter, failedOpenMaxBackoff))
 	}
 	f.next = u.now().Add(wait)
 }

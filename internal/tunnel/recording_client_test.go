@@ -566,7 +566,8 @@ func TestRecordingAnswersAreClassified(t *testing.T) {
 		return answerJSON(t, map[string]any{"status": "recording", "segments": 4, "receipt": sd})
 	}
 	refusal := func(priv ed25519.PrivateKey, kid, id string, sig []byte, code string, index uint32) string {
-		sd := signedAnswer(priv, kid, identity.KindRecordingRefusal, id, sig, refusalPayload(code, index))
+		// The JSON retry_after is the edge's; only the signed 7 counts.
+		sd := signedAnswer(priv, kid, identity.KindRecordingRefusal, id, sig, refusalPayload(code, index, 7))
 		return answerJSON(t, map[string]any{"code": code, "retry_after": 42, "refusal": sd})
 	}
 
@@ -584,13 +585,19 @@ func TestRecordingAnswersAreClassified(t *testing.T) {
 			}
 			_, err := c.parseAnswer(t.Context(), status, []byte(body), want)
 			var ref *recording.Refusal
-			if !errors.As(err, &ref) || ref.Code != code || ref.Status != status || ref.Signed != signed || ref.RetryAfter != 42*time.Second {
+			wantRetry := time.Duration(0)
+			if signed {
+				wantRetry = 7 * time.Second
+			}
+			if !errors.As(err, &ref) || ref.Code != code || ref.Status != status || ref.Signed != signed || ref.RetryAfter != wantRetry {
 				t.Fatalf("%s at %d signed %v = %+v, want that refusal", code, status, signed, err)
 			}
 		}
 	}
 
 	// A refusal that does not verify for this request is an unsigned one.
+	noRetry := refusalPayload(recording.CodeNotFound, 3, 0)
+	noRetry = noRetry[:len(noRetry)-4]
 	for name, body := range map[string]string{
 		"forged":              refusal(otherPriv, testReceiptKID, testRecordingID, reqSig, recording.CodeNotFound, 3),
 		"unbound":             refusal(testReceiptPriv, testReceiptKID, testRecordingID, []byte("another attempt"), recording.CodeNotFound, 3),
@@ -598,6 +605,7 @@ func TestRecordingAnswersAreClassified(t *testing.T) {
 		"other index":         refusal(testReceiptPriv, testReceiptKID, testRecordingID, reqSig, recording.CodeNotFound, 2),
 		"unknown kid":         refusal(testReceiptPriv, "rk-2", testRecordingID, reqSig, recording.CodeNotFound, 3),
 		"unknown signed code": refusal(testReceiptPriv, testReceiptKID, testRecordingID, reqSig, "recording_mystery", 3),
+		"no retry_after":      answerJSON(t, map[string]any{"code": recording.CodeNotFound, "refusal": signedAnswer(testReceiptPriv, testReceiptKID, identity.KindRecordingRefusal, testRecordingID, reqSig, noRetry)}),
 	} {
 		t.Run("refusal "+name, func(t *testing.T) {
 			_, err := c.parseAnswer(t.Context(), http.StatusNotFound, []byte(strings.Replace(body, `"code":"recording_mystery"`, `"code":"recording_not_found"`, 1)), want)
@@ -617,7 +625,6 @@ func TestRecordingAnswersAreClassified(t *testing.T) {
 		{"unknown code", http.StatusServiceUnavailable, `{"code":"recording_mystery","retry_after":5}`},
 		{"code at another status", http.StatusBadRequest, `{"code":"recording_busy"}`},
 		{"refusal not json", http.StatusBadGateway, `bad gateway`},
-		{"negative retry", http.StatusTooManyRequests, `{"code":"recording_quota","retry_after":-1}`},
 		{"200 not json", http.StatusOK, `ok`},
 		{"200 unsigned", http.StatusOK, `{"status":"open","segments":1,"chain":"` + base64.RawURLEncoding.EncodeToString(chain) + `"}`},
 		{"receipt forged", http.StatusOK, receipt(otherPriv, testReceiptKID, testRecordingID, reqSig, receiptPayload(4, chain, false))},
@@ -628,7 +635,7 @@ func TestRecordingAnswersAreClassified(t *testing.T) {
 		{"chain with no segments", http.StatusOK, receipt(testReceiptPriv, testReceiptKID, testRecordingID, reqSig, receiptPayload(0, chain, false))},
 		{"no chain with segments", http.StatusOK, receipt(testReceiptPriv, testReceiptKID, testRecordingID, reqSig, receiptPayload(4, nil, false))},
 		{"trailing bytes", http.StatusOK, receipt(testReceiptPriv, testReceiptKID, testRecordingID, reqSig, append(receiptPayload(4, chain, false), 0))},
-		{"refusal as receipt", http.StatusOK, answerJSON(t, map[string]any{"receipt": signedAnswer(testReceiptPriv, testReceiptKID, identity.KindRecordingRefusal, testRecordingID, reqSig, refusalPayload(recording.CodeNotFound, 3))})},
+		{"refusal as receipt", http.StatusOK, answerJSON(t, map[string]any{"receipt": signedAnswer(testReceiptPriv, testReceiptKID, identity.KindRecordingRefusal, testRecordingID, reqSig, refusalPayload(recording.CodeNotFound, 3, 0))})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := c.parseAnswer(t.Context(), tc.status, []byte(tc.body), want)
@@ -682,7 +689,7 @@ func TestRecordingAnswerVerifiesUnderAReceiptKeyTheFetchAdds(t *testing.T) {
 	}
 
 	fetched.Store(false)
-	refusal := answerJSON(t, map[string]any{"code": recording.CodeNotFound, "refusal": signedAnswer(rotatedPriv, "rk-2", identity.KindRecordingRefusal, testRecordingID, reqSig, refusalPayload(recording.CodeNotFound, 3))})
+	refusal := answerJSON(t, map[string]any{"code": recording.CodeNotFound, "refusal": signedAnswer(rotatedPriv, "rk-2", identity.KindRecordingRefusal, testRecordingID, reqSig, refusalPayload(recording.CodeNotFound, 3, 0))})
 	_, err := c.parseAnswer(t.Context(), http.StatusNotFound, []byte(refusal), want)
 	var ref *recording.Refusal
 	if !errors.As(err, &ref) || !ref.Signed {

@@ -15,7 +15,6 @@ import (
 	"time"
 )
 
-// Uploader bounds and timings.
 const (
 	// AckTimeout is how long a sealed segment stays only in memory before it
 	// is written to the spool while unacknowledged.
@@ -30,6 +29,9 @@ const (
 	minBackoff  = time.Second
 	maxBackoff  = time.Minute
 	quotaJitter = 15 * time.Minute
+	// maxQuotaWait caps a signed quota retry_after (a quota resets at UTC
+	// midnight), so the entry still wakes for its LocalDeadline check.
+	maxQuotaWait = 24 * time.Hour
 
 	// A recording request, slot wait included, is bounded by requestBase plus
 	// its body at requestRate bytes per second.
@@ -799,8 +801,9 @@ func (u *Uploader) applyLocked(r result) {
 		return
 	}
 	if !ref.Signed {
-		// The edge may have made it: no answer, the data stays.
-		u.backoffLocked(e, ref.RetryAfter)
+		// The edge may have made it: no answer, the data stays, and its
+		// retry_after is not a floor.
+		u.backoffLocked(e, 0)
 		return
 	}
 	switch ref.Status {
@@ -817,7 +820,7 @@ func (u *Uploader) applyLocked(r result) {
 	case http.StatusBadRequest, http.StatusUnauthorized:
 		u.dropLocked(e, slog.LevelError, "recording dropped, server refused it", ref.Code)
 	case http.StatusTooManyRequests:
-		e.next = u.now().Add(ref.RetryAfter + u.jitter(quotaJitter+1))
+		e.next = u.now().Add(min(ref.RetryAfter, maxQuotaWait) + u.jitter(quotaJitter+1))
 	default:
 		u.backoffLocked(e, ref.RetryAfter)
 	}
@@ -979,7 +982,7 @@ func (u *Uploader) backoffLocked(e *upload, floor time.Duration) {
 		limit = min(maxBackoff, minBackoff<<e.attempt)
 	}
 	e.attempt++
-	d := max(minBackoff+u.jitter(limit-minBackoff+1), floor)
+	d := max(minBackoff+u.jitter(limit-minBackoff+1), min(floor, maxBackoff))
 	e.next = u.now().Add(d)
 }
 

@@ -139,7 +139,7 @@ func (k *AnswerKeys) Refusal(ctx context.Context, sd *identity.SignedDocument, i
 	if err != nil {
 		return nil, err
 	}
-	code, gotIndex := string(f.Field()), f.U32()
+	code, gotIndex, retryAfter := string(f.Field()), f.U32(), f.U32()
 	if err := f.Done(); err != nil {
 		return nil, fmt.Errorf("%w: malformed refusal", ErrTransport)
 	}
@@ -147,7 +147,7 @@ func (k *AnswerKeys) Refusal(ctx context.Context, sd *identity.SignedDocument, i
 	if !ok || gotIndex != index {
 		return nil, fmt.Errorf("%w: refusal of another request or with an unknown code", ErrTransport)
 	}
-	return &Refusal{Status: status, Code: code, Signed: true}, nil
+	return &Refusal{Status: status, Code: code, RetryAfter: time.Duration(retryAfter) * time.Second, Signed: true}, nil
 }
 
 // payload verifies sd as a document of kind for recording id bound to proof

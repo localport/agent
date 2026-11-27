@@ -333,22 +333,19 @@ func (c *RecordingClient) parseAnswer(ctx context.Context, status int, raw []byt
 		return c.keys.Receipt(ctx, a.Receipt, want.id, want.proof, want.final, now)
 	}
 	var r struct {
-		Code       string                   `json:"code"`
-		RetryAfter uint32                   `json:"retry_after"`
-		Refusal    *identity.SignedDocument `json:"refusal"`
+		Code    string                   `json:"code"`
+		Refusal *identity.SignedDocument `json:"refusal"`
 	}
 	if json.Unmarshal(raw, &r) != nil {
 		return recording.Result{}, fmt.Errorf("%w: unreadable %d answer", recording.ErrTransport, status)
 	}
-	retryAfter := time.Duration(r.RetryAfter) * time.Second
 	if r.Refusal != nil {
 		if ref, err := c.keys.Refusal(ctx, r.Refusal, want.id, want.proof, want.index, now); err == nil {
-			ref.RetryAfter = retryAfter
 			return recording.Result{}, ref
 		}
 	}
 	if code, ok := recording.Status(r.Code); !ok || code != status {
 		return recording.Result{}, fmt.Errorf("%w: edge answered %d with code %q", recording.ErrTransport, status, r.Code)
 	}
-	return recording.Result{}, &recording.Refusal{Status: status, Code: r.Code, RetryAfter: retryAfter}
+	return recording.Result{}, &recording.Refusal{Status: status, Code: r.Code}
 }

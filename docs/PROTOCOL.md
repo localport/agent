@@ -1417,9 +1417,10 @@ receipt key listed in the device's key set, as `receipt` on a `200` and
 `refusal` beside `code` on a refusal: `{ "document", "signature", "kid" }`.
 A `localport recording-receipt v1` document has payload `field(request)
 u32(segments) field(chain) u8(final)`, a `localport recording-refusal v1`
-document `field(request) field(code) u32(index)`; `request` is the SHA-256 of
-that attempt's request signature bytes, `index` the segment index of a segment
-request and 0 otherwise, and both name the recording id as subject
+document `field(request) field(code) u32(index) u32(retry_after)`; `request`
+is the SHA-256 of that attempt's request signature bytes, `index` the segment
+index of a segment request and 0 otherwise, `retry_after` the wait in seconds
+(0 when none), and both name the recording id as subject
 (`internal/recording/answer.go`). The agent acts on an answer only when it
 verifies under a receipt key of the stored set, names the recording, binds
 that attempt's request signature and, for a receipt, carries the operation's
@@ -1428,7 +1429,7 @@ the stored set does not list waits up to 3 seconds for a key fetch and is
 verified once more against the fetched set. Anything else, every
 refusal the edge decides included, is no answer: a `200` without a valid
 receipt is a transport failure, and a refusal without a valid signed refusal
-only delays the retry, by its `retry_after` when it has one. A segment receipt
+only delays the retry by the normal backoff. A segment receipt
 is acted on only when its count is the segment's index plus one and its chain
 equals the local chain over the segments up to it; a complete receipt only
 when its count and chain equal the completion's `segments` and `final_hash`.
@@ -1450,14 +1451,19 @@ retried with backoff from 1 s to 30 s on `recording_busy`,
 `recording_unavailable`, an unsigned refusal, a transport failure or no mux,
 ended by any other signed refusal, and dropped 10 minutes after queuing.
 
-A refusal is `{"code","retry_after","refusal"}`, `retry_after` in seconds on
-`429` and `503` only (5 on a `503` without one). A signed refusal counts with
-its signed code. Without one, the agent counts a refusal only with a known code
-at that code's status, as unsigned; anything else, `408` included, is a
-transport failure. The table below applies to signed refusals; an unsigned one
-backs off with `retry_after` as the floor and keeps the entry. Each request, the wait for its stream slot included, has a deadline of
-30 s plus its body length at 64 KiB/s; one that passes it is a transport
-failure.
+seconds on `429` and `503` only (5 on a `503` without one).
+
+- A signed refusal counts with its signed code and signed `retry_after`. The
+  agent never reads the JSON `retry_after`, which the edge could set. It caps
+  the signed value at 60 s as a backoff floor, 24 h as a quota wait and 30 s
+  as a failed-open floor. The table below applies to signed refusals.
+- An unsigned refusal counts only with a known code at that code's status,
+  backs off with no floor and keeps the entry. Anything else, `408`
+  included, is a transport failure.
+- Each request, the wait for its stream slot included, has a deadline of
+  30 s plus its body length at 64 KiB/s; past it the request is a transport
+  failure.
+
 
 | Status | Code | Agent |
 | ------ | ---- | ----- |
@@ -1468,9 +1474,9 @@ failure.
 | 409 | `recording_mismatch`, `recording_conflict` | drops the entry, error log |
 | 410 | `recording_closed` | drops the entry |
 | 413 | `recording_limit` | drops the entry |
-| 429 | `recording_quota` | waits `retry_after` plus 0 to 15 minutes of jitter, keeps the spool |
+| 429 | `recording_quota` | waits the signed `retry_after` (at most 24 h) plus 0 to 15 minutes of jitter, keeps the spool |
 | 502 | `recording_storage` | backoff |
-| 503 | `recording_busy`, `recording_unavailable` | backoff with `retry_after` as the floor |
+| 503 | `recording_busy`, `recording_unavailable` | backoff with the signed `retry_after` (at most 60 s) as the floor |
 
 Backoff is full jitter from 1 s to 60 s and also covers transport failures and a
 missing session mux; an entry that found no session mux is retried at once, with

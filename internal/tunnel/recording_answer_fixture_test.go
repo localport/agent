@@ -99,8 +99,8 @@ func receiptPayload(segments uint32, chain []byte, final bool) []byte {
 	return append(b, 0)
 }
 
-func refusalPayload(code string, index uint32) []byte {
-	return binary.BigEndian.AppendUint32(identity.AppendField(nil, []byte(code)), index)
+func refusalPayload(code string, index, retryAfter uint32) []byte {
+	return binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(identity.AppendField(nil, []byte(code)), index), retryAfter)
 }
 
 // receiptBody is a 200 body carrying a receipt for r.

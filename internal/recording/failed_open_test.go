@@ -91,6 +91,18 @@ func TestFailedOpenBacksOffWhileBusy(t *testing.T) {
 	f.edge.expect(t, "failed", spoolID1, 0)
 }
 
+// A signed busy retry_after is capped at failedOpenMaxBackoff.
+func TestFailedOpenCapsASignedRetryAfter(t *testing.T) {
+	f := startUploader(t, false)
+	f.u.ReportFailedOpen(testFailedOpen(spoolID1))
+	refuse(f.edge.expect(t, "failed", spoolID1, 0), http.StatusServiceUnavailable, CodeBusy, lyingRetryAfter)
+	waitFailedBackoff(t, f)
+	f.clock.Advance(failedOpenMaxBackoff - time.Nanosecond)
+	f.edge.expectNone(t)
+	f.clock.Advance(time.Nanosecond)
+	f.edge.expect(t, "failed", spoolID1, 0)
+}
+
 // Any other refusal ends the report.
 func TestFailedOpenStopsOnARefusal(t *testing.T) {
 	f := startUploader(t, false)
@@ -101,11 +113,11 @@ func TestFailedOpenStopsOnARefusal(t *testing.T) {
 }
 
 // An unsigned refusal, which the edge can make, is no answer: the report
-// stays and is sent again.
+// stays and goes out again after the minimum backoff, whatever its retry_after.
 func TestFailedOpenKeepsTheReportOnAnUnsignedRefusal(t *testing.T) {
 	f := startUploader(t, false)
 	f.u.ReportFailedOpen(testFailedOpen(spoolID1))
-	f.edge.expect(t, "failed", spoolID1, 0).reply <- edgeReply{err: &Refusal{Status: http.StatusGone, Code: CodeClosed}}
+	f.edge.expect(t, "failed", spoolID1, 0).reply <- edgeReply{err: &Refusal{Status: http.StatusGone, Code: CodeClosed, RetryAfter: lyingRetryAfter}}
 	waitFailedBackoff(t, f)
 	f.clock.Advance(time.Second)
 	ok(f.edge.expect(t, "failed", spoolID1, 0), 0)

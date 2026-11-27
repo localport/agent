@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -631,9 +632,12 @@ var dropRefusals = []struct {
 	{http.StatusConflict, CodeConflict},
 }
 
+// lyingRetryAfter is the largest retry_after the wire carries (uint32 seconds).
+const lyingRetryAfter = math.MaxUint32 * time.Second
+
 // An unsigned refusal, which the edge can make, is no answer: on every drop
-// path, and on out-of-order, the entry and its segment stay and the same
-// request is sent again.
+// path and on out-of-order, the entry and segment stay and the same request
+// goes out again after the minimum backoff, whatever its retry_after.
 func TestUploaderUnsignedRefusalsKeepTheEntry(t *testing.T) {
 	cases := append(slices.Clone(dropRefusals), struct {
 		status int
@@ -644,7 +648,7 @@ func TestUploaderUnsignedRefusalsKeepTheEntry(t *testing.T) {
 			f := startUploader(t, false)
 			h := f.begin(t, spoolID1, PolicyBestEffort)
 			handSegment(t, h, testSeg(0, 64))
-			f.edge.expect(t, "segment", spoolID1, 0).reply <- edgeReply{err: &Refusal{Status: tc.status, Code: tc.code}}
+			f.edge.expect(t, "segment", spoolID1, 0).reply <- edgeReply{err: &Refusal{Status: tc.status, Code: tc.code, RetryAfter: lyingRetryAfter}}
 			f.waitBackoff(t, spoolID1)
 			if f.entryGone(spoolID1) {
 				t.Fatal("an unsigned refusal dropped the entry")
@@ -765,6 +769,26 @@ func TestUploaderBusyBacksOffWithRetryAfterFloor(t *testing.T) {
 	// the 1 s minimum (minBackoff).
 	f.clock.Advance(time.Second)
 	f.edge.expect(t, "open", spoolID1, 0)
+}
+
+// A signed retry_after is capped: a busy floor at maxBackoff, a quota wait at
+// maxQuotaWait, where the entry wakes and LocalDeadline drops it.
+func TestUploaderCapsASignedRetryAfter(t *testing.T) {
+	f := resumeEmpty(t, false)
+	refuse(f.edge.expect(t, "open", spoolID1, 0), http.StatusServiceUnavailable, CodeBusy, lyingRetryAfter)
+	f.waitBackoff(t, spoolID1)
+	f.clock.Advance(maxBackoff - time.Nanosecond)
+	f.edge.expectNone(t)
+	f.clock.Advance(time.Nanosecond)
+	refuse(f.edge.expect(t, "open", spoolID1, 0), http.StatusTooManyRequests, CodeQuota, lyingRetryAfter)
+	f.waitBackoff(t, spoolID1)
+	f.clock.Advance(maxQuotaWait - time.Nanosecond)
+	f.edge.expectNone(t)
+	if f.entryGone(spoolID1) {
+		t.Fatal("dropped before the quota wait ended")
+	}
+	f.clock.Advance(time.Nanosecond)
+	waitFor(t, "deadline drop", func() bool { return f.entryGone(spoolID1) })
 }
 
 func TestUploaderEntryInBackoffDoesNotBlockAnother(t *testing.T) {
