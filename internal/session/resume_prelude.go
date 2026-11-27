@@ -14,72 +14,29 @@ import (
 	"io"
 	"net"
 
+	"github.com/localport/agent/internal/prelude"
 	"golang.org/x/crypto/ssh"
 )
 
-// The prelude runs on a session stream before any frame (docs/PROTOCOL.md
-// "Resumable connections"). A first connect binds the connection to the
-// client's certificate key and derives a static resume token from an X25519
-// exchange; the token never crosses the wire. A resume proves the token with an
-// HMAC over a transcript that holds the agent's fresh key, after the client
-// verified the agent's host-key signature, so a relay learns nothing it could
-// replay (the TLS 1.3 PSK binder model).
 const (
-	preludeVersion    = 3
-	preludeMaxMessage = 16 << 10
-	resumeHandleLen   = 16
-	resumeTokenLabel  = "localport-resume-v1"
-	// Signature contexts: the agent signs with the device host key, the client
-	// with its certificate's key.
-	agentSigContext  = "localport-resume-agent-v1"
-	clientSigContext = "localport-resume-client-v1"
+	resumeTokenLabel = "localport-resume-v1"
 	// maxProofFailures failed resume proofs end the connection resume_refused.
 	maxProofFailures = 3
 )
 
-// Status of an agent prelude reply.
-const (
-	statusOK      uint32 = 0
-	statusRefused uint32 = 1
-	statusBusy    uint32 = 2
-	statusLost    uint32 = 3
-	// statusEnded answers a verified resume of a connection that ended while
-	// detached; the proof reply carries the end reason.
-	statusEnded uint32 = 4
-)
-
-// Reasons a resumable connection ends with or a resume is refused with.
+// Close reasons of a resumable connection and refusal codes of a resume.
 const (
 	CloseDetachTimeout = "detach_timeout"
 	CloseResumeRefused = "resume_refused"
 	CloseResumeLost    = "resume_lost"
 	CloseResumeBusy    = "resume_busy"
 	// CloseResumeEnded is the ResumeError code of a resume answered
-	// statusEnded; its Reason is the connection's end reason.
+	// prelude.StatusEnded; its Reason is the connection's end reason.
 	CloseResumeEnded = "resume_ended"
 )
 
 // maxEndReasonLen bounds an end reason a client accepts from a proof reply.
 const maxEndReasonLen = 64
-
-// Prelude messages in x/crypto ssh wire encoding, each sent after a 4-byte
-// big-endian length. The transcript leaves Sig and Proof empty.
-type helloMsg struct {
-	Version   uint32 `sshtype:"160"`
-	ClientKey []byte
-	Cert      []byte
-	Sig       []byte
-}
-
-type helloReplyMsg struct {
-	Status   uint32 `sshtype:"161"`
-	AgentKey []byte
-	Handle   []byte
-	// HostKey is the device host key in SSH wire form, so a client whose pin
-	// differs can name the presented key.
-	HostKey []byte
-	Sig     []byte
-}
 
 // HostKeyMismatchError is a hello answered under another host key than the
 // pinned one; Fingerprint is the presented key's SHA256 fingerprint.
@@ -95,44 +52,15 @@ func (e *HostKeyMismatchError) Error() string {
 func presentedKeyError(raw []byte) error {
 	key, err := ssh.ParsePublicKey(raw)
 	if err != nil {
-		return errPrelude
+		return prelude.ErrMalformed
 	}
 	return &HostKeyMismatchError{Fingerprint: ssh.FingerprintSHA256(key)}
 }
 
-type resumeMsg struct {
-	Version   uint32 `sshtype:"162"`
-	Handle    []byte
-	ClientKey []byte
-	Position  uint64
-	// Close asks the agent to end the connection once the resume is proven,
-	// as a received closeTag does, instead of installing the stream.
-	Close bool
-	Cert  []byte
-	Sig   []byte
-}
-
-type resumeReplyMsg struct {
-	Status   uint32 `sshtype:"163"`
-	AgentKey []byte
-	Position uint64
-	Sig      []byte
-}
-
-type proofMsg struct {
-	Proof []byte `sshtype:"164"`
-}
-
-type proofReplyMsg struct {
-	Status uint32 `sshtype:"165"`
-	// Reason is the end reason of a statusEnded reply, empty otherwise.
-	Reason string
-}
-
-// ResumeError is a prelude refused by the agent. Code is one of
-// CloseResumeRefused, CloseResumeBusy, CloseResumeLost, CloseResumeEnded.
-// Reason is a CloseResumeEnded connection's end reason, empty when the agent
-// sent one that is not at most maxEndReasonLen bytes of [a-z_].
+// ResumeError is the agent's refusal of a prelude. Code is CloseResumeRefused,
+// CloseResumeBusy, CloseResumeLost or CloseResumeEnded. Reason is the end
+// reason of an ended connection, or the device's refusal code for a refused
+// connect or resume; empty when the agent sent none or an invalid one.
 type ResumeError struct {
 	Code   string
 	Reason string
@@ -148,8 +76,7 @@ func (e *ResumeError) Error() string {
 // Retryable reports whether a later resume may succeed.
 func (e *ResumeError) Retryable() bool { return e.Code == CloseResumeBusy }
 
-// endReason returns reason when it is at most maxEndReasonLen bytes of
-// [a-z_], else "".
+// endReason returns reason if it is 1 to maxEndReasonLen bytes of [a-z_], else "".
 func endReason(reason string) string {
 	if len(reason) == 0 || len(reason) > maxEndReasonLen {
 		return ""
@@ -164,18 +91,15 @@ func endReason(reason string) string {
 
 func statusError(status uint32) error {
 	switch status {
-	case statusOK:
+	case prelude.StatusOK:
 		return nil
-	case statusBusy:
+	case prelude.StatusBusy:
 		return &ResumeError{Code: CloseResumeBusy}
-	case statusLost:
+	case prelude.StatusLost:
 		return &ResumeError{Code: CloseResumeLost}
 	}
 	return &ResumeError{Code: CloseResumeRefused}
 }
-
-// errPrelude is a malformed or unexpected prelude message.
-var errPrelude = errors.New("session prelude: malformed message")
 
 func writePrelude(w io.Writer, msg any) error {
 	payload := ssh.Marshal(msg)
@@ -190,8 +114,8 @@ func readPreludeRaw(r io.Reader) ([]byte, error) {
 		return nil, err
 	}
 	size := binary.BigEndian.Uint32(n[:])
-	if size == 0 || size > preludeMaxMessage {
-		return nil, errPrelude
+	if size == 0 || size > prelude.MaxMessage {
+		return nil, prelude.ErrMalformed
 	}
 	payload := make([]byte, size)
 	if _, err := io.ReadFull(r, payload); err != nil {
@@ -206,27 +130,13 @@ func readPrelude(r io.Reader, msg any) error {
 		return err
 	}
 	if err := ssh.Unmarshal(payload, msg); err != nil {
-		return fmt.Errorf("%w: %v", errPrelude, err)
+		return fmt.Errorf("%w: %v", prelude.ErrMalformed, err)
 	}
 	return nil
 }
 
-// transcript is SHA-256 over the messages in order, each encoded with its
-// signature field empty.
-func transcript(msgs ...any) []byte {
-	h := sha256.New()
-	for _, m := range msgs {
-		h.Write(ssh.Marshal(m))
-	}
-	return h.Sum(nil)
-}
-
-func sigData(context string, th []byte) []byte {
-	return append(append([]byte(context), 0), th...)
-}
-
 func signPrelude(signer ssh.Signer, context string, th []byte) ([]byte, error) {
-	sig, err := signer.Sign(rand.Reader, sigData(context, th))
+	sig, err := signer.Sign(rand.Reader, prelude.SigData(context, th))
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +148,7 @@ func verifyPrelude(key ssh.PublicKey, context string, th, raw []byte) bool {
 	if err := ssh.Unmarshal(raw, &sig); err != nil {
 		return false
 	}
-	return key.Verify(sigData(context, th), &sig) == nil
+	return key.Verify(prelude.SigData(context, th), &sig) == nil
 }
 
 // resumeToken derives the connection's static resume token from the first
@@ -246,11 +156,11 @@ func verifyPrelude(key ssh.PublicKey, context string, th, raw []byte) bool {
 func resumeToken(priv *ecdh.PrivateKey, peer []byte, th []byte) ([]byte, error) {
 	pub, err := ecdh.X25519().NewPublicKey(peer)
 	if err != nil {
-		return nil, errPrelude
+		return nil, prelude.ErrMalformed
 	}
 	secret, err := priv.ECDH(pub)
 	if err != nil {
-		return nil, errPrelude
+		return nil, prelude.ErrMalformed
 	}
 	return hkdf.Key(sha256.New, secret, th, resumeTokenLabel, sha256.Size)
 }
@@ -261,16 +171,9 @@ func resumeProof(token, th []byte) []byte {
 	return m.Sum(nil)
 }
 
-// noSig returns a copy of each message with its Sig empty, for the transcript.
-func (m helloMsg) noSig() helloMsg             { m.Sig = nil; return m }
-func (m helloReplyMsg) noSig() helloReplyMsg   { m.Sig = nil; return m }
-func (m resumeMsg) noSig() resumeMsg           { m.Sig = nil; return m }
-func (m resumeReplyMsg) noSig() resumeReplyMsg { m.Sig = nil; return m }
-
-// ClientResumable is the client end of a resumable connection: the conn SSH
-// runs on and what a resume needs. Hello creates it; the caller attaches the
-// stream (Conn.Attach) and, once a stream ends Detached, calls Resume on a new
-// one with it.
+// ClientResumable is the client end of a resumable connection, created by
+// Hello. The caller attaches each stream to Conn and, after a stream ends
+// Detached, calls Resume on a new one.
 type ClientResumable struct {
 	Conn    *ResumableConn
 	key     []byte
@@ -289,9 +192,9 @@ func certOf(signer ssh.Signer) (*ssh.Certificate, error) {
 	return cert, nil
 }
 
-// Hello runs a first connect's prelude on stream. signer is the certificate
-// signer SSH userauth will present: its certificate is the one the edge
-// admitted the stream with. hostKey is the pinned device host key.
+// Hello runs a first connect's prelude on stream; a refusal is a *ResumeError.
+// signer is the certificate signer SSH userauth will present; the edge
+// admitted the stream with its certificate. hostKey is the pinned host key.
 func Hello(stream io.ReadWriter, signer ssh.Signer, hostKey ssh.PublicKey) (*ClientResumable, error) {
 	cert, err := certOf(signer)
 	if err != nil {
@@ -301,28 +204,28 @@ func Hello(stream io.ReadWriter, signer ssh.Signer, hostKey ssh.PublicKey) (*Cli
 	if err != nil {
 		return nil, err
 	}
-	hello := helloMsg{Version: preludeVersion, ClientKey: priv.PublicKey().Bytes(), Cert: cert.Marshal()}
-	if hello.Sig, err = signPrelude(signer, clientSigContext, transcript(hello.noSig())); err != nil {
+	hello := prelude.Hello{Version: prelude.Version, ClientKey: priv.PublicKey().Bytes(), Cert: cert.Marshal()}
+	if hello.Sig, err = signPrelude(signer, prelude.ClientSigContext, prelude.Transcript(hello.NoSig())); err != nil {
 		return nil, err
 	}
 	if err := writePrelude(stream, hello); err != nil {
 		return nil, err
 	}
-	var reply helloReplyMsg
+	var reply prelude.HelloReply
 	if err := readPrelude(stream, &reply); err != nil {
 		return nil, err
 	}
 	if err := statusError(reply.Status); err != nil {
 		return nil, err
 	}
-	if len(reply.Handle) != resumeHandleLen {
-		return nil, errPrelude
+	if len(reply.Handle) != prelude.HandleLen {
+		return nil, prelude.ErrMalformed
 	}
 	if !bytes.Equal(reply.HostKey, hostKey.Marshal()) {
 		return nil, presentedKeyError(reply.HostKey)
 	}
-	th := transcript(hello.noSig(), reply.noSig())
-	if !verifyPrelude(hostKey, agentSigContext, th, reply.Sig) {
+	th := prelude.Transcript(hello.NoSig(), reply.NoSig())
+	if !verifyPrelude(hostKey, prelude.AgentSigContext, th, reply.Sig) {
 		return nil, errors.New("session prelude: the agent's signature does not verify with the pinned host key")
 	}
 	token, err := resumeToken(priv, reply.AgentKey, th)
@@ -340,9 +243,9 @@ func (c *ClientResumable) Resume(stream io.ReadWriter, signer ssh.Signer) (uint6
 	return c.resume(stream, signer, false)
 }
 
-// resume runs a resume's prelude; with closeConn it is a close resume: the
-// agent ends the connection once the proof verifies and a position outside
-// its send buffer does not matter. The caller ends Conn after a close resume.
+// resume runs a resume's prelude. With closeConn the agent ends the connection
+// once the proof verifies, so the returned position is not checked; the
+// caller then ends Conn.
 func (c *ClientResumable) resume(stream io.ReadWriter, signer ssh.Signer, closeConn bool) (uint64, error) {
 	cert, err := certOf(signer)
 	if err != nil {
@@ -355,37 +258,37 @@ func (c *ClientResumable) resume(stream io.ReadWriter, signer ssh.Signer, closeC
 	if err != nil {
 		return 0, err
 	}
-	msg := resumeMsg{Version: preludeVersion, Handle: c.handle, ClientKey: priv.PublicKey().Bytes(),
+	msg := prelude.Resume{Version: prelude.Version, Handle: c.handle, ClientKey: priv.PublicKey().Bytes(),
 		Position: c.Conn.Received(), Close: closeConn, Cert: cert.Marshal()}
-	if msg.Sig, err = signPrelude(signer, clientSigContext, transcript(msg.noSig())); err != nil {
+	if msg.Sig, err = signPrelude(signer, prelude.ClientSigContext, prelude.Transcript(msg.NoSig())); err != nil {
 		return 0, err
 	}
 	if err := writePrelude(stream, msg); err != nil {
 		return 0, err
 	}
-	var reply resumeReplyMsg
+	var reply prelude.ResumeReply
 	if err := readPrelude(stream, &reply); err != nil {
 		return 0, err
 	}
 	if err := statusError(reply.Status); err != nil {
 		return 0, err
 	}
-	th := transcript(msg.noSig(), reply.noSig())
-	if len(reply.AgentKey) != 32 || !verifyPrelude(c.hostKey, agentSigContext, th, reply.Sig) {
+	th := prelude.Transcript(msg.NoSig(), reply.NoSig())
+	if len(reply.AgentKey) != 32 || !verifyPrelude(c.hostKey, prelude.AgentSigContext, th, reply.Sig) {
 		return 0, errors.New("session prelude: the agent's resume signature does not verify with the pinned host key")
 	}
 	if !closeConn && !c.Conn.CanResumeFrom(reply.Position) {
 		c.Conn.End(ErrResumeLost)
 		return 0, &ResumeError{Code: CloseResumeLost}
 	}
-	if err := writePrelude(stream, proofMsg{Proof: resumeProof(c.token, th)}); err != nil {
+	if err := writePrelude(stream, prelude.Proof{Proof: resumeProof(c.token, th)}); err != nil {
 		return 0, err
 	}
-	var done proofReplyMsg
+	var done prelude.ProofReply
 	if err := readPrelude(stream, &done); err != nil {
 		return 0, err
 	}
-	if done.Status == statusEnded {
+	if done.Status == prelude.StatusEnded {
 		c.Conn.End(ErrResumeLost)
 		return 0, &ResumeError{Code: CloseResumeEnded, Reason: endReason(done.Reason)}
 	}
@@ -396,25 +299,10 @@ func (c *ClientResumable) resume(stream io.ReadWriter, signer ssh.Signer, closeC
 }
 
 // readClientPrelude reads a stream's first prelude message, a hello or a resume.
-func readClientPrelude(stream net.Conn) (*helloMsg, *resumeMsg, error) {
+func readClientPrelude(stream net.Conn) (*prelude.Hello, *prelude.Resume, error) {
 	payload, err := readPreludeRaw(stream)
 	if err != nil {
 		return nil, nil, err
 	}
-	switch payload[0] {
-	case 160:
-		var m helloMsg
-		if err := ssh.Unmarshal(payload, &m); err != nil || m.Version != preludeVersion || len(m.ClientKey) != 32 {
-			return nil, nil, errPrelude
-		}
-		return &m, nil, nil
-	case 162:
-		var m resumeMsg
-		if err := ssh.Unmarshal(payload, &m); err != nil || m.Version != preludeVersion ||
-			len(m.ClientKey) != 32 || len(m.Handle) != resumeHandleLen {
-			return nil, nil, errPrelude
-		}
-		return nil, &m, nil
-	}
-	return nil, nil, errPrelude
+	return prelude.ParseClient(payload)
 }

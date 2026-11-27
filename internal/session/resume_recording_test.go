@@ -14,6 +14,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/localport/agent/internal/launcher"
+	"github.com/localport/agent/internal/prelude"
 	"github.com/localport/agent/internal/recording"
 )
 
@@ -99,7 +100,6 @@ func TestAResumeNamingARecordingEndsANeverRecordedChannel(t *testing.T) {
 	}
 }
 
-// A forwards helper with no recording is the same.
 func TestAResumeNamingARecordingEndsANeverRecordedForward(t *testing.T) {
 	for _, policy := range []string{RecPolicyStrict, RecPolicyBestEffort} {
 		t.Run(policy, func(t *testing.T) {
@@ -223,7 +223,6 @@ func TestForwarderRecordingViolationNeedsARunningHelper(t *testing.T) {
 	}
 }
 
-// A stopped channel no longer counts.
 func TestAResumeIgnoresAStoppedChannel(t *testing.T) {
 	client := &captureClient{opens: make(chan capturedOpen, 2)}
 	f, keySum, _ := recordingFixture(t, client)
@@ -539,13 +538,12 @@ func TestAViolationDoesNotTouchTheChannels(t *testing.T) {
 	}
 }
 
-// With a resume holding the connection, its stream's handler releasing arms
-// no detach timer.
+// A stream handler released while a resume holds the connection arms no detach timer.
 func TestAStreamReleaseUnderAResumeArmsNoTimer(t *testing.T) {
 	f := newSSHFixture(t, func(c *ServerConfig) { c.clock = &manualClock{} })
 	rc := f.connectResumable(t)
 	e := onlyConn(t, f.srv)
-	if got, _, status := f.srv.beginResume(&handler{}, e.handle); got != e || status != statusOK {
+	if got, _, status := f.srv.beginResume(&handler{}, e.handle); got != e || status != prelude.StatusOK {
 		t.Fatalf("beginResume = %v, %d", got, status)
 	}
 	e.rc.Detach()
@@ -590,7 +588,7 @@ func TestEndAttemptIsOneCriticalSection(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if _, _, status := f.srv.beginResume(&handler{}, e.handle); status != statusOK {
+	if _, _, status := f.srv.beginResume(&handler{}, e.handle); status != prelude.StatusOK {
 		t.Fatalf("beginResume = %d", status)
 	}
 	clock.advance(detachTimeout + time.Second)

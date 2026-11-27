@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/localport/agent/internal/prelude"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -38,8 +39,7 @@ func openShell(t *testing.T, rc *resumeConn) io.Reader {
 	return stderr
 }
 
-// endDetachedIdle ends a cut resumable connection idle while it is detached
-// and waits for the end.
+// endDetachedIdle connects, detaches and waits until the connection ends idle.
 func endDetachedIdle(t *testing.T, f *sshFixture, clock *idleClock, ends <-chan string) *resumeConn {
 	t.Helper()
 	rc := f.connectResumable(t)
@@ -61,8 +61,8 @@ func cutDetached(t *testing.T, rc *resumeConn) {
 	onlyDeadline(t, rc.f.srv, e)
 }
 
-// idleCheck is one idle decision run made: on the idle timer (timer) or a
-// readmit signal, and whether it ended the connection.
+// idleCheck is one idle decision of run: timer when the idle timer prompted it
+// rather than a readmit signal, decided when it ended the connection.
 type idleCheck struct{ timer, decided bool }
 
 // idleChecks records f's server's idle decisions for the rest of the test.
@@ -84,9 +84,8 @@ func idleChecks(t *testing.T, f *sshFixture) <-chan idleCheck {
 	return ch
 }
 
-// heldIdleCheck waits, in a test hook, for run's next idle decision on the
-// timer (timer) or a readmit signal and describes what went wrong: "" when
-// that decision held off the idle end.
+// heldIdleCheck waits for run's next idle decision of the given kind and
+// returns what went wrong, or "" when it held off the idle end.
 func heldIdleCheck(checks <-chan idleCheck, timer bool) string {
 	until := time.After(5 * time.Second)
 	for {
@@ -408,7 +407,7 @@ func TestEndRecordsAreCapped(t *testing.T) {
 	s := NewServer(ServerConfig{clock: clock})
 	handles := make([]string, maxSessions+1)
 	for i := range handles {
-		handle := make([]byte, resumeHandleLen)
+		handle := make([]byte, prelude.HandleLen)
 		_, _ = rand.Read(handle)
 		handles[i] = string(handle)
 		s.mu.Lock()
@@ -416,11 +415,11 @@ func TestEndRecordsAreCapped(t *testing.T) {
 		s.mu.Unlock()
 		clock.advance(time.Second)
 	}
-	if _, rec, status := s.beginResume(&handler{}, handles[0]); rec != nil || status != statusLost {
+	if _, rec, status := s.beginResume(&handler{}, handles[0]); rec != nil || status != prelude.StatusLost {
 		t.Fatalf("the oldest record: %v, %d; want it evicted", rec, status)
 	}
 	for _, handle := range handles[1:] {
-		if _, rec, status := s.beginResume(&handler{}, handle); rec == nil || status != statusOK {
+		if _, rec, status := s.beginResume(&handler{}, handle); rec == nil || status != prelude.StatusOK {
 			t.Fatalf("a newer record: %v, %d; want it claimed", rec, status)
 		}
 	}
@@ -446,9 +445,9 @@ func TestAnEndRecordRevealsNothingBeforeTheProof(t *testing.T) {
 
 	// Unmarshal refuses trailing data, so a decoded reply carries nothing else.
 	for name, raw := range map[string][]byte{"live": liveReply, "ended": endedReply} {
-		var reply resumeReplyMsg
-		if err := ssh.Unmarshal(raw, &reply); err != nil || reply.Status != statusOK || len(reply.AgentKey) != 32 {
-			t.Fatalf("%s resume reply = %+v, %v; want statusOK with a key and nothing else", name, reply, err)
+		var reply prelude.ResumeReply
+		if err := ssh.Unmarshal(raw, &reply); err != nil || reply.Status != prelude.StatusOK || len(reply.AgentKey) != 32 {
+			t.Fatalf("%s resume reply = %+v, %v; want StatusOK with a key and nothing else", name, reply, err)
 		}
 	}
 	if !bytes.Equal(liveProof, endedProof) {
@@ -467,10 +466,10 @@ func rawResume(t *testing.T, rc *resumeConn, edit func(*certOpts)) (reply, proof
 	stream := rc.f.serveStream(t, 77)
 	defer stream.Close()
 	priv, _ := ecdh.X25519().GenerateKey(rand.Reader)
-	msg := resumeMsg{Version: preludeVersion, Handle: rc.cr.handle, ClientKey: priv.PublicKey().Bytes(),
+	msg := prelude.Resume{Version: prelude.Version, Handle: rc.cr.handle, ClientKey: priv.PublicKey().Bytes(),
 		Position: rc.cr.Conn.Received(), Cert: cert.Marshal()}
 	var err error
-	if msg.Sig, err = signPrelude(signer, clientSigContext, transcript(msg.noSig())); err != nil {
+	if msg.Sig, err = signPrelude(signer, prelude.ClientSigContext, prelude.Transcript(msg.NoSig())); err != nil {
 		t.Fatal(err)
 	}
 	if err := writePrelude(stream, msg); err != nil {
@@ -479,7 +478,7 @@ func rawResume(t *testing.T, rc *resumeConn, edit func(*certOpts)) (reply, proof
 	if reply, err = readPreludeRaw(stream); err != nil {
 		t.Fatal(err)
 	}
-	if err := writePrelude(stream, proofMsg{Proof: make([]byte, 32)}); err != nil {
+	if err := writePrelude(stream, prelude.Proof{Proof: make([]byte, 32)}); err != nil {
 		t.Fatal(err)
 	}
 	if proofReply, err = readPreludeRaw(stream); err != nil {

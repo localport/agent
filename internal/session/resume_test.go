@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/localport/agent/internal/prelude"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -57,7 +58,7 @@ func waitEnd(t *testing.T, ch <-chan AttachEnd) AttachEnd {
 	}
 }
 
-// The frame header of a full frame with a zero ack is 1 + 3 bytes.
+// fullFrame is the size of a full frame whose 4-byte header carries a zero ack.
 const fullFrame = 4 + resumeMaxFrame
 
 func TestResumableConnSurvivesACutAnywhere(t *testing.T) {
@@ -163,7 +164,7 @@ type manualClock struct {
 	detach []chan time.Time
 	// armed is each recorded detach timer's duration, in order.
 	armed []time.Duration
-	// offset moves Now ahead of the wall clock (advance).
+	// offset is how far advance moved Now ahead of the wall clock.
 	offset time.Duration
 }
 
@@ -351,7 +352,7 @@ func resumeCode(err error) string {
 	return ""
 }
 
-// endedReason is the end reason of a resume answered statusEnded, else "".
+// endedReason returns the reason of a resume answered StatusEnded, or "".
 func endedReason(err error) string {
 	var re *ResumeError
 	if errors.As(err, &re) && re.Code == CloseResumeEnded {
@@ -610,7 +611,7 @@ func TestARunningResumeHoldsTheDetachTimer(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if got, _, status := f.srv.beginResume(&handler{}, e.handle); got != e || status != statusOK {
+	if got, _, status := f.srv.beginResume(&handler{}, e.handle); got != e || status != prelude.StatusOK {
 		t.Fatalf("beginResume = %v, %d", got, status)
 	}
 	clock.fireDetach()
@@ -710,8 +711,8 @@ func TestAResumeKeepsItsClaimUntilItsStreamIsInstalled(t *testing.T) {
 	if err := rc.resume(t, nil); err != nil || !rc.alive() {
 		t.Fatalf("resume: %v", err)
 	}
-	if got := second.Load(); got != statusBusy {
-		t.Fatalf("a second resume at the install = %d, want busy (%d)", got, statusBusy)
+	if got := second.Load(); got != prelude.StatusBusy {
+		t.Fatalf("a second resume at the install = %d, want busy (%d)", got, prelude.StatusBusy)
 	}
 	afterResumeInstall.Store(nil)
 	rc.cut(t)
@@ -900,7 +901,7 @@ func TestADeadlinePassedDuringAnAttemptEndsTheConnectionAfterIt(t *testing.T) {
 	rc.cut(t)
 	e := onlyConn(t, f.srv)
 	onlyDeadline(t, f.srv, e)
-	if _, _, status := f.srv.beginResume(&handler{}, e.handle); status != statusOK {
+	if _, _, status := f.srv.beginResume(&handler{}, e.handle); status != prelude.StatusOK {
 		t.Fatalf("beginResume = %d", status)
 	}
 	clock.advance(detachTimeout + time.Second)
@@ -910,7 +911,7 @@ func TestADeadlinePassedDuringAnAttemptEndsTheConnectionAfterIt(t *testing.T) {
 		t.Fatal("the deadline expired the connection while an attempt ran")
 	}
 	// A second resume during the attempt is busy.
-	if _, _, status := f.srv.beginResume(&handler{}, e.handle); status != statusBusy {
+	if _, _, status := f.srv.beginResume(&handler{}, e.handle); status != prelude.StatusBusy {
 		t.Fatalf("a second resume during the attempt = %d, want busy", status)
 	}
 	f.srv.endAttempt(e, true)
