@@ -1627,6 +1627,61 @@ lost when the agent exits before sending them, when the flush at mux stop
 passes its bound, and when they reach the edge more than 10 minutes after the
 session ended, at another edge, or after an edge restart.
 
+## Launcher monitor
+
+A session launcher given a key holder (`launcher.Server.Keys`) signs with
+the device keys it holds over monitor connections
+(`internal/launcher/monitor*.go`). It produces a signature only for an
+input whose framing it checked, and no other. `localport-session launcher`
+sets no key holder, so it refuses every monitor connection
+`unsupported_kind`, and the device service opens none: the agent signs with
+its own key.
+
+A monitor connection opens on the launcher socket (Unix) or pipe (Windows)
+with a launcher request of kind `monitor`, under the same peer check as every
+launcher request (the agent account's uid, or the device service's SID). The
+launcher answers `monitoring`, or refuses `monitor_limit` past 8 open monitor
+connections and `unsupported_kind` when it holds no keys. The connection then
+carries one request and one reply at a time, each a 4-byte big-endian length
+and a JSON object of at most 32 KiB.
+
+A request carries `v` (1) and exactly one operation. Binary fields are
+base64. A key is named by the SHA-256 of its certificate's
+SubjectPublicKeyInfo and must be the current or the pending credential's.
+
+| Operation | Fields | Launcher check | Reply |
+|---|---|---|---|
+| `open_context` | `key` | at most 64 open or expired per connection and 256 open per launcher (`context_limit`) | `context` |
+| `end_context` | `context` | open or expired | empty |
+| `tls` | `key`, `content`, `hash` | 64 spaces, `TLS 1.3, client CertificateVerify`, a zero byte, then 32 or 48 bytes; `hash` SHA-256 | ECDSA signature over SHA-256(`content`) |
+| `host` | `context`, `data` | after the context's hello reply; 32 bytes; the first is latched as the SSH session id, later ones (rekeys) are signed while the context is open, with no rate bound | SSH signature |
+| `hello_reply` | `context`, `client`, `agent_key`, `handle` | once per context; `client` a hello of prelude version 3 within 16 KiB; 32-byte key, 16-byte handle | SSH signature over the hello reply's transcript |
+| `resume_reply` | `context`, `client`, `agent_key`, `position` | after the context's first host signature; `client` a resume naming the context's handle; 32-byte key | SSH signature over the resume reply's transcript |
+| `key_fetch` | `key`, `nonce` | 32-byte nonce | signature over the key fetch digest with the key's serial |
+| `renewal_begin` | `key` | | `csr`: a request over a new key the launcher generated |
+| `renewal_proof` | `key`, `csr` | the request and key of the launcher's last `renewal_begin`: one renewal is outstanding per launcher, and a later `renewal_begin` replaces it | signature over the renewal digest at the launcher's minute |
+| `recording_open`, `recording_open_failed`, `recording_complete` | `key` and the digest's fields | canonical UUID ids, 32-byte key hash, final hash of 0 or 32 bytes, reason of at most 256 bytes | signature over the digest |
+| `recording_request` | `key`, `id`, `op` and that operation's fields only | as above, per `op` (`open`, `failed_open`, `segment`, `complete`) | signature over the request document for the key's team at the launcher's second, and `issued` |
+
+A prelude reply the launcher signs has status 0 and, for a hello, the
+context's host key. A refused request gets `refused` with a code
+(`bad_input`, `key_unknown`, `context_limit`, `context_ended`, `internal`) and
+the connection stays. A request that does not decode, names no operation, an
+unknown one or several, exceeds 32 KiB, or comes out of sequence (a context
+neither open nor expired, a second hello reply, a host signature before the hello reply, a
+resume reply before the first host signature) ends the connection without a
+reply; a request of another `v` ends it after a `version_mismatch` refusal.
+
+A context ends at the agent's `end_context`, 10 s after it opened without a
+signature request, when its connection closes, or at launcher shutdown,
+which closes new monitor connections without a reply, closes the open ones
+and returns once each has finished its request in flight, waiting at most
+5 s. A context the 10 s timeout ended is
+expired: each request on it is refused `context_ended`, and it keeps its place
+in the per-connection limit until the agent's `end_context` for it. The agent
+ends every context it opened exactly once; a request on a context it ended is
+out of sequence.
+
 ## Native SSH clients (`localport ssh`)
 
 The CLI reaches a device's SSH server with the system OpenSSH client and a

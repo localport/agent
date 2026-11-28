@@ -27,10 +27,16 @@ type Server struct {
 	HelperPath string
 	// Probe reports what this host offers sessions.
 	Probe func() Probe
-	Log   func(format string, args ...any)
+	// Keys holds the device keys the monitor signs with; without it a
+	// KindMonitor request is refused CodeUnsupportedKind.
+	Keys KeyHolder
+	Log  func(format string, args ...any)
 
-	slots  chan struct{}
-	status statusRelay
+	slots   chan struct{}
+	status  statusRelay
+	monitor *monitorService
+	// clientSID is pipeClientSID; tests replace it.
+	clientSID func(*os.File) (*windows.SID, error)
 }
 
 // ServeStatus serves the status document on ln, the status pipe, until ctx
@@ -89,10 +95,42 @@ func (s *Server) publish(conn *os.File) {
 	}
 }
 
-// Serve accepts connections on ln until ctx ends. Running helpers outlive
-// it: each is its own process holding its own channel to the agent.
+// serveMonitor takes a monitor slot for conn, the device service's
+// KindMonitor connection, and answers its requests until it closes or ctx
+// ends. It takes no helper slot.
+func (s *Server) serveMonitor(ctx context.Context, conn *os.File) {
+	if s.monitor == nil {
+		s.refuse(conn, CodeUnsupportedKind)
+		return
+	}
+	ok, open := s.monitor.enter(conn)
+	if !open {
+		// The launcher is shutting down; the caller closes conn.
+		return
+	}
+	if !ok {
+		s.Log("launcher: refused a monitor connection: %d open", maxMonitors)
+		s.refuse(conn, CodeMonitorLimit)
+		return
+	}
+	defer s.monitor.leave(conn)
+	respond(conn, Response{Monitoring: true})
+	_ = conn.SetDeadline(time.Time{})
+	s.monitor.serve(ctx, conn)
+}
+
+// Serve accepts connections on ln until ctx ends or accepting fails, then
+// closes every monitor connection and returns once each has finished its
+// request in flight. Running helpers outlive it: each is its own process
+// holding its own channel to the agent.
 func (s *Server) Serve(ctx context.Context, ln *PipeListener) error {
 	s.slots = make(chan struct{}, maxHelpers)
+	if s.Keys != nil && s.monitor == nil {
+		s.monitor = newMonitorService(s.Keys, s.Log)
+	}
+	if s.monitor != nil {
+		defer s.monitor.shutdown()
+	}
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	defer stop()
 	var delay time.Duration
@@ -117,13 +155,17 @@ func (s *Server) Serve(ctx context.Context, ln *PipeListener) error {
 			continue
 		}
 		delay = 0
-		go s.handle(conn)
+		go s.handle(ctx, conn)
 	}
 }
 
-func (s *Server) handle(conn *os.File) {
+func (s *Server) handle(ctx context.Context, conn *os.File) {
 	defer conn.Close()
-	sid, err := pipeClientSID(conn)
+	clientSID := s.clientSID
+	if clientSID == nil {
+		clientSID = pipeClientSID
+	}
+	sid, err := clientSID(conn)
 	if err != nil {
 		s.Log("launcher: pipe client: %v", err)
 		return
@@ -162,6 +204,10 @@ func (s *Server) handle(conn *os.File) {
 	}
 	if req.Kind == KindStatus {
 		s.publish(conn)
+		return
+	}
+	if req.Kind == KindMonitor {
+		s.serveMonitor(ctx, conn)
 		return
 	}
 	if req.Kind == KindProbe {

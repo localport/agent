@@ -55,6 +55,36 @@ func (c Client) Probe(ctx context.Context) (Probe, error) {
 	return Probe{}, errors.New("launcher: unexpected response to probe")
 }
 
+// OpenMonitor opens a monitor connection to the launcher. A refusal (the
+// connection limit, a launcher without keys) is a *RefusalError.
+func (c Client) OpenMonitor(ctx context.Context) (*Monitor, error) {
+	ctx, cancel := context.WithTimeout(ctx, StartTimeout)
+	defer cancel()
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := sendMessage(conn, Request{V: Version, Kind: KindMonitor}, nil); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	resp, err := readResponse(conn)
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	switch {
+	case resp.Monitoring:
+		_ = conn.SetDeadline(time.Time{})
+		return newMonitor(conn), nil
+	case resp.Refused != nil:
+		conn.Close()
+		return nil, clientRefusal(resp.Refused.Code, nil, "")
+	}
+	conn.Close()
+	return nil, errors.New("launcher: unexpected response to a monitor request")
+}
+
 // Start sends a session request with channel attached and waits for the
 // launcher's started or refused answer. channel is the helper's end of the
 // session channel; the caller closes its copy after Start returns. A refusal

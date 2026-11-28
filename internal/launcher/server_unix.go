@@ -45,11 +45,15 @@ type Server struct {
 	// uid in a group. It decides a status reader whose peer credential may be
 	// truncated: on macOS an xucred carries at most 16 groups.
 	GroupMember func(uid, gid uint32) (bool, error)
-	Log         func(format string, args ...any)
+	// Keys holds the device keys the monitor signs with; without it a
+	// KindMonitor request is refused CodeUnsupportedKind.
+	Keys KeyHolder
+	Log  func(format string, args ...any)
 
-	slots  chan struct{}
-	wg     sync.WaitGroup
-	status statusRelay
+	slots   chan struct{}
+	monitor *monitorService
+	wg      sync.WaitGroup
+	status  statusRelay
 	// revoke ends granted sessions when Full Disk Access goes; made by Serve
 	// when FullDiskAccess is set, unless a test set it first.
 	revoke *revocation
@@ -150,10 +154,42 @@ func (s *Server) publish(conn *net.UnixConn) {
 	}
 }
 
-// Serve accepts connections on ln until ctx ends. Running helpers outlive
-// it: each holds its own channel to the agent.
+// serveMonitor takes a monitor slot for conn, the agent account's
+// KindMonitor connection, and answers its requests until it closes or ctx
+// ends. It takes no helper slot.
+func (s *Server) serveMonitor(ctx context.Context, conn *net.UnixConn) {
+	if s.monitor == nil {
+		s.refuse(conn, CodeUnsupportedKind)
+		return
+	}
+	ok, open := s.monitor.enter(conn)
+	if !open {
+		// The launcher is shutting down; the caller closes conn.
+		return
+	}
+	if !ok {
+		s.Log("launcher: refused a monitor connection: %d open", maxMonitors)
+		s.refuse(conn, CodeMonitorLimit)
+		return
+	}
+	defer s.monitor.leave(conn)
+	respond(conn, Response{Monitoring: true})
+	_ = conn.SetDeadline(time.Time{})
+	s.monitor.serve(ctx, conn)
+}
+
+// Serve accepts connections on ln until ctx ends or accepting fails, then
+// closes every monitor connection and returns once each has finished its
+// request in flight. Running helpers outlive it: each holds its own channel
+// to the agent.
 func (s *Server) Serve(ctx context.Context, ln *net.UnixListener) error {
 	s.slots = make(chan struct{}, maxHelpers)
+	if s.Keys != nil && s.monitor == nil {
+		s.monitor = newMonitorService(s.Keys, s.Log)
+	}
+	if s.monitor != nil {
+		defer s.monitor.shutdown()
+	}
 	if s.FullDiskAccess != nil && s.revoke == nil {
 		s.revoke = newRevocation(s.FullDiskAccess, s.Log)
 	}
@@ -227,6 +263,14 @@ func (s *Server) handle(ctx context.Context, conn *net.UnixConn) {
 			return
 		}
 		s.publish(conn)
+		return
+	}
+	if req.Kind == KindMonitor {
+		if channel != nil {
+			s.refuse(conn, CodeBadRequest)
+			return
+		}
+		s.serveMonitor(ctx, conn)
 		return
 	}
 	if req.Kind == KindProbe {
