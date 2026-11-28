@@ -206,7 +206,7 @@ func (r Request) Validate() error {
 		return Refusal(CodeBadRequest)
 	}
 	switch r.Kind {
-	case KindProbe, KindStatus:
+	case KindProbe, KindStatus, KindMonitor:
 		if r.Device != "" || r.Login != "" || r.Cols != 0 || r.Rows != 0 || r.Term != "" || r.Command != "" ||
 			r.Pipe != "" || r.HasPassword || len(r.Password) != 0 || len(r.Env) != 0 || r.ClientAddr != "" {
 			return Refusal(CodeBadRequest)
@@ -289,8 +289,8 @@ func ValidClientAddr(addr string) bool {
 	return err == nil && ap.Addr().Zone() == "" && ap.Port() != 0
 }
 
-// Response is one launcher message. Exactly one of Started, Refused, Probe
-// and Exit is set; Messages may stand beside Started or Refused.
+// Response is one launcher message. Exactly one of Started, Refused, Probe,
+// Exit, Publishing and Monitoring is set; Messages may stand beside Started or Refused.
 type Response struct {
 	Started *Started `json:"started,omitempty"`
 	Refused *Refused `json:"refused,omitempty"`
@@ -298,6 +298,8 @@ type Response struct {
 	Exit    *Exit    `json:"exit,omitempty"`
 	// Publishing accepts a KindStatus request: status frames follow.
 	Publishing bool `json:"publishing,omitempty"`
+	// Monitoring accepts a KindMonitor request: monitor messages follow.
+	Monitoring bool `json:"monitoring,omitempty"`
 	// Messages are the session setup's PAM messages for the client, in
 	// order (HelperReply.Messages).
 	Messages []string `json:"messages,omitempty"`
@@ -491,14 +493,19 @@ func writeMessage(w io.Writer, v any) error {
 	return err
 }
 
-// readBody reads one length-prefixed body.
+// readBody reads one length-prefixed body of at most MaxMessage bytes.
 func readBody(r io.Reader) ([]byte, error) {
+	return readBodyLimit(r, MaxMessage)
+}
+
+// readBodyLimit reads one length-prefixed body of 1 to limit bytes.
+func readBodyLimit(r io.Reader, limit uint32) ([]byte, error) {
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return nil, err
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
-	if n == 0 || n > MaxMessage {
+	if n == 0 || n > limit {
 		return nil, errMessageTooLarge
 	}
 	body := make([]byte, n)
@@ -556,7 +563,6 @@ func decodeRequest(body []byte) (Request, error) {
 	return req, nil
 }
 
-// readResponse reads and decodes one response.
 func readResponse(r io.Reader) (Response, error) {
 	body, err := readBody(r)
 	if err != nil {
@@ -567,7 +573,7 @@ func readResponse(r io.Reader) (Response, error) {
 		return Response{}, fmt.Errorf("launcher: bad response: %w", err)
 	}
 	set := 0
-	for _, p := range []bool{resp.Started != nil, resp.Refused != nil, resp.Probe != nil, resp.Exit != nil, resp.Publishing} {
+	for _, p := range []bool{resp.Started != nil, resp.Refused != nil, resp.Probe != nil, resp.Exit != nil, resp.Publishing, resp.Monitoring} {
 		if p {
 			set++
 		}

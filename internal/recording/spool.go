@@ -25,8 +25,7 @@ const (
 	// files and its meta budget (see spoolEntry). Entry creation, a segment
 	// write or a hash reservation that would pass it is refused.
 	SpoolCap = 32 << 20
-	// MinFreeSpace is the free space the spool's filesystem must keep: a
-	// segment write is refused while less is available.
+	// MinFreeSpace is the free space below which segment writes are refused.
 	MinFreeSpace = 64 << 20
 
 	// PolicyBestEffort and PolicyStrict are the recording policies a session
@@ -57,8 +56,7 @@ var (
 	ErrNoEntry = errors.New("recording: no spool entry")
 	// ErrEntryExists is returned by CreateEntry for an id already present.
 	ErrEntryExists = errors.New("recording: spool entry exists")
-	// ErrMeta is returned for metadata that fails validation, on write or on
-	// the start-up scan.
+	// ErrMeta marks metadata that fails validation, on write or at start-up.
 	ErrMeta = errors.New("recording: invalid spool metadata")
 	// ErrStrayFile marks a file the start-up scan removed from an entry: a
 	// temporary file left by a crash, or a name the spool never writes.
@@ -66,17 +64,15 @@ var (
 )
 
 // Meta is an entry's meta.json: the unsigned fields the uploader needs to
-// sign and send the open and the complete after a restart. Signatures are
-// never stored; they are made with the certificate of the carrying session
-// mux when each request is sent.
+// send the open and the complete after a restart. Signatures are never
+// stored; the carrying mux's certificate key signs each request as it is sent.
 type Meta struct {
 	ID string `json:"id"`
-	// SessionID is the session id of the connection the recording belongs to
-	// (the edge's notice); a connection has one recording per session channel,
-	// plus one for its port forwards.
+	// SessionID names the connection (the edge's notice). A connection has one
+	// recording per session channel, plus one for its port forwards.
 	SessionID string `json:"session_id"`
 	// Identifier is the local device identity the session certificate was
-	// for. The uploader keys the device's session mux on it.
+	// for, and the key of that device's session mux.
 	Identifier string `json:"identifier"`
 	// LastAcceptedAt is the session start, then the time of each segment the
 	// server accepted; see LocalDeadline.
@@ -84,10 +80,9 @@ type Meta struct {
 	WrappedDEK     []byte    `json:"wrapped_dek"`
 	KeySHA256      []byte    `json:"key_sha256"`
 	Policy         string    `json:"policy"`
-	// Certificate is the SSH user certificate that admitted the session's
-	// connection (wire form). Every open sends it, and the open that finds
-	// no recording creates one from it, so a resumed open after a restart
-	// still has it.
+	// Certificate is the SSH user certificate (wire form) that admitted the
+	// connection. Every open sends it: the open that finds no recording
+	// creates the recording from it.
 	Certificate []byte `json:"certificate,omitempty"`
 	// Sealed is the count of segments sealed.
 	Sealed uint32 `json:"sealed"`
@@ -102,12 +97,11 @@ type Meta struct {
 	// FinalIndex is the index of the final segment, written before that
 	// segment can be sent.
 	FinalIndex *uint32 `json:"final_index,omitempty"`
-	// Channels is the cumulative channel count the open of a live start
-	// carries (Client.Open). It is never stored: a resumed open carries none.
+	// Channels is Client.Open's channels for a live start. It is never
+	// stored, so a resumed open sends none.
 	Channels int32 `json:"-"`
-	// ObjectVersion is the segment object version of the entry's segments,
-	// written as ObjectVersion by every meta write. An entry read with
-	// another (absent before version 2) is dropped by the start-up scan.
+	// ObjectVersion is the entry's segment object version. Every meta write
+	// sets ObjectVersion; the start-up scan drops an entry without it.
 	ObjectVersion int `json:"object_version"`
 }
 
@@ -127,9 +121,9 @@ func (m *Meta) validate() error {
 	switch {
 	case m.ObjectVersion != ObjectVersion:
 		return fmt.Errorf("%w: segment object version %d, want %d", ErrMeta, m.ObjectVersion, ObjectVersion)
-	case !validID(m.ID):
+	case !ValidID(m.ID):
 		return fmt.Errorf("%w: id %q is not a canonical UUID", ErrMeta, m.ID)
-	case !validID(m.SessionID):
+	case !ValidID(m.SessionID):
 		return fmt.Errorf("%w: session id %q is not a canonical UUID", ErrMeta, m.SessionID)
 	case m.Identifier == "":
 		return fmt.Errorf("%w: device identity missing", ErrMeta)
@@ -180,17 +174,15 @@ type Scan struct {
 	Dropped []Dropped
 }
 
-// Spool is the on-disk store of recording entries, <dir>/<id>/meta.json and
-// <dir>/<id>/<index>.seg, directories 0700 and files 0600, each file written
-// atomically. One Spool serves an agent process and is safe for concurrent
-// use. Writes to one entry are serialized by that entry's lock; the spool's
-// own lock guards only the entry set and the byte count and is never held
-// across I/O. Lock order: entry, then spool.
+// Spool is the on-disk store of recording entries: <dir>/<id>/meta.json and
+// <dir>/<id>/<index>.seg, directories 0700, files 0600, each written
+// atomically. It is safe for concurrent use. An entry's lock serializes its
+// writes; the spool's lock guards only the entry set and byte count and is
+// never held across I/O. Lock order: entry, then spool.
 type Spool struct {
 	dir string
-	// freeBytes reports the bytes available on the filesystem holding a path.
+	// freeBytes and writeFile are test seams.
 	freeBytes func(path string) (uint64, error)
-	// writeFile writes a private file atomically; tests replace it.
 	writeFile func(path string, data []byte) error
 
 	mu      sync.Mutex
@@ -218,13 +210,11 @@ func (e *spoolEntry) size() int64 {
 	return n
 }
 
-// OpenSpool creates dir under root as a private directory (security.
-// EnsurePrivateDir, root followed only with followRoot), then scans it. A
-// directory whose name is not a canonical UUID, or that is a symlink, is
-// ignored and left in place. In an entry, temporary files and names the
-// spool never writes are removed; an entry whose meta.json is missing,
-// unreadable, not private or invalid is removed whole. The byte count starts
-// from what the scan kept.
+// OpenSpool creates dir under root as a private directory
+// (security.EnsurePrivateDir) and scans it. Symlinks and directories not
+// named by a canonical UUID are left alone. Inside an entry, temporary files
+// and unknown names are removed; an entry whose meta.json is missing,
+// unreadable, not private or invalid is removed whole.
 func OpenSpool(root, dir string, followRoot bool) (*Spool, Scan, error) {
 	if err := security.EnsurePrivateDir(root, dir, followRoot); err != nil {
 		return nil, Scan{}, fmt.Errorf("recording spool %s: %w", dir, err)
@@ -245,7 +235,7 @@ func (s *Spool) scan() (Scan, error) {
 	var scan Scan
 	for _, de := range des {
 		id := de.Name()
-		if !de.IsDir() || !validID(id) {
+		if !de.IsDir() || !ValidID(id) {
 			continue
 		}
 		entry, e, dropped := s.scanEntry(id)
@@ -554,8 +544,7 @@ func (s *Spool) ReadSegment(id string, index uint32) ([]byte, error) {
 	return readPrivate(s.segPath(id, index), MaxObject)
 }
 
-// RemoveSegment deletes a segment file, once the server acknowledged it. A
-// missing file is not an error.
+// RemoveSegment deletes an acknowledged segment's file, if present.
 func (s *Spool) RemoveSegment(id string, index uint32) error {
 	e, err := s.lock(id)
 	if err != nil {
@@ -644,8 +633,7 @@ func (s *Spool) segPath(id string, index uint32) string {
 	return filepath.Join(s.dir, id, strconv.FormatUint(uint64(index), 10)+segSuffix)
 }
 
-// parseSegName accepts only the names segPath writes: decimal, no sign or
-// leading zero.
+// parseSegName accepts only names segPath writes: decimal, no sign or zero pad.
 func parseSegName(name string) (uint32, bool) {
 	digits, ok := strings.CutSuffix(name, segSuffix)
 	if !ok {
@@ -658,9 +646,9 @@ func parseSegName(name string) (uint32, bool) {
 	return uint32(n), true
 }
 
-// validID reports whether id is a canonical lowercase UUID in text form, the
+// ValidID reports whether id is a canonical lowercase UUID in text form, the
 // only shape used as a spool path component.
-func validID(id string) bool {
+func ValidID(id string) bool {
 	if len(id) != IDLen {
 		return false
 	}

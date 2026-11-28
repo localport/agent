@@ -436,7 +436,7 @@ const keyFetchNonceSize = 32
 // FetchDeviceKeys fetches the device's signed team key set from POST
 // /v1/devices/keys and verifies it against pin, the identity's stored root
 // pin (TicketKeys.Pin). Each attempt carries a fresh random nonce and cur's
-// key's signature over deviceKeysDigest; the signed set must repeat the
+// key's signature over DeviceKeysDigest; the signed set must repeat the
 // nonce, so a replayed answer is refused. Transport failures, 5xx and 429 are
 // retried within DefaultRetryBudget; other refusals return at once as an
 // *APIError. A material that is not a device returns ErrNotDeviceIdentity, an
@@ -459,7 +459,7 @@ func (c *Client) FetchDeviceKeys(ctx context.Context, cur *Material, pin string)
 		if _, err := rand.Read(nonce); err != nil {
 			return fmt.Errorf("key fetch nonce: %w", err)
 		}
-		sig, signErr := cur.Key.Sign(rand.Reader, deviceKeysDigest(nonce, serial), crypto.SHA256)
+		sig, signErr := cur.Key.Sign(rand.Reader, DeviceKeysDigest(nonce, serial), crypto.SHA256)
 		if signErr != nil {
 			return fmt.Errorf("sign key fetch: %w", signErr)
 		}
@@ -476,9 +476,9 @@ func (c *Client) FetchDeviceKeys(ctx context.Context, cur *Material, pin string)
 	return resp.verify(ref, pin, nonce, time.Now())
 }
 
-// deviceKeysDigest is SHA-256(deviceKeysContext || u32 length of nonce ||
+// DeviceKeysDigest is SHA-256(deviceKeysContext || u32 length of nonce ||
 // nonce || serial in lowercase hex), the control plane's construction.
-func deviceKeysDigest(nonce []byte, serial string) []byte {
+func DeviceKeysDigest(nonce []byte, serial string) []byte {
 	h := sha256.New()
 	h.Write([]byte(deviceKeysContext))
 	var n [4]byte
@@ -497,13 +497,26 @@ type keyPair struct {
 	csrPEM []byte
 }
 
-// newKeyPair generates a P-256 key and a CSR. The common name is cosmetic. The
-// control plane takes the identity from the presented credential.
+// newKeyPair generates a P-256 key and a CSR.
 func newKeyPair(commonName string) (*keyPair, error) {
 	key, err := generateKey(BackingFile)
 	if err != nil {
 		return nil, err
 	}
+	csrDER, err := NewCSR(commonName, key)
+	if err != nil {
+		return nil, err
+	}
+	return &keyPair{
+		key:    key,
+		csrDER: csrDER,
+		csrPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}),
+	}, nil
+}
+
+// NewCSR returns the DER certificate request for the P-256 key key. Its
+// common name is cosmetic: the identity comes from the credential presented.
+func NewCSR(commonName string, key crypto.Signer) ([]byte, error) {
 	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
 		Subject:            pkix.Name{CommonName: commonName},
 		SignatureAlgorithm: x509.ECDSAWithSHA256,
@@ -511,11 +524,7 @@ func newKeyPair(commonName string) (*keyPair, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build certificate request: %w", err)
 	}
-	return &keyPair{
-		key:    key,
-		csrDER: csrDER,
-		csrPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}),
-	}, nil
+	return csrDER, nil
 }
 
 func firstNonEmpty(vals ...string) string {

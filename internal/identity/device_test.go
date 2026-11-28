@@ -381,7 +381,7 @@ func renewServerWith(t *testing.T, ca *testCA, oldKey *ecdsa.PrivateKey, overrid
 		if err != nil {
 			t.Fatal(err)
 		}
-		digest := renewalDigest(csrBlock.Bytes, time.Now().Unix()/60, leaf.SerialNumber.Text(16))
+		digest := RenewalDigest(csrBlock.Bytes, time.Now().Unix()/60, leaf.SerialNumber.Text(16))
 		if oldKey != nil && !ecdsa.VerifyASN1(&oldKey.PublicKey, digest, sig) {
 			t.Error("renewal proof does not verify with the old key")
 		}

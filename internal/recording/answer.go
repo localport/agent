@@ -36,12 +36,17 @@ type RequestProof struct {
 // of the *Request encodings. Each attempt signs anew.
 func SignRequest(signer crypto.Signer, team, id string, issued time.Time, payload []byte) (RequestProof, error) {
 	unix := issued.Unix()
-	sum := sha256.Sum256(requestDocument(team, id, unix, payload))
-	sig, err := Sign(signer, sum[:])
+	sig, err := Sign(signer, RequestDigest(team, id, unix, payload))
 	if err != nil {
 		return RequestProof{}, err
 	}
 	return RequestProof{Signature: sig, IssuedUnix: unix}, nil
+}
+
+// RequestDigest returns the SHA-256 of the request document SignRequest signs.
+func RequestDigest(team, id string, issued int64, payload []byte) []byte {
+	sum := sha256.Sum256(requestDocument(team, id, issued, payload))
+	return sum[:]
 }
 
 func requestDocument(team, id string, issued int64, payload []byte) []byte {

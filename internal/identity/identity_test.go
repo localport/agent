@@ -33,21 +33,21 @@ import (
 const goldenDigest = "bb21b93bb7ddd5f72c67c1a2b127f99322456fd06b00242a65791b6b9cbe80ff"
 
 func TestRenewalDigestMatchesTheServerVector(t *testing.T) {
-	got := hex.EncodeToString(renewalDigest([]byte("csr-der-bytes"), 29000000, "beef"))
+	got := hex.EncodeToString(RenewalDigest([]byte("csr-der-bytes"), 29000000, "beef"))
 	if got != goldenDigest {
 		t.Fatalf("renewal digest drifted from the server:\n got %s\nwant %s", got, goldenDigest)
 	}
 }
 
 func TestRenewalDigestBindsToTheCertificateAndTheMinute(t *testing.T) {
-	base := renewalDigest([]byte("csr"), 100, "aa")
+	base := RenewalDigest([]byte("csr"), 100, "aa")
 	for _, tc := range []struct {
 		name   string
 		digest []byte
 	}{
-		{"different csr", renewalDigest([]byte("other"), 100, "aa")},
-		{"different minute", renewalDigest([]byte("csr"), 101, "aa")},
-		{"different serial", renewalDigest([]byte("csr"), 100, "bb")},
+		{"different csr", RenewalDigest([]byte("other"), 100, "aa")},
+		{"different minute", RenewalDigest([]byte("csr"), 101, "aa")},
+		{"different serial", RenewalDigest([]byte("csr"), 100, "bb")},
 	} {
 		if string(tc.digest) == string(base) {
 			t.Errorf("%s produced the same digest: a captured renewal would replay", tc.name)
@@ -595,7 +595,7 @@ func testKey(t *testing.T) *ecdsa.PrivateKey {
 // A renewal proof signed through crypto.Signer verifies like ecdsa.SignASN1.
 func TestSignerProducesTheSameSignatureFormatAsSignASN1(t *testing.T) {
 	key := testKey(t)
-	digest := renewalDigest([]byte("csr-der-bytes"), 29000000, "beef")
+	digest := RenewalDigest([]byte("csr-der-bytes"), 29000000, "beef")
 
 	viaSigner, err := fileKey{key}.Sign(rand.Reader, digest, crypto.SHA256)
 	if err != nil {

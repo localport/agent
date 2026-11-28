@@ -181,7 +181,7 @@ func (c *Client) Renew(ctx context.Context, cur *Material) (*Material, error) {
 	var resp renewResponse
 	key := newIdempotencyKey()
 	if err := retry(ctx, DefaultRetryBudget, nil, func() error {
-		digest := renewalDigest(kp.csrDER, time.Now().Unix()/60, serial)
+		digest := RenewalDigest(kp.csrDER, time.Now().Unix()/60, serial)
 		sig, signErr := cur.Key.Sign(rand.Reader, digest, crypto.SHA256)
 		if signErr != nil {
 			return fmt.Errorf("sign renewal: %w", signErr)
@@ -314,7 +314,10 @@ func deviceRenews(m *Material) error {
 	return nil
 }
 
-func renewalDigest(csrDER []byte, bucket int64, serial string) []byte {
+// RenewalDigest is the renewal proof's digest: SHA-256(csrDER || bucket as 8
+// bytes big-endian || serial), bucket the Unix minute and serial the renewed
+// certificate's serial in lowercase hex.
+func RenewalDigest(csrDER []byte, bucket int64, serial string) []byte {
 	h := sha256.New()
 	h.Write(csrDER)
 	var b [8]byte

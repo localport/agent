@@ -195,7 +195,7 @@ func TestDeviceKeysDigestMatchesTheServerConstruction(t *testing.T) {
 	msg = append(msg, 0, 0, 0, 3, 'n', 'o', 'n')
 	msg = append(msg, "beef"...)
 	want := sha256.Sum256(msg)
-	if got := deviceKeysDigest([]byte("non"), "beef"); !bytes.Equal(got, want[:]) {
+	if got := DeviceKeysDigest([]byte("non"), "beef"); !bytes.Equal(got, want[:]) {
 		t.Fatalf("digest = %x, want %x", got, want)
 	}
 }
@@ -238,7 +238,7 @@ func TestFetchDeviceKeysSendsTheCertificateAndASignedProof(t *testing.T) {
 		if err != nil || len(nonce) != keyFetchNonceSize {
 			t.Errorf("nonce %q is not 32 bytes of unpadded base64url", body.Nonce)
 		}
-		if !ecdsa.VerifyASN1(&key.PublicKey, deviceKeysDigest(nonce, leaf.SerialNumber.Text(16)), sig) {
+		if !ecdsa.VerifyASN1(&key.PublicKey, DeviceKeysDigest(nonce, leaf.SerialNumber.Text(16)), sig) {
 			t.Error("signature does not verify over the device keys digest")
 		}
 		keysHandler(new(atomic.Int32), testKeys)(w, r)
