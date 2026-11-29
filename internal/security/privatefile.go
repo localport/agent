@@ -24,14 +24,12 @@ import (
 // them from the read-only attribute alone, so they say nothing about who can
 // read the file; the DACL carries the policy there instead.
 
-// Modes for everything the store creates. On Windows the DACL is
-// authoritative and these are only passed to Go.
 const (
 	privateDirPerm  os.FileMode = 0o700
 	privateFilePerm os.FileMode = 0o600
 )
 
-// ReadPrivateFile reads a file that must be reachable only by its owner.
+// ReadPrivateFile reads a file only its owner can reach.
 func ReadPrivateFile(path string) ([]byte, error) {
 	f, err := OpenPrivateFile(path)
 	if err != nil {
@@ -44,8 +42,7 @@ func ReadPrivateFile(path string) ([]byte, error) {
 // OpenNoFollow opens path for reading and refuses a final symlink.
 func OpenNoFollow(path string) (*os.File, error) { return openNoFollow(path) }
 
-// OpenPrivateFile opens a file for reading and refuses it if anything other
-// than its owner can reach it. The caller closes the returned handle.
+// OpenPrivateFile opens path for reading, refusing a file anyone but its owner can reach.
 func OpenPrivateFile(path string) (*os.File, error) {
 	f, err := openNoFollow(path)
 	if err != nil {
@@ -58,9 +55,8 @@ func OpenPrivateFile(path string) (*os.File, error) {
 	return f, nil
 }
 
-// WritePrivateFileAtomic writes data to a temporary sibling and renames it over
-// path, so a concurrent reader sees either the old file or the new one and
-// never a partial write.
+// WritePrivateFileAtomic replaces path with data. A concurrent reader sees the
+// old file or the new one, never a partial write.
 func WritePrivateFileAtomic(path string, data []byte) error {
 	tmp := path + ".tmp"
 	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
@@ -97,9 +93,14 @@ func WritePrivateFileAtomic(path string, data []byte) error {
 	return nil
 }
 
-// SyncDir flushes dir's entries, so a file or directory just created or
-// renamed in it survives a power loss. Best-effort: some filesystems refuse
-// it, and on Windows it needs write access to the directory.
+// AppendPrivateFile appends data to path in a single write, following no
+// symlink or reparse point. Concurrent processes appending to one file on a
+// local filesystem never overwrite each other. A missing file returns an
+// error wrapping fs.ErrNotExist.
+func AppendPrivateFile(path string, data []byte) error { return appendPrivate(path, data) }
+
+// SyncDir makes entries just created or renamed in dir survive a power loss.
+// It is best effort and ignores errors.
 func SyncDir(dir string) { syncDir(dir) }
 
 // ErrUntrustedPath is returned for a private path that is a symlink or
@@ -107,20 +108,14 @@ func SyncDir(dir string) { syncDir(dir) }
 // another account can write (a directory) or reach (a file).
 var ErrUntrustedPath = errcode.New(errcode.UntrustedPath)
 
-// errForeignOwner marks the ErrUntrustedPath refusals caused by ownership, so
-// only those carry the hint about changing the owner.
+// errForeignOwner marks ownership refusals, the only ones whose remedy is to
+// change the owner.
 var errForeignOwner = errors.New("owned by another account")
 
-// EnsurePrivateDir creates dir and any missing parents under root, restricted
-// to the current user.
-//
-// Each component from root down to dir is opened without following links and
-// checked on the descriptor. It must be a directory owned by the effective
-// user, and its mode is changed through that descriptor. Components above root
-// are not walked, /var is a symlink on macOS and /home on some BSDs. Root is
-// followed only with followRoot, set for LOCALPORT_HOME and $HOME. The
-// system-wide default is never followed, any local user can create a symlink
-// there before the first run.
+// EnsurePrivateDir creates dir and its missing parents under root, private to
+// the effective user, refusing symlinks below root. Set followRoot only for a
+// user's own home (LOCALPORT_HOME, $HOME): any local user can plant a symlink
+// at a system-wide root before the first run.
 func EnsurePrivateDir(root, dir string, followRoot bool) error {
 	return walkPrivateDir(root, dir, followRoot, true)
 }
@@ -158,8 +153,8 @@ func walkPrivateDir(root, dir string, followRoot, secure bool) error {
 			if followRoot {
 				return errcode.WithRemedy(err, "change its owner to this account, or when not running as root or Administrator, set LOCALPORT_HOME to a directory this account owns")
 			}
-			// The system-wide directory belongs to root or Administrators by
-			// design; the remedy is the account, not the directory.
+			// The system-wide directory is meant to be owned by root or
+			// Administrators, so the fix is to run as that account.
 			return errcode.WithRemedy(err, "run the agent as the directory's owner (root, or an Administrator on Windows)")
 		}
 		return err

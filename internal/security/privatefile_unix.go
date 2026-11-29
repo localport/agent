@@ -76,6 +76,18 @@ func openLockNoFollow(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, privateFilePerm)
 }
 
+func appendPrivate(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW, privateFilePerm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return fmt.Errorf("append to %s: %w", path, err)
+	}
+	return f.Close()
+}
+
 // verifyPrivate refuses a file that group or other can reach, or one owned by
 // another account. A 0600 file belonging to someone else is not ours, and
 // reading a key from it would trust whoever placed it there.

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 )
 
 // Default is the manager of the init system that booted the host: systemd,
@@ -16,8 +17,7 @@ func Default() (Manager, error) {
 	if ok, err := exists("/run/systemd/system"); err != nil {
 		return nil, errManager.With(err, "detect systemd")
 	} else if ok {
-		// Merged-/usr systems have both; older Debian ships only
-		// /bin/systemctl.
+		// Merged-/usr systems have both; older Debian ships only /bin/systemctl.
 		systemctl, ok := firstExisting("/usr/bin/systemctl", "/bin/systemctl")
 		if !ok {
 			return nil, ErrUnsupported.With(nil, "systemd runs, but neither /usr/bin/systemctl nor /bin/systemctl exists")
@@ -35,7 +35,7 @@ func Default() (Manager, error) {
 		}
 		return openrc{initDir: openrcInitDir, runlevelDir: openrcRunlevelDir, rcService: rcService, rcUpdate: rcUpdate, logDir: openrcAgentLogDir, account: LookupAccount, run: managerRun}, nil
 	}
-	if comm, err := os.ReadFile("/proc/1/comm"); err == nil && string(bytes.TrimSpace(comm)) == "procd" {
+	if procdBooted() {
 		ubus, ok := firstExisting("/bin/ubus", "/usr/bin/ubus", "/sbin/ubus")
 		if !ok {
 			return nil, ErrUnsupported.With(nil, "procd runs, but ubus is missing")
@@ -43,6 +43,23 @@ func Default() (Manager, error) {
 		return procd{initDir: procdInitDir, ubus: ubus, run: managerRun}, nil
 	}
 	return nil, ErrUnsupported
+}
+
+// procdBooted reports whether OpenWrt procd is PID 1.
+func procdBooted() bool {
+	comm, err := os.ReadFile("/proc/1/comm")
+	return err == nil && string(bytes.TrimSpace(comm)) == "procd"
+}
+
+// SystemStateDir is the agent state directory of the machine-wide device
+// directory deviceDir. The path belongs to the service manager: systemd and
+// OpenRC keep variable state in /var/lib; OpenWrt links /var to tmpfs, so
+// under procd it is deviceDir/state on the persistent overlay.
+func SystemStateDir(deviceDir string) string {
+	if procdBooted() {
+		return filepath.Join(deviceDir, stateDirName)
+	}
+	return varLibStateDir
 }
 
 func exists(path string) (bool, error) {

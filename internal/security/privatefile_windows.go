@@ -14,14 +14,11 @@ import (
 )
 
 // On Windows the Go runtime derives mode bits from the read-only attribute, so
-// they do not describe access. Access is controlled by the DACL, which is set
-// at creation. Setting it afterwards would leave the key with inherited access
-// for a moment, which matters under the user-writable %PROGRAMDATA%.
-//
-// Permitted trustees are the owner, LocalSystem and Administrators, the set
-// Win32 OpenSSH enforces, plus the device service SID under the device
-// identity directory (allowedTrustees). Administrators can take ownership of
-// any object.
+// access is the DACL's, set at creation: setting it afterwards would leave a
+// key with inherited access for a moment under the user-writable %PROGRAMDATA%.
+// allowedTrustees permits the owner, SYSTEM and Administrators (the set Win32
+// OpenSSH enforces), plus the device service SID under the device state
+// directory, and only SYSTEM and Administrators in the system identity store.
 
 // openNoFollow opens path without traversing a junction or symlink.
 func openNoFollow(path string) (*os.File, error) {
@@ -131,12 +128,24 @@ func inspectPrivateDir(path string, follow, secure bool) error {
 	if err := assertOwnerIsTrusted(owner, path); err != nil {
 		return err
 	}
-	if !secure {
+	t, err := currentTrust()
+	if err != nil {
+		return err
+	}
+	// The system identity store is never narrowed in place: what another
+	// trustee could have read or put in it cannot be trusted.
+	if !secure || t.inCustodyDir(path) {
 		dacl, _, err := current.DACL()
 		if err != nil {
 			return &fs.PathError{Op: "read DACL of", Path: path, Err: err}
 		}
-		return assertNoForeignWriter(dacl, path)
+		check := assertNoForeignWriter
+		if t.inCustodyDir(path) {
+			check = assertCustodyTrustees
+		}
+		if err := check(dacl, path); err != nil || !secure {
+			return err
+		}
 	}
 
 	sd, err := privateSecurityDescriptor(path, true)
@@ -169,6 +178,46 @@ func OpenPinnedLockFile(path string) (*os.File, error) {
 	return openLockNoFollowShared(path, lockFileShare)
 }
 
+// appendPrivate opens path with FILE_APPEND_DATA and no FILE_WRITE_DATA, so
+// every write lands at the end of the file, and writes data with WriteFile on
+// the raw handle (os.File would track its own offset).
+func appendPrivate(path string, data []byte) error {
+	sa, err := privateSecurityAttributes(path, false)
+	if err != nil {
+		return err
+	}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return &fs.PathError{Op: "open", Path: path, Err: err}
+	}
+	h, err := windows.CreateFile(p,
+		windows.FILE_APPEND_DATA|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		sa,
+		windows.OPEN_ALWAYS,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0)
+	if err != nil {
+		return &fs.PathError{Op: "open", Path: path, Err: err}
+	}
+	defer windows.CloseHandle(h)
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return &fs.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		return ErrUntrustedPath.With(nil, fmt.Sprintf("%s is not a regular file of its own", path))
+	}
+	var n uint32
+	if err := windows.WriteFile(h, data, &n, nil); err != nil {
+		return fmt.Errorf("append to %s: %w", path, err)
+	}
+	if int(n) != len(data) {
+		return fmt.Errorf("append to %s: wrote %d of %d bytes", path, n, len(data))
+	}
+	return nil
+}
+
 // openLockNoFollowShared is openLockNoFollow with the share mode share.
 func openLockNoFollowShared(path string, share uint32) (*os.File, error) {
 	sa, err := privateSecurityAttributes(path, false)
@@ -187,9 +236,8 @@ func openLockNoFollowShared(path string, share uint32) (*os.File, error) {
 		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
 		0)
 	if err != nil {
-		// without FILE_FLAG_BACKUP_SEMANTICS a directory or junction fails
-		// with ERROR_ACCESS_DENIED. The open already failed, Lstat only
-		// names the cause.
+		// Without FILE_FLAG_BACKUP_SEMANTICS a directory or junction fails with
+		// ERROR_ACCESS_DENIED; Lstat only names the cause of the failed open.
 		if fi, lErr := os.Lstat(path); lErr == nil && (fi.IsDir() || fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0) {
 			return nil, ErrUntrustedPath.With(nil, fmt.Sprintf("%s is not a regular file of its own", path))
 		}
@@ -272,7 +320,7 @@ func verifyPrivate(f *os.File, path string) error {
 		case windows.ACCESS_ALLOWED_ACE_TYPE:
 			sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 			if !sidIn(sid, allowed) {
-				return ErrUntrustedPath.With(nil, fmt.Sprintf("%s grants access to %s; only this account, SYSTEM, Administrators and, under the device identity directory, NT SERVICE\\localport-device may reach a private key",
+				return ErrUntrustedPath.With(nil, fmt.Sprintf("%s grants access to %s; only SYSTEM, Administrators, this account outside the system identity store and, under the device state directory, NT SERVICE\\localport-device may reach a private file",
 					path, sid))
 
 			}
@@ -324,12 +372,46 @@ func assertNoForeignWriter(dacl *windows.ACL, path string) error {
 		case windows.ACCESS_ALLOWED_ACE_TYPE:
 			sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 			if ace.Mask&directoryWriteRights != 0 && !sidIn(sid, allowed) {
-				return ErrUntrustedPath.With(nil, fmt.Sprintf("%s lets %s write to it; only this account, SYSTEM, Administrators and, under the device identity directory, NT SERVICE\\localport-device may", path, sid))
+				return ErrUntrustedPath.With(nil, fmt.Sprintf("%s lets %s write to it; only SYSTEM, Administrators, this account outside the system identity store and, under the device state directory, NT SERVICE\\localport-device may", path, sid))
 			}
 		default:
 			return ErrUntrustedPath.With(nil, fmt.Sprintf("%s carries an access-control entry of type %d this check cannot evaluate; refusing rather than assuming it grants nothing",
 				path, ace.Header.AceType))
 
+		}
+	}
+	return nil
+}
+
+// assertCustodyTrustees checks an existing directory of the system identity
+// store: no allow ACE, inherit-only ones included, may grant any right to
+// anyone but SYSTEM and Administrators (allowedTrustees there), since a
+// trustee that could read the directory or its children could already have
+// read the keys in it.
+func assertCustodyTrustees(dacl *windows.ACL, path string) error {
+	if dacl == nil {
+		return ErrUntrustedPath.With(nil, fmt.Sprintf("%s has no DACL, which grants full access to everyone", path))
+	}
+	allowed, err := allowedTrustees(path)
+	if err != nil {
+		return err
+	}
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, i, &ace); err != nil {
+			return &fs.PathError{Op: fmt.Sprintf("read ACE %d of", i), Path: path, Err: err}
+		}
+		switch ace.Header.AceType {
+		case windows.ACCESS_DENIED_ACE_TYPE, systemAuditACEType, systemAlarmACEType:
+			continue
+		case windows.ACCESS_ALLOWED_ACE_TYPE:
+			sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+			if !sidIn(sid, allowed) {
+				return ErrUntrustedPath.With(nil, fmt.Sprintf("%s grants %s access; the system identity store grants only SYSTEM and Administrators", path, sid))
+			}
+		default:
+			return ErrUntrustedPath.With(nil, fmt.Sprintf("%s carries an access-control entry of type %d this check cannot evaluate; refusing rather than assuming it grants nothing",
+				path, ace.Header.AceType))
 		}
 	}
 	return nil
@@ -352,7 +434,7 @@ func assertOwnerIsTrusted(owner *windows.SID, path string) error {
 		return err
 	}
 	if !sidIn(owner, trusted) {
-		return ErrUntrustedPath.With(errForeignOwner, fmt.Sprintf("%s is owned by %s, not by this account, SYSTEM, Administrators or, under the device identity directory, NT SERVICE\\localport-device", path, owner))
+		return ErrUntrustedPath.With(errForeignOwner, fmt.Sprintf("%s is owned by %s, not by SYSTEM, Administrators, this account outside the system identity store or, under the device state directory, NT SERVICE\\localport-device", path, owner))
 	}
 	return nil
 }
@@ -368,21 +450,17 @@ func privateSecurityAttributes(path string, dir bool) (*windows.SecurityAttribut
 	}, nil
 }
 
-// privateSecurityDescriptor builds a protected DACL granting full access to
-// the current user, LocalSystem and Administrators, and to nobody else. `P`
-// marks it protected, so nothing is inherited from the parent directory.
+// privateSecurityDescriptor builds a protected DACL (P: nothing inherited from
+// the parent) granting full access to the current user, SYSTEM and
+// Administrators only. A directory's entries are inherited by its children
+// (OICI): setting the DACL propagates to unprotected children, which would
+// otherwise each get an empty DACL.
 //
-// A directory's entries are inherited by its files and subdirectories (OICI).
-// Setting the DACL propagates to existing children that are not protected,
-// and without inheritable entries that would leave each of them an empty
-// DACL, reachable by nobody.
-//
-// For a path under the device identity directory, a privileged process grants
-// the device service's virtual account instead of its own user, so the
-// elevated Administrator that runs up and the service that runs the
-// renewer can each read and replace what the other wrote. An elevated process
-// also names Administrators as the owner there, which the service accepts;
-// the service cannot assign an owner but itself.
+// Under a device service directory (underServiceDir) a privileged process
+// grants the device service's virtual account instead of its own user, so the
+// elevated Administrator running up or set and the service can each read and
+// replace what the other wrote. An elevated process names Administrators as
+// owner there, which the service accepts; the service can only assign itself.
 func privateSecurityDescriptor(path string, dir bool) (*windows.SECURITY_DESCRIPTOR, error) {
 	t, err := currentTrust()
 	if err != nil {
@@ -392,14 +470,20 @@ func privateSecurityDescriptor(path string, dir bool) (*windows.SECURITY_DESCRIP
 	if dir {
 		inherit = "OICI"
 	}
+	if t.inCustodyDir(path) {
+		return securityDescriptor(fmt.Sprintf("O:BAD:P(A;%[1]s;FA;;;SY)(A;%[1]s;FA;;;BA)", inherit))
+	}
 	grantee, owner := t.user, ""
-	if t.servesIdentityDir(path) {
+	if t.servesServiceDir(path) {
 		grantee = t.service
 		if t.elevated {
 			owner = "O:BA"
 		}
 	}
-	sddl := fmt.Sprintf("%[1]sD:P(A;%[2]s;FA;;;%[3]s)(A;%[2]s;FA;;;SY)(A;%[2]s;FA;;;BA)", owner, inherit, grantee)
+	return securityDescriptor(fmt.Sprintf("%[1]sD:P(A;%[2]s;FA;;;%[3]s)(A;%[2]s;FA;;;SY)(A;%[2]s;FA;;;BA)", owner, inherit, grantee))
+}
+
+func securityDescriptor(sddl string) (*windows.SECURITY_DESCRIPTOR, error) {
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return nil, fmt.Errorf("build security descriptor: %w", err)
@@ -407,7 +491,7 @@ func privateSecurityDescriptor(path string, dir bool) (*windows.SECURITY_DESCRIP
 	return sd, nil
 }
 
-// processTrust is what decides which trustees this process accepts.
+// processTrust decides which trustees this process accepts.
 type processTrust struct {
 	user     *windows.SID
 	service  *windows.SID
@@ -418,28 +502,57 @@ type processTrust struct {
 // Administrator or the device service's virtual account.
 func (t processTrust) privileged() bool { return t.elevated || t.user.Equals(t.service) }
 
-// servesIdentityDir reports whether the service's virtual account is
-// trusted for path: only a privileged process, and only under the device
-// identity directory, so the service SID never widens a check elsewhere. The
+// servesServiceDir reports whether the service's virtual account is trusted for
+// path: only in a privileged process and under a device service directory
+// (underServiceDir), so the service SID never widens a check elsewhere. The
 // rest of the device directory holds system files (systemfile_windows.go).
-func (t processTrust) servesIdentityDir(path string) bool {
-	return t.privileged() && underIdentityDir(path, os.Getenv("ProgramData"))
+func (t processTrust) servesServiceDir(path string) bool {
+	return t.privileged() && underServiceDir(path, os.Getenv("ProgramData"))
 }
 
-// underIdentityDir reports whether path is
-// %ProgramData%\localport-device\identity or below it, compared
-// case-insensitively as NTFS does.
-func underIdentityDir(path, programData string) bool {
+// inCustodyDir reports whether path is in the system identity store
+// (underCustodyDir) and this process is elevated (an Administrator or
+// SYSTEM, the launcher). There only SYSTEM and Administrators are trusted:
+// the device service cannot open the store.
+func (t processTrust) inCustodyDir(path string) bool {
+	return t.elevated && underCustodyDir(path, os.Getenv("ProgramData"))
+}
+
+// serviceDirNames are the directories of %ProgramData%\localport-device that
+// the device service shares with an elevated Administrator.
+var serviceDirNames = []string{"state"}
+
+// custodyDirNames are the directories of %ProgramData%\localport-device that
+// only SYSTEM and Administrators reach: the system identity store.
+var custodyDirNames = []string{"identity"}
+
+// underServiceDir reports whether path is one of serviceDirNames under
+// %ProgramData%\localport-device or below it.
+func underServiceDir(path, programData string) bool {
+	return underDeviceDir(path, programData, serviceDirNames)
+}
+
+// underCustodyDir reports whether path is one of custodyDirNames under
+// %ProgramData%\localport-device or below it.
+func underCustodyDir(path, programData string) bool {
+	return underDeviceDir(path, programData, custodyDirNames)
+}
+
+// underDeviceDir reports whether path is at or below one of names under
+// %ProgramData%\localport-device, compared case-insensitively as NTFS does.
+func underDeviceDir(path, programData string, names []string) bool {
 	programData = strings.TrimSpace(programData)
 	if programData == "" || !filepath.IsAbs(path) {
 		return false
 	}
-	root := filepath.Join(programData, DeviceDirName, "identity")
 	p := filepath.Clean(path)
-	if len(p) < len(root) || !strings.EqualFold(p[:len(root)], root) {
-		return false
+	for _, name := range names {
+		root := filepath.Join(programData, DeviceDirName, name)
+		if len(p) >= len(root) && strings.EqualFold(p[:len(root)], root) && (len(p) == len(root) || p[len(root)] == filepath.Separator) {
+			return true
+		}
 	}
-	return len(p) == len(root) || p[len(root)] == filepath.Separator
+	return false
 }
 
 func currentTrust() (processTrust, error) {
@@ -463,16 +576,20 @@ func currentUserSID() (*windows.SID, error) {
 }
 
 // allowedTrustees returns the SIDs that may own or access the private file
-// or directory at path: this account, SYSTEM and Administrators, and for a
-// privileged process under the device identity directory also the device
-// service's virtual account NT SERVICE\localport-device.
+// or directory at path: SYSTEM and Administrators, and this account outside
+// the system identity store (inCustodyDir); for a privileged process under a
+// device service directory (underServiceDir) also the device service's
+// virtual account NT SERVICE\localport-device.
 func allowedTrustees(path string) ([]*windows.SID, error) {
 	t, err := currentTrust()
 	if err != nil {
 		return nil, err
 	}
-	allowed := []*windows.SID{t.user}
-	if t.servesIdentityDir(path) {
+	var allowed []*windows.SID
+	if !t.inCustodyDir(path) {
+		allowed = append(allowed, t.user)
+	}
+	if t.servesServiceDir(path) {
 		allowed = append(allowed, t.service)
 	}
 	for _, wk := range []windows.WELL_KNOWN_SID_TYPE{
