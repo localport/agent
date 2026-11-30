@@ -8,6 +8,7 @@ import (
 	"syscall"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/launcher"
 )
 
@@ -18,15 +19,25 @@ func reloadSignals() (<-chan os.Signal, func()) {
 	return sig, func() { signal.Stop(sig) }
 }
 
-// The descriptors root passes a foreground run it relays as the agent
-// account (runHeldAsAgent): the listening control socket and a duplicate of
-// the run lock descriptor root holds (the device config directory,
-// config.LockRunFile), the first two ExtraFiles. Variables so tests can
-// pass descriptors of their own.
+// The descriptors root passes a foreground run it relays as the agent account
+// (runHeldAsAgent): the listening control socket, a duplicate of root's
+// run.lock and the child end of the launcher broker. Tests replace them.
 var (
 	controlSocketFD uintptr = 3
 	runLockFD       uintptr = 4
+	monitorBrokerFD uintptr = 5
 )
+
+// inheritedMonitorBroker is the monitor opener over the broker root passed
+// (launcher.BrokerOpenerOn). A descriptor that is not that socket means this
+// process was not started by localport's root parent: AgentChildOnly.
+func inheritedMonitorBroker() (launcher.MonitorOpener, error) {
+	open, err := launcher.BrokerOpenerOn(inheritedDescriptor(monitorBrokerFD, "monitor broker"))
+	if err != nil {
+		return nil, errcode.New(errcode.AgentChildOnly).With(err, "monitor broker")
+	}
+	return open, nil
+}
 
 // inheritedDescriptor is descriptor fd as root passed it, marked
 // close-on-exec first, so no process this one starts inherits it.
@@ -41,9 +52,8 @@ func inheritedControl() (*launcher.ControlListener, error) {
 	return launcher.ControlListenerOn(inheritedDescriptor(controlSocketFD, "control socket"))
 }
 
-// inheritedRunLock adopts the run lock of file root holds and passed, the
-// locked device config directory (config.AdoptRunLock). release only closes this copy: root releases the
-// lock once it has removed the control socket.
+// inheritedRunLock adopts the run.lock that root holds and passed. release
+// closes only this copy; root releases the lock once the socket is removed.
 func inheritedRunLock(file config.LocalConfigFile) (release func() error, err error) {
 	lock := inheritedDescriptor(runLockFD, "run.lock")
 	if err := config.AdoptRunLock(file, lock); err != nil {

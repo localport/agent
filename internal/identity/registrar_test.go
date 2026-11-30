@@ -32,7 +32,7 @@ func fileExists(t *testing.T, path string) bool {
 // restart with pending.json present, also presents the pending certificate.
 func TestPromotionFollowedByAFailedRegisterClientStillReconnects(t *testing.T) {
 	store, old, next := renewedDevice(t)
-	reg := NewDeviceRegistrar(store, deviceRef, nil)
+	reg := NewDeviceRegistrar(heldDevice(t, store, deviceRef), nil)
 
 	first, err := reg.Present()
 	if err != nil {
@@ -49,7 +49,7 @@ func TestPromotionFollowedByAFailedRegisterClientStillReconnects(t *testing.T) {
 	if retry.Serial != next.Meta.Serial {
 		t.Fatalf("the reconnect presents %s, want the pending %s", retry.Serial, next.Meta.Serial)
 	}
-	if restarted, err := NewDeviceRegistrar(store, deviceRef, nil).Present(); err != nil || restarted.Serial != next.Meta.Serial {
+	if restarted, err := NewDeviceRegistrar(heldDevice(t, store, deviceRef), nil).Present(); err != nil || restarted.Serial != next.Meta.Serial {
 		t.Fatalf("after a restart: %v, %v; want the pending certificate", restarted, err)
 	}
 	oldKey := filepath.Join(store.Dir(deviceRef), old.Meta.Key.File)
@@ -81,7 +81,7 @@ func TestPromotionFollowedByAFailedRegisterClientStillReconnects(t *testing.T) {
 // presented again, even when the pending one disappears from the store.
 func TestNoRegistrationWithTheOldCertificateAfterAPendingAttempt(t *testing.T) {
 	store, old, _ := renewedDevice(t)
-	reg := NewDeviceRegistrar(store, deviceRef, nil)
+	reg := NewDeviceRegistrar(heldDevice(t, store, deviceRef), nil)
 	if p, err := reg.Present(); err != nil || !p.Pending {
 		t.Fatalf("Present = %+v, %v; want the pending certificate", p, err)
 	}
@@ -100,15 +100,11 @@ func TestReEnrolmentAfterAPendingAttemptIsPresented(t *testing.T) {
 	ca := newTestCA(t)
 	store, oldKey := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
 	srv, _ := renewServer(t, ca, oldKey)
-	cur, err := store.Load(deviceRef)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := (&Renewer{Store: store, Ref: deviceRef}).renewLocked(context.Background(), &Client{BaseURL: srv.URL, HTTP: srv.Client()}, cur); err != nil {
+	if _, err := renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()}); err != nil {
 		t.Fatal(err)
 	}
 	reenrolled := 0
-	reg := NewDeviceRegistrar(store, deviceRef, func(event string) {
+	reg := NewDeviceRegistrar(heldDevice(t, store, deviceRef), func(event string) {
 		if strings.Contains(event, "was enrolled again") {
 			reenrolled++
 		}
@@ -147,14 +143,13 @@ func TestReEnrolmentAfterAPendingAttemptIsPresented(t *testing.T) {
 func TestASwitchedCertificateGetsAFreshSessionCache(t *testing.T) {
 	ca := newTestCA(t)
 	store, oldKey := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-	reg := NewDeviceRegistrar(store, deviceRef, nil)
+	reg := NewDeviceRegistrar(heldDevice(t, store, deviceRef), nil)
 	before, err := reg.Present()
 	if err != nil || before.Pending {
 		t.Fatalf("Present = %+v, %v", before, err)
 	}
 	srv, _ := renewServer(t, ca, oldKey)
-	cur, _ := store.Load(deviceRef)
-	if _, err := (&Renewer{Store: store, Ref: deviceRef}).renewLocked(context.Background(), &Client{BaseURL: srv.URL, HTTP: srv.Client()}, cur); err != nil {
+	if _, err := renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()}); err != nil {
 		t.Fatal(err)
 	}
 	after, err := reg.Present()
@@ -169,7 +164,7 @@ func TestASwitchedCertificateGetsAFreshSessionCache(t *testing.T) {
 // A promotion the renewal lock blocks is retried by Tick, not dropped.
 func TestPromotionBlockedByARenewalIsRetried(t *testing.T) {
 	store, _, next := renewedDevice(t)
-	reg := NewDeviceRegistrar(store, deviceRef, nil)
+	reg := NewDeviceRegistrar(heldDevice(t, store, deviceRef), nil)
 	p, err := reg.Present()
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +190,7 @@ func TestTickReportsARolloverAndItsDeadline(t *testing.T) {
 	ca := newTestCA(t)
 	notAfter := time.Now().Add(30 * 24 * time.Hour)
 	store, oldKey := savedDevice(t, ca, time.Now().Add(-time.Hour), notAfter)
-	reg := NewDeviceRegistrar(store, deviceRef, nil)
+	reg := NewDeviceRegistrar(heldDevice(t, store, deviceRef), nil)
 	p, err := reg.Present()
 	if err != nil {
 		t.Fatal(err)
@@ -205,7 +200,7 @@ func TestTickReportsARolloverAndItsDeadline(t *testing.T) {
 	}
 	srv, _ := renewServer(t, ca, oldKey)
 	cur, _ := store.Load(deviceRef)
-	if _, err := (&Renewer{Store: store, Ref: deviceRef}).renewLocked(context.Background(), &Client{BaseURL: srv.URL, HTTP: srv.Client()}, cur); err != nil {
+	if _, err := renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()}); err != nil {
 		t.Fatal(err)
 	}
 	if due, force := reg.Tick(p, time.Now()); !due || force {
@@ -228,7 +223,7 @@ func TestAStoreReadErrorIsRetriedAndKeepsTheCredential(t *testing.T) {
 	store, old, next := renewedDevice(t)
 	dir := store.Dir(deviceRef)
 	restore := untrustDir(t, dir)
-	reg := NewDeviceRegistrar(store, deviceRef, nil)
+	reg := NewDeviceRegistrar(heldDevice(t, store, deviceRef), nil)
 	if _, err := reg.Present(); err == nil {
 		t.Fatal("Present succeeded on an untrusted credential directory")
 	}
@@ -251,16 +246,22 @@ func TestRefusalOfThePendingCertificateRenewsFromItsKey(t *testing.T) {
 	store, oldKey := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
 	srv, paths := renewServer(t, ca, oldKey)
 	cur, _ := store.Load(deviceRef)
-	first, err := (&Renewer{Store: store, Ref: deviceRef}).renewLocked(context.Background(), &Client{BaseURL: srv.URL, HTTP: srv.Client()}, cur)
+	first, err := renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// The second renewal must be signed by the pending key.
-	pendingKey := first.Key.(fileKey).PrivateKey
+	stored, err := store.LoadPending(deviceRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingKey := stored.Key.(fileKey).PrivateKey
 	srv2, _ := renewServer(t, ca, pendingKey)
-	reg := NewDeviceRegistrar(store, deviceRef, nil)
-	reg.client = &Client{BaseURL: srv2.URL, HTTP: srv2.Client()}
+	holder := newStoreHolder(t, store)
+	holder.client = &Client{BaseURL: srv2.URL, HTTP: srv2.Client()}
+	device := NewHeldDevice(holder, deviceRef)
+	reg := NewDeviceRegistrar(device, nil)
 	p, err := reg.Present()
 	if err != nil || !p.Pending {
 		t.Fatalf("Present = %+v, %v", p, err)
@@ -280,10 +281,17 @@ func TestRefusalOfThePendingCertificateRenewsFromItsKey(t *testing.T) {
 		w.WriteHeader(http.StatusForbidden)
 	}))
 	t.Cleanup(refusing.Close)
-	reg.client = &Client{BaseURL: refusing.URL, HTTP: refusing.Client()}
+	holder.client = &Client{BaseURL: refusing.URL, HTTP: refusing.Client()}
+	// The holder's renewal from the pending key fails; the registrar retries
+	// until the holder reports the refusal as definitive in the material.
+	if retry, err := reg.Refused(context.Background(), again, codeDeviceCertRefused); !retry || err != nil {
+		t.Fatalf("Refused(SE031) before a definitive refusal = %v, %v; want a retry", retry, err)
+	}
+	refuseInMaterial(t, device, &Refusal{Status: http.StatusForbidden, Code: "SE999"})
 	if retry, err := reg.Refused(context.Background(), again, codeDeviceCertRefused); retry || err == nil {
 		t.Fatalf("Refused(SE031) with the renewal refused = %v, %v; want stop", retry, err)
 	}
+	refuseInMaterial(t, device, nil)
 	if retry, _ := reg.Refused(context.Background(), again, codeCertExpired); !retry {
 		t.Fatal("SE006 must be retried")
 	}
@@ -341,15 +349,11 @@ func TestSaveIssuedLandsAfterTheContextEnds(t *testing.T) {
 func TestTwoConsecutiveRollovers(t *testing.T) {
 	ca := newTestCA(t)
 	store, key0 := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-	reg := NewDeviceRegistrar(store, deviceRef, nil)
+	reg := NewDeviceRegistrar(heldDevice(t, store, deviceRef), nil)
 	renew := func(key any) {
 		t.Helper()
 		srv, _ := renewServer(t, ca, key.(*ecdsa.PrivateKey))
-		cur, err := store.Load(deviceRef)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := (&Renewer{Store: store, Ref: deviceRef}).renewLocked(context.Background(), &Client{BaseURL: srv.URL, HTTP: srv.Client()}, cur); err != nil {
+		if _, err := renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -387,17 +391,19 @@ func TestTwoConsecutiveRollovers(t *testing.T) {
 // refusal, and is retried again once a renewal lands.
 func TestExpiredRefusalStopsAfterADefinitiveRenewalRefusal(t *testing.T) {
 	store, _, _ := renewedDevice(t)
-	reg := NewDeviceRegistrar(store, deviceRef, nil)
+	device := heldDevice(t, store, deviceRef)
+	reg := NewDeviceRegistrar(device, nil)
 	p, err := reg.Present()
 	if err != nil {
 		t.Fatal(err)
 	}
-	refusal := errors.New("renewal refused")
-	reg.RenewalRefused(refusal)
-	if retry, err := reg.Refused(context.Background(), p, codeCertExpired); retry || !errors.Is(err, refusal) {
+	refuseInMaterial(t, device, &Refusal{Status: http.StatusForbidden, Code: "SE999", Message: "renewal refused"})
+	if retry, err := reg.Refused(context.Background(), p, codeCertExpired); retry || err == nil {
 		t.Fatalf("Refused(SE006) after a refusal = %v, %v; want stop with the refusal", retry, err)
+	} else if apiErr, ok := errors.AsType[*APIError](err); !ok || apiErr.Code != "SE999" {
+		t.Fatalf("Refused(SE006) error = %v, want the holder's refusal SE999", err)
 	}
-	reg.RenewalRefused(nil)
+	refuseInMaterial(t, device, nil)
 	if retry, _ := reg.Refused(context.Background(), p, codeCertExpired); !retry {
 		t.Fatal("SE006 not retried after the refusal cleared")
 	}
@@ -423,8 +429,7 @@ func TestSystemStoreRootsBesideTheConfigDirectory(t *testing.T) {
 	if err := s.EnsureRoot(); err != nil {
 		t.Fatal(err)
 	}
-	// Go derives no mode bits from a DACL: on Windows the DACL is read
-	// instead.
+	// Go derives no mode bits from a DACL, so Windows checks the DACL.
 	if runtime.GOOS == "windows" {
 		securitytest.RequireOwnerOnly(t, s.Root)
 	} else if info, err := os.Stat(s.Root); err != nil || info.Mode().Perm() != 0o700 {
@@ -441,7 +446,7 @@ func TestSystemStoreRootsBesideTheConfigDirectory(t *testing.T) {
 func TestRegisteredCertificateFollowsEveryAcknowledgement(t *testing.T) {
 	ca := newTestCA(t)
 	store, oldKey := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-	reg := NewDeviceRegistrar(store, deviceRef, nil)
+	reg := NewDeviceRegistrar(heldDevice(t, store, deviceRef), nil)
 	if c, ok := reg.RegisteredCertificate(); ok || c != nil {
 		t.Fatalf("RegisteredCertificate before any RegisterAck = %v, %v; want nil, false", c, ok)
 	}
@@ -455,8 +460,7 @@ func TestRegisteredCertificateFollowsEveryAcknowledgement(t *testing.T) {
 	}
 
 	srv, _ := renewServer(t, ca, oldKey)
-	cur, _ := store.Load(deviceRef)
-	if _, err := (&Renewer{Store: store, Ref: deviceRef}).renewLocked(context.Background(), &Client{BaseURL: srv.URL, HTTP: srv.Client()}, cur); err != nil {
+	if _, err := renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()}); err != nil {
 		t.Fatal(err)
 	}
 	pending, err := reg.Present()
@@ -481,12 +485,12 @@ func TestRegisteredCertificateFollowsEveryAcknowledgement(t *testing.T) {
 // lost pending certificate: Present returns the promoted one.
 func TestPresentDuringAPromotionReturnsThePromotedCertificate(t *testing.T) {
 	store, _, next := renewedDevice(t)
-	reg := NewDeviceRegistrar(store, deviceRef, nil)
+	reg := NewDeviceRegistrar(heldDevice(t, store, deviceRef), nil)
 	if p, err := reg.Present(); err != nil || !p.Pending {
 		t.Fatalf("Present = %+v, %v; want the pending certificate", p, err)
 	}
 	promoted := false
-	store.afterMetaRead = func() {
+	store.betweenPairReads = func() {
 		if promoted {
 			return
 		}
@@ -520,8 +524,8 @@ func TestDefinitiveRefusal(t *testing.T) {
 		{"disconnected by an admin", &APIError{Status: http.StatusForbidden, Code: CodeDeviceDisabled}, false},
 		{"not renewable", ErrNotRenewable, true},
 	} {
-		if got := definitiveRefusal(tc.err); got != tc.want {
-			t.Errorf("%s: definitiveRefusal = %v, want %v", tc.name, got, tc.want)
+		if got := DefinitiveRefusal(tc.err); got != tc.want {
+			t.Errorf("%s: DefinitiveRefusal = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
@@ -531,7 +535,7 @@ func TestDefinitiveRefusal(t *testing.T) {
 func TestRegistrarIsQuietWhileAPurgeHoldsTheStore(t *testing.T) {
 	store, _, next := renewedDevice(t)
 	var events []string
-	reg := NewDeviceRegistrar(store, deviceRef, func(e string) { events = append(events, e) })
+	reg := NewDeviceRegistrar(heldDevice(t, store, deviceRef), func(e string) { events = append(events, e) })
 	p, err := reg.Present()
 	if err != nil || !p.Pending {
 		t.Fatalf("Present = %+v, %v; want the pending certificate", p, err)
@@ -559,4 +563,17 @@ func TestRegistrarIsQuietWhileAPurgeHoldsTheStore(t *testing.T) {
 	if len(events) != 1 || !strings.Contains(events[0], "now registers with its renewed certificate") {
 		t.Fatalf("events = %q, want one promotion line", events)
 	}
+}
+
+// refuseInMaterial has device see its material with refused as the
+// holder's definitive renewal refusal (nil clears it), as a watch answer
+// delivers it.
+func refuseInMaterial(t *testing.T, device *HeldDevice, refused *Refusal) {
+	t.Helper()
+	m, err := device.Material()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Refused = refused
+	device.Seen(m)
 }

@@ -445,46 +445,25 @@ func writeUnreadableTicketKeys(t *testing.T, store *Store, how string) {
 	}
 }
 
-// A ticket_keys.json the store cannot read never stops a renewal from storing
-// its credential: both renewal paths write pending.json, succeed and log the
-// key failure.
-func TestRenewalStoresTheCredentialWhenTicketKeysAreUnreadable(t *testing.T) {
+// A ticket_keys.json the store cannot read refuses a device renewal with the
+// file remedy and stores nothing.
+func TestRenewalRefusedWhenTicketKeysAreUnreadable(t *testing.T) {
 	for _, how := range []string{"malformed kid", "mode 0644"} {
 		t.Run(how, func(t *testing.T) {
 			ca := newTestCA(t)
 			store, _ := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
 			writeUnreadableTicketKeys(t, store, how)
 			srv, _ := renewServer(t, ca, nil)
-			var events []string
-			r := &Renewer{Store: store, Ref: deviceRef, client: &Client{BaseURL: srv.URL, HTTP: srv.Client()},
-				OnEvent: func(e string) { events = append(events, e) }}
-			cur, err := store.Load(deviceRef)
-			if err != nil {
-				t.Fatal(err)
-			}
+			holder := newStoreHolder(t, store)
+			r := &Renewer{Device: NewCustodyDevice(holder, deviceRef), Ref: deviceRef, Client: &Client{BaseURL: srv.URL, HTTP: srv.Client()}}
 
-			next, err := r.renewLocked(context.Background(), r.client, cur)
-			if err != nil {
-				t.Fatalf("renewLocked: %v", err)
+			// The pinned root lives in ticket_keys.json: without it the
+			// renewed certificate's device-cert document cannot be verified.
+			if _, err := r.RenewOnce(context.Background()); err == nil || !strings.Contains(err.Error(), ticketKeysRemedy) {
+				t.Fatalf("RenewOnce = %v, want a refusal with the file remedy", err)
 			}
-			if pending, err := store.LoadPending(deviceRef); err != nil || pending.Meta.Serial != next.Meta.Serial {
-				t.Fatalf("pending after renewLocked: %v", err)
-			}
-			again, err := r.RenewPending(context.Background())
-			if err != nil {
-				t.Fatalf("RenewPending: %v", err)
-			}
-			if pending, err := store.LoadPending(deviceRef); err != nil || pending.Meta.Serial != again.Meta.Serial {
-				t.Fatalf("pending after RenewPending: %v", err)
-			}
-			logged := 0
-			for _, e := range events {
-				if strings.Contains(e, "session CA keys were not stored") && strings.Contains(e, ticketKeysRemedy) {
-					logged++
-				}
-			}
-			if logged != 2 {
-				t.Fatalf("events %q: want the key failure logged by both renewals", events)
+			if _, err := store.LoadPending(deviceRef); !errors.Is(err, ErrNoPending) {
+				t.Fatalf("LoadPending after a refused renewal = %v, want ErrNoPending", err)
 			}
 		})
 	}
@@ -503,15 +482,13 @@ func TestLoadOfAnUnreadableFileIsErrTicketKeysUnreadable(t *testing.T) {
 	}
 }
 
-// A renewal whose key set fails for a reason other than reading the file logs
-// the error without the file remedy, since the file may be valid.
-func TestRenewalLogsAKeyFailureOtherThanReadingWithoutTheRemedy(t *testing.T) {
+// A renewal whose key set fails for a reason other than reading the file
+// reports the error without the file remedy, since the file may be valid.
+func TestRenewalKeyFailureOtherThanReadingHasNoRemedy(t *testing.T) {
 	store := deviceTicketKeys(t)
-	var events []string
-	r := &Renewer{Store: store, Ref: deviceRef, OnEvent: func(e string) { events = append(events, e) }}
-	r.storeTicketKeys(context.Background(), deviceRef, 0, &Material{keySet: &keySetAnswer{}})
-	if len(events) != 1 || !strings.Contains(events[0], "session CA keys were not stored") || strings.Contains(events[0], ticketKeysRemedy) {
-		t.Fatalf("events %q: want the key failure logged once without the file remedy", events)
+	err := store.storeKeySet(context.Background(), keysLockWait, deviceRef, keySetAnswer{}, nil, 0)
+	if err == nil || strings.Contains(err.Error(), ticketKeysRemedy) {
+		t.Fatalf("storeKeySet(no set) = %v, want an error without the file remedy", err)
 	}
 }
 
@@ -526,19 +503,10 @@ func TestReplaceDuringARenewal(t *testing.T) {
 		inFlight <- struct{}{}
 		<-proceed
 	})
-	r := &Renewer{Store: store, Ref: deviceRef}
-	old, err := store.Load(deviceRef)
-	if err != nil {
-		t.Fatal(err)
-	}
-	release, held, err := r.lock()
-	if err != nil || !held {
-		t.Fatalf("lock: held=%v err=%v", held, err)
-	}
+	r := &Renewer{Device: custodyDevice(t, store, deviceRef), Ref: deviceRef, Client: &Client{BaseURL: srv.URL, HTTP: srv.Client()}}
 	renewed := make(chan error, 1)
 	go func() {
-		defer release()
-		_, err := r.renewLocked(context.Background(), &Client{BaseURL: srv.URL, HTTP: srv.Client()}, old)
+		_, err := r.RenewOnce(context.Background())
 		renewed <- err
 	}()
 	<-inFlight

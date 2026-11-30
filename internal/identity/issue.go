@@ -35,6 +35,8 @@ type renewResponse struct {
 	CAChainPEM string `json:"ca_chain_pem"`
 	RenewAfter string `json:"renew_after"`
 	TeamName   string `json:"team_name"`
+	// Signed is the device-cert document of a device renewal answer.
+	Signed *SignedDocument `json:"signed"`
 	keySetAnswer
 }
 
@@ -139,22 +141,16 @@ func consumerOnly(m *Material, err error) (*Material, error) {
 // on it instead of backing off.
 var ErrNotRenewable = errcode.New(errcode.NotRenewable)
 
-// Renew exchanges the stored credential for a new one. The current private
-// key proves possession, so no bearer token is needed. A consumer's old
-// certificate stays valid until it expires.
-//
-// A device credential renews at /v1/devices/renew, which accepts an expired
-// certificate. The result is a pending credential (see Store.Promote); the
-// control plane supersedes the old certificate when the pending one registers.
-//
-// The new certificate must name the same credential and carry the key
-// generated here, or nothing is returned to store.
+// Renew exchanges a stored consumer credential for a new one, proving
+// possession with its current key. A device credential is refused with
+// ErrDeviceCredential, since it renews through RenewDevice; an answer for
+// another credential or key fails with errcode.ControlPlaneAnswer.
 func (c *Client) Renew(ctx context.Context, cur *Material) (*Material, error) {
-	// All renewal paths call Renew, so the check lives here. A consumer
-	// credential the control plane gave no renew_after does not renew (its
-	// setup token's stop, or its own expiry, leaves no room for one); a device
-	// always has one.
-	if !cur.Meta.Source.Renewable() || (cur.Meta.Kind != KindDevice && cur.Meta.RenewAfter == nil) {
+	if cur.Meta.Kind == KindDevice {
+		return nil, ErrDeviceCredential.With(nil, cur.Meta.Identity)
+	}
+	// No renew_after means the control plane will not renew this credential.
+	if !cur.Meta.Source.Renewable() || cur.Meta.RenewAfter == nil {
 		return nil, ErrNotRenewable
 	}
 
@@ -171,10 +167,7 @@ func (c *Client) Renew(ctx context.Context, cur *Material) (*Material, error) {
 	// minute bucket limits replay without a nonce store. The serial binds the
 	// proof to one certificate.
 	serial := leaf.SerialNumber.Text(16)
-	path := "/v1/mtls/certs/renew"
-	if cur.Meta.Kind == KindDevice {
-		path = "/v1/devices/renew"
-	}
+	const path = "/v1/mtls/certs/renew"
 
 	// Sign per attempt, since a retry can cross a minute boundary; the key
 	// stays, and the signature is not part of what it identifies.
@@ -194,31 +187,43 @@ func (c *Client) Renew(ctx context.Context, cur *Material) (*Material, error) {
 		}, &resp)
 	}); err != nil {
 		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.Status == http.StatusForbidden && cur.Meta.Kind == KindDevice {
-			return nil, errcode.WithRemedy(err, "this device can no longer renew its certificate; "+errcode.NewJoinCommand)
-		}
 		if errors.As(err, &apiErr) && apiErr.Status == http.StatusForbidden {
 			return nil, errcode.WithRemedy(err, "this credential can no longer be renewed; run `localport setup <TOKEN>` again")
 		}
 		return nil, err
 	}
+	next, err := renewed(c.BaseURL, cur.Meta, kp.key, resp)
+	if err != nil {
+		return nil, err
+	}
+	next.Meta.SigningRoot = cur.Meta.SigningRoot
+	if resp.SigningRoot != "" {
+		if next.Meta.SigningRoot, err = ConsumerRoot(next.Meta.Team, "", cur.Meta.SigningRoot, resp.RootAnswer, time.Now()); err != nil {
+			return nil, err
+		}
+	}
+	return next, nil
+}
+
+// renewed builds and checks cur's replacement from a renewal answer. It keeps
+// cur's source, device details and, when the answer omits it, team name.
+func renewed(apiURL string, cur Meta, key Key, resp renewResponse) (*Material, error) {
 	if resp.CertPEM == "" {
 		return nil, errAnswer.With(nil, "no certificate")
 	}
-
 	teamName := resp.TeamName
 	if teamName == "" {
-		teamName = cur.Meta.TeamName
+		teamName = cur.TeamName
 	}
 	var device *DeviceInfo
-	if cur.Meta.Device != nil {
-		d := *cur.Meta.Device
+	if cur.Device != nil {
+		d := *cur.Device
 		device = &d
 	}
-	next, err := c.assemble(kp.key, issuedMaterial{
+	next, err := assemble(apiURL, key, issuedMaterial{
 		CertPEM:    resp.CertPEM,
 		ChainPEM:   resp.CAChainPEM,
-		Source:     cur.Meta.Source,
+		Source:     cur.Source,
 		RenewAfter: resp.RenewAfter,
 		TeamName:   teamName,
 		Device:     device,
@@ -226,22 +231,11 @@ func (c *Client) Renew(ctx context.Context, cur *Material) (*Material, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := checkIssued(next, Ref{Team: cur.Meta.Team, Kind: cur.Meta.Kind, Identity: cur.Meta.Identity}); err != nil {
+	if err := checkIssued(next, Ref{Team: cur.Team, Kind: cur.Kind, Identity: cur.Identity}); err != nil {
 		return nil, err
 	}
 	if err := deviceRenews(next); err != nil {
 		return nil, err
-	}
-	if cur.Meta.Kind == KindDevice {
-		// Verified when stored, against the identity's stored pin.
-		next.keySet = &resp.keySetAnswer
-		return next, nil
-	}
-	next.Meta.SigningRoot = cur.Meta.SigningRoot
-	if resp.SigningRoot != "" {
-		if next.Meta.SigningRoot, err = ConsumerRoot(next.Meta.Team, "", cur.Meta.SigningRoot, resp.RootAnswer, time.Now()); err != nil {
-			return nil, err
-		}
 	}
 	return next, nil
 }
@@ -255,16 +249,20 @@ func checkIssued(m *Material, want Ref) error {
 		return errAnswer.With(fmt.Errorf("the certificate is for %s, but %s was requested",
 			security.SanitizeDisplay(got.String()), security.SanitizeDisplay(want.String())), "the certificate names another credential than requested")
 	}
-	_, err := m.TLSCertificate()
-	return err
+	if _, err := m.TLSCertificate(); err != nil {
+		return errAnswer.With(err, "the certificate does not certify the key generated for it")
+	}
+	return nil
 }
 
-// assemble turns a response into on-disk material. Leaf first, then the chain:
-// the order a PEM bundle requires.
-//
-// Identity, team and kind come from the certificate, never the response body.
-// The certificate is what gets presented, so it is what they have to describe.
+// assemble builds material from an issuance answer. Identity, team and kind
+// come from the certificate, not the answer body.
 func (c *Client) assemble(key Key, in issuedMaterial) (*Material, error) {
+	return assemble(c.BaseURL, key, in)
+}
+
+// assemble is Client.assemble for a credential renewed or issued at apiURL.
+func assemble(apiURL string, key Key, in issuedMaterial) (*Material, error) {
 	bundle := []byte(ensureTrailingNewline(in.CertPEM))
 	if strings.TrimSpace(in.ChainPEM) != "" {
 		bundle = append(bundle, []byte(ensureTrailingNewline(in.ChainPEM))...)
@@ -286,7 +284,7 @@ func (c *Client) assemble(key Key, in issuedMaterial) (*Material, error) {
 		Kind:     ref.Kind,
 		SpiffeID: SpiffeURI(leaf),
 		Source:   in.Source,
-		APIURL:   c.BaseURL,
+		APIURL:   apiURL,
 		Serial:   leaf.SerialNumber.Text(16),
 		NotAfter: leaf.NotAfter.UTC(),
 		Device:   in.Device,

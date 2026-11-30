@@ -3,8 +3,8 @@
 package launcher
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net"
 	"os"
@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/localport/agent/internal/config"
-	"github.com/localport/agent/internal/identity"
 )
 
 func withKeys(k KeyHolder) func(*Server) { return func(s *Server) { s.Keys = k } }
@@ -45,12 +44,13 @@ func TestMonitorOverTheLauncherSocket(t *testing.T) {
 		t.Cleanup(func() { _ = m.Close() })
 		monitors = append(monitors, m)
 	}
-	nonce := bytes.Repeat([]byte{1}, 32)
-	sig, err := monitors[0].SignKeyFetch(key.Leaf, nonce)
+	req := tlsRequest(key.Leaf)
+	sig, err := monitors[0].signature(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	verifyDigest(t, "key fetch", key, identity.DeviceKeysDigest(nonce, key.Leaf.SerialNumber.Text(16)), sig)
+	sum := sha256.Sum256(req.TLS.Content)
+	verifyDigest(t, "TLS signature", key, sum[:], sig)
 	_, err = c.OpenMonitor(ctx(t))
 	wantRefusal(t, "monitor past the cap", err, CodeMonitorLimit)
 	if err := monitors[0].Close(); err != nil {
@@ -89,7 +89,7 @@ func TestMonitorEndsAtLauncherShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	go func() { _, _ = m.SignKeyFetch(key.Leaf, make([]byte, 32)) }()
+	go func() { _, _ = m.signature(tlsRequest(key.Leaf)) }()
 	<-keys.entered
 	cancel()
 	select {
@@ -105,7 +105,7 @@ func TestMonitorEndsAtLauncherShutdown(t *testing.T) {
 		t.Fatalf("%d monitor connections open after Serve returned", n)
 	}
 	s.wg.Wait()
-	if _, err := m.SignKeyFetch(key.Leaf, make([]byte, 32)); !errors.Is(err, ErrMonitorClosed) {
+	if _, err := m.signature(tlsRequest(key.Leaf)); !errors.Is(err, ErrMonitorClosed) {
 		t.Fatalf("call after shutdown = %v, want ErrMonitorClosed", err)
 	}
 }

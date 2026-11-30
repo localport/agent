@@ -508,21 +508,6 @@ func (u *Uploader) Flush(ctx context.Context, identifier string) error {
 	}
 }
 
-// Forget makes every entry of the device with identifier due at once, so Run
-// drops it: the caller has already made Configured report the device as not
-// configured. It does not block.
-func (u *Uploader) Forget(identifier string) {
-	u.mu.Lock()
-	for _, e := range u.entries {
-		if e.meta.Identifier == identifier {
-			e.noMux = false
-			e.next = time.Time{}
-		}
-	}
-	u.mu.Unlock()
-	u.poke()
-}
-
 func (u *Uploader) noMux(identifier string) bool {
 	_, err := u.client(identifier)
 	return errors.Is(err, ErrNoSessionMux)
@@ -1061,8 +1046,7 @@ func (u *Uploader) removeSegmentLocked(e *upload, idx uint32) {
 	u.diskWork = append(u.diskWork, func() { u.removeSegment(id, idx) })
 }
 
-// removeEntryLocked forgets the entry and queues the removal of its spool
-// directory.
+// removeEntryLocked forgets the entry and queues removal of its spool files.
 func (u *Uploader) removeEntryLocked(e *upload) {
 	id := e.meta.ID
 	delete(u.entries, id)

@@ -248,8 +248,14 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 ProtectSystem=strict
-# "-": a path that does not exist yet does not fail the start.
-ReadWritePaths=-%[3]s -%[5]s
+# "-": a path that does not exist yet does not fail the start. The
+# identity directory is root's: the agent reaches its keys only through
+# the launcher.
+ReadWritePaths=-%[5]s
+# The agent state directory %[10]s (recording spool, desktop key
+# pins, sessions locks), created owned by the agent account.
+StateDirectory=%[11]s
+StateDirectoryMode=0700
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -275,7 +281,8 @@ SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target
-`, systemdMarker, systemdDeviceDir, identityDir, exe, runLock, SystemdLauncherSocket, agentaccount.Linux, stopBudgetSeconds, agentOpenFiles),
+`, systemdMarker, systemdDeviceDir, identityDir, exe, runLock, SystemdLauncherSocket, agentaccount.Linux, stopBudgetSeconds, agentOpenFiles,
+			varLibStateDir, filepath.Base(varLibStateDir)),
 
 		SystemdLauncherSocket: fmt.Appendf(nil, `# localport service uninstall removes this service.
 

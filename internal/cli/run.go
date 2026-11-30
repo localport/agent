@@ -2,16 +2,17 @@ package cli
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/localport/agent/internal/agent"
 	"github.com/localport/agent/internal/config"
@@ -117,11 +118,12 @@ func runEnrolledDevices(ctx context.Context, version string, who invoker, asServ
 		if err != nil {
 			return err
 		}
-		store, err := who.store()
+		home, err := who.withCustody(asService)
 		if err != nil {
 			return err
 		}
-		return serveDevicesOn(ctx, version, store, cfg.Devices, noUI, false, nil, nil, nil)
+		defer home.custody.close()
+		return serveDevicesOn(ctx, version, home, cfg.Devices, noUI, false, nil, nil, nil)
 	}
 	var release func() error
 	if asAgentChild && !asService {
@@ -142,7 +144,7 @@ func runEnrolledDevices(ctx context.Context, version string, who invoker, asServ
 		}
 		defer stop()
 	}
-	return serveHeldDevices(ctx, version, who, file, noUI, false, reloads)
+	return serveHeldDevices(ctx, version, who, file, asService, noUI, false, reloads)
 }
 
 // openRunControl serves the control endpoint of a foreground run that holds
@@ -164,17 +166,14 @@ var openRunControl = func() (reloads reloadSource, stop func(), err error) {
 	return reloads, stop, nil
 }
 
-// serveHeldDevices serves every device of file, the system config, for the
-// process holding its run.lock: it publishes the devices' states to the
-// session launcher and reloads the config on each reload request. A
-// foreground run passes reloads, the requests from its control endpoint
-// (openRunControl); the service passes nil and takes them from its manager
-// (SIGHUP on Unix, a parameter change on Windows). It subscribes to the
-// requests before it reads the config, so a request from then on is queued
-// for the devices' runner, never lost: a foreground run answers `starting`
-// only before this point (controlReloads), and on Unix the service's SIGHUP
-// never takes its default exit.
-func serveHeldDevices(ctx context.Context, version string, who invoker, file config.LocalConfigFile, noUI, noMux bool, reloads reloadSource) error {
+// serveHeldDevices serves the system config's devices for the process holding
+// its run.lock, publishing their states to the session launcher and
+// reloading the config on each request from reloads: a foreground run's
+// control endpoint, or for the service (nil) its manager's SIGHUP or
+// parameter change. It subscribes before reading the config, so no request is
+// lost: a foreground run answers `starting` only before this point, and the
+// service's SIGHUP never takes its default exit.
+func serveHeldDevices(ctx context.Context, version string, who invoker, file config.LocalConfigFile, asService, noUI, noMux bool, reloads reloadSource) error {
 	board := status.NewBoard(os.Getpid())
 	stopPublishing := startPublishing(ctx, board)
 	defer stopPublishing()
@@ -188,10 +187,11 @@ func serveHeldDevices(ctx context.Context, version string, who invoker, file con
 	if err != nil {
 		return err
 	}
-	store, err := who.store()
+	home, err := who.withCustody(asService)
 	if err != nil {
 		return err
 	}
+	defer home.custody.close()
 	load := func() ([]config.LocalDevice, error) {
 		cfg, err := config.LoadLocal(file)
 		if err != nil {
@@ -199,7 +199,97 @@ func serveHeldDevices(ctx context.Context, version string, who invoker, file con
 		}
 		return cfg.Devices, nil
 	}
-	return serveDevicesOn(ctx, version, store, cfg.Devices, noUI, noMux, load, subscribed, board)
+	return serveDevicesOn(ctx, version, home, cfg.Devices, noUI, noMux, load, subscribed, board)
+}
+
+// deviceHome is where a run's devices keep their credentials (store) and
+// the state the run writes (state). custody, set only for a run that serves
+// the devices (withCustody), is how they reach their keys.
+type deviceHome struct {
+	store   *identity.Store
+	state   *identity.AgentState
+	custody *deviceCustody
+}
+
+// deviceCustody connects a run's devices to the holder of their keys: the
+// root launcher's monitor for the device service account, or a monitor this
+// process serves over its own store. link carries signatures, store requests
+// and the watch; sessions carries the SSH connection contexts; watch keeps
+// the devices' material current.
+type deviceCustody struct {
+	link     *launcher.DeviceLinks
+	sessions *launcher.SessionMonitors
+	watch    *deviceWatch
+	// served is the in-process monitor; nil under the launcher.
+	served *launcher.InProcess
+}
+
+// openDeviceCustody opens the custody of home's devices: the launcher's
+// monitor when underLauncher, otherwise a monitor served in this process over
+// home.store. Tests replace it to serve a privileged run in process.
+var openDeviceCustody = func(home deviceHome, underLauncher bool) *deviceCustody {
+	open := launcher.DefaultClient().OpenMonitor
+	var served *launcher.InProcess
+	if !underLauncher {
+		served = launcher.ServeInProcess(launcher.NewStoreHolder(home.store, logEventf), logEventf)
+		open = served.Open
+	}
+	return newDeviceCustody(open, served)
+}
+
+// newDeviceCustody is the custody whose monitor connections open with open;
+// served, when set, is the in-process service the custody closes last.
+func newDeviceCustody(open launcher.MonitorOpener, served *launcher.InProcess) *deviceCustody {
+	link := launcher.NewDeviceLinks(open)
+	return &deviceCustody{link: link, sessions: launcher.NewSessionMonitors(open), watch: startDeviceWatch(link), served: served}
+}
+
+// close stops the watch and the monitor connections, which ends a watch in
+// flight at once, waits for the watch, then closes the in-process monitor.
+func (c *deviceCustody) close() {
+	c.watch.close()
+	_ = c.sessions.Close()
+	_ = c.link.Close()
+	c.watch.wait()
+	if c.served != nil {
+		c.served.Close()
+	}
+}
+
+// withCustody is the invoker's deviceHome with the custody its served
+// devices use: the launcher's for the device service, the root parent's
+// through the inherited monitor broker for the Unix agent child of a root
+// foreground run (runHeldAsAgent), in process for an unprivileged run and an
+// Administrator's foreground run on Windows, which may open the store. The
+// caller closes the custody.
+func (who invoker) withCustody(asService bool) (deviceHome, error) {
+	home, err := who.deviceHome()
+	if err != nil {
+		return deviceHome{}, err
+	}
+	if asAgentChild && !asService {
+		open, err := inheritedMonitorBroker()
+		if err != nil {
+			return deviceHome{}, err
+		}
+		home.custody = newDeviceCustody(open, nil)
+		return home, nil
+	}
+	home.custody = openDeviceCustody(home, who.privileged && (who.goos != "windows" || asService))
+	return home, nil
+}
+
+// deviceHome is the invoker's credential store and agent state directory.
+func (who invoker) deviceHome() (deviceHome, error) {
+	store, err := who.store()
+	if err != nil {
+		return deviceHome{}, err
+	}
+	state, err := who.agentState()
+	if err != nil {
+		return deviceHome{}, err
+	}
+	return deviceHome{store: store, state: state}, nil
 }
 
 // listenControl is launcher.ListenControl; tests replace it.
@@ -224,31 +314,28 @@ func startPublishing(ctx context.Context, board *status.Board) (stop func()) {
 }
 
 // serveDevices is serveDevicesOn without a status board.
-func serveDevices(parent context.Context, version string, store *identity.Store, devices []config.LocalDevice, noUI, noMux bool, reload func() ([]config.LocalDevice, error)) error {
-	return serveDevicesOn(parent, version, store, devices, noUI, noMux, reload, nil, nil)
+func serveDevices(parent context.Context, version string, home deviceHome, devices []config.LocalDevice, noUI, noMux bool, reload func() ([]config.LocalDevice, error)) error {
+	return serveDevicesOn(parent, version, home, devices, noUI, noMux, reload, nil, nil)
 }
 
-// serveDevicesOn runs the enrolled devices until a signal or parent ends,
-// with the renewal loop of each renewable credential. A device whose
-// credential is missing or unreadable is logged and skipped. Without reload
-// the run refuses to start when no device can, and returns when the last one
-// ends; with it (the run.lock holder, serveHeldDevices) it keeps going with
-// none until stopped, and each request from reloads (notifyReload when nil)
-// re-reads the devices and applies the changed ones (deviceRunner.reload). A
-// device refused for good is forgotten (SE018, SE041) or parked
-// (deviceRunner.handleEnd). noMux serves every inbound connection on its own
-// connection, so no sessions run. board, when set, receives each device's
-// state for the status endpoint.
-func serveDevicesOn(parent context.Context, version string, store *identity.Store, devices []config.LocalDevice, noUI, noMux bool, reload func() ([]config.LocalDevice, error), reloads reloadSource, board *status.Board) error {
+// serveDevicesOn runs devices until a signal or parent ends the run. A device
+// whose credential is missing or unreadable is logged and skipped. Without
+// reload the run refuses to start when no device can and returns when the
+// last one ends; with it (serveHeldDevices) it keeps running with none, and
+// each request from reloads (notifyReload when nil) applies the changed
+// devices. A device refused for good is marked removed or parked
+// (deviceRunner.handleEnd). board, when set, receives each device's state.
+func serveDevicesOn(parent context.Context, version string, home deviceHome, devices []config.LocalDevice, noUI, noMux bool, reload func() ([]config.LocalDevice, error), reloads reloadSource, board *status.Board) error {
 	// Each line names its own topic (identity, session, reload).
 	logEvent := func(line string) { fmt.Fprintf(os.Stderr, "  [event] %s\n", line) }
 	cfg := &config.Config{AgentVersion: version, NoMux: noMux}
 	var a *agent.Agent
-	runner := &deviceRunner{parent: parent, store: store, logEvent: logEvent, served: map[identity.Ref]*servedDevice{},
-		forget: store.Forget, endWake: make(chan struct{}, 1), board: board, reloads: reloads, fda: tunnel.NewFullDiskAccessState()}
+	runner := &deviceRunner{parent: parent, home: home, logEvent: logEvent, served: map[identity.Ref]*servedDevice{},
+		after:   func(d time.Duration, f func()) func() bool { return time.AfterFunc(d, f).Stop },
+		endWake: make(chan struct{}, 1), board: board, reloads: reloads, fda: tunnel.NewFullDiskAccessState()}
 	runner.configured.Store(&devices)
 	// The uploader runs only after a is set.
-	runner.uploads = openUploader(store, runner.isConfigured, func(identifier string) (recording.Client, error) {
+	runner.uploads = openUploader(home.state, runner.isConfigured, func(identifier string) (recording.Client, error) {
 		return deviceRecordingClient(a, identifier)
 	})
 	uploads := runner.uploads
@@ -268,7 +355,6 @@ func serveDevicesOn(parent context.Context, version string, store *identity.Stor
 		}
 	}
 	runner.storeConfigured(devices)
-	runner.pruneTombstones(devices)
 	// The run.lock holder (reload set) idles with no device to run, until a
 	// reload starts one or the run stops.
 	if len(cfg.Devices) == 0 && reload == nil {
@@ -311,7 +397,7 @@ func serveDevicesOn(parent context.Context, version string, store *identity.Stor
 	defer stopOutliving()
 	var renewing sync.WaitGroup
 	for _, s := range runner.served {
-		s.start(ctx)
+		s.start()
 	}
 	renewing.Go(func() { runner.watchReload(ctx, a, reload) })
 	if devicesRunning != nil {
@@ -324,8 +410,8 @@ func serveDevicesOn(parent context.Context, version string, store *identity.Stor
 	// Every device has stopped; end the reload, renewal and key refresh loops.
 	stop()
 	renewing.Wait()
-	// Ends queued as the last tunnels stopped still forget or park.
-	runner.handleEnds(context.WithoutCancel(ctx), a)
+	// Ends queued as the last tunnels stopped still mark removed or park.
+	runner.handleEnds(a)
 	for _, s := range runner.served {
 		s.end()
 	}
@@ -366,15 +452,15 @@ var devicesRunning func()
 var runnerServing func(*deviceRunner, *agent.Agent)
 
 // deviceSpec builds the runtime spec of one enrolled device from its local
-// config entry, its stored credential and the launcher probe. renews
-// reports whether the credential renews itself.
-func deviceSpec(store *identity.Store, d config.LocalDevice, probe sessionProbe, logEvent func(string)) (spec config.DeviceSpec, renews bool, err error) {
-	m, err := store.Load(d.Identity)
+// config entry, its credential in its holder and the launcher probe.
+func deviceSpec(device *identity.HeldDevice, d config.LocalDevice, probe sessionProbe, logEvent func(string)) (spec config.DeviceSpec, err error) {
+	material, err := device.Material()
 	if err != nil {
-		return config.DeviceSpec{}, false, fmt.Errorf("device %s: %w", d.Identity, err)
+		return config.DeviceSpec{}, fmt.Errorf("device %s: %w", d.Identity, err)
 	}
+	m := material.Current
 	if m.Meta.Device == nil {
-		return config.DeviceSpec{}, false, fmt.Errorf("device %s: the stored credential is not a device credential", d.Identity)
+		return config.DeviceSpec{}, fmt.Errorf("device %s: the stored credential is not a device credential", d.Identity)
 	}
 	host := d.Host
 	if host == "" {
@@ -408,7 +494,7 @@ func deviceSpec(store *identity.Store, d config.LocalDevice, probe sessionProbe,
 		Host:           host,
 		Edge:           resolveEdge(m.Meta.Device.Region),
 		AllowPorts:     d.AllowPorts,
-		Credential:     identity.NewDeviceRegistrar(store, d.Identity, logEvent),
+		Credential:     identity.NewDeviceRegistrar(device, logEvent),
 		Capabilities:   capabilities,
 		Logins:         logins,
 		PasswordLogins: d.PasswordLogins,
@@ -420,84 +506,66 @@ func deviceSpec(store *identity.Store, d config.LocalDevice, probe sessionProbe,
 	if d.UsesLogins() {
 		spec.SessionAuth = probe.sessionAuth
 	}
-	return spec, m.Meta.Source.Renewable(), nil
+	return spec, nil
 }
 
 // deviceSessionState holds a device's sessions lock while it serves sessions.
 type deviceSessionState struct {
-	refresher *identity.KeyRefresher
-	lock      *session.SessionsLock
-	// unshare releases the store lock's shared hold taken for lock; it runs
-	// after lock is closed.
-	unshare func()
+	lock *session.SessionsLock
 }
 
 // deviceSessions sets spec's HintRevoked hook and, when the device enables a
 // session capability, its session server. The server binds certificates to,
-// and uses as SSH host key, the last acknowledged registration's certificate
-// (spec.Credential), never Store.Load, which lags behind a renewal until it is
-// promoted. It returns nil state when no server is set. It returns an error,
-// leaving sessions off, when the sessions lock is held elsewhere (another
-// process serves the identity) or the device has logins and this process is
-// not an account the session launcher serves.
-func deviceSessions(store *identity.Store, ref identity.Ref, spec *config.DeviceSpec, uploads *recording.Uploader, notices *tunnel.ClipboardNotices, logEvent func(string)) (*deviceSessionState, error) {
-	keys, err := store.TicketKeys(ref)
-	if err != nil {
-		return nil, err
-	}
-	// Loaded once, here, before the hook is set, so a hint in the first
-	// RegisterAck finds the held set. An unreadable file leaves the set empty;
-	// the refresher, where one runs, fetches at once and reports the remedy.
-	switch err := keys.Load(); {
-	case errors.Is(err, identity.ErrRecordingKeyDropped):
-		logEvent(fmt.Sprintf("identity: %s: %v; the next key fetch or renewal stores it again", ref, err))
-	case err != nil:
-		logEvent(fmt.Sprintf("identity: cannot read the session keys of %s: %v", ref, err))
-	}
+// and uses as SSH host key, the last acknowledged registration's certificate,
+// never the stored one, which lags a renewal until it is promoted. Its key
+// set is the one deviceSpec read, so a revocation hint in the first
+// RegisterAck finds it. It returns nil state when no server is set, and an
+// error, leaving sessions off, when another process holds the identity's
+// sessions lock or the device has logins and this process is not an account
+// the session launcher serves.
+func deviceSessions(home deviceHome, device *identity.HeldDevice, spec *config.DeviceSpec, uploads *recording.Uploader, notices *tunnel.ClipboardNotices, logEvent func(string)) (*deviceSessionState, error) {
+	ref, keys := device.Ref(), device.Keys()
+	spec.HintRevoked = hintRevoked(device, logEvent)
 	if len(spec.Capabilities) == 0 || spec.Credential == nil {
-		spec.HintRevoked = hintRevoked(keys, nil, logEvent)
 		return nil, nil
 	}
 	// A test's launcher replaces the one whose account check this mirrors.
 	if sessionLauncher == nil && len(spec.Logins) > 0 {
 		if err := checkSessionAccount(); err != nil {
-			spec.HintRevoked = hintRevoked(keys, nil, logEvent)
 			return nil, err
 		}
 	}
-	// The sessions lock lives in the credential's lock directory, held under a
-	// shared hold of the store lock for as long as the lock is.
-	unshare, err := store.ShareStore(context.Background())
-	if err != nil {
-		spec.HintRevoked = hintRevoked(keys, nil, logEvent)
-		return nil, err
-	}
-	lockDir, err := store.LockDir(ref)
+	// The sessions lock lives in the identity's agent state directory.
+	lockDir, err := home.state.EnsureIdentityDir(ref)
 	var lock *session.SessionsLock
 	if err == nil {
 		lock, err = session.LockSessions(lockDir)
 	}
 	if err != nil {
-		unshare()
-		spec.HintRevoked = hintRevoked(keys, nil, logEvent)
 		return nil, err
 	}
 	// A device ref always has a pin store; without one every desktop
 	// handshake that needs it ends desktop_key_unavailable.
 	var desktopKeys session.DesktopKeys
-	if pins, err := store.DesktopPins(ref); err == nil {
+	if pins, err := home.state.DesktopPins(ref); err == nil {
 		desktopKeys = pins
 	} else {
 		logEvent(fmt.Sprintf("identity: no desktop key store for %s: %v", ref, err))
 	}
-	refresher := &identity.KeyRefresher{Store: store, Ref: ref, OnEvent: logEvent}
-	spec.HintRevoked = hintRevoked(keys, refresher, logEvent)
-	spec.RecordingAnswers = &recording.AnswerKeys{Team: ref.Team, ReceiptKey: keys.ReceiptKey, Refresh: refresher.RefreshNow}
+	spec.RecordingAnswers = &recording.AnswerKeys{Team: ref.Team, ReceiptKey: keys.ReceiptKey, Refresh: device.RefreshKeys}
+	sessions := home.custody.sessions
 	spec.SessionHandler = session.NewServer(session.ServerConfig{
-		Prefix:         spec.Name,
-		Certificate:    spec.Credential.RegisteredCertificate,
+		Prefix:      spec.Name,
+		Certificate: spec.Credential.RegisteredCertificate,
+		OpenContext: func(leaf *x509.Certificate) (session.HostContext, error) {
+			c, err := sessions.OpenContext(leaf)
+			if err != nil {
+				return nil, err
+			}
+			return c, nil
+		},
 		CAKeys:         keys.CAKeys,
-		RefreshKeys:    refresher.RefreshNow,
+		RefreshKeys:    device.RefreshKeys,
 		RecordingKey:   keys.RecordingKey,
 		Capabilities:   spec.Capabilities,
 		Logins:         spec.Logins,
@@ -516,7 +584,7 @@ func deviceSessions(store *identity.Store, ref identity.Ref, spec *config.Device
 		OnFullDiskAccess: spec.FullDiskAccess.Set,
 	})
 	spec.ClipboardNotices = notices
-	return &deviceSessionState{refresher: refresher, lock: lock, unshare: unshare}, nil
+	return &deviceSessionState{lock: lock}, nil
 }
 
 // clipboardReporter queues a device's clipboard decisions on notices; nil
@@ -528,30 +596,25 @@ func clipboardReporter(notices *tunnel.ClipboardNotices, identifier string) func
 	return func(d session.ClipboardDecision) { notices.Note(identifier, tunnel.ClipboardNotice(d)) }
 }
 
-// hintRevoked returns the HintRevoked hook of one device: the edge's revoked
-// kids become hints, and a hint on a held kid asks refresher, when there is
-// one, for a fetch from the control plane, which settles it.
-func hintRevoked(keys *identity.TicketKeys, refresher *identity.KeyRefresher, logEvent func(string)) func([]string) {
+// hintRevoked returns the HintRevoked hook of one device: the revoked key ids
+// the edge sends become hints in the holder, which fetches keys early when it
+// held one of them.
+func hintRevoked(device *identity.HeldDevice, logEvent func(string)) func([]string) {
 	return func(kids []string) {
-		added, err := keys.Hint(kids)
-		if err != nil {
+		if _, err := device.Hint(kids); err != nil {
 			logEvent(fmt.Sprintf("identity: ignored the revoked session key ids the edge sent: %v", err))
-			return
-		}
-		if added && refresher != nil {
-			refresher.Hint()
 		}
 	}
 }
 
-// openUploader opens the recording spool at <state root>/recordings, logs
+// openUploader opens the recording spool in the agent state directory, logs
 // each entry the scan dropped, and returns the uploader with the spool's
 // entries queued for resume. It returns nil, logged, when the spool cannot be
 // opened: Best effort sessions then run unrecorded and Strict sessions are
-// refused recording_unavailable.
-func openUploader(store *identity.Store, configured func(identifier string) bool, client func(string) (recording.Client, error)) *recording.Uploader {
-	root, followRoot := store.StateRoot()
-	spool, scan, err := recording.OpenSpool(root, recordingSpoolDir(store), followRoot)
+// refused with recording_unavailable.
+func openUploader(state *identity.AgentState, configured func(identifier string) bool, client func(string) (recording.Client, error)) *recording.Uploader {
+	base, dir, follow := state.Spool()
+	spool, scan, err := recording.OpenSpool(base, dir, follow)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  recording disabled: %v\n", err)
 		return nil
@@ -566,12 +629,6 @@ func openUploader(store *identity.Store, configured func(identifier string) bool
 	})
 	u.Resume(scan)
 	return u
-}
-
-// recordingSpoolDir is the recording spool directory of store's state root.
-func recordingSpoolDir(store *identity.Store) string {
-	root, _ := store.StateRoot()
-	return filepath.Join(root, "recordings")
 }
 
 // deviceRecordingClient returns the recording client of the running device

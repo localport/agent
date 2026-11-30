@@ -2,16 +2,13 @@ package cli
 
 import (
 	"context"
-	"crypto/ecdsa"
 	"crypto/ed25519"
-	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -55,21 +52,34 @@ type proxyEdge struct {
 
 func newProxyEdge(t *testing.T) *proxyEdge {
 	t.Helper()
-	devKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &devKey.PublicKey, devKey)
+	// The device key is held by an in-process custody, as an unprivileged
+	// run holds it; the session server signs through its contexts.
+	home := custodyHome(t, testHome(t, sessionsStore(t)))
+	device := heldTestDevice(t, home, sessionsRef)
+	m, err := device.Material()
 	if err != nil {
 		t.Fatal(err)
 	}
-	leaf, _ := x509.ParseCertificate(der)
-	tlsCert := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: devKey, Leaf: leaf}
+	tlsCert, err := device.TLSCertificate(m.Current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := tlsCert.Leaf
 	caPub, caPriv, _ := ed25519.GenerateKey(rand.Reader)
 	ca, _ := ssh.NewSignerFromKey(caPriv)
 	e := &proxyEdge{t: t, ca: ca, spki: session.SPKIHash(leaf.RawSubjectPublicKeyInfo), serial: 0x40}
-	e.hostKey, _ = ssh.NewPublicKey(&devKey.PublicKey)
+	e.hostKey, _ = ssh.NewPublicKey(leaf.PublicKey)
+	sessions := home.custody.sessions
 	e.srv = session.NewServer(session.ServerConfig{
-		Prefix:       "gw-01",
-		Certificate:  func() (*tls.Certificate, bool) { return tlsCert, true },
+		Prefix:      "gw-01",
+		Certificate: func() (*tls.Certificate, bool) { return tlsCert, true },
+		OpenContext: func(leaf *x509.Certificate) (session.HostContext, error) {
+			c, err := sessions.OpenContext(leaf)
+			if err != nil {
+				return nil, err
+			}
+			return c, nil
+		},
 		CAKeys:       func() []ed25519.PublicKey { return []ed25519.PublicKey{caPub} },
 		Capabilities: []string{"terminal"},
 		Logins:       []string{"pi"},
@@ -353,8 +363,7 @@ func TestSSHProxyRetriesARetryableRefusalOnce(t *testing.T) {
 	}
 }
 
-// runProxyAlone runs ssh-proxy for pi with no SSH client and returns its
-// result.
+// runProxyAlone runs ssh-proxy for pi with no SSH client and returns its result.
 func runProxyAlone(t *testing.T, e *proxyEdge) error {
 	t.Helper()
 	target := newSSHTarget(t)
@@ -465,8 +474,8 @@ func TestResumeEndsWithinTheWindowWhenTheMintHangs(t *testing.T) {
 	}
 }
 
-// ssh-proxy keeps resuming while the mint gets no answer and resumes once it
-// answers again.
+// ssh-proxy keeps trying while the resume mint gets no answer and resumes
+// once the mint answers.
 func TestSSHProxyRetriesAResumeMintWithNoAnswer(t *testing.T) {
 	e := newProxyEdge(t)
 	var failing atomic.Int32

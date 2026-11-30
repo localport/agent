@@ -33,27 +33,29 @@ func spooledMeta(id, identifier string) recording.Meta {
 	}
 }
 
-// A store with an empty Base keeps its spool under Root, the state root the
-// credential walk uses, and follows Root when it is a symlink as that walk
-// does.
-func TestOpenUploaderSpoolsUnderRootWhenBaseIsEmpty(t *testing.T) {
-	real := filepath.Join(t.TempDir(), "state")
+// The spool lives in the agent state directory's recordings/, and a base the
+// user chose (LOCALPORT_HOME) is followed when it is a symlink, as the
+// credential walk follows it.
+func TestOpenUploaderSpoolsInTheAgentState(t *testing.T) {
+	real := filepath.Join(t.TempDir(), "home")
 	if err := os.Mkdir(real, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	root := filepath.Join(t.TempDir(), "link")
-	if err := os.Symlink(real, root); err != nil {
+	base := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, base); err != nil {
 		t.Fatal(err)
 	}
-	store := &identity.Store{Root: root}
-	want := filepath.Join(root, "recordings")
-	if got := recordingSpoolDir(store); got != want {
-		t.Fatalf("recordingSpoolDir = %q, want %q", got, want)
+	state, err := identity.NewAgentState(filepath.Join(base, "state"), base, true)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if u := openUploader(store, func(string) bool { return false }, func(string) (recording.Client, error) { return nil, recording.ErrNoSessionMux }); u == nil {
+	if _, dir, _ := state.Spool(); dir != filepath.Join(base, "state", "recordings") {
+		t.Fatalf("spool directory = %q, want <base>/state/recordings", dir)
+	}
+	if u := openUploader(state, func(string) bool { return false }, func(string) (recording.Client, error) { return nil, recording.ErrNoSessionMux }); u == nil {
 		t.Fatal("openUploader returned nil")
 	}
-	requirePrivateSpool(t, filepath.Join(real, "recordings"))
+	requirePrivateSpool(t, filepath.Join(real, "state", "recordings"))
 }
 
 // requirePrivateSpool fails unless dir is a directory only its owner can
@@ -75,13 +77,16 @@ func requirePrivateSpool(t *testing.T, dir string) {
 }
 
 // openUploader makes <state root>/recordings private (0700) and resumes the
-// entries spooled before it ran: the entry of a configured device waits for
-// that device's session mux, the entry of a device no longer configured is
-// dropped from the spool without asking for a client.
+// spooled entries: a configured device's entry waits for that device's
+// session mux; the entry of a device not in the config is dropped without
+// asking for a client.
 func TestOpenUploaderResumesTheSpoolOfConfiguredDevices(t *testing.T) {
 	base := t.TempDir()
-	store := &identity.Store{Root: filepath.Join(base, "identity"), Base: base, BaseChosen: true}
-	dir := filepath.Join(base, "recordings")
+	state, err := identity.NewAgentState(filepath.Join(base, "state"), base, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, dir, _ := state.Spool()
 	const kept, dropped = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
 	earlier, _, err := recording.OpenSpool(base, dir, true)
 	if err != nil {
@@ -99,7 +104,7 @@ func TestOpenUploaderResumesTheSpoolOfConfiguredDevices(t *testing.T) {
 	var mu sync.Mutex
 	var asked []string
 	first := make(chan struct{}, 1)
-	u := openUploader(store, func(id string) bool { return id == deviceRef("factory.gw-01").Identity }, func(identifier string) (recording.Client, error) {
+	u := openUploader(state, func(id string) bool { return id == deviceRef("factory.gw-01").Identity }, func(identifier string) (recording.Client, error) {
 		mu.Lock()
 		asked = append(asked, identifier)
 		mu.Unlock()

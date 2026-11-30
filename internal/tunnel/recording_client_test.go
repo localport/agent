@@ -109,7 +109,41 @@ func testDeviceKey(t *testing.T) (*ecdsa.PrivateKey, *identity.Presentation) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return key, &identity.Presentation{Certificate: &tls.Certificate{PrivateKey: key}, Serial: "aa"}
+	return key, &identity.Presentation{Certificate: &tls.Certificate{PrivateKey: keySigner{key}}, Serial: "aa"}
+}
+
+// keySigner signs a device's recording messages with an in-process key for
+// testTeam, as the launcher signs them with the device key it holds.
+type keySigner struct{ *ecdsa.PrivateKey }
+
+var _ recording.Signer = keySigner{}
+
+func (k keySigner) SignOpen(id, sessionID string, wrappedDEK, keySHA256 []byte) ([]byte, error) {
+	return recording.Sign(k, recording.OpenDigest(id, sessionID, wrappedDEK, keySHA256))
+}
+
+func (k keySigner) SignOpenFailed(id, sessionID string, keySHA256 []byte, reason string) ([]byte, error) {
+	return recording.Sign(k, recording.OpenFailedDigest(id, sessionID, keySHA256, reason))
+}
+
+func (k keySigner) SignComplete(id string, wrappedDEK []byte, done recording.Completion) ([]byte, error) {
+	return recording.Sign(k, recording.CompleteDigest(id, wrappedDEK, done))
+}
+
+func (k keySigner) SignOpenRequest(id, sessionID string, wrappedDEK, certificate, proofSignature []byte) (recording.RequestProof, error) {
+	return recording.SignRequest(k, testTeam, id, time.Now(), recording.OpenRequest(sessionID, wrappedDEK, certificate, proofSignature))
+}
+
+func (k keySigner) SignFailedOpenRequest(id, sessionID, reason string, proofSignature []byte) (recording.RequestProof, error) {
+	return recording.SignRequest(k, testTeam, id, time.Now(), recording.FailedOpenRequest(sessionID, reason, proofSignature))
+}
+
+func (k keySigner) SignSegmentRequest(id string, index, size uint32, sum []byte) (recording.RequestProof, error) {
+	return recording.SignRequest(k, testTeam, id, time.Now(), recording.SegmentRequest(index, size, sum))
+}
+
+func (k keySigner) SignCompleteRequest(id string, done recording.Completion, proofSignature []byte) (recording.RequestProof, error) {
+	return recording.SignRequest(k, testTeam, id, time.Now(), recording.CompleteRequest(done, proofSignature))
 }
 
 // startRecordingTunnel starts a device tunnel's session mux against edge,
@@ -338,7 +372,7 @@ func TestRecordingClientIsUnpublishedWhenTheConnDrops(t *testing.T) {
 	})
 	m.sleep = func(ctx context.Context, _ time.Duration) bool { <-ctx.Done(); return false }
 	key, _ := testDeviceKey(t)
-	m.signer = key
+	m.signer = keySigner{key}
 	m.answers = testAnswerKeys(nil)
 	m.start()
 	t.Cleanup(m.stop)

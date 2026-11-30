@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"sync"
 	"time"
-
-	"github.com/localport/agent/internal/errcode"
 )
 
 const (
@@ -28,30 +26,30 @@ const (
 // ErrKeyRefresherStopped means RefreshNow or Start ran after Run returned.
 var ErrKeyRefresherStopped = errors.New("session CA key refresher is not running")
 
-// KeyRefresher keeps one device identity's session CA key set current from POST
-// /v1/devices/keys. Run fetches at once when the stored set is empty, then
-// every keyRefreshInterval with ±10 % jitter; RefreshNow fetches on demand, and
-// Hint brings the next fetch forward to the earliest time keyRefreshFloor
-// allows. Each fetch loads the identity's current credential, so a promoted
-// certificate signs, and stores the result through TicketKeys.Replace. A failed
-// fetch keeps the stored set and retries with exponential backoff from
-// minKeyRetry to maxKeyRetry, each wait ±20 % jitter; any successful fetch
-// resets the backoff.
+// KeyRefresher keeps one device identity's session CA key set current from
+// POST /v1/devices/keys. Run fetches at once when the held set is empty, then
+// every keyRefreshInterval; RefreshNow fetches on demand, and Hint brings the
+// next fetch forward to the earliest time keyRefreshFloor allows. Each fetch
+// signs with the identity's current credential and has the holder verify and
+// store the answer. A failed fetch keeps the stored set and backs off from
+// minKeyRetry to maxKeyRetry until a fetch succeeds.
 //
 // Fetches run one at a time, on a goroutine Run owns and joins, with their
 // request bound to Run's context. OnEvent is never called with mu held.
 type KeyRefresher struct {
-	Store *Store
-	Ref   Ref
+	Device *CustodyDevice
+	// OnFetching, optional, receives true when a fetch starts and false when
+	// it ends, before the fetch's waiters are released. Called with mu held:
+	// it must not call into the KeyRefresher.
+	OnFetching func(bool)
 	// OnEvent receives one line per notable transition. Optional.
 	OnEvent func(string)
 	// OnRemoved, optional, receives a refusal that says the device was
 	// deleted. Called without mu held.
 	OnRemoved func(*RemovedError)
 
-	// client replaces NewClient(APIURL). Tests set it to reach an httptest
-	// server.
-	client *Client
+	// Client, when set, replaces NewClient(APIURL); tests set it.
+	Client *Client
 	// clock replaces the wall clock and its timers. Tests set it.
 	clock keyClock
 	// decided, when set, runs in RefreshNow after it has chosen to share,
@@ -122,24 +120,19 @@ func (r *KeyRefresher) log(format string, args ...any) {
 }
 
 // Run schedules fetches until ctx ends, then waits for an in-flight fetch to
-// return and returns. Call it once per KeyRefresher, after TicketKeys.Load:
-// Run fetches at once when the loaded set is empty. A file Load could not
-// read counts as empty; the fetch's Replace reports the remedy, and the
-// backoff paces the retries until the file is fixed.
+// return and returns. Call it once per KeyRefresher, after the device's first
+// Material: Run fetches at once when the cached set is empty. A set the
+// holder could not read counts as empty; the fetch's store reports it, and
+// the backoff paces the retries until it is fixed.
 func (r *KeyRefresher) Run(ctx context.Context) {
-	keys, err := r.Store.TicketKeys(r.Ref)
-	if err != nil {
-		r.log("identity: cannot refresh session CA keys: %v", err)
-		return
-	}
-
+	keys := r.Device.Keys()
 	r.mu.Lock()
 	r.changed = make(chan struct{}, 1)
 	r.running = true
 	r.runCtx = ctx
 	r.nextDue = r.now()
 	// A hint given before Run started asks for the first fetch at once.
-	if !keys.empty() && !r.hinted {
+	if !keys.Empty() && !r.hinted {
 		r.nextDue = r.nextDue.Add(refreshWait())
 	}
 	r.mu.Unlock()
@@ -253,6 +246,38 @@ func (r *KeyRefresher) floorDueLocked() time.Time {
 	return now
 }
 
+func (r *KeyRefresher) notifyFetchingLocked(fetching bool) {
+	if r.OnFetching != nil {
+		r.OnFetching(fetching)
+	}
+}
+
+// Fetching reports whether a fetch is in flight.
+func (r *KeyRefresher) Fetching() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.inflight != nil
+}
+
+// Start starts or joins a fetch, as RefreshNow does, without waiting for it:
+// fetching is false when keyRefreshFloor holds the fetch back. It returns
+// ErrKeyRefresherStopped while Run is not running.
+func (r *KeyRefresher) Start() (fetching bool, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.running {
+		return false, ErrKeyRefresherStopped
+	}
+	if r.inflight != nil {
+		return true, nil
+	}
+	if !r.lastAttempt.IsZero() && r.now().Sub(r.lastAttempt) < keyRefreshFloor {
+		return false, nil
+	}
+	r.startLocked(r.runCtx)
+	return true, nil
+}
+
 func (r *KeyRefresher) notifyDecided() {
 	if r.decided != nil {
 		r.decided()
@@ -266,6 +291,7 @@ func (r *KeyRefresher) startLocked(ctx context.Context) *keyFetch {
 	r.inflight = f
 	r.hinted = false
 	r.lastAttempt = r.now()
+	r.notifyFetchingLocked(true)
 	r.fetches.Add(1)
 	go func() {
 		defer r.fetches.Done()
@@ -274,6 +300,7 @@ func (r *KeyRefresher) startLocked(ctx context.Context) *keyFetch {
 		retryIn := r.finishLocked(err)
 		r.inflight = nil
 		f.err = err
+		r.notifyFetchingLocked(false)
 		r.mu.Unlock()
 		close(f.done)
 		select {
@@ -284,10 +311,10 @@ func (r *KeyRefresher) startLocked(ctx context.Context) *keyFetch {
 		// may call RefreshNow or wait for another caller's RefreshNow.
 		if err != nil && ctx.Err() == nil {
 			if removed, ok := errors.AsType[*RemovedError](err); ok && r.OnRemoved != nil {
-				r.log("identity: session CA key fetch for %s refused: %v", r.Ref, err)
+				r.log("identity: session CA key fetch for %s refused: %v", r.Device.Ref(), err)
 				r.OnRemoved(removed)
 			} else {
-				r.log("identity: session CA key fetch for %s failed, retrying in %s: %v", r.Ref, retryIn.Round(time.Second), err)
+				r.log("identity: session CA key fetch for %s failed, retrying in %s: %v", r.Device.Ref(), retryIn.Round(time.Second), err)
 			}
 		}
 	}()
@@ -317,38 +344,31 @@ func (r *KeyRefresher) finishLocked(err error) time.Duration {
 	return wait
 }
 
-// fetch fetches the set with the identity's current credential and stores it.
+// fetch fetches the set with the identity's current credential, whose key
+// signs the proof in the holder, and has the holder verify and store it.
 func (r *KeyRefresher) fetch(ctx context.Context) error {
-	cur, err := r.Store.Load(r.Ref)
+	m, err := r.Device.Material()
 	if err != nil {
 		return err
 	}
-	client := r.client
+	cur := m.Current
+	leaf, err := cur.Leaf()
+	if err != nil {
+		return errUnreadable.With(err, r.Device.Ref().String())
+	}
+	client := r.Client
 	if client == nil {
 		if client, err = NewClient(cur.Meta.APIURL); err != nil {
 			return err
 		}
 	}
-	keys, err := r.Store.TicketKeys(r.Ref)
+	nonce, body, err := client.FetchDeviceKeys(ctx, leaf, func(nonce []byte) ([]byte, error) {
+		return r.Device.custody.SignKeyFetch(leaf, nonce)
+	})
 	if err != nil {
-		return err
+		return removedError(err, cur.Meta.Serial)
 	}
-	hintMark := keys.HintMark()
-	pin, err := keys.Pin()
-	if err != nil {
-		return errcode.WithRemedy(err, ticketKeysRemedy)
-	}
-	set, err := client.FetchDeviceKeys(ctx, cur, pin)
-	if err != nil {
-		return removedError(err, cur)
-	}
-	if err := keys.Replace(ctx, hintMark, *set); err != nil {
-		if errors.Is(err, ErrTicketKeysUnreadable) {
-			return errcode.WithRemedy(err, ticketKeysRemedy)
-		}
-		return err
-	}
-	return nil
+	return r.Device.StoreKeySet(nonce, body)
 }
 
 // refreshWait is keyRefreshInterval with ±10 % jitter, so devices enrolled
@@ -361,11 +381,4 @@ func refreshWait() time.Duration {
 // so devices that failed together do not retry together, even at maxKeyRetry.
 func backoffWait(d time.Duration) time.Duration {
 	return d - d/5 + jitter(2*d/5)
-}
-
-// empty reports whether the in-memory set holds no verification key.
-func (t *TicketKeys) empty() bool {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return len(t.keys) == 0
 }

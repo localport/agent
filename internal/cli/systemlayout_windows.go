@@ -5,15 +5,16 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/service"
 )
 
 // needsSystemLayout reports whether this process is an elevated
-// Administrator acting on the system config, which prepareSystemLayout
-// readies.
+// Administrator acting on the system config.
 func needsSystemLayout(file config.LocalConfigFile) bool {
 	return file.System && security.IsSystemWriter(0)
 }
@@ -23,12 +24,24 @@ func needsSystemLayout(file config.LocalConfigFile) bool {
 // directory and run.lock with the system DACLs (config.EnsureSystemRunLock),
 // the two crash directories (security.EnsureCrashDir: crash\device, which
 // the device service may modify, and crash\launcher, which it cannot reach),
-// and agent.yaml owned by Administrators and read-only to the service
-// (security.AdoptSystemFile). The identity directory keeps its DACL, which
-// already belongs to the service. It is idempotent.
+// the system identity directory owned by Administrators with a protected
+// DACL granting SYSTEM and Administrators only, which the device service
+// cannot open (security.EnsurePrivateDir refuses an existing one another
+// trustee can write), the agent state directory (systemStateDir) with the
+// private DACL of a device service directory (the service, SYSTEM and
+// Administrators), and agent.yaml owned by Administrators and read-only to
+// the service (security.AdoptSystemFile). It is idempotent.
 func prepareSystemLayout(_ context.Context, file config.LocalConfigFile) error {
 	if err := config.EnsureSystemRunLock(file); err != nil {
 		return err
+	}
+	idDir := filepath.Join(filepath.Dir(file.Path), "identity")
+	if err := security.EnsurePrivateDir(idDir, idDir, false); err != nil {
+		return errcode.New(errcode.CredentialStoreUnusable).With(err, "create "+idDir)
+	}
+	stateDir := systemStateDir(filepath.Dir(file.Path))
+	if err := security.EnsurePrivateDir(stateDir, stateDir, false); err != nil {
+		return errcode.New(errcode.AgentStateUnusable).With(err, "create "+stateDir)
 	}
 	for _, name := range []string{service.WindowsName, service.LauncherName} {
 		if dir, deviceService := service.CrashDir(name); dir != "" {

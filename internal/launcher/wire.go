@@ -402,9 +402,11 @@ func (s Started) validView() bool {
 	return (s.Home == "" || (s.Confined && ValidFilesHome(s.Home))) && (!s.WholeDisk || s.Confined)
 }
 
-// Refused is a typed refusal.
+// Refused is a typed refusal. Error is set on a CodeStoreRefused monitor
+// refusal only: the errcode code of the store's failure.
 type Refused struct {
-	Code string `json:"code"`
+	Code  string `json:"code"`
+	Error string `json:"error,omitempty"`
 }
 
 // S4U states a Windows probe reports.

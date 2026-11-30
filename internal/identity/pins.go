@@ -33,72 +33,47 @@ const (
 // empty set: a pin that cannot be read refuses the connection.
 var ErrDesktopPinsUnreadable = errcode.New(errcode.DesktopPinsUnreadable)
 
-// ErrDesktopPinsBusy means another process held .pins.lock for longer than
-// pinsLockWait.
+// ErrDesktopPinsBusy means another process held .pins.lock past pinsLockWait.
 var ErrDesktopPinsBusy = errcode.New(errcode.DesktopPinsBusy)
 
 // PinResult is how Pin left a presented desktop server key.
 type PinResult int
 
 const (
-	// PinNew: no pin was held for the kind's target; the key is now pinned.
+	// PinNew: the target had no pin; the key was pinned.
 	PinNew PinResult = iota + 1
-	// PinMatch: the key is the pinned one.
+	// PinMatch: the presented key matches the pin.
 	PinMatch
 	// PinChanged: another key is pinned for the target; nothing was written.
 	PinChanged
 )
 
-// desktopPin is one kind's pinned target and key.
 type desktopPin struct {
 	Target    string `json:"target"`
 	KeySHA256 string `json:"key_sha256"`
 }
 
 // DesktopPins is a device identity's pinned desktop target keys, kept in
-// desktop_pins.json beside meta.json, keyed by desktop kind ("rdp": the SHA-256
-// of the leaf certificate's SPKI; "vnc": of the RA2ne key), each naming the
-// target address it was pinned for. Writers hold writeMu, then the file lock
-// .pins.lock, and re-read the file under both, so writers in this process and
-// in others (`localport set --rdp-reset-pin`, `--vnc-reset-pin`) never lose a
-// write. .pins.lock is taken alone, never with .renew.lock or .keys.lock, and
-// is held across file I/O only. The file goes with the identity directory
-// (Store.Remove, Store.Forget, Store.PurgeDevices), which is never recreated
-// here.
+// desktop_pins.json in the identity's agent state directory, keyed by desktop
+// kind ("rdp": the SHA-256 of the leaf certificate's SPKI; "vnc": of the
+// RA2ne key), each naming the target address it was pinned for. Writers hold
+// writeMu, then the file lock .pins.lock beside the file, and re-read the
+// file under both, so writers in this process and in others (`localport set
+// --rdp-reset-pin`, `--vnc-reset-pin`) never lose a write. .pins.lock is held
+// across file I/O only. The directory goes with the identity
+// (AgentState.Remove, AgentState.Purge).
 //
-// Obtain it with Store.DesktopPins; each Store holds one instance per
-// identity directory.
+// Obtain it with AgentState.DesktopPins; each AgentState holds one instance
+// per identity.
 type DesktopPins struct {
-	store *Store
+	state *AgentState
 	ref   Ref
 	dir   string
-	// writeMu queues this process's writers, so they wait on it instead of
-	// polling .pins.lock.
+	// writeMu queues this process's writers, so they do not poll .pins.lock.
 	writeMu sync.Mutex
-	// afterRead, when set, runs in update between the read and the write.
-	// Tests hold a writer there.
-	afterRead func()
-}
-
-// DesktopPins returns the device identity's pin store, the same instance on
-// every call to this Store. A ref that is not a valid device identity returns
-// ErrNotDeviceIdentity.
-func (s *Store) DesktopPins(ref Ref) (*DesktopPins, error) {
-	if ref.Kind != KindDevice || !ref.valid() {
-		return nil, fmt.Errorf("%w: %s", ErrNotDeviceIdentity, security.SanitizeDisplay(ref.String()))
-	}
-	dir := s.dir(ref)
-	s.ticketKeysMu.Lock()
-	defer s.ticketKeysMu.Unlock()
-	if p, ok := s.desktopPins[dir]; ok {
-		return p, nil
-	}
-	if s.desktopPins == nil {
-		s.desktopPins = make(map[string]*DesktopPins)
-	}
-	p := &DesktopPins{store: s, ref: ref, dir: dir}
-	s.desktopPins[dir] = p
-	return p, nil
+	// Test hooks: afterLock runs once .pins.lock is held, afterRead between
+	// the read and the write.
+	afterLock, afterRead func()
 }
 
 // Lookup returns the key pinned for kind at target; held is false when none
@@ -149,8 +124,7 @@ const (
 	ResetNone ResetResult = iota + 1
 	// ResetForgot: the kind's pin was removed.
 	ResetForgot
-	// ResetDiscarded: the file was unreadable and was removed with every
-	// kind's pin, which it already refused.
+	// ResetDiscarded: the unreadable file was removed with every pin in it.
 	ResetDiscarded
 )
 
@@ -185,11 +159,17 @@ func (p *DesktopPins) update(ctx context.Context, change func(map[string]desktop
 func (p *DesktopPins) updateOrDiscard(ctx context.Context, discard bool, change func(map[string]desktopPin) bool) (discarded bool, err error) {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
-	release, err := p.store.lockCredential(ctx, p.ref.Path(), desktopPinsLockFile, pinsLockWait, ErrDesktopPinsBusy, nil)
+	if err := p.state.prepareIdentityDir(p.ref); err != nil {
+		return false, ErrDesktopPinsUnreadable.With(err, "")
+	}
+	release, err := waitLockFile(ctx, filepath.Join(p.dir, desktopPinsLockFile), false, pinsLockWait, ErrDesktopPinsBusy, nil)
 	if err != nil {
 		return false, err
 	}
 	defer release()
+	if p.afterLock != nil {
+		p.afterLock()
+	}
 	pins, dirTrusted, err := p.read()
 	if p.afterRead != nil {
 		p.afterRead()
@@ -227,12 +207,12 @@ func removeSharedFile(ctx context.Context, path string, wait time.Duration) erro
 	}
 }
 
-// read returns the validated pins; an absent file is an empty set. The
-// directory passes the same trust checks as the credential's; dirTrusted
-// reports that check, so a caller deciding on the file acts on the same
-// result.
+// read returns the validated pins; an absent file or directory is an empty
+// set. The directory passes the private directory walk from the state
+// directory's base; dirTrusted reports that check, so a caller deciding on
+// the file acts on the same result.
 func (p *DesktopPins) read() (pins map[string]desktopPin, dirTrusted bool, err error) {
-	if err := p.store.trusted(p.dir); err != nil {
+	if err := p.state.trusted(p.dir); err != nil {
 		return nil, false, ErrDesktopPinsUnreadable.With(err, "")
 	}
 	raw, err := security.ReadPrivateFile(filepath.Join(p.dir, desktopPinsFile))

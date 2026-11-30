@@ -13,12 +13,14 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"sync"
 	"time"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/prelude"
 	"github.com/localport/agent/internal/recording"
@@ -27,21 +29,20 @@ import (
 // KeyHolder gives the monitor's signing service the device's keys. Every
 // key is a P-256 ECDSA key.
 type KeyHolder interface {
-	// Keys returns the held credentials: the current one and, while a renewal
-	// awaits promotion, the pending one.
-	Keys() ([]HeldKey, error)
-	// NextKey generates the key a renewal of from certifies and keeps it as
-	// that renewal's key, replacing any earlier one.
-	NextKey(from HeldKey) (crypto.Signer, error)
+	// Key returns the held credential, a current one or, while a renewal
+	// awaits promotion, a pending one, whose certificate's SPKIHash is spki
+	// (32 bytes), or Refusal(CodeKeyUnknown) when none is held.
+	Key(spki []byte) (HeldKey, error)
 }
 
-// HeldKey is one held credential: its key, its certificate, and the identity
-// name and team of its metadata.
+// HeldKey is one held credential: its key, its certificate, the identity
+// name and team of its metadata, and the stored credential it belongs to.
 type HeldKey struct {
 	Signer crypto.Signer
 	Leaf   *x509.Certificate
 	Name   string
 	Team   string
+	Ref    identity.Ref
 }
 
 // SPKIHash is the SHA-256 of leaf's SubjectPublicKeyInfo, the name of its key
@@ -73,7 +74,9 @@ const maxReason = 256
 // monitorService is the launcher's signing service and the state its monitor
 // connections share: the connection and context counts.
 type monitorService struct {
-	keys  KeyHolder
+	keys KeyHolder
+	// store runs the store operations; nil refuses them.
+	store *StoreHolder
 	clock monitorClock
 	log   func(format string, args ...any)
 
@@ -85,23 +88,34 @@ type monitorService struct {
 	closed   bool
 	drained  chan struct{}
 	contexts int
-	// renewal is the certificate request the last RenewalBegin answered and
-	// the key it renews; nil before the first. The holder keeps one renewal
-	// key, so the launcher keeps one outstanding renewal.
-	renewal *outstandingRenewal
-
-	// renewMu serializes RenewalBegin from NextKey through setting renewal,
-	// so renewal always names the key the holder keeps. Taken before mu.
-	renewMu sync.Mutex
-}
-
-type outstandingRenewal struct {
-	from []byte
-	csr  []byte
 }
 
 func newMonitorService(keys KeyHolder, log func(format string, args ...any)) *monitorService {
 	return &monitorService{keys: keys, clock: realClock{}, log: log}
+}
+
+// serverMonitor is a Server's monitor service: over holder, signing with
+// its keys and running its store operations, or over keys alone; nil when
+// neither is set.
+func serverMonitor(keys KeyHolder, holder *StoreHolder, log func(format string, args ...any)) *monitorService {
+	switch {
+	case holder != nil:
+		s := newMonitorService(holder, log)
+		s.store = holder
+		return s
+	case keys != nil:
+		return newMonitorService(keys, log)
+	}
+	return nil
+}
+
+// stop shuts the service down and closes the store's holder, which stops
+// every device lifecycle.
+func (s *monitorService) stop() {
+	s.shutdown()
+	if s.store != nil {
+		s.store.Close()
+	}
 }
 
 // enter takes a monitor connection slot for conn. It refuses past
@@ -188,6 +202,7 @@ func (s *monitorService) releaseContext() {
 // monitorStream is a monitor connection's transport.
 type monitorStream interface {
 	io.ReadWriteCloser
+	SetReadDeadline(time.Time) error
 	SetWriteDeadline(time.Time) error
 }
 
@@ -196,7 +211,7 @@ type monitorStream interface {
 func (s *monitorService) serve(ctx context.Context, conn monitorStream) {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	c := &monitorConn{svc: s, contexts: make(map[uint32]*connContext), expired: make(map[uint32]struct{})}
+	c := &monitorConn{svc: s, ctx: ctx, conn: conn, contexts: make(map[uint32]*connContext), expired: make(map[uint32]struct{})}
 	defer c.close()
 	for {
 		req, err := readMonitorRequest(conn)
@@ -229,11 +244,15 @@ func (s *monitorService) write(conn monitorStream, reply MonitorReply) error {
 	return writeMonitorMessage(conn, reply)
 }
 
-// monitorConn is one monitor connection's contexts. mu orders every context
-// change: an end (report, idle timeout, close) and a request on the same
-// context take it in turn, and a request after the end finds no context.
+// monitorConn is one monitor connection's contexts and watch. mu orders every
+// context change: an end (report, idle timeout, close) and a request on the
+// same context take it in turn, so a request after the end finds none.
 type monitorConn struct {
 	svc *monitorService
+	// ctx ends with the connection's serve.
+	ctx context.Context
+	// conn is the connection; a watch reads it for the peer's close.
+	conn monitorStream
 
 	mu       sync.Mutex
 	contexts map[uint32]*connContext
@@ -272,17 +291,6 @@ func (c *monitorConn) handle(req MonitorRequest) (MonitorReply, error) {
 		return s.answer(c.signResumeReply(*req.ResumeReply))
 	case req.TLS != nil:
 		return s.answer(s.signTLS(*req.TLS))
-	case req.KeyFetch != nil:
-		return s.answer(s.signKeyFetch(*req.KeyFetch))
-	case req.RenewalBegin != nil:
-		csr, err := s.beginRenewal(req.RenewalBegin.Key)
-		reply, err := s.answer(nil, err)
-		if reply.Refused == nil {
-			reply.CSR = csr
-		}
-		return reply, err
-	case req.RenewalProof != nil:
-		return s.answer(s.signRenewal(*req.RenewalProof))
 	case req.RecordingOpen != nil:
 		return s.answer(s.signRecordingOpen(*req.RecordingOpen))
 	case req.RecordingOpenFailed != nil:
@@ -296,8 +304,176 @@ func (c *monitorConn) handle(req MonitorRequest) (MonitorReply, error) {
 			reply.Issued = issued
 		}
 		return reply, err
+	case req.Watch != nil:
+		return c.watch(*req.Watch)
+	case req.Material != nil, req.Promote != nil, req.Hint != nil, req.RenewPending != nil, req.RefreshKeys != nil:
+		return c.storeOperation(req)
 	}
 	return MonitorReply{}, errMonitorFatal
+}
+
+// watch answers a watch request (StoreHolder.Watch) with this connection as
+// its owner; the connection's close ends the watch.
+func (c *monitorConn) watch(req WatchRequest) (MonitorReply, error) {
+	s := c.svc
+	if s.store == nil {
+		return MonitorReply{Refused: &Refused{Code: CodeUnsupportedKind}}, nil
+	}
+	if len(req.Devices) > maxWatchDevices {
+		return MonitorReply{Refused: &Refused{Code: CodeBadInput}}, nil
+	}
+	entries := make([]WatchEntry, 0, len(req.Devices))
+	for _, d := range req.Devices {
+		ref, err := deviceRef(d.Device)
+		if err != nil || len(d.Version) > sha256.Size {
+			return MonitorReply{Refused: &Refused{Code: CodeBadInput}}, nil
+		}
+		entries = append(entries, WatchEntry{Ref: ref, Version: d.Version, Sessions: d.Sessions})
+	}
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer cancel()
+	stopReading := c.readDuringWatch(cancel)
+	changes, err := s.store.Watch(ctx, c, entries)
+	if peerErr := stopReading(); peerErr != nil {
+		return MonitorReply{}, fmt.Errorf("%w: during a watch: %w", errMonitorFatal, peerErr)
+	}
+	if err != nil {
+		return s.answer(nil, err)
+	}
+	watched := make([]WatchedMaterial, 0, len(changes))
+	for _, ch := range changes {
+		watched = append(watched, WatchedMaterial{Device: ch.Ref.String(), Version: ch.Version, Material: ch.Material})
+	}
+	return MonitorReply{Watched: watched}, nil
+}
+
+// readDuringWatch reads the connection while a watch waits, so the agent's
+// close (or launcher shutdown closing the connection) ends the watch at once
+// through cancel. stop ends the read and returns nil when the read was only
+// interrupted, else the reason the connection ends: its close, or a byte the
+// agent sent out of sequence.
+func (c *monitorConn) readDuringWatch(cancel context.CancelFunc) (stop func() error) {
+	done := make(chan error, 1)
+	go func() {
+		var b [1]byte
+		_, err := c.conn.Read(b[:])
+		if err == nil {
+			err = errors.New("a request before the watch's answer")
+		}
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			cancel()
+		}
+		done <- err
+	}()
+	return func() error {
+		_ = c.conn.SetReadDeadline(time.Now())
+		err := <-done
+		_ = c.conn.SetReadDeadline(time.Time{})
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return nil
+		}
+		return err
+	}
+}
+
+// storeOperation runs a store request and answers with the device's public
+// material after it, or with the request's own result.
+func (c *monitorConn) storeOperation(req MonitorRequest) (MonitorReply, error) {
+	s := c.svc
+	if s.store == nil {
+		return MonitorReply{Refused: &Refused{Code: CodeUnsupportedKind}}, nil
+	}
+	var m *identity.DeviceMaterial
+	var added, fetching bool
+	var err error
+	switch {
+	case req.Material != nil:
+		var ref identity.Ref
+		if ref, err = deviceRef(req.Material.Device); err == nil {
+			m, err = s.store.Material(ref)
+		}
+	case req.RenewPending != nil:
+		r := req.RenewPending
+		var ref identity.Ref
+		if ref, err = deviceRef(r.Device); err == nil && (r.Serial == "" || len(r.Serial) > maxSerialText) {
+			err = Refusal(CodeBadInput)
+		}
+		if err == nil {
+			err = s.store.RenewPending(ref, r.Serial)
+		}
+		if err == nil {
+			return MonitorReply{}, nil
+		}
+	case req.RefreshKeys != nil:
+		var ref identity.Ref
+		if ref, err = deviceRef(req.RefreshKeys.Device); err == nil {
+			fetching, err = s.store.RefreshKeys(ref)
+		}
+		if err == nil {
+			return MonitorReply{Fetching: fetching}, nil
+		}
+	case req.Promote != nil:
+		r := req.Promote
+		var ref identity.Ref
+		if ref, err = deviceRef(r.Device); err == nil && (r.Serial == "" || len(r.Serial) > maxSerialText) {
+			err = Refusal(CodeBadInput)
+		}
+		if err == nil {
+			m, err = s.store.Promote(ref, r.Serial)
+		}
+	case req.Hint != nil:
+		r := req.Hint
+		var ref identity.Ref
+		if ref, err = deviceRef(r.Device); err == nil && len(r.Kids) > maxHintKids {
+			err = Refusal(CodeBadInput)
+		}
+		if err == nil {
+			added, m, err = s.store.Hint(ref, r.Kids)
+		}
+	}
+	if err != nil {
+		reply, err := s.answer(nil, err)
+		return reply, err
+	}
+	return MonitorReply{Material: m, Added: added}, nil
+}
+
+// deviceRef parses a store operation's device name, refusing CodeBadInput.
+func deviceRef(raw string) (identity.Ref, error) {
+	if len(raw) > maxRefText {
+		return identity.Ref{}, Refusal(CodeBadInput)
+	}
+	ref, err := identity.ParseDeviceRef(raw)
+	if err != nil {
+		return identity.Ref{}, Refusal(CodeBadInput)
+	}
+	return ref, nil
+}
+
+// storeRefusals maps the identity errors the agent acts on to their codes.
+var storeRefusals = []struct {
+	err  error
+	code string
+}{
+	{identity.ErrRenewalInProgress, CodeRenewalBusy},
+	{identity.ErrStoreBusy, CodeStoreBusy},
+	{identity.ErrNoPending, CodeNoPending},
+	{identity.ErrPendingChanged, CodePendingChanged},
+	{identity.ErrCredentialReplaced, CodeCredentialReplaced},
+}
+
+// storeRefusal is the refusal of a store failure: its code, or
+// CodeStoreRefused with its errcode code; ok is false for any other error.
+func storeRefusal(err error) (r *Refused, ok bool) {
+	for _, m := range storeRefusals {
+		if errors.Is(err, m.err) {
+			return &Refused{Code: m.code}, true
+		}
+	}
+	if coded, isCoded := errors.AsType[*errcode.Error](err); isCoded {
+		return &Refused{Code: CodeStoreRefused, Error: string(coded.Code)}, true
+	}
+	return nil, false
 }
 
 // answer is the reply for a signing result: the signature, a typed refusal,
@@ -314,6 +490,9 @@ func (s *monitorService) answer(sig []byte, err error) (MonitorReply, error) {
 		return MonitorReply{Refused: &Refused{Code: refusal.Code}}, nil
 	}
 	s.log("launcher monitor: %v", err)
+	if r, ok := storeRefusal(err); ok {
+		return MonitorReply{Refused: r}, nil
+	}
 	return MonitorReply{Refused: &Refused{Code: CodeInternal}}, nil
 }
 
@@ -367,8 +546,11 @@ func (c *monitorConn) endContext(id uint32) error {
 	return nil
 }
 
-// close ends every context of the connection.
+// close ends every context and the watch of the connection.
 func (c *monitorConn) close() {
+	if c.svc.store != nil {
+		c.svc.store.Unwatch(c)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for id, cc := range c.contexts {
@@ -514,19 +696,17 @@ func (s *monitorService) held(spki []byte) (HeldKey, error) {
 	if len(spki) != sha256.Size {
 		return HeldKey{}, Refusal(CodeBadInput)
 	}
-	keys, err := s.keys.Keys()
+	k, err := s.keys.Key(spki)
+	if CodeOf(err) == CodeKeyUnknown {
+		return HeldKey{}, err
+	}
 	if err != nil {
 		return HeldKey{}, fmt.Errorf("held keys: %w", err)
 	}
-	for _, k := range keys {
-		if k.Leaf != nil && bytes.Equal(SPKIHash(k.Leaf), spki) {
-			if pub, ok := k.Signer.Public().(*ecdsa.PublicKey); !ok || pub.Curve != elliptic.P256() {
-				return HeldKey{}, errors.New("held key is not a P-256 ECDSA key")
-			}
-			return k, nil
-		}
+	if pub, ok := k.Signer.Public().(*ecdsa.PublicKey); !ok || pub.Curve != elliptic.P256() {
+		return HeldKey{}, errors.New("held key is not a P-256 ECDSA key")
 	}
-	return HeldKey{}, Refusal(CodeKeyUnknown)
+	return k, nil
 }
 
 // signDigest signs a SHA-256 digest with k (ASN.1 DER).
@@ -552,62 +732,6 @@ func (s *monitorService) signTLS(r TLSSign) ([]byte, error) {
 	}
 	sum := sha256.Sum256(r.Content)
 	return signDigest(k, sum[:])
-}
-
-// keyFetchNonceLen is the length of a key fetch nonce.
-const keyFetchNonceLen = 32
-
-// signKeyFetch signs the key fetch proof over the nonce and the key's
-// certificate serial.
-func (s *monitorService) signKeyFetch(r KeyFetchSign) ([]byte, error) {
-	if len(r.Nonce) != keyFetchNonceLen {
-		return nil, Refusal(CodeBadInput)
-	}
-	k, err := s.held(r.Key)
-	if err != nil {
-		return nil, err
-	}
-	return signDigest(k, identity.DeviceKeysDigest(r.Nonce, k.Leaf.SerialNumber.Text(16)))
-}
-
-// beginRenewal generates the next key of a renewal of key and answers the
-// certificate request over it, which becomes the outstanding renewal.
-func (s *monitorService) beginRenewal(key []byte) ([]byte, error) {
-	k, err := s.held(key)
-	if err != nil {
-		return nil, err
-	}
-	s.renewMu.Lock()
-	defer s.renewMu.Unlock()
-	next, err := s.keys.NextKey(k)
-	if err != nil {
-		return nil, fmt.Errorf("next key: %w", err)
-	}
-	csr, err := identity.NewCSR(k.Name, next)
-	if err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	s.renewal = &outstandingRenewal{from: bytes.Clone(key), csr: csr}
-	s.mu.Unlock()
-	return csr, nil
-}
-
-// signRenewal signs the renewal proof over the outstanding request of key,
-// the current minute and the key's certificate serial.
-func (s *monitorService) signRenewal(r RenewalProof) ([]byte, error) {
-	s.mu.Lock()
-	out := s.renewal
-	s.mu.Unlock()
-	if out == nil || !bytes.Equal(out.from, r.Key) || !bytes.Equal(out.csr, r.CSR) {
-		return nil, Refusal(CodeBadInput)
-	}
-	k, err := s.held(r.Key)
-	if err != nil {
-		return nil, err
-	}
-	digest := identity.RenewalDigest(out.csr, s.clock.Now().Unix()/60, k.Leaf.SerialNumber.Text(16))
-	return signDigest(k, digest)
 }
 
 func validBlob(b []byte) bool { return len(b) > 0 && len(b) <= maxSignInput }

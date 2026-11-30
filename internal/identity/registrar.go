@@ -12,8 +12,7 @@ import (
 	"github.com/localport/agent/internal/errcode"
 )
 
-// Edge refusal codes the registrar acts on. The edge forwards them in
-// RegisterAck.error_code.
+// Edge refusal codes the registrar acts on, from RegisterAck.error_code.
 const (
 	// codeCertExpired: the device certificate is outside its validity period.
 	codeCertExpired = "SE006"
@@ -31,43 +30,34 @@ const RolloverDeadline = 24 * time.Hour
 // superseded. Enrolling the device again is the only way back.
 var ErrPendingLost = errcode.New(errcode.PendingLost)
 
-// DeviceRegistrar chooses the certificate a device registers with and applies
-// the outcome of each registration, carrying a renewed certificate from
-// pending to current:
+// DeviceRegistrar chooses the certificate a device registers with and carries
+// a renewed certificate from pending to current:
 //
-//   - A registration presents the pending certificate whenever one exists, so
-//     a restart after the control plane promoted it registers with it.
-//   - Once a pending certificate was presented, the one before it is never
-//     presented again: the control plane may already have superseded it. A
-//     current certificate that is neither (a new enrolment) is presented.
-//   - Store.Promote, which deletes the previous key, runs only after a
-//     RegisterAck on the pending certificate, and is retried until it lands
-//     or the store reports the pending certificate replaced or gone.
+//   - A pending certificate, when one exists, is always presented, so a
+//     restart after the control plane promoted it registers with it.
+//   - Once a pending certificate was presented, its predecessor never is: the
+//     control plane may have superseded it. A current certificate that is
+//     neither (a new enrolment) is presented.
+//   - Promote, which deletes the previous key, runs only after a RegisterAck
+//     on the pending certificate and is retried until it lands or the holder
+//     reports the pending certificate replaced or gone.
 //   - Each presented serial has its own TLS session cache, so the first
-//     handshake after the switch sends the new certificate rather than
-//     resuming a session bound to the old one.
+//     handshake after a switch sends the new certificate instead of resuming.
 //
-// It is safe for concurrent use.
+// It signs through the device's holder and is safe for concurrent use.
 type DeviceRegistrar struct {
-	store   *Store
+	device  *HeldDevice
 	ref     Ref
 	onEvent func(string)
-	// client, set by tests, replaces NewClient in the renewal Refused runs.
-	client *Client
 
 	mu sync.Mutex
-	// attempted is the serial of the last pending certificate presented, and
-	// attemptedFrom the serial it was renewed from: the one never presented
-	// again.
+	// attempted is the serial of the last pending certificate presented;
+	// attemptedFrom, its predecessor, is never presented again.
 	attempted, attemptedFrom string
-	// unpromoted is a serial the edge acknowledged that Promote has not made
-	// current yet.
+	// unpromoted is an acknowledged serial Promote has not made current yet.
 	unpromoted  string
 	cacheSerial string
 	cache       tls.ClientSessionCache
-	// renewalRefused is the last definitive renewal refusal, cleared when a
-	// renewal lands.
-	renewalRefused error
 	// registered is the certificate of the last acknowledged Presentation.
 	registered *tls.Certificate
 }
@@ -80,10 +70,10 @@ type Presentation struct {
 	SessionCache tls.ClientSessionCache
 }
 
-// NewDeviceRegistrar returns the registrar of the device credential ref.
-// onEvent, optional, receives one line per rollover transition.
-func NewDeviceRegistrar(store *Store, ref Ref, onEvent func(string)) *DeviceRegistrar {
-	return &DeviceRegistrar{store: store, ref: ref, onEvent: onEvent}
+// NewDeviceRegistrar returns the registrar of device. onEvent, optional,
+// receives one line per rollover transition.
+func NewDeviceRegistrar(device *HeldDevice, onEvent func(string)) *DeviceRegistrar {
+	return &DeviceRegistrar{device: device, ref: device.Ref(), onEvent: onEvent}
 }
 
 func (r *DeviceRegistrar) log(format string, args ...any) {
@@ -92,26 +82,16 @@ func (r *DeviceRegistrar) log(format string, args ...any) {
 	}
 }
 
-// Present returns the certificate for the next registration. A store read
-// error is returned as is for the caller to retry; nothing is deleted.
-//
-// The pending credential is read before the current one. Promote writes
-// meta.json, then removes pending.json, so a promotion running between the
-// reads shows either as still pending or, once pending.json is gone, as the
-// current credential the second read returns; reading in the other order
-// could see the old current credential and no pending one.
+// Present returns the certificate for the next registration. A holder error
+// is returned as is for the caller to retry; nothing is deleted.
 func (r *DeviceRegistrar) Present() (*Presentation, error) {
-	var chosen *Material
-	pending := false
-	switch next, err := r.store.LoadPending(r.ref); {
-	case err == nil:
-		chosen, pending = next, true
-	case !errors.Is(err, ErrNoPending):
+	m, err := r.device.Material()
+	if err != nil {
 		return nil, err
-	default:
-		if chosen, err = r.store.Load(r.ref); err != nil {
-			return nil, err
-		}
+	}
+	chosen, pending := m.Current, m.Pending != nil
+	if pending {
+		chosen = *m.Pending
 	}
 
 	r.mu.Lock()
@@ -126,9 +106,9 @@ func (r *DeviceRegistrar) Present() (*Presentation, error) {
 		r.log("identity: %s was enrolled again; registering with certificate %s", r.ref, serial)
 		r.attempted, r.attemptedFrom = "", ""
 	}
-	cert, err := chosen.TLSCertificate()
+	cert, err := r.device.TLSCertificate(chosen)
 	if err != nil {
-		return nil, errUnreadable.With(err, r.ref.String())
+		return nil, err
 	}
 	if pending {
 		r.attempted, r.attemptedFrom = serial, chosen.Meta.RenewedFrom
@@ -175,10 +155,10 @@ func (r *DeviceRegistrar) promote() {
 	// A reconnect before the promotion landed acknowledges the same serial
 	// again; Promote then only finishes cleanup and is not reported.
 	already := false
-	if cur, err := r.store.Load(r.ref); err == nil {
-		already = cur.Meta.Serial == serial
+	if m, err := r.device.Material(); err == nil {
+		already = m.Current.Meta.Serial == serial
 	}
-	err := r.store.Promote(r.ref, serial)
+	err := r.device.Promote(serial)
 	done := err == nil || errors.Is(err, ErrPendingChanged) || errors.Is(err, ErrNoPending)
 	switch {
 	case err == nil && already:
@@ -199,32 +179,29 @@ func (r *DeviceRegistrar) promote() {
 	}
 }
 
-// Refused decides whether a registration refused with the edge code code is
-// worth retrying, after acting on it:
+// Refused acts on a registration the edge refused with code and reports
+// whether to retry:
 //
-//   - SE006 (expired) is retried: the renewer renews an expired device
-//     certificate, and the next registration presents the result. Once the
-//     renewer reported a definitive refusal (RenewalRefused) it stops.
-//   - SE031 on a pending certificate renews again from the pending key, then
-//     retries. A definitive renewal refusal stops.
+//   - SE006 (expired) retries: the holder renews an expired certificate and
+//     the next registration presents it, until the holder reports a
+//     definitive renewal refusal (DeviceMaterial.Refused).
+//   - SE031 on a pending certificate retries after asking the holder to renew
+//     again from the pending key (DeviceHolder.RenewPending), until a
+//     definitive renewal refusal.
 //
-// Anything else keeps the edge's verdict (retry is false).
+// Any other code keeps the edge's verdict (retry is false).
 func (r *DeviceRegistrar) Refused(ctx context.Context, p *Presentation, code string) (retry bool, err error) {
 	switch {
 	case code == codeCertExpired:
-		r.mu.Lock()
-		refused := r.renewalRefused
-		r.mu.Unlock()
-		if refused != nil {
+		if refused := r.renewalRefused(); refused != nil {
 			return false, refused
 		}
 		return true, nil
 	case code == codeDeviceCertRefused && p.Pending:
-		_, err := (&Renewer{Store: r.store, Ref: r.ref, OnEvent: r.onEvent, client: r.client}).RenewPending(ctx)
-		if err != nil && definitiveRefusal(err) {
-			return false, err
+		if refused := r.renewalRefused(); refused != nil {
+			return false, refused
 		}
-		if err != nil {
+		if err := r.device.RenewPending(p.Serial); err != nil {
 			r.log("identity: %s: renewing the refused certificate failed, retrying: %v", r.ref, err)
 		}
 		return true, nil
@@ -232,18 +209,19 @@ func (r *DeviceRegistrar) Refused(ctx context.Context, p *Presentation, code str
 	return false, nil
 }
 
-// RenewalRefused records a definitive renewal refusal from the renewal loop,
-// or clears it with nil after a renewal lands. Wire it to Renewer.OnRefused.
-func (r *DeviceRegistrar) RenewalRefused(err error) {
-	r.mu.Lock()
-	r.renewalRefused = err
-	r.mu.Unlock()
+// renewalRefused is the definitive renewal refusal the holder last
+// reported for the device, nil when none stands.
+func (r *DeviceRegistrar) renewalRefused() error {
+	if m := r.device.Latest(); m != nil && m.Refused != nil {
+		return m.Refused.Err()
+	}
+	return nil
 }
 
-// definitiveRefusal reports a renewal the control plane refused for good: a
-// 4xx other than 429, the in-flight 409 (InFlight) and SE040 (an admin's
-// Reconnect lifts it), or a credential that does not renew.
-func definitiveRefusal(err error) bool {
+// DefinitiveRefusal reports whether the control plane refused a renewal for
+// good: any 4xx except 429, the in-flight 409 (InFlight) and SE040, which an
+// admin's Reconnect lifts; or a credential that does not renew.
+func DefinitiveRefusal(err error) bool {
 	if errors.Is(err, ErrNotRenewable) {
 		return true
 	}
@@ -253,20 +231,18 @@ func definitiveRefusal(err error) bool {
 }
 
 // Tick retries a promotion the store refused earlier and reports whether a
-// session registered with p should end so the device registers with a pending
-// certificate: due when the store holds a pending certificate other than the
-// one p presented, forced once the current certificate is within
-// RolloverDeadline of expiry. The decision is by serial, since a session that
-// registered with a pending certificate keeps that presentation after the
-// promotion. A store read error reports nothing due.
+// session registered with p should end so the device registers with its
+// pending certificate: due when the pending serial differs from p's, forced
+// once the current certificate is within RolloverDeadline of expiry. A holder
+// error reports nothing due.
 func (r *DeviceRegistrar) Tick(p *Presentation, now time.Time) (due, force bool) {
 	r.promote()
 	if p == nil {
 		return false, false
 	}
-	cur, pending, err := r.store.readPair(r.ref)
-	if err != nil || pending == nil || pending.Serial == p.Serial {
+	m, err := r.device.Material()
+	if err != nil || m.Pending == nil || m.Pending.Meta.Serial == p.Serial {
 		return false, false
 	}
-	return true, !now.Before(cur.NotAfter.Add(-RolloverDeadline))
+	return true, !now.Before(m.Current.Meta.NotAfter.Add(-RolloverDeadline))
 }

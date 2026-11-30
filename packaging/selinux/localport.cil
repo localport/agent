@@ -6,15 +6,17 @@
 ;                       helper (PAM, identity change, pty, utmp, user transition)
 ; localport_etc_t       the device dir /etc/localport-device (root-owned config),
 ;                       which the agent flocks as the run lock
-; localport_state_t     the identity dir /etc/localport-device/identity (agent state)
+; localport_state_t     the identity dir /etc/localport-device/identity (credentials),
+;                       reached by the launcher only, never by the agent
+; localport_var_lib_t   the agent state dir /var/lib/localport (recording spool,
+;                       desktop key pins, sessions locks)
 ; localport_lock_t      /etc/localport-device/run.lock, the one file there the agent
 ;                       writes (the run lock holder's PID)
 ; localport_var_run_t   /run/localport (the launcher's session and status sockets
 ;                       and a foreground run's control socket)
 ;
 ; The agent domain has no transition rights and no access to user domains; only
-; localport_session_t enters a user's domain, through pam_selinux, the way
-; sshd_t does.
+; localport_session_t enters a user's domain, through pam_selinux, as sshd_t does.
 
 (type localport_t)
 (type localport_exec_t)
@@ -24,6 +26,7 @@
 (type localport_state_t)
 (type localport_lock_t)
 (type localport_var_run_t)
+(type localport_var_lib_t)
 
 (roletype system_r localport_t)
 (roletype system_r localport_session_t)
@@ -33,13 +36,14 @@
 (roletype object_r localport_state_t)
 (roletype object_r localport_lock_t)
 (roletype object_r localport_var_run_t)
+(roletype object_r localport_var_lib_t)
 
 (typeattributeset domain (localport_t localport_session_t))
 (typeattributeset daemon (localport_t localport_session_t))
 (typeattributeset nsswitch_domain (localport_t localport_session_t))
-(typeattributeset file_type (localport_exec_t localport_session_exec_t localport_etc_t localport_state_t localport_lock_t localport_var_run_t))
-(typeattributeset non_security_file_type (localport_exec_t localport_session_exec_t localport_etc_t localport_state_t localport_lock_t localport_var_run_t))
-(typeattributeset non_auth_file_type (localport_exec_t localport_session_exec_t localport_etc_t localport_state_t localport_lock_t localport_var_run_t))
+(typeattributeset file_type (localport_exec_t localport_session_exec_t localport_etc_t localport_state_t localport_lock_t localport_var_run_t localport_var_lib_t))
+(typeattributeset non_security_file_type (localport_exec_t localport_session_exec_t localport_etc_t localport_state_t localport_lock_t localport_var_run_t localport_var_lib_t))
+(typeattributeset non_auth_file_type (localport_exec_t localport_session_exec_t localport_etc_t localport_state_t localport_lock_t localport_var_run_t localport_var_lib_t))
 (typeattributeset exec_type (localport_exec_t localport_session_exec_t))
 (typeattributeset entry_type (localport_exec_t localport_session_exec_t))
 (typeattributeset configfile (localport_etc_t))
@@ -57,16 +61,18 @@
 (filecon "/etc/localport-device(/.*)?" any (system_u object_r localport_etc_t ((s0) (s0))))
 (filecon "/etc/localport-device/identity(/.*)?" any (system_u object_r localport_state_t ((s0) (s0))))
 (filecon "/etc/localport-device/run\.lock" file (system_u object_r localport_lock_t ((s0) (s0))))
+(filecon "/var/lib/localport(/.*)?" any (system_u object_r localport_var_lib_t ((s0) (s0))))
 
-; File contexts apply on relabel only. Root creates the device dir, identity/
-; and run.lock at run time (up, service install), so a named transition
-; for each admin domain gives them their type at creation, as the
-; distribution's own *_filetrans_named_content interfaces do. Files inside
-; take the type of their directory.
+; File contexts apply on relabel only. Root creates the device dir, identity/,
+; run.lock and /var/lib/localport at run time (up, service install), so a named
+; transition per admin domain gives them their type at creation, as the
+; distribution's *_filetrans_named_content interfaces do. Files inside take
+; their directory's type.
 (macro localport_filetrans_named_content ((type creator))
 	(typetransition creator etc_t dir "localport-device" localport_etc_t)
 	(typetransition creator localport_etc_t dir "identity" localport_state_t)
-	(typetransition creator localport_etc_t file "run.lock" localport_lock_t))
+	(typetransition creator localport_etc_t file "run.lock" localport_lock_t)
+	(typetransition creator var_lib_t dir "localport" localport_var_lib_t))
 (call localport_filetrans_named_content (unconfined_t))
 (call localport_filetrans_named_content (sysadm_t))
 (filecon "/run/localport(/.*)?" any (system_u object_r localport_var_run_t ((s0) (s0))))
@@ -96,6 +102,11 @@
 (allow init_t localport_var_run_t (sock_file (create getattr setattr unlink write relabelfrom relabelto)))
 (allow init_t localport_session_t (unix_stream_socket (create bind listen accept getattr setattr getopt setopt read write)))
 (allow init_t localport_etc_t (dir (search getattr)))
+; StateDirectory=localport: systemd creates /var/lib/localport and gives it
+; and its contents to the agent account.
+(typetransition init_t var_lib_t dir "localport" localport_var_lib_t)
+(allow init_t localport_var_lib_t (dir (create getattr setattr search read open write add_name remove_name)))
+(allow init_t localport_var_lib_t (file (getattr setattr)))
 
 ;; Rules both domains need.
 
@@ -134,6 +145,10 @@
 (allow localport_t localport_etc_t (file (getattr read open)))
 (allow localport_session_t localport_etc_t (dir (getattr search read open)))
 (allow localport_session_t localport_etc_t (file (getattr read open)))
+; The identity directory: the launcher holds the device keys and stores
+; renewals, key sets and promotions; the agent domain has no access.
+(allow localport_session_t localport_state_t (dir (create getattr setattr search read open write add_name remove_name rename rmdir)))
+(allow localport_session_t localport_state_t (file (create getattr setattr read write open append lock rename unlink map)))
 
 ;; localport_t: the agent.
 
@@ -151,9 +166,10 @@
 (allow localport_t sysctl_t (dir (search)))
 (allow localport_t sysctl_net_t (dir (search)))
 (allow localport_t sysctl_net_t (file (getattr read open)))
-; The agent's own state: credentials, keys, sessions lock, recording spool.
-(allow localport_t localport_state_t (dir (create getattr setattr search read open write add_name remove_name rename rmdir)))
-(allow localport_t localport_state_t (file (create getattr setattr read write open append lock rename unlink map)))
+; The agent state directory: recording spool, desktop key pins, sessions locks.
+(allow localport_t var_lib_t (dir (getattr search)))
+(allow localport_t localport_var_lib_t (dir (create getattr setattr search read open write add_name remove_name rename rmdir)))
+(allow localport_t localport_var_lib_t (file (create getattr setattr read write open append lock rename unlink map)))
 ; run.lock: the agent opens the existing file, locks it and records its PID
 ; (truncate and write); root creates it.
 (allow localport_t localport_lock_t (file (getattr open read write lock)))
@@ -214,9 +230,8 @@
 (allow localport_session_t ptynode (chr_file (getattr setattr read write open ioctl relabelfrom relabelto)))
 (allow localport_session_t devpts_t (filesystem (getattr)))
 
-; Entering the user's domain: setexeccon from pam_selinux, then exec of the
-; login shell (as sshd_t: userdom_spec_domtrans_unpriv_users and
-; unconfined_shell_domtrans).
+; Entering the user's domain (as sshd_t: userdom_spec_domtrans_unpriv_users and
+; unconfined_shell_domtrans): setexeccon from pam_selinux, then the login shell's exec.
 (typeattributeset can_change_process_identity (localport_session_t))
 (typeattributeset can_change_process_role (localport_session_t))
 (typeattributeset can_change_object_identity (localport_session_t))

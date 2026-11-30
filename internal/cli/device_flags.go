@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"os/user"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/ports"
 	"github.com/localport/agent/internal/security"
+	"github.com/localport/agent/internal/service"
 )
 
 // invoker is who runs a command; it decides where the local config and credentials live.
@@ -61,10 +63,8 @@ func currentInvoker(system bool) invoker {
 const windowsLoginHint = "name it with --logins <you@domain> --password-logins <you@domain>"
 
 // windowsDefaultLogin is the default login of a Windows process whose token
-// user is sid. Only S-1-5-21-* (local and domain user accounts) gets one: a
-// local account (its token holds S-1-5-113) its bare SAM name, any other its
-// UPN. Every other SID, and a name lookup that fails, gets none and a reason.
-// It returns the login or, with an empty login, the reason.
+// user is sid: a local account's SAM name or a domain account's UPN. Other
+// SIDs and failed lookups get an empty login and the reason.
 func windowsDefaultLogin(sid string, local bool, samName, upn func() (string, error)) (login, noDefault string) {
 	switch {
 	case strings.HasPrefix(sid, "S-1-12-"):
@@ -113,6 +113,23 @@ func (who invoker) store() (*identity.Store, error) {
 		return nil, err
 	}
 	return identity.SystemStore(file.Base)
+}
+
+// systemStateDir is service.SystemStateDir; tests replace it.
+var systemStateDir = service.SystemStateDir
+
+// agentState is the agent state directory beside localConfigFile: the system
+// state directory for a privileged invoker, <home>/state otherwise.
+func (who invoker) agentState() (*identity.AgentState, error) {
+	file, err := who.localConfigFile()
+	if err != nil {
+		return nil, err
+	}
+	if !file.System {
+		return identity.NewAgentState(filepath.Join(file.Base, "state"), file.Base, file.FollowBase)
+	}
+	dir := systemStateDir(file.Base)
+	return identity.NewAgentState(dir, dir, false)
 }
 
 // errNoDefaultLogin means terminal or files is enabled with no login named,

@@ -15,15 +15,15 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/service"
 )
 
-// runAsAgentAccount re-executes this binary as the agent account with
-// agentChildCommand and args, stdin and stdout as given and stderr shared,
-// in its own session behind a PTY relay when any of them is a terminal
-// (runRelayed). A child that fails has printed its own error; the result is
-// a service.ExitError with its status.
+// runAsAgentAccount runs agentChildCommand args from this binary as the agent
+// account, behind a PTY relay when a stream is a terminal (runRelayed). A
+// failed child has printed its own error; the result is a *service.ExitError
+// with its status.
 func runAsAgentAccount(args []string, stdin io.Reader, stdout io.Writer) error {
 	return runAsAgentAccountWith(args, stdin, stdout, nil)
 }
@@ -82,10 +82,9 @@ func agentChildCmd(exe string, acct service.Account, args []string) *exec.Cmd {
 }
 
 // runRunAsAgent runs `run` args as the agent account. A foreground run takes
-// run.lock here, as every privileged run does, and is started under it
-// (runHeldAsAgent). A run that ends at its flags (help, a flag error) and
-// `run --service` are relayed as they are; the service takes run.lock in the
-// child.
+// run.lock here and starts the child under it (runHeldAsAgent). `run
+// --service` and a run that stops at its flags are relayed as is; the service
+// takes run.lock in the child.
 func runRunAsAgent(args []string, stdin io.Reader, stdout io.Writer) (retErr error) {
 	if !runServesInForeground(args[1:]) {
 		return runAsAgentAccount(args, stdin, stdout)
@@ -104,7 +103,11 @@ func runRunAsAgent(args []string, stdin io.Reader, stdout io.Writer) (retErr err
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, ctl.Close()) }()
-	return runHeldAsAgent(args, stdin, stdout, lock, ctl)
+	store, err := identity.SystemStore(file.Base)
+	if err != nil {
+		return err
+	}
+	return runHeldAsAgent(args, stdin, stdout, lock, ctl, store)
 }
 
 // runAgentWith is runAsAgentAccountWith; tests replace it.
@@ -118,9 +121,8 @@ type controlEndpoint interface {
 	Close() error
 }
 
-// startingControl is the control socket root opens right after it takes
-// run.lock, answering that the run is starting until runHeldAsAgent hands it
-// to the child.
+// startingControl answers on the control socket that the run is starting,
+// from run.lock until runHeldAsAgent hands the socket to the child.
 type startingControl struct {
 	sock controlEndpoint
 	stop func()
@@ -165,11 +167,33 @@ var openControl = func() (controlEndpoint, error) {
 // connects before the child accepts waits in the backlog. The caller closes
 // ctl after the child exits, which removes the socket, and then releases
 // run.lock, so the path is never removed under another run.
-func runHeldAsAgent(args []string, stdin io.Reader, stdout io.Writer, lock *os.File, ctl *startingControl) error {
+//
+// This process holds store, the system store, for the child's devices: it
+// serves the monitor in process (launcher.ServeInProcess) and passes the
+// child end of a monitor broker as its descriptor monitorBrokerFD, so the
+// child reaches the keys through this process and no installed launcher is
+// needed. The holder runs the watched devices' lifecycle and ends when the
+// child exits.
+func runHeldAsAgent(args []string, stdin io.Reader, stdout io.Writer, lock *os.File, ctl *startingControl, store *identity.Store) error {
 	fd, err := unix.FcntlInt(lock.Fd(), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return errcode.New(errcode.AgentChildStart).With(err, "pass run.lock")
 	}
+	lockFile := os.NewFile(uintptr(fd), lock.Name())
+	parent, child, err := launcher.NewBrokerPair()
+	if err != nil {
+		_ = lockFile.Close()
+		return errcode.New(errcode.AgentChildStart).With(err, "open the monitor broker")
+	}
+	served := launcher.ServeInProcess(launcher.NewStoreHolder(store, logEventf), logEventf)
+	brokered := make(chan error, 1)
+	go func() { brokered <- served.ServeBroker(parent) }()
 	ctl.stop()
-	return runAgentWith(args, stdin, stdout, []*os.File{ctl.sock.File(), os.NewFile(uintptr(fd), lock.Name())})
+	err = runAgentWith(args, stdin, stdout, []*os.File{ctl.sock.File(), lockFile, child})
+	// Closing the service ends the broker and every connection it opened.
+	served.Close()
+	if brokerErr := <-brokered; brokerErr != nil {
+		logEventf("monitor broker: %v", brokerErr)
+	}
+	return err
 }

@@ -89,7 +89,9 @@ func TestSystemdUnits(t *testing.T) {
 			"NoNewPrivileges=yes",
 			"CapabilityBoundingSet=",
 			"ProtectSystem=strict",
-			"ReadWritePaths=-/etc/localport-device/identity -/etc/localport-device/run.lock",
+			"ReadWritePaths=-/etc/localport-device/run.lock",
+			"StateDirectory=localport",
+			"StateDirectoryMode=0700",
 			"TimeoutStopSec=30",
 			"ProtectHome=yes",
 			"PrivateTmp=yes",
@@ -137,6 +139,12 @@ func TestSystemdUnits(t *testing.T) {
 			if !slices.Contains(got, line) {
 				t.Errorf("%s lacks the line %q", name, line)
 			}
+		}
+	}
+	// The identity directory is root's; the agent unit never makes it writable.
+	for _, line := range lines(units[SystemdUnit]) {
+		if strings.HasPrefix(line, "ReadWritePaths=") && strings.Contains(line, "identity") {
+			t.Errorf("%s makes the identity directory writable: %q", SystemdUnit, line)
 		}
 	}
 	// Every session inherits the launcher's sandbox, so its unit sets none.

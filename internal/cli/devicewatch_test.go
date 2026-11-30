@@ -1,0 +1,70 @@
+package cli
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/localport/agent/internal/identity"
+	"github.com/localport/agent/internal/launcher"
+)
+
+// recordingWatcher answers each watch empty after a short wait and records
+// how many devices it named.
+type recordingWatcher struct {
+	mu    sync.Mutex
+	calls []int
+}
+
+func (w *recordingWatcher) Watch(devices []launcher.WatchedDevice) ([]launcher.WatchedMaterial, error) {
+	time.Sleep(5 * time.Millisecond)
+	w.mu.Lock()
+	w.calls = append(w.calls, len(devices))
+	w.mu.Unlock()
+	return nil, nil
+}
+
+func (w *recordingWatcher) snapshot() []int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]int(nil), w.calls...)
+}
+
+// Once the last device leaves the watch, the loop sends one watch of no
+// device, which ends the holder's lifecycle for it, and then waits for the
+// next device instead of watching.
+func TestDeviceWatchSendsAnEmptyWatchAfterTheLastDevice(t *testing.T) {
+	rec := &recordingWatcher{}
+	w := startDeviceWatch(rec)
+	defer func() { w.close(); w.wait() }()
+	ref := identity.Ref{Team: "01kpq7x2abcd34", Kind: identity.KindDevice, Identity: "tun12345.gw-01"}
+	w.add(identity.NewHeldDevice(nil, ref), false, nil)
+	waitUntil(t, "a watch naming the device", func() bool {
+		calls := rec.snapshot()
+		return len(calls) > 0 && calls[len(calls)-1] == 1
+	})
+	w.remove(ref)
+	waitUntil(t, "a watch of no device", func() bool {
+		calls := rec.snapshot()
+		return len(calls) > 0 && calls[len(calls)-1] == 0
+	})
+	n := len(rec.snapshot())
+	time.Sleep(50 * time.Millisecond)
+	if after := rec.snapshot(); len(after) != n {
+		t.Fatalf("watches after the empty one: %v, want none until a device is added", after[n:])
+	}
+}
+
+func waitUntil(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for !done() {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %s", what)
+		case <-time.After(time.Millisecond):
+		}
+	}
+}

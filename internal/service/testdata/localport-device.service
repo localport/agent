@@ -33,8 +33,14 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 ProtectSystem=strict
-# "-": a path that does not exist yet does not fail the start.
-ReadWritePaths=-/etc/localport-device/identity -/etc/localport-device/run.lock
+# "-": a path that does not exist yet does not fail the start. The
+# identity directory is root's: the agent reaches its keys only through
+# the launcher.
+ReadWritePaths=-/etc/localport-device/run.lock
+# The agent state directory /var/lib/localport (recording spool, desktop key
+# pins, sessions locks), created owned by the agent account.
+StateDirectory=localport
+StateDirectoryMode=0700
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

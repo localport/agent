@@ -41,6 +41,9 @@ const (
 	// storeLockFile in Root is held shared by every holder of a credential
 	// lock and exclusively by PurgeDevices.
 	storeLockFile = ".store.lock"
+	// generationFile in Root counts the store's writes in its size: each
+	// write appends one byte (bumpGeneration).
+	generationFile = ".generation"
 )
 
 // LocksDir under a store's Root holds every credential's lock directory. Team
@@ -58,10 +61,9 @@ const (
 	SourceSSO   Source = "sso"   // `localport login`, short-lived, for a person
 )
 
-// Renewable reports whether a credential from this source can be reissued.
-// Only a token credential renews. A sign-in does not, the user signs in
-// again; a workload credential does not, the job mints a fresh identity
-// token. Unknown sources are not renewable.
+// Renewable reports whether a credential from this source renews: only a
+// token credential does. A person signs in again, and a workload job mints a
+// fresh identity token.
 func (s Source) Renewable() bool { return s == SourceToken }
 
 // Valid reports whether s is a source this build knows how to act on.
@@ -130,16 +132,10 @@ type Material struct {
 	Key     Key
 	Meta    Meta
 
-	// DeviceKeys is the key set a device enrolment or renewal response
-	// carried; nil otherwise. The Store's credential writes ignore it: the
-	// enrolling caller (cli up) and Renewer pass it to TicketKeys.Replace
-	// after the credential is stored. It is never written to meta.json or
-	// pending.json.
+	// DeviceKeys is the key set a device enrolment answer carried. Store
+	// writes never persist it: the enrolling caller (cli up) passes it to
+	// TicketKeys.Replace once the credential is stored.
 	DeviceKeys *DeviceKeys
-
-	// keySet is a device renewal's unverified key set answer; the Renewer
-	// verifies it against the stored pin before Replace.
-	keySet *keySetAnswer
 }
 
 // Store is a directory of credentials, one subdirectory per Ref.
@@ -156,13 +152,10 @@ type Store struct {
 	// same Root gets instances of its own.
 	ticketKeysMu sync.Mutex
 	ticketKeys   map[string]*TicketKeys
-	// desktopPins holds one DesktopPins per device directory, as ticketKeys;
-	// guarded by ticketKeysMu.
-	desktopPins map[string]*DesktopPins
 
-	// afterMetaRead, when set, runs in readPair between its two reads. Tests
-	// promote there.
-	afterMetaRead func()
+	// betweenPairReads, when set, runs in readPair between its two reads.
+	// Tests promote there.
+	betweenPairReads func()
 	// renewLockAttempt, when set, runs after each waitLockAt attempt with
 	// whether it took the renewal lock. Tests interleave writers there.
 	renewLockAttempt func(held bool)
@@ -321,30 +314,27 @@ func (s *Store) Remove(ctx context.Context, ref Ref) error {
 // lives in the lock directory, so the whole credential directory goes under it
 // and a Save waiting on the lock creates the directory afresh. A path that is
 // not a real directory (a symlink) is removed itself, never followed.
-func (s *Store) removeCredential(ctx context.Context, ref Ref) error {
+func (s *Store) removeCredential(ctx context.Context, ref Ref) (err error) {
 	release, err := s.waitLock(ctx, ref, saveLockWait)
 	if err != nil {
 		return err
 	}
 	defer release()
+	defer s.bumpAfter(&err)
 	return os.RemoveAll(s.dir(ref))
 }
 
-// PurgeDevices deletes every device credential directory and tombstone,
-// readable or not, then calls also, and returns the deleted paths. Other
-// credentials and their team directories stay. It first takes the store lock
-// exclusively, waiting up to saveLockWait for the holders of credential locks
-// to release their shared holds (ErrRenewalInProgress), so no credential lock
-// is held or awaited while it runs. Under that hold it deletes the lock
-// directory and, except on Windows (purgeRemovesStoreLock), when Root then
-// holds nothing else the store lock file itself, so an emptied Root can be
-// removed.
-// Purges never overlap (the one caller, `service uninstall --purge`, holds
-// the run lock and the config lock) and every other holder takes the store lock
-// shared. A holder that opened the store lock before its deletion finds the
-// path no longer names its file once locked, and opens it again.
-// A missing Root is left missing and only also is called. Local only, as
-// Remove.
+// PurgeDevices deletes every entry named for a device, readable or not, then
+// calls also, and returns the deleted paths; other credentials stay. It first
+// takes the store lock exclusively, waiting up to saveLockWait for credential
+// lock holders to release their shared holds (ErrRenewalInProgress). Under it
+// it deletes the lock directory and, when Root holds nothing else, the
+// generation file and (except on Windows, purgeRemovesStoreLock) the store
+// lock file, so an emptied Root can be removed. A holder that opened the
+// store lock before its deletion finds the path missing or naming another
+// file once locked, and opens it again. Only `service uninstall --purge` calls it,
+// under the run and config locks, so purges never overlap. A missing Root
+// only calls also. Local only, as Remove.
 func (s *Store) PurgeDevices(ctx context.Context, also func() error) ([]string, error) {
 	if _, err := os.Lstat(s.Root); errors.Is(err, fs.ErrNotExist) {
 		if also != nil {
@@ -372,9 +362,14 @@ func (s *Store) PurgeDevices(ctx context.Context, also func() error) ([]string, 
 	}
 	for i, p := range paths {
 		if err := os.RemoveAll(p); err != nil {
+			// The entries before it are gone: record the write anyway.
+			_ = s.bumpGeneration()
 			return paths[:i], errStoreUnusable.With(err, "remove "+p)
 		}
 		s.forgetTicketKeys(p)
+	}
+	if err := s.bumpGeneration(); err != nil {
+		return paths, err
 	}
 	if also != nil {
 		if err := also(); err != nil {
@@ -387,6 +382,14 @@ func (s *Store) PurgeDevices(ctx context.Context, also func() error) ([]string, 
 	left, err := os.ReadDir(s.Root)
 	if err != nil {
 		return paths, errStoreUnusable.With(err, "read "+s.Root)
+	}
+	if !slices.ContainsFunc(left, func(e fs.DirEntry) bool { return e.Name() != storeLockFile && e.Name() != generationFile }) {
+		// An emptied store keeps no write count: a reader sees the missing
+		// file as another generation.
+		if err := removeIfExists(filepath.Join(s.Root, generationFile)); err != nil {
+			return paths, errStoreUnusable.With(err, "remove the store generation")
+		}
+		left = slices.DeleteFunc(left, func(e fs.DirEntry) bool { return e.Name() == generationFile })
 	}
 	if purgeRemovesStoreLock && len(left) == 1 && left[0].Name() == storeLockFile {
 		if err := os.Remove(path); err != nil {
@@ -402,6 +405,57 @@ func (s *Store) storeLockPath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(s.Root, storeLockFile), nil
+}
+
+// Generation identifies the store's write count: the generation file's
+// identity and size. Two values are equal only when no write completed
+// between the reads that returned them. The zero value is a store without a
+// generation file.
+type Generation struct {
+	info os.FileInfo
+}
+
+// Same reports whether g and o name the same write count.
+func (g Generation) Same(o Generation) bool {
+	if g.info == nil || o.info == nil {
+		return g.info == nil && o.info == nil
+	}
+	return os.SameFile(g.info, o.info) && g.info.Size() == o.info.Size()
+}
+
+// Generation returns the store's current generation with one stat. A reader
+// takes it before it reads what it caches, so a write that lands meanwhile
+// changes the next value.
+func (s *Store) Generation() (Generation, error) {
+	info, err := os.Lstat(filepath.Join(s.Root, generationFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return Generation{}, nil
+	}
+	if err != nil {
+		return Generation{}, errStoreUnusable.With(err, "read the store generation")
+	}
+	return Generation{info: info}, nil
+}
+
+// bumpGeneration records a completed write by appending one byte to the
+// generation file. The writer calls it under the lock its write holds,
+// after the write; the OS orders concurrent appends, so each write grows the
+// file by one byte. Writes are rare (enrolment, renewal, promotion, key set
+// change, removal), so the file stays small; a purge deletes it.
+func (s *Store) bumpGeneration() error {
+	if err := security.AppendPrivateFile(filepath.Join(s.Root, generationFile), []byte{'.'}); err != nil {
+		return errStoreUnusable.With(err, "record the store write")
+	}
+	return nil
+}
+
+// bumpAfter is bumpGeneration deferred by a writer whose result is *err. It
+// bumps whatever the write's outcome, since a write that failed partway may
+// still have changed a file, and keeps the write's error first.
+func (s *Store) bumpAfter(err *error) {
+	if bumpErr := s.bumpGeneration(); *err == nil {
+		*err = bumpErr
+	}
 }
 
 // ErrStoreBusy means PurgeDevices holds the store lock.
@@ -430,20 +484,11 @@ func (s *Store) tryShareStore() (func(), error) {
 	return release, err
 }
 
-// ShareStore takes the store lock shared, waiting up to saveLockWait, for a
-// caller that keeps a lock file in LockDir: it holds the returned hold for as
-// long as it holds that lock. It returns ErrStoreBusy while a purge runs past
-// the wait.
-func (s *Store) ShareStore(ctx context.Context) (func(), error) {
-	return s.shareStore(ctx, saveLockWait)
-}
-
 // LockDir creates ref's lock directory and returns its path. Every lock file
-// of the credential (renewal, ticket keys, desktop pins, sessions) lives there
-// rather than in the credential directory, and is held only under a shared
-// hold of the store lock (ShareStore). A lock file is never deleted while a
-// holder could have it open: only PurgeDevices deletes the lock directory,
-// holding the store lock exclusively.
+// of the credential lives there, not in the credential directory, and is
+// held only under a shared hold of the store lock. Only PurgeDevices, holding
+// that lock exclusively, deletes the directory, so no lock file is deleted
+// while a holder could have it open.
 func (s *Store) LockDir(ref Ref) (string, error) { return s.lockDirAt(ref.Path()) }
 
 // lockDirAt creates the lock directory of the credential at rel, a path
@@ -611,7 +656,7 @@ func (s *Store) Save(ctx context.Context, m Material) (Ref, error) {
 		return Ref{}, err
 	}
 	defer release()
-	// Created under the lock: a Forget or Remove holding it deletes the
+	// Created under the lock: a Remove holding it deletes the
 	// whole directory before this Save can use it.
 	dir, err := s.ensureCredentialDir(ref)
 	if err != nil {
@@ -619,11 +664,6 @@ func (s *Store) Save(ctx context.Context, m Material) (Ref, error) {
 	}
 	if err := s.commitCurrent(dir, &m); err != nil {
 		return ref, err
-	}
-	// A new enrolment supersedes a forgotten device of the same ref; the
-	// tombstone sits beside the directory, so replacing it leaves the file.
-	if ref.Kind == KindDevice {
-		return ref, s.DeleteTombstone(ref)
 	}
 	return ref, nil
 }
@@ -649,7 +689,8 @@ func (s *Store) saveLocked(m *Material) (Ref, error) {
 // pending.json is removed before meta.json is written: a crash between them
 // leaves the previous credential current with nothing pending, never a
 // pending certificate beside a credential it was not renewed from.
-func (s *Store) commitCurrent(dir string, m *Material) error {
+func (s *Store) commitCurrent(dir string, m *Material) (err error) {
+	defer s.bumpAfter(&err)
 	if err := writeKeyMaterial(dir, m); err != nil {
 		return err
 	}

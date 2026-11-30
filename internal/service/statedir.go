@@ -6,5 +6,5 @@ package service
 const stateDirName = "state"
 
 // varLibStateDir is the agent state directory under systemd and OpenRC: the
-// FHS state location.
+// FHS state location, which the systemd unit's StateDirectory= names.
 const varLibStateDir = "/var/lib/localport"

@@ -2,7 +2,6 @@ package tunnel
 
 import (
 	"context"
-	"crypto"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -34,6 +33,10 @@ type SessionHandler interface {
 	// reading or writing it; otherwise the mux delivers what Serve wrote
 	// before it closes the stream.
 	Serve(stream net.Conn, id [16]byte, serial uint64, clientAddr string) (refusedUnread bool)
+	// Shutdown ends the sessions the handler holds and must return by the time
+	// ctx ends. Serve may run again afterwards, for the next control session.
+	// No stream of the stopping mux reaches Serve once Shutdown is called, but
+	// a Serve started just before may still be running.
 	Shutdown(ctx context.Context) error
 	LiveSessions() int
 	// RecordingClientUp is called each time the mux publishes a new conn's
@@ -146,7 +149,7 @@ func (t *Tunnel) startSessionMux(ctx context.Context) func() {
 			return t.dialAndBindMux(ctx, addr, session, dialer, proto.MuxBindPurposeSession)
 		})
 	if presented != nil && presented.Certificate != nil {
-		signer, ok := presented.Certificate.PrivateKey.(crypto.Signer)
+		signer, ok := presented.Certificate.PrivateKey.(recording.Signer)
 		if !ok {
 			slog.Default().Warn("session recording unavailable: the device key cannot sign",
 				slog.String("tunnel", t.opts.Label))
@@ -176,7 +179,7 @@ type sessionMux struct {
 	dial    func(ctx context.Context) (net.Conn, error)
 	// signer is the key of the certificate every dial presents. Without one
 	// the mux publishes no recording client. Set before start.
-	signer crypto.Signer
+	signer recording.Signer
 	// answers verifies the recording answers; without it the mux publishes no
 	// recording client. Set before start.
 	answers *recording.AnswerKeys

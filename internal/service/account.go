@@ -48,13 +48,13 @@ var (
 
 // EnsureAccount creates the system group and user AgentAccount when missing
 // (no login shell, no home), checks the account's shape and returns its ids.
-// identityDir is the device identity directory: on macOS a recreated account
-// takes the ids that own it when they are free (createAccount). An account
-// that can log in or reaches other users' files is refused with
-// SystemAccountUnsafe on Linux and macOS. Like the packages' postinstall,
-// which creates the same account, it is idempotent.
-func EnsureAccount(ctx context.Context, identityDir string) (Account, error) {
-	return ensureAccount(ctx, execRun, hostAccounts{}, agentAccount, identityDir)
+// stateDir, the agent state directory, is the only directory the account owns:
+// on macOS a recreated account takes its owner's ids when they are free
+// (createAccount). An account that can log in or reaches other users' files is
+// refused with SystemAccountUnsafe on Linux and macOS. Like the packages'
+// postinstall, which creates the same account, it is idempotent.
+func EnsureAccount(ctx context.Context, stateDir string) (Account, error) {
+	return ensureAccount(ctx, execRun, hostAccounts{}, agentAccount, stateDir)
 }
 
 // EnsureSessionAccount creates the system group and user SessionAccount when
@@ -170,8 +170,8 @@ func lookupAccount(db accounts, name string) (Account, error) {
 // checkShape is checkAccountShape; tests of the create path replace it.
 var checkShape = checkAccountShape
 
-func ensureAccount(ctx context.Context, run runner, db accounts, sa systemAccount, identityDir string) (Account, error) {
-	acct, err := findOrCreateAccount(ctx, run, db, sa, identityDir)
+func ensureAccount(ctx context.Context, run runner, db accounts, sa systemAccount, stateDir string) (Account, error) {
+	acct, err := findOrCreateAccount(ctx, run, db, sa, stateDir)
 	if err != nil {
 		return Account{}, err
 	}
@@ -184,11 +184,11 @@ func ensureAccount(ctx context.Context, run runner, db accounts, sa systemAccoun
 	return acct, nil
 }
 
-func findOrCreateAccount(ctx context.Context, run runner, db accounts, sa systemAccount, identityDir string) (Account, error) {
+func findOrCreateAccount(ctx context.Context, run runner, db accounts, sa systemAccount, stateDir string) (Account, error) {
 	if _, _, found, err := db.lookup(sa.name); err != nil {
 		return Account{}, errAccount.With(err, "look up "+sa.name)
 	} else if !found {
-		if err := createAccount(ctx, run, sa, identityDir); err != nil {
+		if err := createAccount(ctx, run, sa, stateDir); err != nil {
 			// A concurrent install or package postinstall may have created
 			// it between the lookup and the create.
 			if acct, lookupErr := lookupAccount(db, sa.name); lookupErr == nil {

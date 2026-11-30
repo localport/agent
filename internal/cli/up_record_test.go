@@ -2,9 +2,7 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -81,7 +79,7 @@ func TestFlaglessReEnrolKeepsTheStoredSettings(t *testing.T) {
 	stored := storedDevice(t)
 	file := storedConfig(t, stored)
 	fs, flags := parseDeviceFlags(t)
-	inForce, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{}, nil)
+	inForce, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +96,7 @@ func TestReEnrolFlagsOverrideTheStoredSettings(t *testing.T) {
 	stored := storedDevice(t)
 	file := storedConfig(t, stored)
 	fs, flags := parseDeviceFlags(t, "--allow-ports", "80")
-	inForce, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{}, nil)
+	inForce, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +122,7 @@ func TestAnInvalidMergeKeepsTheStoredEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	fs, flags := parseDeviceFlags(t, "--enable", "terminal")
-	inForce, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{}, nil)
+	inForce, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
 	if kept, readErr := os.ReadFile(credential); readErr != nil || string(kept) != "saved" {
 		t.Fatalf("the saved credential was touched: %v", readErr)
 	}
@@ -149,7 +147,7 @@ func TestANewIdentityAppends(t *testing.T) {
 		t.Fatal(err)
 	}
 	newRef := deviceRef("factory.gw-02")
-	if _, err := recordDevice(file, fs, flags, piInvoker, newRef, fresh, nil); err != nil {
+	if _, err := recordDevice(file, fs, flags, piInvoker, newRef, fresh); err != nil {
 		t.Fatal(err)
 	}
 	got := reload(t, file)
@@ -188,7 +186,7 @@ func TestAMergeWriteFailureIsNotAConflict(t *testing.T) {
 	writeLocal = func(config.LocalConfigFile, *config.LocalConfig, identity.Ref) error { return failing }
 	t.Cleanup(func() { writeLocal = config.WriteLocal })
 	fs, flags := parseDeviceFlags(t, "--allow-ports", "80")
-	inForce, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{}, nil)
+	inForce, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
 	if errors.Is(err, errMergeConflict) || !errors.Is(err, failing) || !strings.Contains(err.Error(), joinTokenSpent) {
 		t.Fatalf("recordDevice = %v, want the write error with the spent-token remedy", err)
 	}
@@ -210,7 +208,7 @@ func TestAnAppendWriteFailureForgetsTheNewCredential(t *testing.T) {
 	t.Cleanup(func() { writeLocal = config.WriteLocal })
 	flagSet, flags := parseDeviceFlags(t)
 	newRef := deviceRef("factory.gw-02")
-	_, err := recordDevice(file, flagSet, flags, piInvoker, newRef, config.LocalDevice{}, nil)
+	_, err := recordDevice(file, flagSet, flags, piInvoker, newRef, config.LocalDevice{})
 	if !isDeviceNotRecorded(err) || !errors.Is(err, failing) {
 		t.Fatalf("recordDevice = %v, want deviceNotRecorded wrapping the write error", err)
 	}
@@ -226,11 +224,18 @@ func TestAnAppendWriteFailureForgetsTheNewCredential(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(store.Dir(newRef), "meta.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := forgetUnrecorded(store, false, newRef); err != nil {
+	home := testHome(t, store)
+	stateDir, err := home.state.EnsureIdentityDir(newRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := forgetUnrecorded(home, newRef); err != nil {
 		t.Fatalf("forgetUnrecorded = %v", err)
 	}
-	if _, err := os.Lstat(store.Dir(newRef)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("credential directory after forgetUnrecorded: %v", err)
+	for _, dir := range []string{store.Dir(newRef), stateDir} {
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s after forgetUnrecorded: %v", dir, err)
+		}
 	}
 }
 
@@ -252,12 +257,12 @@ func TestAMissingStoredFilesRootIsNotAFlagConflict(t *testing.T) {
 	// Nothing changes: the config is not rewritten, so the missing root is
 	// not even checked.
 	fs, flags := parseDeviceFlags(t)
-	if _, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{}, nil); err != nil {
+	if _, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{}); err != nil {
 		t.Fatalf("an unchanged re-enrolment = %v, want no write and no error", err)
 	}
 
 	fs, flags = parseDeviceFlags(t, "--allow-ports", "80")
-	_, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{}, nil)
+	_, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
 	if !errors.Is(err, config.ErrFilesRootMissing) || errors.Is(err, errMergeConflict) || strings.Contains(err.Error(), "flags conflict") ||
 		strings.Contains(err.Error(), joinTokenSpent) {
 		t.Fatalf("recordDevice = %v, want ErrFilesRootMissing, no flag conflict and no spent-token remedy", err)
@@ -318,7 +323,7 @@ func TestUpNoMuxReachesTheDevice(t *testing.T) {
 	t.Cleanup(func() { serveEnrolled = prev })
 	for _, want := range []bool{false, true} {
 		got := !want
-		serveEnrolled = func(_ context.Context, _ string, _ *identity.Store, _ []config.LocalDevice, _, noMux bool, _ func() ([]config.LocalDevice, error)) error {
+		serveEnrolled = func(_ context.Context, _ string, _ deviceHome, _ []config.LocalDevice, _, noMux bool, _ func() ([]config.LocalDevice, error)) error {
 			got = noMux
 			return nil
 		}
@@ -362,8 +367,7 @@ func TestUpForgetsTheCredentialWhenTheConfigWriteFails(t *testing.T) {
 }
 
 // up holds the config lock from before the token spend through recording the
-// device, so a concurrent down cannot prune its entry on a tombstone read
-// before the enrolment replaced it.
+// device, so the free place its full check saw is still free at the write.
 func TestUpHoldsTheConfigLockAcrossTheEnrolment(t *testing.T) {
 	t.Setenv(identity.HomeEnv, t.TempDir())
 	asUnprivileged(t)
@@ -375,7 +379,7 @@ func TestUpHoldsTheConfigLockAcrossTheEnrolment(t *testing.T) {
 	}
 	prevServe := serveEnrolled
 	t.Cleanup(func() { serveEnrolled = prevServe })
-	serveEnrolled = func(context.Context, string, *identity.Store, []config.LocalDevice, bool, bool, func() ([]config.LocalDevice, error)) error {
+	serveEnrolled = func(context.Context, string, deviceHome, []config.LocalDevice, bool, bool, func() ([]config.LocalDevice, error)) error {
 		return nil
 	}
 	var heldDuringSave bool
@@ -389,49 +393,6 @@ func TestUpHoldsTheConfigLockAcrossTheEnrolment(t *testing.T) {
 	}
 	if !heldDuringSave {
 		t.Fatal("the config lock was free while up saved the credential")
-	}
-}
-
-// The enrol child's output is untrusted: bounded, decoded strictly and, when
-// refused, reported as such with the spent token named; a failed child's own
-// error is returned as is.
-func TestEnrolAsAgentReadsTheResultStrictly(t *testing.T) {
-	prev := runEnrolStorePart
-	t.Cleanup(func() { runEnrolStorePart = prev })
-	child := func(out string, err error) {
-		runEnrolStorePart = func(_ []string, _ io.Reader, w io.Writer) error {
-			if _, werr := io.WriteString(w, out); werr != nil {
-				return werr
-			}
-			return err
-		}
-	}
-	ref := deviceRef("factory.gw-03")
-	good, err := json.Marshal(enrolResult{Ref: ref, Host: "gw-03.factory.eu.localport.dev"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	child(string(good)+"\n", nil)
-	if res, err := enrolAsAgent(enrolRequest{JoinToken: "lpj_x"}); err != nil || res.Ref != ref {
-		t.Fatalf("enrolAsAgent = %+v, %v; want %s", res, err, ref)
-	}
-	for name, out := range map[string]string{
-		"not JSON":      "refused",
-		"unknown field": strings.TrimSuffix(string(good), "}") + `,"key":"x"}`,
-		"trailing data": string(good) + ` {}`,
-		"invalid ref":   `{"ref":{"Team":"t/../x","Kind":"device","Identity":"a.b"}}`,
-		"over the cap":  strings.Repeat(" ", maxEnrolResult+1),
-	} {
-		child(out, nil)
-		_, err := enrolAsAgent(enrolRequest{JoinToken: "lpj_x"})
-		if !errors.Is(err, errcode.New(errcode.AgentChildOutput)) || !strings.Contains(err.Error(), joinTokenSpent) {
-			t.Errorf("%s: enrolAsAgent = %v, want %s naming the spent token", name, err, errcode.AgentChildOutput)
-		}
-	}
-	failed := errcode.New(errcode.AgentChildFailed).With(nil, "localport enrol")
-	child("", failed)
-	if _, err := enrolAsAgent(enrolRequest{JoinToken: "lpj_x"}); err != failed {
-		t.Fatalf("failed child: enrolAsAgent = %v, want %v unwrapped", err, failed)
 	}
 }
 
@@ -467,11 +428,11 @@ func TestPrivilegedForegroundUpServesTheWholeConfig(t *testing.T) {
 	prevHeld, prevServe := serveHeld, serveEnrolled
 	t.Cleanup(func() { serveHeld, serveEnrolled = prevHeld, prevServe })
 	held := false
-	serveHeld = func(_ context.Context, _ string, who invoker, got config.LocalConfigFile, _, _ bool, served reloadSource) error {
+	serveHeld = func(_ context.Context, _ string, who invoker, got config.LocalConfigFile, _, _, _ bool, served reloadSource) error {
 		held = who.privileged && got == file && served != nil && !stopped
 		return nil
 	}
-	serveEnrolled = func(context.Context, string, *identity.Store, []config.LocalDevice, bool, bool, func() ([]config.LocalDevice, error)) error {
+	serveEnrolled = func(context.Context, string, deviceHome, []config.LocalDevice, bool, bool, func() ([]config.LocalDevice, error)) error {
 		t.Error("a privileged foreground up served the enrolled device alone")
 		return nil
 	}

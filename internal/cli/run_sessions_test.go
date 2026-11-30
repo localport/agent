@@ -48,7 +48,7 @@ func TestDeviceSessionsUseTheRegisteredCertificate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	lock, err := security.OpenLockFile(filepath.Join(sessionsLockDir(t, store), ".renew.lock"))
+	lock, err := security.OpenLockFile(filepath.Join(storeLockDir(t, store), ".renew.lock"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,23 +56,29 @@ func TestDeviceSessionsUseTheRegisteredCertificate(t *testing.T) {
 	if held, err := security.TryLockFile(lock); err != nil || !held {
 		t.Fatalf("renewal lock: held=%v err=%v", held, err)
 	}
-	renewed := selfSignedDevice(t)
-	reg := identity.NewDeviceRegistrar(store, sessionsRef, nil)
-	reg.Registered(&identity.Presentation{Certificate: renewed, Serial: "renewed", Pending: true})
-	if _, err := store.Load(sessionsRef); err == nil {
-		t.Fatal("Store.Load returns a certificate; the test needs it to lag the acknowledgement")
+	storePendingRenewal(t, store, sessionsRef, "eu")
+	home := custodyHome(t, testHome(t, store))
+	device := heldTestDevice(t, home, sessionsRef)
+	reg := identity.NewDeviceRegistrar(device, nil)
+	pending, err := reg.Present()
+	if err != nil || !pending.Pending {
+		t.Fatalf("Present = %+v, %v; want the pending renewal", pending, err)
 	}
+	reg.Registered(pending)
+	if cur, err := store.Load(sessionsRef); err != nil || cur.Meta.Serial == pending.Serial {
+		t.Fatalf("current = %v, %v; the test needs the promotion to lag the acknowledgement", cur, err)
+	}
+	renewed := pending.Certificate
 
 	me, err := user.Current()
 	if err != nil {
 		t.Fatal(err)
 	}
 	spec := config.DeviceSpec{Name: "gw-01", Credential: reg, Capabilities: []string{"terminal"}, Logins: []string{me.Username}}
-	state, err := deviceSessions(store, sessionsRef, &spec, nil, nil, nil)
+	state, err := deviceSessions(home, device, &spec, nil, nil, nil)
 	if err != nil || spec.SessionHandler == nil {
 		t.Fatalf("deviceSessions = %v, %v; want a session server", state, err)
 	}
-	defer state.unshare()
 	defer state.lock.Close()
 	// Recording answers verify for the device's team, under its held key set.
 	if a := spec.RecordingAnswers; a == nil || a.Team != sessionsRef.Team || a.ReceiptKey == nil || a.Refresh == nil {
@@ -190,19 +196,28 @@ func selfSignedDevice(t *testing.T) *tls.Certificate {
 
 var sessionsRef = identity.Ref{Team: "01kpq7x2abcd34", Kind: identity.KindDevice, Identity: "tun12345.gw-01"}
 
-// sessionsStore is a store holding sessionsRef's identity directory only.
+// sessionsStore is a store holding sessionsRef's credential, whose key the
+// in-process custody signs with.
 func sessionsStore(t *testing.T) *identity.Store {
 	t.Helper()
 	store := &identity.Store{Root: t.TempDir()}
-	if err := os.MkdirAll(store.Dir(sessionsRef), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	storeDeviceCredential(t, store, sessionsRef, "eu")
 	return store
 }
 
-func sessionsLockDir(t *testing.T, store *identity.Store) string {
+func storeLockDir(t *testing.T, store *identity.Store) string {
 	t.Helper()
 	dir, err := store.LockDir(sessionsRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// sessionsLockDir is the identity's agent state directory, holding .sessions.lock.
+func sessionsLockDir(t *testing.T, home deviceHome) string {
+	t.Helper()
+	dir, err := home.state.EnsureIdentityDir(sessionsRef)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,15 +228,17 @@ func sessionsLockDir(t *testing.T, store *identity.Store) string {
 // no session handler; the revoked-kid hook is still set.
 func TestDeviceSessionsNeedTheSessionsLock(t *testing.T) {
 	store := sessionsStore(t)
-	held, err := session.LockSessions(sessionsLockDir(t, store))
+	home := custodyHome(t, testHome(t, store))
+	held, err := session.LockSessions(sessionsLockDir(t, home))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer held.Close()
+	device := heldTestDevice(t, home, sessionsRef)
 	spec := config.DeviceSpec{
-		Name: "gw-01", Credential: identity.NewDeviceRegistrar(store, sessionsRef, nil), Capabilities: []string{"terminal"},
+		Name: "gw-01", Credential: identity.NewDeviceRegistrar(device, nil), Capabilities: []string{"terminal"},
 	}
-	state, err := deviceSessions(store, sessionsRef, &spec, nil, nil, nil)
+	state, err := deviceSessions(home, device, &spec, nil, nil, nil)
 	if !errors.Is(err, session.ErrSessionsLocked) || state != nil {
 		t.Fatalf("deviceSessions = %v, %v; want ErrSessionsLocked", state, err)
 	}
@@ -233,35 +250,37 @@ func TestDeviceSessionsNeedTheSessionsLock(t *testing.T) {
 	}
 }
 
-// The sessions lock is held under a shared hold of the store lock for the
-// device's lifetime: a purge waits while the device serves sessions and runs
-// once the device ends.
-func TestDeviceSessionsHoldTheStoreUntilTheDeviceEnds(t *testing.T) {
+// A device serving sessions holds no lock in the custody store: a purge runs
+// at once, and the sessions lock lives in the agent state directory.
+func TestDeviceSessionsHoldNoStoreLock(t *testing.T) {
 	store := sessionsStore(t)
+	home := custodyHome(t, testHome(t, store))
+	device := heldTestDevice(t, home, sessionsRef)
 	spec := config.DeviceSpec{
-		Name: "gw-01", Credential: identity.NewDeviceRegistrar(store, sessionsRef, nil), Capabilities: []string{"terminal"},
+		Name: "gw-01", Credential: identity.NewDeviceRegistrar(device, nil), Capabilities: []string{"terminal"},
 	}
-	state, err := deviceSessions(store, sessionsRef, &spec, nil, nil, nil)
+	state, err := deviceSessions(home, device, &spec, nil, nil, nil)
 	if err != nil || state == nil {
 		t.Fatalf("deviceSessions = %v, %v; want a session state", state, err)
 	}
-	served := &servedDevice{lock: state.lock, unshare: state.unshare}
+	defer state.lock.Close()
+	if _, err := session.LockSessions(sessionsLockDir(t, home)); !errors.Is(err, session.ErrSessionsLocked) {
+		t.Fatalf("second sessions lock in the state directory = %v, want ErrSessionsLocked", err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	if _, err := store.PurgeDevices(ctx, nil); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("purge while the device serves sessions = %v, want it to wait", err)
-	}
-	served.end()
-	if _, err := store.PurgeDevices(context.Background(), nil); err != nil {
-		t.Fatalf("purge after the device ended = %v", err)
+	if _, err := store.PurgeDevices(ctx, nil); err != nil {
+		t.Fatalf("purge while the device serves sessions = %v, want it to run", err)
 	}
 }
 
 // A device that enables no session capability gets no session server.
 func TestDeviceSessionsNeedACapability(t *testing.T) {
 	store := sessionsStore(t)
-	spec := config.DeviceSpec{Name: "gw-01", Credential: identity.NewDeviceRegistrar(store, sessionsRef, nil)}
-	state, err := deviceSessions(store, sessionsRef, &spec, nil, nil, nil)
+	home := custodyHome(t, testHome(t, store))
+	device := heldTestDevice(t, home, sessionsRef)
+	spec := config.DeviceSpec{Name: "gw-01", Credential: identity.NewDeviceRegistrar(device, nil)}
+	state, err := deviceSessions(home, device, &spec, nil, nil, nil)
 	if err != nil || state != nil || spec.SessionHandler != nil {
 		t.Fatalf("deviceSessions = %v, %v, handler %v; want none", state, err, spec.SessionHandler)
 	}

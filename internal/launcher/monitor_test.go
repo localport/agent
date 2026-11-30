@@ -25,7 +25,6 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/prelude"
 	"github.com/localport/agent/internal/recording"
 )
@@ -34,29 +33,24 @@ import (
 type testKeys struct {
 	mu   sync.Mutex
 	keys []HeldKey
-	next *ecdsa.PrivateKey
-	// afterNext, when set, runs at the end of each NextKey.
-	afterNext func()
 }
 
-func (k *testKeys) Keys() ([]HeldKey, error) {
+func (k *testKeys) Key(spki []byte) (HeldKey, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	return append([]HeldKey(nil), k.keys...), nil
+	for _, held := range k.keys {
+		if held.Leaf != nil && bytes.Equal(SPKIHash(held.Leaf), spki) {
+			return held, nil
+		}
+	}
+	return HeldKey{}, Refusal(CodeKeyUnknown)
 }
 
-func (k *testKeys) NextKey(HeldKey) (crypto.Signer, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, err
-	}
-	k.mu.Lock()
-	k.next = key
-	k.mu.Unlock()
-	if k.afterNext != nil {
-		k.afterNext()
-	}
-	return key, nil
+// tlsRequest is a well-formed TLS 1.3 CertificateVerify signing request
+// for leaf's key.
+func tlsRequest(leaf *x509.Certificate) MonitorRequest {
+	content := append(bytes.Clone(tls13ClientContext), make([]byte, sha256.Size)...)
+	return MonitorRequest{TLS: &TLSSign{Key: SPKIHash(leaf), Content: content, Hash: uint(crypto.SHA256)}}
 }
 
 // newHeldKey is a P-256 key with a self-signed certificate.
@@ -245,7 +239,7 @@ func wantClosed(t *testing.T, what string, err error, m *Monitor) {
 	if !errors.Is(err, ErrMonitorClosed) {
 		t.Fatalf("%s: %v, want the connection ended", what, err)
 	}
-	if _, err := m.signature(MonitorRequest{KeyFetch: &KeyFetchSign{}}); !errors.Is(err, ErrMonitorClosed) {
+	if _, err := m.signature(MonitorRequest{TLS: &TLSSign{}}); !errors.Is(err, ErrMonitorClosed) {
 		t.Fatalf("%s: a later call returned %v, want ErrMonitorClosed", what, err)
 	}
 }
@@ -513,12 +507,18 @@ func TestMonitorHelloReply(t *testing.T) {
 
 func TestMonitorResumeReply(t *testing.T) {
 	h := newMonitorHarness(t)
-	m := h.monitor(t)
+	conn, done := h.connect(t)
+	m := newMonitor(conn)
 	c, handle := h.openContext(t, m)
 	resume := rawResume(t, handle)
 	key := agentKey(t)
-	_, err := c.SignResumeReply(resume, key, 9)
-	wantClosed(t, "resume reply before the session", err, m)
+	// The client refuses it before sending; the launcher ends a connection
+	// that sends one anyway.
+	if _, err := c.SignResumeReply(resume, key, 9); !errors.Is(err, errNoSession) {
+		t.Fatalf("resume reply before the session: %v, want errNoSession", err)
+	}
+	writeRaw(t, conn, mustJSON(t, MonitorRequest{V: MonitorVersion, ResumeReply: &ResumeReplySign{Context: c.id, Client: resume, AgentKey: key, Position: 9}}))
+	wantEnded(t, "resume reply before the session, sent raw", conn, done)
 
 	m = h.monitor(t)
 	c, handle = h.openContext(t, m)
@@ -560,88 +560,6 @@ func verifyDigest(t *testing.T, what string, k HeldKey, digest, sig []byte) {
 	t.Helper()
 	if !ecdsa.VerifyASN1(k.Leaf.PublicKey.(*ecdsa.PublicKey), digest, sig) {
 		t.Fatalf("%s: signature does not verify", what)
-	}
-}
-
-func TestMonitorKeyFetchAndRenewal(t *testing.T) {
-	h := newMonitorHarness(t)
-	m := h.monitor(t)
-	serial := h.key.Leaf.SerialNumber.Text(16)
-	_, err := m.SignKeyFetch(h.key.Leaf, make([]byte, 31))
-	wantRefusal(t, "nonce of 31 bytes", err, CodeBadInput)
-	nonce := bytes.Repeat([]byte{3}, 32)
-	sig, err := m.SignKeyFetch(h.key.Leaf, nonce)
-	if err != nil {
-		t.Fatal(err)
-	}
-	verifyDigest(t, "key fetch", h.key, identity.DeviceKeysDigest(nonce, serial), sig)
-
-	_, err = m.SignRenewal(h.key.Leaf, []byte("csr"))
-	wantRefusal(t, "renewal proof before a renewal", err, CodeBadInput)
-	csrDER, err := m.BeginRenewal(h.key.Leaf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	csr, err := x509.ParseCertificateRequest(csrDER)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !h.keys.next.PublicKey.Equal(csr.PublicKey) || csr.Subject.CommonName != h.key.Name {
-		t.Fatal("the request is not over the next key for the identity")
-	}
-	_, err = m.SignRenewal(h.key.Leaf, append(bytes.Clone(csrDER), 0))
-	wantRefusal(t, "proof over another request", err, CodeBadInput)
-	sig, err = m.SignRenewal(h.key.Leaf, csrDER)
-	if err != nil {
-		t.Fatal(err)
-	}
-	verifyDigest(t, "renewal", h.key, identity.RenewalDigest(csrDER, h.clock.Now().Unix()/60, serial), sig)
-	_, err = m.BeginRenewal(newHeldKey(t).Leaf)
-	wantRefusal(t, "renewal of a key not held", err, CodeKeyUnknown)
-}
-
-// Two renewals begun at once on two monitor connections: the outstanding
-// request must be over the key the holder kept, whichever finished last.
-func TestMonitorConcurrentRenewalsNameTheKeptKey(t *testing.T) {
-	h := newMonitorHarness(t)
-	a, b := h.monitor(t), h.monitor(t)
-	bDone := make(chan error, 1)
-	var calls atomic.Int32
-	h.keys.afterNext = func() {
-		if calls.Add(1) != 1 {
-			return
-		}
-		// Inside the first renewal's NextKey, begin the second. Unserialized,
-		// it finishes here and the first then overwrites its request; serialized,
-		// it waits for the first and the wait times out.
-		go func() {
-			_, err := b.BeginRenewal(h.key.Leaf)
-			bDone <- err
-		}()
-		select {
-		case err := <-bDone:
-			bDone <- err
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
-	if _, err := a.BeginRenewal(h.key.Leaf); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-bDone; err != nil {
-		t.Fatal(err)
-	}
-	h.svc.mu.Lock()
-	out := h.svc.renewal
-	h.svc.mu.Unlock()
-	csr, err := x509.ParseCertificateRequest(out.csr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.keys.mu.Lock()
-	kept := h.keys.next
-	h.keys.mu.Unlock()
-	if !kept.PublicKey.Equal(csr.PublicKey) {
-		t.Fatal("the outstanding renewal request is over a key the holder dropped")
 	}
 }
 
@@ -801,9 +719,16 @@ func TestMonitorEndsTheConnection(t *testing.T) {
 		body []byte
 	}{
 		{"unknown purpose", []byte(`{"v":1,"sign_anything":{"data":"AA=="}}`)},
+		// The holder renews and fetches key sets itself: the agent can ask for
+		// no renewal or key fetch proof and relays no answer.
+		{"key fetch proof", []byte(`{"v":1,"key_fetch":{"key":"AA==","nonce":"AA=="}}`)},
+		{"renewal begin", []byte(`{"v":1,"renewal_begin":{"key":"AA=="}}`)},
+		{"renewal proof", []byte(`{"v":1,"renewal_proof":{"key":"AA==","csr":"AA=="}}`)},
+		{"store renewal", []byte(`{"v":1,"store_renewal":{"device":"t/device/a.b","answer":"AA=="}}`)},
+		{"store key set", []byte(`{"v":1,"store_key_set":{"device":"t/device/a.b","nonce":"AA==","answer":"AA=="}}`)},
 		{"no operation", []byte(`{"v":1}`)},
-		{"two operations", mustJSON(t, MonitorRequest{V: MonitorVersion, KeyFetch: &KeyFetchSign{Key: key, Nonce: make([]byte, 32)}, RenewalBegin: &RenewalBegin{Key: key}})},
-		{"trailing data", append(mustJSON(t, MonitorRequest{V: MonitorVersion, RenewalBegin: &RenewalBegin{Key: key}}), '{')},
+		{"two operations", mustJSON(t, MonitorRequest{V: MonitorVersion, TLS: tlsRequest(h.key.Leaf).TLS, OpenContext: &OpenContext{Key: key}})},
+		{"trailing data", append(mustJSON(t, MonitorRequest{V: MonitorVersion, OpenContext: &OpenContext{Key: key}}), '{')},
 		{"end of a context never opened", mustJSON(t, MonitorRequest{V: MonitorVersion, EndContext: &EndContext{Context: 1}})},
 		{"host signature on a context never opened", mustJSON(t, MonitorRequest{V: MonitorVersion, Host: &HostSign{Context: 4, Data: make([]byte, 32)}})},
 	} {
@@ -818,7 +743,7 @@ func TestMonitorEndsTheConnection(t *testing.T) {
 	wantEnded(t, "oversized message", conn, done)
 
 	conn, done = h.connect(t)
-	writeRaw(t, conn, []byte(`{"v":2,"renewal_begin":{"key":"AA=="}}`))
+	writeRaw(t, conn, []byte(`{"v":2,"open_context":{"key":"AA=="}}`))
 	reply, err := readMonitorReply(conn)
 	if err != nil || reply.Refused == nil || reply.Refused.Code != CodeVersionMismatch {
 		t.Fatalf("version mismatch reply = %+v, %v", reply, err)
@@ -845,18 +770,19 @@ func TestMonitorClientVersionMismatch(t *testing.T) {
 			_ = writeMonitorMessage(launcherEnd, MonitorReply{Refused: &Refused{Code: CodeVersionMismatch}})
 		}
 	}()
-	_, err := m.SignKeyFetch(newHeldKey(t).Leaf, make([]byte, 32))
+	_, err := m.signature(tlsRequest(newHeldKey(t).Leaf))
 	if !errors.Is(err, ErrLauncherVersion) {
 		t.Fatalf("version mismatch = %v, want ErrLauncherVersion", err)
 	}
-	if _, err := m.SignKeyFetch(newHeldKey(t).Leaf, make([]byte, 32)); !errors.Is(err, ErrMonitorClosed) {
+	if _, err := m.signature(tlsRequest(newHeldKey(t).Leaf)); !errors.Is(err, ErrMonitorClosed) {
 		t.Fatalf("call after the mismatch = %v, want ErrMonitorClosed", err)
 	}
 }
 
 func TestMonitorContextIdleTimeout(t *testing.T) {
 	h := newMonitorHarness(t)
-	m := h.monitor(t)
+	conn, done := h.connect(t)
+	m := newMonitor(conn)
 	used, _ := h.openContext(t, m)
 	idle, err := m.OpenContext(h.key.Leaf)
 	if err != nil {
@@ -882,9 +808,12 @@ func TestMonitorContextIdleTimeout(t *testing.T) {
 	if err := idle.End(); err != nil {
 		t.Fatalf("end of the expired context: %v", err)
 	}
-	// After its end the id is gone: a request on it is out of sequence.
+	// After its end the client refuses requests on it; the launcher, which no
+	// longer knows the id, ends a connection that sends one.
 	_, err = idle.HostSigner().Sign(rand.Reader, make([]byte, 32))
-	wantClosed(t, "request on an ended context", err, m)
+	wantRefusal(t, "request on an ended context", err, CodeContextEnded)
+	writeRaw(t, conn, mustJSON(t, MonitorRequest{V: MonitorVersion, Host: &HostSign{Context: idle.id, Data: make([]byte, 32)}}))
+	wantEnded(t, "request on an ended context, sent raw", conn, done)
 }
 
 // An expired context holds its connection slot until the agent ends it.
@@ -1008,12 +937,12 @@ type blockingKeys struct {
 	entered, release chan struct{}
 }
 
-func (k *blockingKeys) Keys() ([]HeldKey, error) {
+func (k *blockingKeys) Key(spki []byte) (HeldKey, error) {
 	k.once.Do(func() {
 		close(k.entered)
 		<-k.release
 	})
-	return k.testKeys.Keys()
+	return k.testKeys.Key(spki)
 }
 
 func TestMonitorShutdownWaitsForTheRequestInFlight(t *testing.T) {
@@ -1030,7 +959,7 @@ func TestMonitorShutdownWaitsForTheRequestInFlight(t *testing.T) {
 		s.serve(context.Background(), launcherEnd)
 	}()
 	m := newMonitor(agentEnd)
-	go func() { _, _ = m.SignKeyFetch(key.Leaf, make([]byte, 32)) }()
+	go func() { _, _ = m.signature(tlsRequest(key.Leaf)) }()
 	<-keys.entered
 	shut := make(chan struct{})
 	go func() {
@@ -1069,7 +998,7 @@ func TestMonitorShutdownWaitIsBounded(t *testing.T) {
 		s.serve(context.Background(), launcherEnd)
 	}()
 	m := newMonitor(agentEnd)
-	go func() { _, _ = m.SignKeyFetch(key.Leaf, make([]byte, 32)) }()
+	go func() { _, _ = m.signature(tlsRequest(key.Leaf)) }()
 	<-keys.entered
 	shut := make(chan struct{})
 	go func() {

@@ -40,9 +40,9 @@ var privilegedGroups = []string{"admin", "wheel", "staff"}
 // ownerIDs is the uid and gid that own a file.
 type ownerIDs struct{ uid, gid int }
 
-// identityDirOwner returns the owner of an existing identity directory; tests
-// replace it.
-var identityDirOwner = lstatDirOwner
+// stateDirOwner returns the owner of an existing agent state directory;
+// tests replace it.
+var stateDirOwner = lstatDirOwner
 
 // lstatDirOwner returns the owner of the directory at path, without following
 // a link. Any failure reads as no directory: createAccount then takes fresh
@@ -63,10 +63,10 @@ func lstatDirOwner(path string) (ownerIDs, bool) {
 // createAccount creates the hidden user sa with dscl in the role-account
 // shape, with the ids accountIDs picks for it, and its group when missing. A
 // group of that name that already exists keeps its gid, so files it owns
-// keep their group. identityDir is empty for the session account, which owns
+// keep their group. stateDir is empty for the session account, which owns
 // no directory. It never runs sysadminctl, which writes a ShadowHash and adds
 // the account to staff.
-func createAccount(ctx context.Context, run runner, sa systemAccount, identityDir string) error {
+func createAccount(ctx context.Context, run runner, sa systemAccount, stateDir string) error {
 	uids, err := run(ctx, dsclPath, ".", "-list", "/Users", "UniqueID")
 	if err != nil {
 		return err
@@ -77,8 +77,8 @@ func createAccount(ctx context.Context, run runner, sa systemAccount, identityDi
 	}
 	var owner ownerIDs
 	hasOwner := false
-	if identityDir != "" {
-		owner, hasOwner = identityDirOwner(identityDir)
+	if stateDir != "" {
+		owner, hasOwner = stateDirOwner(stateDir)
 	}
 	uid, gid, err := accountIDs(uids, gids, sa.name, owner, hasOwner)
 	if err != nil {
@@ -140,13 +140,12 @@ func createGroup(ctx context.Context, run runner, name string) error {
 }
 
 // accountIDs picks the uid and gid of a new account from the dscl -list
-// outputs. The uid is the identity directory owner's when that uid lies in
-// the account range and no account holds it, so the credentials keep their
-// owner and no key material is chowned; otherwise it is the first id free as
-// both a uid and a gid. An existing group of the account's name keeps its
-// gid; a new group takes the directory's gid or the uid when in range and
-// free, else a fresh id. The directory's gid grants nothing (the directory is
-// 0700), so it does not decide uid reuse.
+// outputs. The uid is the agent state directory owner's when it lies in the
+// account range and no account holds it, so the spool and pins keep their
+// owner; otherwise it is the first id free as both a uid and a gid. An existing
+// group of the account's name keeps its gid; a new group takes the directory's
+// gid or the uid when in range and free, else a fresh id. The directory's gid
+// grants nothing (the directory is 0700), so it does not decide uid reuse.
 func accountIDs(uids, gids, name string, owner ownerIDs, hasOwner bool) (uid, gid int, err error) {
 	groupGID, groupFound := listedID(gids, name)
 	if !hasOwner || !inAccountRange(owner.uid) || idListed(uids, owner.uid) {

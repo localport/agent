@@ -87,6 +87,7 @@ type TicketKeys struct {
 	keys         map[string]ed25519.PublicKey
 	receiptKeys  map[string]ed25519.PublicKey
 	recordingKey heldRecordingKey
+	version      uint64
 	suspects     map[string]suspect
 	hintSeq      uint64
 	// now replaces time.Now. Tests set it.
@@ -115,10 +116,11 @@ type suspect struct {
 }
 
 // heldKeys is the decoded record: session CA keys without the revoked kids,
-// receipt keys and the recording key.
+// receipt keys, the recording key and the set's version.
 type heldKeys struct {
 	ca, receipt map[string]ed25519.PublicKey
 	recording   heldRecordingKey
+	version     uint64
 }
 
 const (
@@ -168,14 +170,12 @@ func (s *Store) TicketKeys(ref Ref) (*TicketKeys, error) {
 // Path is the identity's ticket_keys.json.
 func (t *TicketKeys) Path() string { return filepath.Join(t.dir, ticketKeysFile) }
 
-// forgetTicketKeys drops the session CA key and desktop pin instances of a
-// removed identity directory, so a later enrolment into the same directory
-// starts from its files.
+// forgetTicketKeys drops a removed identity directory's instance, so a later
+// enrolment into the directory starts from its files.
 func (s *Store) forgetTicketKeys(dir string) {
 	s.ticketKeysMu.Lock()
 	defer s.ticketKeysMu.Unlock()
 	delete(s.ticketKeys, dir)
-	delete(s.desktopPins, dir)
 }
 
 // Load reads ticket_keys.json into memory. An absent file is an empty set; a
@@ -320,6 +320,12 @@ func (t *TicketKeys) Hint(kids []string) (added bool, err error) {
 // lower version (ErrKeySetStale). An equal version under the same root writes
 // nothing. It waits up to keysLockWait, and ctx, for another writer.
 func (t *TicketKeys) Replace(ctx context.Context, hintMark uint64, set DeviceKeys) error {
+	return t.replace(ctx, keysLockWait, hintMark, set)
+}
+
+// replace is Replace waiting up to lockWait for the store and key locks
+// together; past it, it returns ErrStoreBusy or ErrTicketKeysBusy.
+func (t *TicketKeys) replace(ctx context.Context, lockWait time.Duration, hintMark uint64, set DeviceKeys) error {
 	if err := set.validate(); err != nil {
 		return errAnswer.With(err, "key set")
 	}
@@ -334,7 +340,7 @@ func (t *TicketKeys) Replace(ctx context.Context, hintMark uint64, set DeviceKey
 
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
-	release, err := t.store.lockCredential(ctx, t.ref.Path(), ticketKeysLockFile, keysLockWait, ErrTicketKeysBusy, nil)
+	release, err := t.store.lockCredential(ctx, t.ref.Path(), ticketKeysLockFile, lockWait, ErrTicketKeysBusy, nil)
 	if err != nil {
 		return err
 	}
@@ -362,10 +368,13 @@ func (t *TicketKeys) Replace(ctx context.Context, hintMark uint64, set DeviceKey
 		return ErrKeySetStale.With(nil, fmt.Sprintf("version %d is older than the stored %d", set.Version, cur.Version))
 	}
 	// Versions count content changes, so an equal version is the held set.
+	wrote := false
 	if !dropped && cur.SigningRoot == set.SigningRoot && cur.Version == set.Version {
 		held = curHeld
 	} else if err := writeTicketKeys(t.dir, rec); err != nil {
 		return err
+	} else {
+		wrote = true
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -374,6 +383,10 @@ func (t *TicketKeys) Replace(ctx context.Context, hintMark uint64, set DeviceKey
 		if _, kept := held.ca[kid]; !kept || s.seq <= hintMark {
 			delete(t.suspects, kid)
 		}
+	}
+	if wrote {
+		// Still under the key lock; the set is published here either way.
+		return t.store.bumpGeneration()
 	}
 	return nil
 }
@@ -402,6 +415,7 @@ func (t *TicketKeys) publishLocked(held heldKeys) {
 	t.keys = held.ca
 	t.receiptKeys = held.receipt
 	t.recordingKey = held.recording
+	t.version = held.version
 }
 
 // read returns the validated file and its decoded keys; an absent file is an
@@ -456,7 +470,7 @@ func decodeRecord(rec ticketKeysRecord) (heldKeys, error) {
 			return heldKeys{}, err
 		}
 	}
-	held := heldKeys{ca: ca, receipt: receipt}
+	held := heldKeys{ca: ca, receipt: receipt, version: rec.Version}
 	if held.recording, err = parseRecordingKey(rec.RecordingKey); err != nil {
 		return held, fmt.Errorf("%w: %w", ErrRecordingKeyDropped, err)
 	}

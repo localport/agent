@@ -62,7 +62,7 @@ func TestDeviceFullDiskAccessFollowsTheLauncher(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r := &deviceRunner{parent: context.Background(), store: store, logEvent: func(s string) { t.Log(s) }, fda: tunnel.NewFullDiskAccessState(), served: map[identity.Ref]*servedDevice{}}
+	r := &deviceRunner{parent: context.Background(), home: custodyHome(t, testHome(t, store)), logEvent: func(s string) { t.Log(s) }, fda: tunnel.NewFullDiskAccessState(), served: map[identity.Ref]*servedDevice{}}
 	d := config.LocalDevice{Identity: sessionsRef, Enable: []config.Capability{config.CapabilityTerminal}, Logins: []string{me.Username}}
 	spec, ok := r.build(d)
 	if !ok {

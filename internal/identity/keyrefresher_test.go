@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -142,11 +141,15 @@ func newRefresherFixture(t *testing.T, client *Client, seed ...TicketKey) *refre
 		t.Fatal(err)
 	}
 	f := &refresherFixture{store: store, clock: newFakeKeyClock(), keys: keys, done: make(chan struct{})}
+	device := custodyDevice(t, store, deviceRef)
+	// Run reads the cached set, which the device's first Material fills.
+	if _, err := device.Material(); err != nil {
+		t.Fatal(err)
+	}
 	f.r = &KeyRefresher{
-		Store:   store,
-		Ref:     deviceRef,
+		Device:  device,
 		OnEvent: func(line string) { t.Log(line) },
-		client:  client,
+		Client:  client,
 		clock:   f.clock,
 	}
 	return f
@@ -244,13 +247,35 @@ func TestFetchDeviceKeysSendsTheCertificateAndASignedProof(t *testing.T) {
 		keysHandler(new(atomic.Int32), testKeys)(w, r)
 	})
 
-	got, err := (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).FetchDeviceKeys(context.Background(), cur, testRootPin)
+	if err := fetchAndStoreKeys(t, store, cur, &Client{BaseURL: srv.URL, HTTP: srv.Client()}); err != nil {
+		t.Fatal(err)
+	}
+	keys := store.mustTicketKeys(deviceRef)
+	for _, k := range testKeys.TicketKeys {
+		if _, ok := keys.Lookup(k.KID); !ok {
+			t.Fatalf("the fetched key %s was not stored", k.KID)
+		}
+	}
+	if _, _, ok := keys.RecordingKey(); ok != (testKeys.RecordingKey != "") {
+		t.Fatalf("recording key stored = %v, want %v", ok, testKeys.RecordingKey != "")
+	}
+}
+
+// fetchAndStoreKeys fetches cur's key set through client with a proof signed
+// by a holder over store, and has the holder verify and store the answer.
+func fetchAndStoreKeys(t *testing.T, store *Store, cur *Material, client *Client) error {
+	t.Helper()
+	leaf, err := leafOf(cur.CertPEM)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(got.TicketKeys, testKeys.TicketKeys) || got.RecordingKey != testKeys.RecordingKey || got.SigningRoot != encodeB64(testRootPub) {
-		t.Fatalf("keys = %+v, want %+v", *got, testKeys)
+	holder := newStoreHolder(t, store)
+	nonce, body, err := client.FetchDeviceKeys(context.Background(), leaf, func(n []byte) ([]byte, error) { return holder.SignKeyFetch(leaf, n) })
+	if err != nil {
+		return err
 	}
+	_, err = holder.StoreKeySet(deviceRef, nonce, body)
+	return err
 }
 
 // A response without a session CA key set must not reach Replace, which would
@@ -261,21 +286,17 @@ func TestFetchDeviceKeysRefusesAResponseWithoutKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fetch := func(body string) (*DeviceKeys, error) {
+	for _, body := range []string{`{}`, `{"key_set":null}`} {
 		srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(body))
 		})
-		return (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).FetchDeviceKeys(context.Background(), cur, testRootPin)
-	}
-	for _, body := range []string{`{}`, `{"key_set":null}`} {
-		if _, err := fetch(body); !errors.Is(err, ErrNoTicketKeys) {
-			t.Errorf("FetchDeviceKeys(%s) = %v, want ErrNoTicketKeys", body, err)
+		if err := fetchAndStoreKeys(t, store, cur, &Client{BaseURL: srv.URL, HTTP: srv.Client()}); !errors.Is(err, ErrNoTicketKeys) {
+			t.Errorf("key fetch answered %s = %v, want ErrNoTicketKeys", body, err)
 		}
 	}
 	srv := newServer(t, keysHandler(new(atomic.Int32), DeviceKeys{}))
-	got, err := (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).FetchDeviceKeys(context.Background(), cur, testRootPin)
-	if err != nil || got.TicketKeys == nil || len(got.TicketKeys) != 0 {
-		t.Fatalf("FetchDeviceKeys(empty set) = %+v, %v, want an empty set", got, err)
+	if err := fetchAndStoreKeys(t, store, cur, &Client{BaseURL: srv.URL, HTTP: srv.Client()}); err != nil {
+		t.Fatalf("key fetch of an empty set = %v, want it stored", err)
 	}
 }
 
@@ -469,8 +490,9 @@ func TestKeyRefresherOnEventMayCallRefreshNow(t *testing.T) {
 	}
 }
 
-// An unreadable file holds no usable pin: the refresh fails before any fetch,
-// keeps the stored set, names the file remedy and backs off.
+// An unreadable file holds no usable pin: the holder refuses to store the
+// fetched set, keeps the stored one, names the file remedy, and the refresher
+// backs off.
 func TestKeyRefresherReplaceFailureBacksOffWithTheRemedy(t *testing.T) {
 	var hits atomic.Int32
 	f := startKeyRefresher(t, newServer(t, keysHandler(&hits, keySet(tk2))), tk1)
@@ -483,22 +505,22 @@ func TestKeyRefresherReplaceFailureBacksOffWithTheRemedy(t *testing.T) {
 		t.Fatalf("RefreshNow = %v, want ErrTicketKeysUnreadable with the remedy", err)
 	}
 	assertBackoff(t, within(t, f.clock.armed), minKeyRetry)
-	if hits.Load() != 0 {
-		t.Fatalf("fetches = %d, want 0", hits.Load())
+	if hits.Load() != 1 {
+		t.Fatalf("fetches = %d, want 1", hits.Load())
 	}
 }
 
 // An unreadable ticket_keys.json at start counts as empty: Run refreshes at
-// once, the refresh fails on the file before any fetch, and the backoff paces
-// the retries.
+// once, the holder refuses to store the answer on the file, and the backoff
+// paces the retries.
 func TestKeyRefresherFetchesAtStartWhenTheFileIsUnreadable(t *testing.T) {
 	var hits atomic.Int32
 	f := startKeyRefresher(t, newServer(t, keysHandler(&hits, keySet(tk2))))
 	writeUnreadableTicketKeys(t, f.store, "malformed kid")
 	f.run(t)
 	assertBackoff(t, within(t, f.clock.armed), minKeyRetry)
-	if hits.Load() != 0 {
-		t.Fatalf("fetches = %d, want 0", hits.Load())
+	if hits.Load() != 1 {
+		t.Fatalf("fetches = %d, want 1", hits.Load())
 	}
 	if err := f.r.RefreshNow(context.Background()); !errors.Is(err, ErrTicketKeysUnreadable) {
 		t.Fatalf("RefreshNow inside the floor = %v, want the failed store's ErrTicketKeysUnreadable", err)

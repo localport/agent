@@ -62,13 +62,7 @@ func (a *App) Run(args []string) error {
 		return runAgentChild(a, args[1:])
 	}
 	if rootRunsAsAgent(args[0]) {
-		switch args[0] {
-		case "run":
-			return runRunAsAgent(args, os.Stdin, os.Stdout)
-		case "status":
-			return runRootStatus(args)
-		}
-		return runAsAgentAccount(args, os.Stdin, os.Stdout)
+		return runRunAsAgent(args, os.Stdin, os.Stdout)
 	}
 	switch args[0] {
 	case "up":

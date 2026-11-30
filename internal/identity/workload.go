@@ -94,7 +94,7 @@ func fetchGitHubActionsToken(ctx context.Context, audience string) (string, erro
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes))
 	if err != nil {
 		return "", errCIToken.With(&responseReadError{what: "the GitHub Actions OIDC token response", err: err}, service+" could not be reached")
 	}

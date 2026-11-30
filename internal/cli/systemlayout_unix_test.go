@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/localport/agent/internal/config"
@@ -33,13 +34,25 @@ func TestRootSystemLayout(t *testing.T) {
 	}
 	dir := filepath.Join(t.TempDir(), security.DeviceDirName)
 	file := config.LocalConfigFile{Path: filepath.Join(dir, "agent.yaml"), Base: dir, System: true}
+	stateDir := filepath.Join(t.TempDir(), "localport")
+	prev := systemStateDir
+	systemStateDir = func(string) string { return stateDir }
+	t.Cleanup(func() { systemStateDir = prev })
 	for run := 1; run <= 2; run++ {
 		if err := prepareSystemLayout(context.Background(), file); err != nil {
 			t.Fatalf("run %d: %v", run, err)
 		}
 	}
-	if _, err := service.LookupAccount(); err != nil {
+	acct, err := service.LookupAccount()
+	if err != nil {
 		t.Fatal(err)
+	}
+	fi, err := os.Lstat(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := fi.Sys().(*syscall.Stat_t); int(st.Uid) != acct.UID || fi.Mode().Perm() != 0o700 || !fi.IsDir() {
+		t.Fatalf("state directory uid %d mode %v, want the agent account %d and 0700", st.Uid, fi.Mode(), acct.UID)
 	}
 	if _, err := service.LookupSessionAccount(); err != nil {
 		t.Fatal(err)

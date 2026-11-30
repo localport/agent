@@ -80,8 +80,7 @@ func storeDevice(t *testing.T, store *identity.Store, ref identity.Ref, apiURL s
 }
 
 // A served device with the recording uploader running stops when its parent
-// context ends: every loop that outlives the devices is stopped before it is
-// waited for.
+// context ends: every loop that outlives the devices is stopped before the wait.
 func TestServeDevicesReturnsWhenItsParentEnds(t *testing.T) {
 	edge := closedAddr(t)
 	prev := resolveEdge
@@ -100,7 +99,7 @@ func TestServeDevicesReturnsWhenItsParentEnds(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- serveDevices(ctx, "test", store, []config.LocalDevice{{Identity: ref}}, true, false, nil)
+		done <- serveDevices(ctx, "test", custodyHome(t, testHome(t, store)), []config.LocalDevice{{Identity: ref}}, true, false, nil)
 	}()
 	select {
 	case <-running:

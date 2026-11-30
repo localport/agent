@@ -16,9 +16,29 @@ import (
 
 func pinKey(s string) [32]byte { return sha256.Sum256([]byte(s)) }
 
-func (s *Store) mustDesktopPins(t *testing.T) *DesktopPins {
+// testAgentState is an unprivileged agent's state directory in a temporary home.
+func testAgentState(t *testing.T) *AgentState {
 	t.Helper()
-	p, err := s.DesktopPins(deviceRef)
+	home := t.TempDir()
+	state, err := NewAgentState(filepath.Join(home, "state"), home, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func mustIdentityDir(t *testing.T, state *AgentState) string {
+	t.Helper()
+	dir, err := state.EnsureIdentityDir(deviceRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func mustDesktopPins(t *testing.T, state *AgentState) *DesktopPins {
+	t.Helper()
+	p, err := state.DesktopPins(deviceRef)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,11 +56,12 @@ func mustPin(t *testing.T, p *DesktopPins, target, key string) PinResult {
 
 // The first key a target presents is pinned; the same key matches, another
 // is refused and leaves the pin; another target starts a new pin; Reset
-// removes it so the next key is pinned again. Lookup reports the pin.
+// removes it so the next key is pinned again. Lookup reports the pin. The
+// file lands owner-only in the identity's state directory.
 func TestDesktopPins(t *testing.T) {
-	store := deviceTicketKeys(t)
-	pins := store.mustDesktopPins(t)
-	if store.mustDesktopPins(t) != pins {
+	state := testAgentState(t)
+	pins := mustDesktopPins(t, state)
+	if mustDesktopPins(t, state) != pins {
 		t.Fatal("two instances for one identity")
 	}
 	if _, held, err := pins.Lookup("vnc", "127.0.0.1:5900"); err != nil || held {
@@ -82,9 +103,8 @@ func TestDesktopPins(t *testing.T) {
 	if r, _ := pins.Pin(context.Background(), "rdp", "127.0.0.1:3389", pinKey("c")); r != PinMatch {
 		t.Fatalf("Reset of vnc touched rdp: %v", r)
 	}
-	pinPath := filepath.Join(store.Dir(deviceRef), desktopPinsFile)
-	// Go derives no mode bits from a DACL: on Windows the private-file
-	// check reads the DACL instead.
+	pinPath := filepath.Join(state.IdentityDir(deviceRef), desktopPinsFile)
+	// Go derives no mode bits from a DACL, so Windows checks the DACL.
 	if runtime.GOOS == "windows" {
 		if _, err := security.ReadPrivateFile(pinPath); err != nil {
 			t.Fatalf("pin file: %v", err)
@@ -95,14 +115,16 @@ func TestDesktopPins(t *testing.T) {
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("pin file mode %v, %v; want 0600", info.Mode(), err)
 	}
+	if info, err := os.Stat(state.IdentityDir(deviceRef)); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("identity state directory mode %v, %v; want 0700", info.Mode(), err)
+	}
 }
 
 // Only a device identity holds desktop pins.
 func TestDesktopPinsRefuseARefThatIsNotADevice(t *testing.T) {
-	store := deviceTicketKeys(t)
 	ref := deviceRef
 	ref.Kind = KindUser
-	if _, err := store.DesktopPins(ref); !errors.Is(err, ErrNotDeviceIdentity) {
+	if _, err := testAgentState(t).DesktopPins(ref); !errors.Is(err, ErrNotDeviceIdentity) {
 		t.Fatalf("DesktopPins(user) = %v, want ErrNotDeviceIdentity", err)
 	}
 }
@@ -110,8 +132,8 @@ func TestDesktopPinsRefuseARefThatIsNotADevice(t *testing.T) {
 // A corrupt or untrusted pin file refuses every lookup and pin; it is never
 // an empty set. Reset removes it, after which pins start empty.
 func TestDesktopPinsRefuseACorruptFile(t *testing.T) {
-	store := deviceTicketKeys(t)
-	path := filepath.Join(store.Dir(deviceRef), desktopPinsFile)
+	state := testAgentState(t)
+	path := filepath.Join(mustIdentityDir(t, state), desktopPinsFile)
 	for _, tc := range []struct {
 		content string
 		mode    os.FileMode
@@ -130,7 +152,7 @@ func TestDesktopPinsRefuseACorruptFile(t *testing.T) {
 		if err := os.Chmod(path, tc.mode); err != nil {
 			t.Fatal(err)
 		}
-		pins := store.mustDesktopPins(t)
+		pins := mustDesktopPins(t, state)
 		if _, _, err := pins.Lookup("vnc", "127.0.0.1:5900"); !errors.Is(err, ErrDesktopPinsUnreadable) {
 			t.Fatalf("Lookup over %q %v = %v, want ErrDesktopPinsUnreadable", tc.content, tc.mode, err)
 		}
@@ -152,15 +174,16 @@ func TestDesktopPinsRefuseACorruptFile(t *testing.T) {
 	}
 }
 
-// Reset never removes a pin file in an untrusted directory.
+// Reset never removes a pin file in an untrusted directory, and a pin there
+// is refused: the write path runs the same walk.
 func TestDesktopPinResetKeepsAFileInAnUntrustedDirectory(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("directory modes are Unix trust rules")
 	}
-	store := deviceTicketKeys(t)
-	pins := store.mustDesktopPins(t)
+	state := testAgentState(t)
+	pins := mustDesktopPins(t, state)
 	mustPin(t, pins, "127.0.0.1:5900", "a")
-	dir := store.Dir(deviceRef)
+	dir := state.IdentityDir(deviceRef)
 	if err := os.Chmod(dir, 0o770); err != nil {
 		t.Fatal(err)
 	}
@@ -168,8 +191,14 @@ func TestDesktopPinResetKeepsAFileInAnUntrustedDirectory(t *testing.T) {
 	if _, err := pins.Reset(context.Background(), "vnc"); !errors.Is(err, ErrDesktopPinsUnreadable) {
 		t.Fatalf("Reset in an untrusted directory = %v, want ErrDesktopPinsUnreadable", err)
 	}
+	if _, err := pins.Pin(context.Background(), "vnc", "127.0.0.1:5901", pinKey("b")); !errors.Is(err, ErrDesktopPinsUnreadable) {
+		t.Fatalf("Pin in an untrusted directory = %v, want ErrDesktopPinsUnreadable", err)
+	}
 	if _, err := os.Lstat(filepath.Join(dir, desktopPinsFile)); err != nil {
 		t.Fatalf("Reset in an untrusted directory removed the file: %v", err)
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o770 {
+		t.Fatalf("a writer changed the untrusted directory: %v, %v", info.Mode(), err)
 	}
 }
 
@@ -180,14 +209,16 @@ func TestDesktopPinResetDecidesTrustOnce(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("directory modes are Unix trust rules")
 	}
-	store := deviceTicketKeys(t)
-	pins := store.mustDesktopPins(t)
+	state := testAgentState(t)
+	pins := mustDesktopPins(t, state)
 	mustPin(t, pins, "127.0.0.1:5900", "a")
-	dir := store.Dir(deviceRef)
-	if err := os.Chmod(dir, 0o770); err != nil {
-		t.Fatal(err)
-	}
+	dir := state.IdentityDir(deviceRef)
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	pins.afterLock = func() {
+		if err := os.Chmod(dir, 0o770); err != nil {
+			t.Error(err)
+		}
+	}
 	pins.afterRead = func() {
 		if err := os.Chmod(dir, 0o700); err != nil {
 			t.Error(err)
@@ -201,19 +232,22 @@ func TestDesktopPinResetDecidesTrustOnce(t *testing.T) {
 	}
 }
 
-// Concurrent first-use pins with different keys, from two stores on one
+// Concurrent first-use pins with different keys, from two AgentStates on one
 // directory (as two processes would be), pin exactly one key.
 func TestConcurrentDesktopPins(t *testing.T) {
-	store := deviceTicketKeys(t)
-	other := &Store{Root: store.Root}
+	state := testAgentState(t)
+	other, err := NewAgentState(state.Root, state.base, state.follow)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for round := range 5 {
-		if _, err := store.mustDesktopPins(t).Reset(context.Background(), "vnc"); err != nil {
+		if _, err := mustDesktopPins(t, state).Reset(context.Background(), "vnc"); err != nil {
 			t.Fatal(err)
 		}
 		var wg sync.WaitGroup
 		results := make([]PinResult, 8)
 		for i := range results {
-			s := store
+			s := state
 			if i%2 == 1 {
 				s = other
 			}
@@ -246,53 +280,121 @@ func TestConcurrentDesktopPins(t *testing.T) {
 
 // A pin waiting for another process's lock stops when its context ends.
 func TestDesktopPinWaitIsCancellable(t *testing.T) {
-	store := deviceTicketKeys(t)
-	lock, err := store.lockFileAt(deviceRef.Path(), desktopPinsLockFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	release, held, err := tryLockFile(lock, false)
+	state := testAgentState(t)
+	release, held, err := tryLockFile(filepath.Join(mustIdentityDir(t, state), desktopPinsLockFile), false)
 	if err != nil || !held {
 		t.Fatalf("hold the lock: %v, %v", held, err)
 	}
 	defer release()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := store.mustDesktopPins(t).Pin(ctx, "vnc", "127.0.0.1:5900", pinKey("a")); !errors.Is(err, context.Canceled) {
+	if _, err := mustDesktopPins(t, state).Pin(ctx, "vnc", "127.0.0.1:5900", pinKey("a")); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Pin with the lock held and ctx cancelled = %v, want context.Canceled", err)
 	}
 }
 
-// Removing the identity removes its pins and the cached instance, and a pin
-// never recreates the removed directory.
-func TestStoreRemoveDeletesTheDesktopPins(t *testing.T) {
-	store := deviceTicketKeys(t)
-	pins := store.mustDesktopPins(t)
+// Removing the identity's state removes its pins and the cached instance,
+// and leaves other identities' state and the spool.
+func TestAgentStateRemoveDeletesTheDesktopPins(t *testing.T) {
+	state := testAgentState(t)
+	pins := mustDesktopPins(t, state)
 	mustPin(t, pins, "127.0.0.1:5900", "a")
-	if err := store.Remove(context.Background(), deviceRef); err != nil {
-		t.Fatal(err)
-	}
-	if store.mustDesktopPins(t) == pins {
-		t.Fatal("Remove kept the instance")
-	}
-	if _, err := pins.Pin(context.Background(), "vnc", "127.0.0.1:5900", pinKey("a")); err == nil {
-		t.Fatal("a pin after Remove succeeded")
-	}
-	if _, err := os.Stat(store.Dir(deviceRef)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("identity directory after Remove and a pin: %v", err)
-	}
-}
-
-// A pin writer in another Store waits for .pins.lock: it cannot read the file
-// while the first writer holds the lock between its read and its write, so
-// only the first writer pins.
-func TestDesktopPinWriterInAnotherStoreWaitsForTheFileLock(t *testing.T) {
-	store := deviceTicketKeys(t)
-	a := store.mustDesktopPins(t)
-	b, err := (&Store{Root: store.Root}).DesktopPins(deviceRef)
+	other := deviceRef
+	other.Identity = "other." + deviceRef.Identity
+	otherDir, err := state.EnsureIdentityDir(other)
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, spool, _ := state.Spool()
+	if err := os.Mkdir(spool, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Remove(deviceRef); err != nil {
+		t.Fatal(err)
+	}
+	if mustDesktopPins(t, state) == pins {
+		t.Fatal("Remove kept the instance")
+	}
+	if _, err := os.Lstat(state.IdentityDir(deviceRef)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("identity state directory after Remove: %v", err)
+	}
+	for _, kept := range []string{otherDir, spool} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Fatalf("Remove deleted %s: %v", kept, err)
+		}
+	}
+	if err := state.Remove(deviceRef); err != nil {
+		t.Fatalf("Remove of a removed identity = %v, want nil", err)
+	}
+}
+
+// Purge empties the state directory and keeps it; a missing directory is not an error.
+func TestAgentStatePurge(t *testing.T) {
+	state := testAgentState(t)
+	mustPin(t, mustDesktopPins(t, state), "127.0.0.1:5900", "a")
+	_, spool, _ := state.Spool()
+	if err := os.MkdirAll(filepath.Join(spool, "entry"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Purge(); err != nil {
+		t.Fatal(err)
+	}
+	left, err := os.ReadDir(state.Root)
+	if err != nil || len(left) != 0 {
+		t.Fatalf("state directory after Purge: %v, %v; want empty and kept", left, err)
+	}
+	if err := os.Remove(state.Root); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Purge(); err != nil {
+		t.Fatalf("Purge of a missing directory = %v, want nil", err)
+	}
+}
+
+// Remove and Purge delete a link planted in the state directory, never what
+// it names: root runs them inside a directory the agent account writes.
+func TestAgentStateRemoveDoesNotFollowLinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs a privilege on Windows")
+	}
+	state := testAgentState(t)
+	target := t.TempDir()
+	victim := filepath.Join(target, "keep")
+	if err := os.WriteFile(victim, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(state.Root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, state.IdentityDir(deviceRef)); err != nil {
+		t.Fatal(err)
+	}
+	_, spool, _ := state.Spool()
+	if err := os.Symlink(target, spool); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Remove(deviceRef); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Purge(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("a link in the state directory was followed: %v", err)
+	}
+}
+
+// A pin writer in another AgentState waits for .pins.lock: it cannot read
+// the file while the first writer holds the lock between its read and its
+// write, so only the first writer pins.
+func TestDesktopPinWriterInAnotherStateWaitsForTheFileLock(t *testing.T) {
+	state := testAgentState(t)
+	a := mustDesktopPins(t, state)
+	otherState, err := NewAgentState(state.Root, state.base, state.follow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := mustDesktopPins(t, otherState)
 	hold := func(p *DesktopPins) (reached <-chan struct{}, proceed func()) {
 		r, c := make(chan struct{}), make(chan struct{})
 		var once sync.Once
@@ -319,7 +421,7 @@ func TestDesktopPinWriterInAnotherStoreWaitsForTheFileLock(t *testing.T) {
 	}()
 	select {
 	case <-bRead:
-		t.Fatal("a writer read the pins while another Store held .pins.lock")
+		t.Fatal("a writer read the pins while another AgentState held .pins.lock")
 	case <-time.After(200 * time.Millisecond):
 	}
 	aProceed()

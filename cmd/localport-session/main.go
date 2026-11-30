@@ -22,6 +22,7 @@ import (
 	"syscall"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/logfile"
 	"github.com/localport/agent/internal/security"
@@ -151,6 +152,10 @@ func runLauncher(logger *log.Logger) error {
 	if err != nil {
 		return err
 	}
+	store, err := identity.SystemStore(file.Base)
+	if err != nil {
+		return err
+	}
 	ln, statusLn, statusErr, err := listeners(gid, uint32(statusGID))
 	if err != nil {
 		return err
@@ -168,6 +173,7 @@ func runLauncher(logger *log.Logger) error {
 		},
 		FullDiskAccess: sessionFullDiskAccess,
 		GroupMember:    groupMember,
+		Holder:         launcher.NewStoreHolder(store, logger.Printf),
 		Log:            logger.Printf,
 	}
 	// The status endpoint never stops the launcher: a missing endpoint or a

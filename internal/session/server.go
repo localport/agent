@@ -15,7 +15,6 @@ package session
 import (
 	"bytes"
 	"context"
-	"crypto"
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/hmac"
@@ -110,10 +109,14 @@ const (
 type ServerConfig struct {
 	// Prefix is the device prefix certificates must name.
 	Prefix string
-	// Certificate returns the certificate, with its key, of the device's last
-	// acknowledged registration: its key is the SSH host key, and
-	// certificates are bound to its public key.
+	// Certificate returns the certificate of the device's last acknowledged
+	// registration: its key is the SSH host key of the connections that start
+	// from then on, and certificates are bound to its public key.
 	Certificate func() (*tls.Certificate, bool)
+	// OpenContext opens the context of one SSH connection whose host key is
+	// leaf's key, in the holder of that key (launcher.SessionMonitors).
+	// Required for sessions: a first connect is refused when it fails.
+	OpenContext func(leaf *x509.Certificate) (HostContext, error)
 	// CAKeys returns the session CA keys user certificates are signed by.
 	CAKeys func() []ed25519.PublicKey
 	// RefreshKeys fetches the CA key set and recording key; called once for
@@ -197,6 +200,19 @@ func (wallClock) NewTimer(d time.Duration) (<-chan time.Time, func() bool) {
 	return t.C, t.Stop
 }
 
+// HostContext is one SSH connection's context in the holder of the device
+// key (launcher.ConnContext): the connection's host signatures and its
+// prelude replies, the hello reply and each resume reply, are made on it. A
+// connection's context is ended once, when the connection ends without an
+// end record or when its end record is dropped; a request after End is
+// refused.
+type HostContext interface {
+	HostSigner() ssh.Signer
+	SignHelloReply(client, agentKey, handle []byte) ([]byte, error)
+	SignResumeReply(client, agentKey []byte, position uint64) ([]byte, error)
+	End() error
+}
+
 // Server serves the session streams of one device. It implements
 // tunnel.SessionHandler: Shutdown ends every connection holding a session
 // slot with CloseShutdown, aborts handshakes in progress, refuses streams
@@ -209,7 +225,7 @@ type Server struct {
 
 	// mu guards the fields below and every decision on them.
 	mu      sync.Mutex
-	closing int // Shutdown calls in progress
+	closing int // Shutdown calls in progress, plus one for good after ShutdownConfigChanged
 	// refreshes cancels the key refreshes in flight (keyRefreshContext).
 	refreshes map[*context.CancelFunc]struct{}
 	sessions  int // slots taken, at most maxSessions
@@ -226,6 +242,34 @@ type Server struct {
 	ended map[string]*endRecord
 	// drained is closed when handlers becomes empty while Shutdown waits.
 	drained chan struct{}
+	// toEnd holds the host contexts a decision under mu released; unlock
+	// ends them once mu is released.
+	toEnd []HostContext
+}
+
+// endLocked queues host's End for unlock. The caller holds s.mu.
+func (s *Server) endLocked(host HostContext) {
+	if host != nil {
+		s.toEnd = append(s.toEnd, host)
+	}
+}
+
+// unlock releases s.mu and then ends the host contexts queued under it.
+// Every critical section on s.mu in this file ends with it; the forward slot
+// counters in forward.go queue none.
+func (s *Server) unlock() {
+	ends := s.toEnd
+	s.toEnd = nil
+	s.mu.Unlock()
+	for _, host := range ends {
+		s.endHost(host)
+	}
+}
+
+func (s *Server) endHost(host HostContext) {
+	if err := host.End(); err != nil {
+		s.log("session: cannot end a connection's host key context: %v", err)
+	}
 }
 
 // handler is one Serve call (its prelude and attached stream) or one
@@ -252,10 +296,15 @@ type resumable struct {
 	rc     *ResumableConn
 	handle string
 	resumeBinding
+	// host is the connection's host key context, set at the first connect.
+	host HostContext
 	// ended delivers an end decided outside run: detach timeout, a resume
 	// refused or lost.
 	ended chan string
 
+	// ownsHost is true until host passes to the connection's end record or is
+	// ended with the connection (removeConn).
+	ownsHost bool
 	// running counts the Serve calls working on the connection: a first
 	// connect's stream and each resume from its claim to its end. The detach
 	// timer runs only while it is zero.
@@ -303,15 +352,21 @@ type resumeBinding struct {
 
 // endRecord keeps the end reason of a connection that ended detached. A
 // resume of its handle passes the live-handle checks and, once its proof
-// verifies, is answered prelude.StatusEnded with the reason. Guarded by Server.mu;
-// holds no slot or goroutine; lives detachTimeout; at most maxSessions.
+// verifies, is answered prelude.StatusEnded with the reason. Guarded by
+// Server.mu; holds no slot; lives detachTimeout, ended by its timer; at most
+// maxSessions. It owns the connection's host context, on which its resume
+// reply is signed, and ends it when it is deleted (deleteRecordLocked).
 type endRecord struct {
 	resumeBinding
-	// received is the connection's received position at the end, signed into
-	// the resume reply as a live handle's is.
+	// received is the connection's received position at the end.
 	received uint64
 	reason   string
 	expires  time.Time
+	// host is the connection's host context; nil when the connection had
+	// already released it, and a resume of the record is then refused.
+	host HostContext
+	// stopTimer stops the record's expiry timer.
+	stopTimer func()
 	// resuming and failures are a live handle's claim and proof failures.
 	resuming bool
 	failures int
@@ -328,8 +383,9 @@ func endRecordable(reason string) bool {
 }
 
 // recordEndLocked leaves e's end record for reason, unless the reason leaves
-// none or e already has one. Expired records go first; at maxSessions the
-// oldest is evicted.
+// none or e already has one. The record takes e's host context. Expired
+// records go first; at maxSessions the oldest is evicted. The caller ends
+// its critical section with s.unlock.
 func (s *Server) recordEndLocked(e *resumable, reason string) {
 	if e.endDecided || !endRecordable(reason) {
 		return
@@ -342,16 +398,48 @@ func (s *Server) recordEndLocked(e *resumable, reason string) {
 	var oldest string
 	for handle, r := range s.ended {
 		if !now.Before(r.expires) {
-			delete(s.ended, handle)
+			s.deleteRecordLocked(handle)
 		} else if oldest == "" || r.expires.Before(s.ended[oldest].expires) {
 			oldest = handle
 		}
 	}
 	if len(s.ended) >= maxSessions {
-		delete(s.ended, oldest)
+		s.deleteRecordLocked(oldest)
 	}
-	s.ended[e.handle] = &endRecord{resumeBinding: e.resumeBinding, received: e.rc.Received(),
+	r := &endRecord{resumeBinding: e.resumeBinding, received: e.rc.Received(),
 		reason: reason, expires: now.Add(detachTimeout)}
+	if e.ownsHost {
+		r.host, e.ownsHost = e.host, false
+	}
+	fire, stop := s.cfg.clock.NewTimer(detachTimeout)
+	cancel := make(chan struct{})
+	r.stopTimer = func() {
+		stop()
+		close(cancel)
+	}
+	handle := e.handle
+	go func() {
+		select {
+		case <-fire:
+			s.mu.Lock()
+			s.dropRecordLocked(handle, r)
+			s.unlock()
+		case <-cancel:
+		}
+	}()
+	s.ended[handle] = r
+}
+
+// deleteRecordLocked deletes handle's end record, stops its timer and queues
+// its host context's End. The caller ends its critical section with s.unlock.
+func (s *Server) deleteRecordLocked(handle string) {
+	r := s.ended[handle]
+	if r == nil {
+		return
+	}
+	delete(s.ended, handle)
+	r.stopTimer()
+	s.endLocked(r.host)
 }
 
 // recordLocked returns handle's end record, deleting it when it expired. The
@@ -359,7 +447,7 @@ func (s *Server) recordEndLocked(e *resumable, reason string) {
 func (s *Server) recordLocked(handle string) *endRecord {
 	r := s.ended[handle]
 	if r != nil && !s.cfg.clock.Now().Before(r.expires) {
-		delete(s.ended, handle)
+		s.deleteRecordLocked(handle)
 		return nil
 	}
 	return r
@@ -369,7 +457,7 @@ func (s *Server) recordLocked(handle string) *endRecord {
 // caller ends its critical section with s.unlock.
 func (s *Server) dropRecordLocked(handle string, r *endRecord) {
 	if s.ended[handle] == r {
-		delete(s.ended, handle)
+		s.deleteRecordLocked(handle)
 	}
 }
 
@@ -449,7 +537,7 @@ func NewServer(cfg ServerConfig) *Server {
 // LiveSessions returns the number of streams holding a session slot.
 func (s *Server) LiveSessions() int {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	return s.sessions
 }
 
@@ -499,29 +587,26 @@ func (s *Server) Serve(stream net.Conn, id [16]byte, serial uint64, clientAddr s
 		}
 	}()
 	_ = stream.SetDeadline(time.Now().Add(handshakeTimeout))
-	hello, resume, err := readClientPrelude(stream)
+	hello, resume, raw, err := readClientPrelude(stream)
 	if err != nil {
 		s.log("session: prelude: %v", err)
 		return false
 	}
 	if hello != nil {
-		s.serveNew(h, stream, hello, id, serial, clientAddr)
+		s.serveNew(h, stream, hello, raw, id, serial, clientAddr)
 		return false
 	}
-	s.serveResume(h, stream, resume, id, serial, clientAddr)
+	s.serveResume(h, stream, resume, raw, id, serial, clientAddr)
 	return false
 }
 
-// hostIdentity is the device's SSH host key and the Device certificates must
-// name, from its last acknowledged registration.
-func (s *Server) hostIdentity() (ssh.Signer, Device, error) {
+// hostIdentity returns the certificate of the device's last acknowledged
+// registration, whose key is a new connection's host key, and the Device
+// that session certificates must name.
+func (s *Server) hostIdentity() (*x509.Certificate, Device, error) {
 	cert, ok := s.cfg.Certificate()
 	if !ok || len(cert.Certificate) == 0 {
 		return nil, Device{}, fmt.Errorf("no acknowledged registration to serve sessions with")
-	}
-	signer, ok := cert.PrivateKey.(crypto.Signer)
-	if !ok {
-		return nil, Device{}, fmt.Errorf("the device key cannot sign")
 	}
 	leaf := cert.Leaf
 	if leaf == nil {
@@ -530,11 +615,19 @@ func (s *Server) hostIdentity() (ssh.Signer, Device, error) {
 			return nil, Device{}, fmt.Errorf("device certificate: %w", err)
 		}
 	}
-	hostKey, err := ssh.NewSignerFromSigner(signer)
-	if err != nil {
-		return nil, Device{}, fmt.Errorf("host key: %w", err)
+	return leaf, Device{Prefix: s.cfg.Prefix, SPKISHA256: SPKIHash(leaf.RawSubjectPublicKeyInfo)}, nil
+}
+
+// openHostContext opens the host context of a connection served with leaf's key.
+func (s *Server) openHostContext(leaf *x509.Certificate) (HostContext, error) {
+	if s.cfg.OpenContext == nil {
+		return nil, errors.New("no holder of the device key to sign with")
 	}
-	return hostKey, Device{Prefix: s.cfg.Prefix, SPKISHA256: SPKIHash(leaf.RawSubjectPublicKeyInfo)}, nil
+	host, err := s.cfg.OpenContext(leaf)
+	if err != nil {
+		return nil, fmt.Errorf("host key context: %w", err)
+	}
+	return host, nil
 }
 
 // parsePreludeCert parses a prelude's certificate wire form.
@@ -551,14 +644,15 @@ func parsePreludeCert(raw []byte) (*ssh.Certificate, error) {
 }
 
 // serveNew runs a first connect: it admits the certificate the client signed
-// the hello with, takes a session slot, answers under the host key and
-// starts the connection, then runs the stream until it ends.
-func (s *Server) serveNew(h *handler, stream net.Conn, hello *prelude.Hello, id [16]byte, serial uint64, clientAddr string) {
+// the hello with (raw is the hello as read), takes a session slot, opens the
+// connection's host context, answers under the host key and starts the
+// connection, then runs the stream until it ends.
+func (s *Server) serveNew(h *handler, stream net.Conn, hello *prelude.Hello, raw []byte, id [16]byte, serial uint64, clientAddr string) {
 	refuse := func(format string, args ...any) {
 		s.log("session: first connect refused: "+format, args...)
 		_ = writePrelude(stream, prelude.HelloReply{Status: prelude.StatusRefused})
 	}
-	host, device, err := s.hostIdentity()
+	leaf, device, err := s.hostIdentity()
 	if err != nil {
 		refuse("%v", err)
 		return
@@ -588,6 +682,17 @@ func (s *Server) serveNew(h *handler, stream net.Conn, hello *prelude.Hello, id 
 			s.releaseSlot()
 		}
 	}()
+	host, err := s.openHostContext(leaf)
+	if err != nil {
+		refuse("%v", err)
+		return
+	}
+	// Until addConn publishes the connection, which then owns it.
+	defer func() {
+		if !started {
+			s.endHost(host)
+		}
+	}()
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		refuse("%v", err)
@@ -595,14 +700,14 @@ func (s *Server) serveNew(h *handler, stream net.Conn, hello *prelude.Hello, id 
 	}
 	handle := make([]byte, prelude.HandleLen)
 	_, _ = rand.Read(handle) // crypto/rand.Read never returns an error
-	reply := prelude.HelloReply{Status: prelude.StatusOK, AgentKey: priv.PublicKey().Bytes(), Handle: handle, HostKey: host.PublicKey().Marshal()}
+	reply := prelude.HelloReply{Status: prelude.StatusOK, AgentKey: priv.PublicKey().Bytes(), Handle: handle, HostKey: host.HostSigner().PublicKey().Marshal()}
 	th := prelude.Transcript(hello.NoSig(), reply.NoSig())
 	token, err := resumeToken(priv, hello.ClientKey, th)
 	if err != nil {
 		refuse("%v", err)
 		return
 	}
-	if reply.Sig, err = signPrelude(host, prelude.AgentSigContext, th); err != nil {
+	if reply.Sig, err = host.SignHelloReply(raw, reply.AgentKey, reply.Handle); err != nil {
 		refuse("host key signature: %v", err)
 		return
 	}
@@ -611,7 +716,7 @@ func (s *Server) serveNew(h *handler, stream net.Conn, hello *prelude.Hello, id 
 	}
 	_ = stream.SetDeadline(time.Time{})
 
-	e := &resumable{rc: NewResumableConn(), handle: string(handle), ended: make(chan string, 1),
+	e := &resumable{rc: NewResumableConn(), handle: string(handle), host: host, ownsHost: true, ended: make(chan string, 1),
 		resumeBinding: resumeBinding{token: token, subject: adm.Subject, kind: adm.Kind,
 			login: adm.Login, certKey: cert.Key.Marshal(), serial: serial}}
 	ch := &handler{stop: make(chan struct{}), handshaking: true, abort: func() { e.rc.End(errConnEnded) }}
@@ -632,14 +737,15 @@ func (s *Server) serveNew(h *handler, stream net.Conn, hello *prelude.Hello, id 
 }
 
 // serveResume runs a resume: the handle's connection, a resume certificate
-// for its original serial, subject and key signed by that key, a fresh
-// host-key-signed reply, then the token proof, before any byte is resent.
-func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, id [16]byte, serial uint64, clientAddr string) {
+// for its original serial, subject and key signed by that key, a fresh reply
+// signed on the connection's host context (raw is the resume as read), then
+// the token proof, before any byte is resent.
+func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw []byte, id [16]byte, serial uint64, clientAddr string) {
 	refuse := func(status uint32, format string, args ...any) {
 		s.log("session: resume refused: "+format, args...)
 		_ = writePrelude(stream, prelude.ResumeReply{Status: status})
 	}
-	host, device, err := s.hostIdentity()
+	_, device, err := s.hostIdentity()
 	if err != nil {
 		refuse(prelude.StatusRefused, "%v", err)
 		return
@@ -668,10 +774,14 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, id 
 	claimed := true
 	bound := rec
 	if rec == nil {
-		bound = &endRecord{resumeBinding: e.resumeBinding}
+		bound = &endRecord{resumeBinding: e.resumeBinding, host: e.host}
 		defer func() { s.endAttempt(e, claimed) }()
 	} else {
 		defer s.endRecordAttempt(rec)
+	}
+	if bound.host == nil {
+		refuse(prelude.StatusRefused, "the connection's host key context ended")
+		return
 	}
 	adm, err := s.withCARefresh(cert, func() (*admission, error) {
 		return verifyResumeCert(cert, s.caKeys(), device, serial, bound.serial, s.cfg.clock.Now())
@@ -706,7 +816,7 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, id 
 	}
 	reply := prelude.ResumeReply{Status: prelude.StatusOK, AgentKey: priv.PublicKey().Bytes(), Position: received}
 	th := prelude.Transcript(m.NoSig(), reply.NoSig())
-	if reply.Sig, err = signPrelude(host, prelude.AgentSigContext, th); err != nil {
+	if reply.Sig, err = bound.host.SignResumeReply(raw, reply.AgentKey, reply.Position); err != nil {
 		refuse(prelude.StatusRefused, "host key signature: %v", err)
 		return
 	}
@@ -735,7 +845,7 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, id 
 		// idle timer runs until readmit): its record answers the resume.
 		s.mu.Lock()
 		rec = s.recordLocked(handle)
-		s.mu.Unlock()
+		s.unlock()
 	}
 	if rec != nil {
 		s.answerRecord(stream, handle, rec, m.Close)
@@ -790,7 +900,7 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, id 
 	// answered as any verified resume of it; Install would close the stream.
 	s.mu.Lock()
 	r := s.recordLocked(handle)
-	s.mu.Unlock()
+	s.unlock()
 	if r != nil {
 		s.answerRecord(stream, handle, r, false)
 		return
@@ -808,7 +918,7 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, id 
 	// next lost stream starts a full one (release).
 	s.mu.Lock()
 	e.deadline = time.Time{}
-	s.mu.Unlock()
+	s.unlock()
 	if hook := afterResumeInstall.Load(); hook != nil {
 		(*hook)(e)
 	}
@@ -830,7 +940,7 @@ func (s *Server) readmit(e *resumable, a *connAdmission) bool {
 	s.mu.Lock()
 	e.admitted = a
 	c := e.conn
-	s.mu.Unlock()
+	s.unlock()
 	return c != nil && c.readmit(a)
 }
 
@@ -840,7 +950,7 @@ func (s *Server) readmit(e *resumable, a *connAdmission) bool {
 func (s *Server) settleResume(e *resumable) {
 	s.mu.Lock()
 	c := e.conn
-	s.mu.Unlock()
+	s.unlock()
 	if c != nil {
 		c.settleResume()
 	}
@@ -852,7 +962,7 @@ func (s *Server) settleResume(e *resumable) {
 func (s *Server) answerRecord(stream net.Conn, handle string, r *endRecord, closeConn bool) {
 	s.mu.Lock()
 	s.dropRecordLocked(handle, r)
-	s.mu.Unlock()
+	s.unlock()
 	if closeConn {
 		s.log("session: resume closed an ended connection")
 		_ = writePrelude(stream, prelude.ProofReply{Status: prelude.StatusOK})
@@ -866,14 +976,14 @@ func (s *Server) answerRecord(stream net.Conn, handle string, r *endRecord, clos
 func (s *Server) endRecordAttempt(r *endRecord) {
 	s.mu.Lock()
 	r.resuming = false
-	s.mu.Unlock()
+	s.unlock()
 }
 
 // recordProofFailed counts a failed proof against an end record; at
 // maxProofFailures the record is deleted.
 func (s *Server) recordProofFailed(handle string, r *endRecord) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	r.failures++
 	if r.failures >= maxProofFailures {
 		s.dropRecordLocked(handle, r)
@@ -884,7 +994,7 @@ func (s *Server) recordProofFailed(handle string, r *endRecord) {
 func (s *Server) mark(e *resumable, label string) {
 	s.mu.Lock()
 	c := e.conn
-	s.mu.Unlock()
+	s.unlock()
 	if c != nil {
 		c.markRecordings(label)
 	}
@@ -907,7 +1017,7 @@ func (s *Server) runStream(e *resumable, run func() AttachEnd) {
 func (s *Server) release(e *resumable) {
 	s.mu.Lock()
 	expire := s.releaseLocked(e)
-	s.mu.Unlock()
+	s.unlock()
 	if expire {
 		e.expire()
 	}
@@ -924,7 +1034,7 @@ func (s *Server) endAttempt(e *resumable, claimed bool) {
 		(*hook)()
 	}
 	expire := s.releaseLocked(e)
-	s.mu.Unlock()
+	s.unlock()
 	if expire {
 		e.expire()
 	}
@@ -963,7 +1073,7 @@ func (s *Server) releaseLocked(e *resumable) bool {
 				s.expireLocked(e)
 				e.stopTimer, e.timer = nil, nil
 			}
-			s.mu.Unlock()
+			s.unlock()
 			if expire {
 				e.expire()
 			}
@@ -990,7 +1100,7 @@ func (e *resumable) stopTimerLocked() {
 // running; the first connect's stream holds it (release).
 func (s *Server) addConn(e *resumable, h *handler) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	if s.closing > 0 {
 		return false
 	}
@@ -1017,7 +1127,7 @@ func (s *Server) beginResume(h *handler, handle string) (*resumable, *endRecord,
 		e.stopTimerLocked()
 	}
 	claimed, rec, status := s.claimLocked(h, handle, e)
-	s.mu.Unlock()
+	s.unlock()
 	if expired {
 		e.expire()
 	}
@@ -1058,7 +1168,7 @@ func (s *Server) claimLocked(h *handler, handle string, e *resumable) (*resumabl
 func (s *Server) unclaim(e *resumable) {
 	s.mu.Lock()
 	e.resuming = false
-	s.mu.Unlock()
+	s.unlock()
 }
 
 // decideEnd decides run's end of e for reason and reports whether e was
@@ -1066,7 +1176,7 @@ func (s *Server) unclaim(e *resumable) {
 // with; once decided, no later expiry records one.
 func (s *Server) decideEnd(e *resumable, reason string) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	detached := !e.rc.Attached()
 	if detached {
 		s.recordEndLocked(e, reason)
@@ -1095,7 +1205,7 @@ func (e *resumable) expire() {
 // section: resume_refused leaves no record, and neither does a later expiry.
 func (s *Server) proofFailed(e *resumable) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	e.failures++
 	if e.failures < maxProofFailures {
 		return false
@@ -1116,7 +1226,7 @@ func (s *Server) endAnswered(e *resumable, reason string) {
 func (s *Server) decideAnsweredEnd(e *resumable) {
 	s.mu.Lock()
 	e.endDecided = true
-	s.mu.Unlock()
+	s.unlock()
 }
 
 // serveConn runs one connection: the SSH handshake on its ResumableConn,
@@ -1135,7 +1245,7 @@ func (s *Server) serveConn(h *handler, e *resumable, id [16]byte, serial uint64,
 	handshake := time.AfterFunc(handshakeTimeout, func() { e.rc.End(errHandshakeTimeout) })
 	secret := &connSecret{}
 	defer secret.clear()
-	cfg, err := s.serverConfig(serial, secret, admitted, func(d time.Duration) { handshake.Reset(d) })
+	cfg, err := s.serverConfig(e.host, serial, secret, admitted, func(d time.Duration) { handshake.Reset(d) })
 	if err != nil {
 		handshake.Stop()
 		s.log("session: %v", err)
@@ -1175,7 +1285,12 @@ func (s *Server) removeConn(e *resumable, h *handler, stoppedBy string) {
 	delete(s.conns, e.handle)
 	e.removed = true
 	e.stopTimerLocked()
-	s.mu.Unlock()
+	// No end record took the host context: the connection's end ends it.
+	if e.ownsHost {
+		e.ownsHost = false
+		s.endLocked(e.host)
+	}
+	s.unlock()
 	_ = e.rc.Close()
 	select {
 	case <-e.rc.Done():
@@ -1202,19 +1317,19 @@ func (c *connSecret) clear() { clear(c.password) }
 // passwordPrompt is the one keyboard-interactive prompt of a password login.
 const passwordPrompt = "Windows password: "
 
-// serverConfig is one connection's SSH server configuration. Its callbacks
-// keep no state across connections. Userauth proves possession of the key of
-// admitted, the certificate the edge and the prelude admitted: the client may
-// present that key plain or in any certificate over it (OpenSSH presents the
-// certificate file it loaded before ssh-proxy started, which may predate a
-// certificate the proxy minted after a refusal). The identity is built from
-// admitted alone, verified again for the user at VerifiedPublicKeyCallback,
-// and returned as the connection's Permissions; nothing in the presented
-// certificate is trusted. For a password login that step is a partial
-// success whose only next method is one keyboard-interactive prompt, so the
-// prompt exists only after the key is proven; its answer goes to secret.
-func (s *Server) serverConfig(serial uint64, secret *connSecret, admitted *ssh.Certificate, rearmHandshake func(time.Duration)) (*ssh.ServerConfig, error) {
-	hostKey, device, err := s.hostIdentity()
+// serverConfig is one connection's SSH server configuration; its callbacks
+// keep no state across connections. Userauth proves possession of admitted's
+// key, the certificate the edge and the prelude admitted. The client may
+// present that key plain or in any certificate over it: OpenSSH presents the
+// certificate it loaded before ssh-proxy started, which may predate one the
+// proxy minted after a refusal. The identity comes from admitted alone,
+// verified again for the user; nothing in the presented certificate is
+// trusted. A password login then gets one keyboard-interactive prompt, which
+// exists only after key possession is proven; root logs the login on with the
+// answer (HostContext.Logon). The agent zeroes its copy after the handoff; the
+// copy inside x/crypto's answer strings cannot be zeroed.
+func (s *Server) serverConfig(host HostContext, serial uint64, secret *connSecret, admitted *ssh.Certificate, rearmHandshake func(time.Duration)) (*ssh.ServerConfig, error) {
+	_, device, err := s.hostIdentity()
 	if err != nil {
 		return nil, err
 	}
@@ -1264,7 +1379,7 @@ func (s *Server) serverConfig(serial uint64, secret *connSecret, admitted *ssh.C
 			}}
 		},
 	}
-	cfg.AddHostKey(hostKey)
+	cfg.AddHostKey(host.HostSigner())
 	return cfg, nil
 }
 
@@ -1332,7 +1447,7 @@ func (s *Server) withCARefresh(cert *ssh.Certificate, verify func() (*admission,
 func (s *Server) keyRefreshContext() (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(context.Background(), keyRefreshTimeout)
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	if s.closing > 0 {
 		cancel()
 		return ctx, cancel
@@ -1344,7 +1459,7 @@ func (s *Server) keyRefreshContext() (context.Context, context.CancelFunc) {
 	return ctx, func() {
 		s.mu.Lock()
 		delete(s.refreshes, &cancel)
-		s.mu.Unlock()
+		s.unlock()
 		cancel()
 	}
 }
@@ -1456,7 +1571,7 @@ func (s *Server) logMessages(login string, msgs []string) {
 // maxHandshakes counted it refuses h; logIt is true at most once a second.
 func (s *Server) register(h *handler) (ok, logIt bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	if s.handshakes >= maxHandshakes {
 		now := s.cfg.clock.Now()
 		if now.Sub(s.capLogged) < time.Second {
@@ -1483,7 +1598,7 @@ func (s *Server) endCountLocked(h *handler) {
 // decision ends its count here.
 func (s *Server) unregister(h *handler) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	s.endCountLocked(h)
 	delete(s.handlers, h)
 	if len(s.handlers) == 0 && s.drained != nil {
@@ -1497,7 +1612,7 @@ func (s *Server) unregister(h *handler) {
 // caller clears its own deadline.
 func (s *Server) endHandshake(h *handler) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	if h.stopped {
 		return false
 	}
@@ -1509,7 +1624,7 @@ func (s *Server) endHandshake(h *handler) bool {
 // has stopped h. A slot taken ends h's handshake count.
 func (s *Server) takeSlot(h *handler) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	if s.closing > 0 || h.stopped || s.sessions >= maxSessions {
 		return false
 	}
@@ -1520,7 +1635,7 @@ func (s *Server) takeSlot(h *handler) bool {
 
 func (s *Server) releaseSlot() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	s.sessions--
 }
 
@@ -1562,11 +1677,11 @@ func (s *Server) shutdown(ctx context.Context, reason string) error {
 		}
 		drained = s.drained
 	}
-	s.mu.Unlock()
+	s.unlock()
 	defer func() {
 		s.mu.Lock()
 		s.closing--
-		s.mu.Unlock()
+		s.unlock()
 	}()
 	if drained == nil {
 		return nil
@@ -1729,7 +1844,7 @@ func (s *Server) run(h *handler, sc *ssh.ServerConn, chans <-chan ssh.NewChannel
 		c.adm.Store(adm)
 	}
 	e.conn = c
-	s.mu.Unlock()
+	s.unlock()
 	c.active()
 	clientDone := make(chan struct{})
 	wg.Go(func() {

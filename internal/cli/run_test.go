@@ -29,7 +29,7 @@ func TestRunRefusesWhenNoDeviceCanStart(t *testing.T) {
 	base := t.TempDir()
 	store := &identity.Store{Root: filepath.Join(base, "identity"), Base: base, BaseChosen: true}
 	missing := config.LocalDevice{Identity: identity.Ref{Team: "01kpq7x2abcd34", Kind: identity.KindDevice, Identity: "factory.gw-01"}}
-	if err := serveDevices(context.Background(), "test", store, []config.LocalDevice{missing}, true, false, nil); !errors.Is(err, errNoDeviceStarts) {
+	if err := serveDevices(context.Background(), "test", custodyHome(t, testHome(t, store)), []config.LocalDevice{missing}, true, false, nil); !errors.Is(err, errNoDeviceStarts) {
 		t.Fatalf("serveDevices = %v, want errNoDeviceStarts", err)
 	}
 }
@@ -75,8 +75,22 @@ func TestReloadWaitsForTheAgentToRun(t *testing.T) {
 }
 
 // storeDeviceCredential writes a device credential for ref into store as the
-// store lays it out (meta.json, certificate and key files).
+// store lays it out (meta.json, certificate and key files), serial 2a.
 func storeDeviceCredential(t *testing.T, store *identity.Store, ref identity.Ref, region string) {
+	t.Helper()
+	writeDeviceCredential(t, store, ref, region, 0x2a, "meta.json", "")
+}
+
+// storePendingRenewal writes a pending renewal of ref's credential 2a into
+// store (pending.json, certificate and key files), serial 2b.
+func storePendingRenewal(t *testing.T, store *identity.Store, ref identity.Ref, region string) {
+	t.Helper()
+	writeDeviceCredential(t, store, ref, region, 0x2b, "pending.json", "2a")
+}
+
+// writeDeviceCredential writes a self-signed device certificate with serial,
+// its key, and their metadata as metaFile; renewedFrom marks a pending renewal.
+func writeDeviceCredential(t *testing.T, store *identity.Store, ref identity.Ref, region string, serial int64, metaFile, renewedFrom string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -88,7 +102,7 @@ func storeDeviceCredential(t *testing.T, store *identity.Store, ref identity.Ref
 	}
 	notAfter := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
 	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
-		SerialNumber: big.NewInt(0x2a), NotBefore: time.Now().Add(-time.Minute), NotAfter: notAfter, URIs: []*url.URL{spiffe},
+		SerialNumber: big.NewInt(serial), NotBefore: time.Now().Add(-time.Minute), NotAfter: notAfter, URIs: []*url.URL{spiffe},
 	}, &x509.Certificate{SerialNumber: big.NewInt(1)}, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)
@@ -97,11 +111,12 @@ func storeDeviceCredential(t *testing.T, store *identity.Store, ref identity.Ref
 	if err != nil {
 		t.Fatal(err)
 	}
+	hex := big.NewInt(serial).Text(16)
 	meta := identity.Meta{
 		Identity: ref.Identity, Team: ref.Team, Kind: ref.Kind, SpiffeID: spiffe.String(),
-		Key:  identity.KeyRef{Backing: identity.BackingFile, File: "key-2a.pem"},
-		Cert: "cert-2a.pem", Source: identity.SourceToken, APIURL: "https://api.localport.io",
-		Serial: "2a", NotAfter: notAfter, UpdatedAt: time.Now().UTC(),
+		Key:  identity.KeyRef{Backing: identity.BackingFile, File: "key-" + hex + ".pem"},
+		Cert: "cert-" + hex + ".pem", Source: identity.SourceToken, APIURL: "https://api.localport.io",
+		Serial: hex, NotAfter: notAfter, UpdatedAt: time.Now().UTC(), RenewedFrom: renewedFrom,
 		Device: &identity.DeviceInfo{Host: "gw-01-factory.eu.localport.dev", Region: region},
 	}
 	raw, err := json.Marshal(meta)
@@ -110,9 +125,9 @@ func storeDeviceCredential(t *testing.T, store *identity.Store, ref identity.Ref
 	}
 	dir := store.Dir(ref)
 	for name, body := range map[string][]byte{
-		"meta.json":   raw,
-		"cert-2a.pem": pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
-		"key-2a.pem":  pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
+		metaFile:               raw,
+		"cert-" + hex + ".pem": pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		"key-" + hex + ".pem":  pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
 	} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
@@ -130,7 +145,8 @@ func TestDeviceSpecCarriesTheStoredDevice(t *testing.T) {
 	ref := identity.Ref{Team: "01kpq7x2abcd34", Kind: identity.KindDevice, Identity: "tun12345.gw-01"}
 	storeDeviceCredential(t, store, ref, "eu")
 	d := config.LocalDevice{Identity: ref, Host: "10.0.0.5", Enable: []config.Capability{config.CapabilityTerminal}, Logins: []string{"pi"}}
-	spec, renews, err := deviceSpec(store, d, sessionProbe{}, func(string) {})
+	home := custodyHome(t, testHome(t, store))
+	spec, err := deviceSpec(heldTestDevice(t, home, ref), d, sessionProbe{}, func(string) {})
 	if err != nil {
 		t.Fatalf("deviceSpec = %v", err)
 	}
@@ -140,8 +156,8 @@ func TestDeviceSpecCarriesTheStoredDevice(t *testing.T) {
 	if len(spec.Capabilities) != 1 || spec.Capabilities[0] != "terminal" || len(spec.Logins) != 1 || spec.Logins[0] != "pi" {
 		t.Fatalf("spec capabilities=%v logins=%v", spec.Capabilities, spec.Logins)
 	}
-	if spec.Credential == nil || !renews {
-		t.Fatalf("credential=%v renews=%v, want a registrar over a renewable credential", spec.Credential, renews)
+	if spec.Credential == nil {
+		t.Fatal("no registrar for the device credential")
 	}
 }
 
@@ -160,10 +176,9 @@ func TestSystemRunNeedsPrivilege(t *testing.T) {
 	}
 }
 
-// Root opens the control endpoint only for a run that gets past its flags to
-// serve in the foreground: a help request or a flag error ends it first,
-// --service runs as the device service, and a flag value is never taken for a
-// flag.
+// Root opens the control endpoint only for a run that serves in the
+// foreground: not for help, a flag error or --service. A flag value is never
+// taken for a flag.
 func TestRunServesInForeground(t *testing.T) {
 	for _, c := range []struct {
 		args []string

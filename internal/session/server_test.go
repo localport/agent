@@ -196,6 +196,8 @@ type sshFixture struct {
 	device   Device
 	hostKey  ssh.PublicKey
 	events   chan string
+	// contexts are the host contexts the server opened.
+	contexts *testHostContexts
 	// clientAddr is the notice's client address dial serves streams with.
 	clientAddr string
 	// clientConn, when set, wraps the client side of each stream dial makes.
@@ -220,9 +222,15 @@ func newSSHFixture(t *testing.T, edit func(*ServerConfig)) *sshFixture {
 	f := &sshFixture{launcher: newFakeLauncher(), ca: ca, events: make(chan string, 64),
 		device: Device{Prefix: "gw-01", SPKISHA256: SPKIHash(leaf.RawSubjectPublicKeyInfo)}}
 	f.hostKey, _ = ssh.NewPublicKey(&key.PublicKey)
+	hostSigner, err := ssh.NewSignerFromSigner(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.contexts = &testHostContexts{t: t, signer: hostSigner}
 	cfg := ServerConfig{
 		Prefix:       "gw-01",
 		Certificate:  func() (*tls.Certificate, bool) { return tlsCert, true },
+		OpenContext:  func(*x509.Certificate) (HostContext, error) { return f.contexts.open() },
 		CAKeys:       func() []ed25519.PublicKey { return []ed25519.PublicKey{caPub} },
 		Capabilities: []string{"terminal"},
 		Logins:       []string{testLogin},
@@ -1459,7 +1467,7 @@ func TestHandshakeCap(t *testing.T) {
 	_ = client
 }
 
-// A stream that sends no prelude within handshakeTimeout releases its count.
+// A stream that sends no prelude within the handshake timeout frees its count.
 func TestHandshakeTimeoutReleasesTheCount(t *testing.T) {
 	old := handshakeTimeout
 	handshakeTimeout = time.Second

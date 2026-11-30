@@ -201,18 +201,7 @@ func TestRenewalStartedBeforeAHintDoesNotSettleIt(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	r := &Renewer{Store: store, Ref: deviceRef}
-	cur, err := store.Load(deviceRef)
-	if err != nil {
-		t.Fatal(err)
-	}
-	release, held, err := r.lock()
-	if err != nil || !held {
-		t.Fatalf("lock: held=%v err=%v", held, err)
-	}
-	_, err = r.renewLocked(context.Background(), &Client{BaseURL: srv.URL, HTTP: srv.Client()}, cur)
-	release()
-	if err != nil {
+	if _, err := renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()}); err != nil {
 		t.Fatal(err)
 	}
 	assertKIDs(t, keys, nil, []string{"k1"})

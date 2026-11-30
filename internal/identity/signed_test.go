@@ -141,6 +141,81 @@ func TestKeySetVerification(t *testing.T) {
 
 func slicesClone(b []byte) []byte { return append([]byte(nil), b...) }
 
+// verifyDeviceCert accepts only the test root's device-cert document for the
+// device and the exact leaf, reached from the pin.
+func TestDeviceCertVerification(t *testing.T) {
+	ref := deviceRef
+	ca := newTestCA(t)
+	certPEM := ca.sign(t, &testKey(t).PublicKey, time.Now().Add(-time.Minute), time.Now().Add(time.Hour))
+	leaf, err := leafOf(certPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherLeaf, err := leafOf(ca.sign(t, &testKey(t).PublicKey, time.Now().Add(-time.Minute), time.Now().Add(time.Hour)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, 32))
+	fresh := freshDocument(KindDeviceCert, ref.Team, ref.String(), appendField(nil, leaf.Raw))
+	withDoc := func(priv ed25519.PrivateKey, edit func(*Document)) *SignedDocument {
+		d := fresh
+		edit(&d)
+		sd := signDocument(priv, d)
+		return &sd
+	}
+	keep := func(*Document) {}
+	cases := []struct {
+		name   string
+		signed *SignedDocument
+		pin    string
+		want   error
+	}{
+		{"valid", withDoc(testRootPriv, keep), testRootPin, nil},
+		{"missing", nil, testRootPin, ErrSignedDocument},
+		{"another certificate", withDoc(testRootPriv, func(d *Document) { d.Payload = appendField(nil, otherLeaf.Raw) }), testRootPin, ErrSignedDocument},
+		{"another device", withDoc(testRootPriv, func(d *Document) { d.Subject = ref.Team + "/device/other.gw-02" }), testRootPin, ErrSignedDocument},
+		{"another team", withDoc(testRootPriv, func(d *Document) { d.Team = "otherteam0001" }), testRootPin, ErrSignedDocument},
+		{"another kind", withDoc(testRootPriv, func(d *Document) { d.Kind = KindMint }), testRootPin, ErrSignedDocument},
+		{"signed by another key", withDoc(other, keep), testRootPin, ErrSignedDocument},
+		{"trailing payload bytes", withDoc(testRootPriv, func(d *Document) { d.Payload = append(appendField(nil, leaf.Raw), 0) }), testRootPin, ErrSignedDocument},
+		{"other pinned root", withDoc(testRootPriv, keep), Pin(other.Public().(ed25519.PublicKey)), ErrSigningRootUntrusted},
+	}
+	for _, c := range cases {
+		err := verifyDeviceCert(testRootAnswer(), c.signed, ref, c.pin, leaf.Raw, time.Now())
+		if c.want == nil {
+			if err != nil {
+				t.Errorf("%s: %v; want nil", c.name, err)
+			}
+			continue
+		}
+		if !errors.Is(err, c.want) {
+			t.Errorf("%s: %v; want %v", c.name, err, c.want)
+		}
+	}
+}
+
+// A device renewal answer without a device-cert document, or with one for
+// another certificate, is refused and leaves no pending credential.
+func TestDeviceRenewalWithoutAValidDeviceCertStoresNothing(t *testing.T) {
+	for name, signed := range map[string]any{
+		"missing":             nil,
+		"another certificate": signedDeviceCert(deviceRef, newTestCA(t).sign(t, &testKey(t).PublicKey, time.Now().Add(-time.Minute), time.Now().Add(time.Hour))),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ca := newTestCA(t)
+			store, _ := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
+			srv, _ := renewServerWith(t, ca, nil, map[string]any{"signed": signed})
+			r := &Renewer{Device: NewCustodyDevice(newStoreHolder(t, store), deviceRef), Ref: deviceRef, Client: &Client{BaseURL: srv.URL, HTTP: srv.Client()}}
+			if _, err := r.RenewOnce(context.Background()); !errors.Is(err, ErrSignedDocument) {
+				t.Fatalf("RenewOnce = %v, want ErrSignedDocument", err)
+			}
+			if _, err := store.LoadPending(deviceRef); !errors.Is(err, ErrNoPending) {
+				t.Fatalf("LoadPending = %v, want ErrNoPending", err)
+			}
+		})
+	}
+}
+
 // Replace refuses a lower version, writes nothing for an equal one, refuses a
 // root that does not chain from the stored one, and accepts a rotated root
 // verified from the stored pin.

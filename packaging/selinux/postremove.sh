@@ -8,6 +8,6 @@ if [ "$1" -eq 0 ]; then
 	if selinuxenabled; then
 		load_policy
 		restorecon -i -R /usr/bin/localport /usr/bin/localport-session \
-			/etc/localport-device /run/localport
+			/etc/localport-device /var/lib/localport /run/localport
 	fi
 fi

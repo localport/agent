@@ -3,7 +3,10 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"crypto"
+	"crypto/rand"
 	"errors"
 	"io"
 	"net"
@@ -15,12 +18,13 @@ import (
 
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 )
 
-// fakeEndpoint is a listening socket standing in for the control endpoint;
-// closed records whether run.lock was still held when root closed it, and
-// starting whether root answers that the run is starting.
+// fakeEndpoint is a listening socket standing in for the control endpoint. It
+// records whether run.lock was held when root began answering `starting` and
+// when root closed it.
 type fakeEndpoint struct {
 	ln          *net.UnixListener
 	file        *os.File
@@ -160,6 +164,78 @@ func TestRelayedChildUsesTheInheritedLockAndSocket(t *testing.T) {
 	}
 }
 
+// The relayed child reaches root's holder of the system store through the
+// broker: its watch answers a stored device's material and a TLS signature
+// with that device's key completes, with no installed launcher.
+func TestRelayedChildWatchesAndSignsThroughTheParent(t *testing.T) {
+	file := asRoot(t, &fakeManager{})
+	store, err := identity.SystemStore(file.Base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := identity.Ref{Team: "01kpq7x2abcd34", Kind: identity.KindDevice, Identity: "tun12345.gw-01"}
+	storeDeviceCredential(t, store, ref, "eu")
+	var watchErr, signErr error
+	var watched int
+	relayedRunSeams(t, file, func(extra []*os.File) error {
+		open, err := launcher.BrokerOpenerOn(extra[2])
+		if err != nil {
+			watchErr = err
+			return nil
+		}
+		links := launcher.NewDeviceLinks(open)
+		defer links.Close()
+		changes, err := links.Watch([]launcher.WatchedDevice{{Device: ref.String()}})
+		if watchErr = err; err != nil {
+			return nil
+		}
+		watched = len(changes)
+		if watched != 1 {
+			return nil
+		}
+		leaf, err := changes[0].Material.Current.Leaf()
+		if signErr = err; err != nil {
+			return nil
+		}
+		content := append(bytes.Repeat([]byte{' '}, 64), "TLS 1.3, client CertificateVerify\x00"...)
+		content = append(content, make([]byte, 32)...)
+		_, signErr = links.TLSSigner(leaf).(crypto.MessageSigner).SignMessage(rand.Reader, content, crypto.SHA256)
+		return nil
+	})
+	if err := runRunAsAgent([]string{"run"}, nil, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if watchErr != nil || watched != 1 {
+		t.Fatalf("the child's watch through the broker = %d changes, %v; want the stored device", watched, watchErr)
+	}
+	if signErr != nil {
+		t.Fatalf("a signature through the parent = %v", signErr)
+	}
+}
+
+// A relayed child whose broker descriptor is not root's monitor broker is
+// refused AgentChildOnly before it serves a device.
+func TestRelayedChildWithoutTheBrokerIsRefused(t *testing.T) {
+	asRoot(t, &fakeManager{})
+	prevChild, prevBrokerFD := asAgentChild, monitorBrokerFD
+	t.Cleanup(func() { asAgentChild, monitorBrokerFD = prevChild, prevBrokerFD })
+	asAgentChild = true
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	defer r.Close()
+	dup, err := unix.Dup(int(r.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	monitorBrokerFD = uintptr(dup)
+	if _, err := currentInvoker(true).withCustody(false); !errors.Is(err, errcode.New(errcode.AgentChildOnly)) {
+		t.Fatalf("custody over a pipe as the broker = %v, want AG039", err)
+	}
+}
+
 // Root takes run.lock before it opens the control endpoint, answers that the
 // run is starting under the lock, stops answering before the child starts,
 // passes the listening socket and a copy of the lock the child can adopt, and
@@ -171,13 +247,22 @@ func TestRelayedRunPassesTheEndpointUnderTheRunLock(t *testing.T) {
 	listening, rootAnswering := false, false
 	var ep **fakeEndpoint
 	var opened *int
+	var open launcher.MonitorOpener
+	var brokered error
 	opened, ep = relayedRunSeams(t, file, func(extra []*os.File) error {
-		if len(extra) != 2 {
-			t.Fatalf("child got %d descriptors, want the socket and run.lock", len(extra))
+		if len(extra) != 3 {
+			t.Fatalf("child got %d descriptors, want the socket, run.lock and the monitor broker", len(extra))
 		}
 		listening = extra[0] == (*ep).file
 		rootAnswering = (*ep).starting
 		adopted = config.AdoptRunLock(file, extra[1])
+		// The broker answers with a monitor connection to root's holder.
+		if open, brokered = launcher.BrokerOpenerOn(extra[2]); brokered == nil {
+			var m *launcher.Monitor
+			if m, brokered = open(context.Background()); brokered == nil {
+				brokered = m.Close()
+			}
+		}
 		return nil
 	})
 
@@ -186,6 +271,12 @@ func TestRelayedRunPassesTheEndpointUnderTheRunLock(t *testing.T) {
 	}
 	if *opened != 1 || !listening || adopted != nil {
 		t.Fatalf("opened %d, socket passed %v, adopt run.lock: %v; want one endpoint passed with an adoptable run.lock", *opened, listening, adopted)
+	}
+	if brokered != nil {
+		t.Fatalf("a monitor connection through the broker = %v", brokered)
+	}
+	if _, err := open(context.Background()); err == nil {
+		t.Fatal("the broker opened a connection after the child exited")
 	}
 	if !(*ep).heldAtStart || rootAnswering {
 		t.Fatalf("root answered starting under run.lock %v, still answering when the child started %v; want under the lock and stopped before the child", (*ep).heldAtStart, rootAnswering)

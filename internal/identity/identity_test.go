@@ -742,12 +742,7 @@ func TestDeviceRenewRefusalNamesANewJoinCommand(t *testing.T) {
 	defer srv.Close()
 	client := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
 	leaf := selfSigned(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/device/tun12345.gw-01")
-	cur := &Material{
-		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}),
-		Key:     fileKey{testKey(t)},
-		Meta:    Meta{Identity: "tun12345.gw-01", Kind: KindDevice, Source: SourceToken},
-	}
-	_, err := client.Renew(context.Background(), cur)
+	_, err := client.RenewDevice(context.Background(), leaf, []byte("csr"), func() ([]byte, error) { return []byte("proof"), nil })
 	text, _ := errcode.Render(err)
 	if !strings.Contains(text, errcode.NewJoinCommand) || !strings.Contains(text, "[SE031]") {
 		t.Fatalf("Render = %q, want the server code and the join command remedy", text)

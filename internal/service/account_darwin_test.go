@@ -16,14 +16,13 @@ const (
 	listGroups = dsclPath + " . -list /Groups PrimaryGroupID"
 )
 
-// noIdentityDir makes createAccount see no identity directory until the test
-// ends.
-func noIdentityDir(t *testing.T) { withIdentityDirOwner(t, ownerIDs{}, false) }
+// noStateDir makes createAccount see no agent state directory until the test ends.
+func noStateDir(t *testing.T) { withStateDirOwner(t, ownerIDs{}, false) }
 
-func withIdentityDirOwner(t *testing.T, owner ownerIDs, found bool) {
-	prev := identityDirOwner
-	identityDirOwner = func(string) (ownerIDs, bool) { return owner, found }
-	t.Cleanup(func() { identityDirOwner = prev })
+func withStateDirOwner(t *testing.T, owner ownerIDs, found bool) {
+	prev := stateDirOwner
+	stateDirOwner = func(string) (ownerIDs, bool) { return owner, found }
+	t.Cleanup(func() { stateDirOwner = prev })
 }
 
 // createAccount writes exactly the role-account record with dscl, under the
@@ -31,7 +30,7 @@ func withIdentityDirOwner(t *testing.T, owner ownerIDs, found bool) {
 // sysadminctl. A group named like the account keeps its gid: createAccount
 // does not create or renumber it and gives the user that gid.
 func TestCreateAccountWritesTheRoleAccountShape(t *testing.T) {
-	noIdentityDir(t)
+	noStateDir(t)
 	usr := dsclPath + " . -create /Users/" + AgentAccount
 	group := dsclPath + " . -create /Groups/" + AgentAccount
 	userSteps := func(gid string) []string {
@@ -58,7 +57,7 @@ func TestCreateAccountWritesTheRoleAccountShape(t *testing.T) {
 		}, userSteps("450")...)},
 	} {
 		r := &recorder{out: map[string]string{listUsers: "root 0\n_www 70\n", listGroups: tc.groups}}
-		if err := createAccount(context.Background(), r.run, agentAccount, "/identity"); err != nil {
+		if err := createAccount(context.Background(), r.run, agentAccount, "/state"); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if want := append([]string{listUsers, listGroups}, tc.want...); !slices.Equal(r.calls, want) {
@@ -67,12 +66,12 @@ func TestCreateAccountWritesTheRoleAccountShape(t *testing.T) {
 	}
 }
 
-// A recreated account takes the identity directory's ids, so the
-// credentials in it keep their owner.
-func TestCreateAccountReusesTheIdentityDirOwner(t *testing.T) {
-	withIdentityDirOwner(t, ownerIDs{uid: 480, gid: 480}, true)
+// A recreated account takes the agent state directory's ids, so the spool
+// and pins in it keep their owner.
+func TestCreateAccountReusesTheStateDirOwner(t *testing.T) {
+	withStateDirOwner(t, ownerIDs{uid: 480, gid: 480}, true)
 	r := &recorder{out: map[string]string{listUsers: "root 0\n", listGroups: "wheel 0\n"}}
-	if err := createAccount(context.Background(), r.run, agentAccount, "/identity"); err != nil {
+	if err := createAccount(context.Background(), r.run, agentAccount, "/state"); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
@@ -291,9 +290,9 @@ func TestCreateGroup(t *testing.T) {
 	}
 }
 
-// The session account owns no directory, so it never takes the identity directory's ids.
+// The session account owns no directory, so it never takes the state directory's ids.
 func TestCreateSessionAccountTakesFreshIDs(t *testing.T) {
-	withIdentityDirOwner(t, ownerIDs{uid: 480, gid: 480}, true)
+	withStateDirOwner(t, ownerIDs{uid: 480, gid: 480}, true)
 	r := &recorder{out: map[string]string{listUsers: "root 0\n", listGroups: "wheel 0\n"}}
 	if err := createAccount(context.Background(), r.run, sessionAccount, ""); err != nil {
 		t.Fatal(err)

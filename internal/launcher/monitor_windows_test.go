@@ -3,15 +3,13 @@
 package launcher
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
 	"os"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/windows"
-
-	"github.com/localport/agent/internal/identity"
 )
 
 // serveMonitorPipe serves a launcher with key on a test pipe; clientSID, when
@@ -55,12 +53,13 @@ func TestMonitorOverThePipe(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	nonce := bytes.Repeat([]byte{1}, 32)
-	sig, err := m.SignKeyFetch(key.Leaf, nonce)
+	req := tlsRequest(key.Leaf)
+	sig, err := m.signature(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	verifyDigest(t, "key fetch", key, identity.DeviceKeysDigest(nonce, key.Leaf.SerialNumber.Text(16)), sig)
+	sum := sha256.Sum256(req.TLS.Content)
+	verifyDigest(t, "TLS signature", key, sum[:], sig)
 }
 
 // Serve returns at shutdown only after a monitor request in flight finished.
@@ -80,7 +79,7 @@ func TestMonitorEndsAtLauncherShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	go func() { _, _ = m.SignKeyFetch(key.Leaf, make([]byte, 32)) }()
+	go func() { _, _ = m.signature(tlsRequest(key.Leaf)) }()
 	<-keys.entered
 	cancel()
 	select {

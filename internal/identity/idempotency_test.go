@@ -128,7 +128,8 @@ func TestEveryCreatingCallResendsItsKey(t *testing.T) {
 			return err
 		}},
 		{"device renew", "/v1/devices/renew", func(t *testing.T, c *Client) error {
-			_, err := c.Renew(context.Background(), renewable(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/device/tun12345.gw-01", KindDevice))
+			leaf := selfSigned(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/device/tun12345.gw-01")
+			_, err := c.RenewDevice(context.Background(), leaf, []byte("csr"), func() ([]byte, error) { return []byte("proof"), nil })
 			return err
 		}},
 	}

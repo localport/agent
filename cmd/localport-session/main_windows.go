@@ -21,6 +21,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/service"
@@ -113,6 +114,10 @@ func runLauncher(ctx context.Context, running func(), logger *log.Logger) error 
 	if err != nil {
 		return err
 	}
+	store, err := identity.SystemStore(file.Base)
+	if err != nil {
+		return err
+	}
 	ln, err := launcher.ListenPipe(agent)
 	if err != nil {
 		return err
@@ -141,7 +146,8 @@ func runLauncher(ctx context.Context, running func(), logger *log.Logger) error 
 		Probe: func() launcher.Probe {
 			return launcher.Probe{PAM: false, FullDiskAccess: launcher.FullDiskAccessUnknown, S4U: s4u.Load().(string)}
 		},
-		Log: logger.Printf,
+		Holder: launcher.NewStoreHolder(store, logger.Printf),
+		Log:    logger.Printf,
 	}
 	// The status endpoint never stops the launcher: a failure is logged and
 	// session requests keep being served.

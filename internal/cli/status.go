@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/localport/agent/internal/config"
-	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/service"
@@ -33,12 +32,8 @@ func runStatus(args []string) error {
 }
 
 func printStatus(ctx context.Context, w io.Writer) error {
-	// Root's status prints these itself (runRootStatus): the account check
-	// reads /etc/shadow, which the agent account cannot.
-	if !asAgentChild {
-		if err := printStatusHeader(ctx, w); err != nil {
-			return err
-		}
+	if err := printStatusHeader(ctx, w); err != nil {
+		return err
 	}
 	return printStatusDevices(ctx, w)
 }
@@ -80,26 +75,19 @@ func printStatusDevices(ctx context.Context, w io.Writer) error {
 	if docErr != nil && len(cfg.Devices) > 0 {
 		fmt.Fprintf(w, "states     %s; showing the config's\n", statusUnavailable(docErr))
 	}
-	// Tombstones are readable only where the store is: in process, or as the
-	// agent account root's status runs as. An unprivileged reader of the
-	// system config has its own store, which holds none of these devices.
-	var store *identity.Store
-	if who := currentInvoker(false); !needsAgentChild(file) && who.privileged {
-		store, _ = who.store()
-	}
 	for _, d := range cfg.Devices {
 		enable := make([]string, len(d.Enable))
 		for i, c := range d.Enable {
 			enable[i] = string(c)
 		}
 		fmt.Fprintf(w, "device     %s\n  state    %s\n  enable   %s\n  logins   %s\n  session_account %t\n",
-			d.Identity, deviceState(doc, store, d), listOrNone(enable), listOrNone(d.Logins), d.SessionAccount)
+			d.Identity, deviceState(doc, d), listOrNone(enable), listOrNone(d.Logins), d.SessionAccount)
 		if len(d.PasswordLogins) > 0 {
 			fmt.Fprintf(w, "  password_logins %s\n", listOrNone(d.PasswordLogins))
 		}
 	}
-	if asAgentChild {
-		// Root's status runs here as the agent account, which owns the keys.
+	if privilegedProcess() {
+		// Root or an elevated Administrator owns the system store.
 		printFingerprints(w, cfg.Devices)
 	}
 	if runtime.GOOS == "windows" {
@@ -200,17 +188,11 @@ func printAccount(ctx context.Context, w io.Writer) {
 }
 
 // deviceState is d's state from the service's document when it reports d,
-// else from disk: removed (a tombstone and no credential, when store is
-// readable), paused, or configured.
-func deviceState(doc *status.Document, store *identity.Store, d config.LocalDevice) string {
+// else from the config: paused or configured.
+func deviceState(doc *status.Document, d config.LocalDevice) string {
 	if doc != nil {
 		if row := rowOf(doc, d.Identity); row != nil {
 			return describeRow(row)
-		}
-	}
-	if store != nil {
-		if f := storeFact(store, d.Identity); f.Removed != "" {
-			return describeRow(&status.Device{State: status.StateRemoved, Code: f.Removed})
 		}
 	}
 	if d.Paused {
@@ -248,19 +230,13 @@ func describeRow(row *status.Device) string {
 	case status.StateParked:
 		return "stopped: " + refusal + "; fix the cause, then retry " + elevatedCommand("up")
 	case status.StateRemoved:
-		return "removed: " + refusal + " (removed or enrolled again); enrol it again " + elevatedCommand("up <join-token>")
+		return "removed: " + refusal + " (removed or enrolled again); its registration retries on its own" + retry + "; to replace its credential, enrol it again " + elevatedCommand("up <join-token>")
 	}
 	return security.SanitizeDisplay(row.State)
 }
 
 // statusReaders names who may read the device status.
 const statusReaders = "root or group " + security.StatusGroup + "; an elevated prompt on Windows"
-
-// rootStatusError is root's reason the status endpoint could not be read,
-// which root's status passes to the agent account's part.
-type rootStatusError string
-
-func (e rootStatusError) Error() string { return string(e) }
 
 // statusUnavailable explains a failed status read.
 func statusUnavailable(err error) string {
@@ -271,9 +247,6 @@ func statusUnavailable(err error) string {
 		return "this account may not read the device status (" + statusReaders + ")"
 	case errors.Is(err, launcher.ErrUnavailable):
 		return "status unavailable: the session launcher is not running"
-	}
-	if fromRoot, ok := errors.AsType[rootStatusError](err); ok {
-		return string(fromRoot)
 	}
 	return "status unavailable: " + userText(err)
 }

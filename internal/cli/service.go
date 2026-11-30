@@ -12,7 +12,6 @@ import (
 
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/errcode"
-	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/service"
 )
@@ -58,9 +57,9 @@ func runService(args []string) (err error) {
 	return uninstallService(who, *purge)
 }
 
-// installService installs or rewrites the device service for the devices
-// already in the local config, and starts it. It spends no token, so it
-// recovers from an install that failed after up enrolled.
+// installService installs or rewrites the device service for the devices in
+// the local config and starts it. It needs no token, so it recovers an install
+// that failed after up enrolled.
 func installService(who invoker) error {
 	unlock, err := lockServiceDefinitions(context.Background())
 	if err != nil {
@@ -159,14 +158,9 @@ func purgeSystemDevices(who invoker, m service.Manager, runLockWait time.Duratio
 	if err != nil {
 		return err
 	}
-	// As root on the system layout the agent account deletes the store's
-	// contents (runAsAgentAccount); root only removes the config.
-	viaChild := needsAgentChild(file)
-	var store *identity.Store
-	if !viaChild {
-		if store, err = who.store(); err != nil {
-			return err
-		}
+	home, err := who.deviceHome()
+	if err != nil {
+		return err
 	}
 	const stillValid = "  the device certificates stay valid until the devices are removed in the dashboard"
 	dir := filepath.Dir(file.Path)
@@ -202,10 +196,10 @@ func purgeSystemDevices(who invoker, m service.Manager, runLockWait time.Duratio
 		return errStoreNotPurged.With(err, "remove "+file.Path)
 	}
 	fmt.Fprintf(os.Stderr, "  deleted %s\n", file.Path)
-	if err := purgeDeviceStore(dir, viaChild, store); err != nil {
-		return err
+	if err := purgeStore(home); err != nil {
+		return errStoreNotPurged.With(err, "")
 	}
-	if viaChild {
+	if needsSystemLayout(file) {
 		if err := removeAgentDirs(file, service.AgentLogDir); err != nil {
 			return err
 		}
@@ -218,25 +212,6 @@ func purgeSystemDevices(who invoker, m service.Manager, runLockWait time.Duratio
 	}
 	fmt.Fprintf(os.Stderr, "  %s, %s and %s remain\n%s\n", file.LockPath(), file.RunLockPath(), dir, stillValid)
 	return nil
-}
-
-// purgeDeviceStore deletes the device credentials and the spool: in the
-// agent-account child when viaChild (nothing to do without an identity
-// directory), otherwise in store.
-func purgeDeviceStore(dir string, viaChild bool, store *identity.Store) error {
-	if !viaChild {
-		if err := purgeStore(store); err != nil {
-			return errStoreNotPurged.With(err, "")
-		}
-		return nil
-	}
-	idDir := filepath.Join(dir, "identity")
-	if _, err := os.Lstat(idDir); errors.Is(err, fs.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return errStoreNotPurged.With(err, "inspect "+idDir)
-	}
-	return runAsAgentAccount([]string{"purge"}, nil, os.Stdout)
 }
 
 func usageService() { fmt.Fprint(os.Stderr, serviceUsage) }

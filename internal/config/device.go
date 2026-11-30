@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/localport/agent/internal/agentaccount"
+
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/ports"

@@ -25,11 +25,15 @@ const (
 	minInterval = time.Minute
 )
 
-// Renewer keeps one credential fresh, driven by the renew_after the control
-// plane sets, so cadence changes without shipping a new agent.
+// Renewer keeps one credential fresh on the renew_after the control plane
+// sets. A consumer credential renews in this process from Store; a device
+// credential renews through its custody (Device) in the process that holds
+// the store, which keeps the key and stores the result.
 type Renewer struct {
-	Store *Store
-	Ref   Ref
+	// Store holds a consumer credential; Device is set instead for a device.
+	Store  *Store
+	Device *CustodyDevice
+	Ref    Ref
 	// OnEvent receives one line per notable transition. Optional.
 	OnEvent func(string)
 
@@ -43,9 +47,8 @@ type Renewer struct {
 	// deleted; the loop then ends.
 	OnRemoved func(*RemovedError)
 
-	// client replaces NewClient(APIURL) in RenewOnce and RenewPending. Tests set it to reach
-	// an httptest server.
-	client *Client
+	// Client, when set, replaces NewClient(APIURL); tests set it.
+	Client *Client
 }
 
 func (r *Renewer) lock() (release func(), held bool, err error) {
@@ -62,15 +65,19 @@ func (r *Renewer) log(format string, args ...any) {
 // credential's renewal lock; wait rather than renew beside it.
 var ErrRenewalInProgress = errcode.New(errcode.RenewalInProgress)
 
-// RenewOnce renews unconditionally and stores the result. A device credential
-// is renewed from its current certificate and stored as pending, replacing any
-// earlier pending one; Store.Promote makes it current.
+// RenewOnce renews now and stores the result. A device credential renews from
+// its current certificate and is stored as pending, replacing any earlier
+// one, until the holder's Promote; its result carries no key.
 //
-// One renewal at a time per credential, in and across processes, through the
-// credential's file lock: a `localport access` and a cron `localport identity
-// renew` are both legitimate writers, and renewing minutes apart orphans a
-// certificate against the live cap.
+// Renewals of one credential are serialized across processes by its file
+// lock: `localport access` and a cron `localport identity renew` both write,
+// and two renewals minutes apart orphan a certificate against the live cap.
+// A device's custody holds the lock from BeginRenewal until the answer is
+// stored or abandoned.
 func (r *Renewer) RenewOnce(ctx context.Context) (*Material, error) {
+	if r.Device != nil {
+		return r.renewDevice(ctx, false)
+	}
 	release, held, err := r.lock()
 	if err != nil {
 		return nil, err
@@ -84,7 +91,7 @@ func (r *Renewer) RenewOnce(ctx context.Context) (*Material, error) {
 	if err != nil {
 		return nil, err
 	}
-	client := r.client
+	client := r.Client
 	if client == nil {
 		if client, err = NewClient(cur.Meta.APIURL); err != nil {
 			return nil, err
@@ -93,136 +100,118 @@ func (r *Renewer) RenewOnce(ctx context.Context) (*Material, error) {
 	return r.renewLocked(ctx, client, cur)
 }
 
-// renewLocked renews cur through client and stores the result. The caller
-// holds the renewal lock.
+// renewLocked renews the consumer credential cur through client and stores
+// the result. The caller holds the renewal lock.
 func (r *Renewer) renewLocked(ctx context.Context, client *Client, cur *Material) (*Material, error) {
-	hintMark := r.keyHintMark()
 	next, err := client.Renew(ctx, cur)
-	if err != nil {
-		return nil, removedError(err, cur)
-	}
-	if cur.Meta.Kind != KindDevice {
-		if _, err := r.Store.saveLocked(next); err != nil {
-			return nil, err
-		}
-		return next, nil
-	}
-	ref, err := r.Store.savePending(next, cur.Meta.Serial)
 	if err != nil {
 		return nil, err
 	}
-	r.storeTicketKeys(ctx, ref, hintMark, next)
+	if _, err := r.Store.saveLocked(next); err != nil {
+		return nil, err
+	}
 	return next, nil
 }
 
-// keyHintMark is the hint mark of the identity's session CA keys, read
-// before a renewal request so the renewed set settles only earlier hints. It
-// is 0 for an identity that holds no session CA keys.
-func (r *Renewer) keyHintMark() uint64 {
-	keys, err := r.Store.TicketKeys(r.Ref)
-	if err != nil {
-		return 0
-	}
-	return keys.HintMark()
-}
-
-// storeTicketKeys verifies a device renewal's key set against the identity's
-// stored pin and stores it in its TicketKeys. The credential is already
-// stored, so a failure is logged and the renewal still succeeds; the next
-// renewal or key refresh stores the set once ticket_keys.json is readable.
-// Only ErrTicketKeysUnreadable is logged with the file remedy. The caller
-// holds the renewal lock, which may be held while taking the key lock.
-func (r *Renewer) storeTicketKeys(ctx context.Context, ref Ref, hintMark uint64, next *Material) {
-	if next.keySet == nil {
-		return
-	}
-	keys, err := r.Store.TicketKeys(ref)
-	var pin string
-	if err == nil {
-		pin, err = keys.Pin()
-	}
-	var set *DeviceKeys
-	if err == nil {
-		set, err = next.keySet.verify(ref, pin, nil, time.Now())
-	}
-	if err == nil {
-		err = keys.Replace(ctx, hintMark, *set)
-	}
-	switch {
-	case errors.Is(err, ErrTicketKeysUnreadable):
-		r.log("identity: renewed %s, but its session CA keys were not stored: %v; %s", ref, err, ticketKeysRemedy)
-	case err != nil:
-		r.log("identity: renewed %s, but its session CA keys were not stored: %v", ref, err)
-	}
-}
-
-// RenewPending renews a device's pending credential from its own key and
-// stores the result as the new pending one. The device runs it when the edge
-// refuses the pending certificate as neither current nor pending. It returns
-// ErrNoPending when nothing is pending and ErrRenewalInProgress while another
-// writer holds the lock.
-func (r *Renewer) RenewPending(ctx context.Context) (*Material, error) {
-	release, held, err := r.lock()
+// renewDevice renews the device's current credential, or its pending one when
+// fromPending, through its custody: the custody generates the next key and
+// signs the proof, the request is posted, and the custody verifies the
+// answer and stores it as the pending credential with its key set. A
+// request that fails abandons the renewal. It returns
+// ErrNoPending when fromPending and nothing is pending, and
+// ErrRenewalInProgress while another renewal of the credential runs.
+func (r *Renewer) renewDevice(ctx context.Context, fromPending bool) (*Material, error) {
+	m, err := r.Device.Material()
 	if err != nil {
 		return nil, err
 	}
-	if !held {
-		return nil, ErrRenewalInProgress
+	from := m.Current
+	if fromPending {
+		if m.Pending == nil {
+			return nil, ErrNoPending
+		}
+		from = *m.Pending
 	}
-	defer release()
-
-	cur, err := r.Store.Load(r.Ref)
+	leaf, err := from.Leaf()
 	if err != nil {
-		return nil, err
+		return nil, errUnreadable.With(err, r.Ref.String())
 	}
-	pending, err := r.Store.LoadPending(r.Ref)
-	if err != nil {
-		return nil, err
-	}
-	client := r.client
+	client := r.Client
 	if client == nil {
-		if client, err = NewClient(pending.Meta.APIURL); err != nil {
+		if client, err = NewClient(from.Meta.APIURL); err != nil {
 			return nil, err
 		}
 	}
-	hintMark := r.keyHintMark()
-	next, err := client.Renew(ctx, pending)
-	if err != nil {
-		// The refused certificate is the pending one; Forget matches it.
-		return nil, removedError(err, pending)
-	}
-	ref, err := r.Store.savePending(next, cur.Meta.Serial)
+	csr, err := r.Device.custody.BeginRenewal(leaf)
 	if err != nil {
 		return nil, err
 	}
-	r.storeTicketKeys(ctx, ref, hintMark, next)
+	body, err := client.RenewDevice(ctx, leaf, csr, func() ([]byte, error) { return r.Device.custody.SignRenewal(leaf, csr) })
+	if err != nil {
+		// Free the lock at once, so a save or promotion does not wait on a
+		// renewal that ended.
+		if abandonErr := r.Device.custody.AbandonRenewal(leaf, csr); abandonErr != nil {
+			r.log("identity: could not end the failed renewal of %s: %v", r.Ref, abandonErr)
+		}
+		// The refused certificate is the one presented.
+		return nil, removedError(err, from.Meta.Serial)
+	}
+	next, err := r.Device.StoreRenewal(body)
+	if err != nil {
+		return nil, err
+	}
+	return &Material{CertPEM: next.CertPEM, Meta: next.Meta}, nil
+}
+
+// RenewPending renews a device's pending credential from its own key and
+// stores the result as the new pending one. The holder runs it when the
+// agent reports that the edge refused the pending certificate as neither
+// current nor pending (DeviceHolder.RenewPending). It returns
+// ErrNoPending when nothing is pending and ErrRenewalInProgress while another
+// renewal of the credential runs.
+func (r *Renewer) RenewPending(ctx context.Context) (*Material, error) {
+	next, err := r.renewDevice(ctx, true)
+	if err != nil {
+		return nil, err
+	}
 	r.log("identity: renewed %s from its pending certificate, valid until %s", next.Meta.Identity, next.Meta.NotAfter.Format(time.RFC3339))
 	return next, nil
 }
 
-// due returns when the credential next renews and whether it renews at all.
-// A pending device renewal governs once it exists: renewing again before it
-// is promoted would only replace it. An expired certificate is due now, since
-// the device route accepts it and waiting only extends the outage.
-func (r *Renewer) due(cur Meta) (time.Time, bool, error) {
-	effective := cur
-	if cur.Kind == KindDevice {
-		_, pending, err := r.Store.readPair(r.Ref)
+// schedule returns the current metadata and the one that governs the next
+// renewal: the pending device renewal once it exists, since renewing before
+// its promotion would only replace it.
+func (r *Renewer) schedule() (cur, effective Meta, err error) {
+	if r.Device == nil {
+		m, err := r.Store.Load(r.Ref)
 		if err != nil {
-			return time.Time{}, false, err
+			return Meta{}, Meta{}, err
 		}
-		if pending != nil {
-			effective = *pending
-		}
+		return m.Meta, m.Meta, nil
 	}
+	m, err := r.Device.Material()
+	if err != nil {
+		return Meta{}, Meta{}, err
+	}
+	effective = m.Current.Meta
+	if m.Pending != nil {
+		effective = m.Pending.Meta
+	}
+	return m.Current.Meta, effective, nil
+}
+
+// renewalDue returns when the credential effective next renews and whether it
+// renews at all. An expired certificate is due now, since the device route
+// accepts it and waiting only extends the outage.
+func renewalDue(effective Meta) (time.Time, bool) {
 	due, ok := effective.NextRenewal()
 	if !ok {
-		return time.Time{}, false, nil
+		return time.Time{}, false
 	}
 	if now := time.Now(); !effective.NotAfter.After(now) {
-		return now, true, nil
+		return now, true
 	}
-	return due, true, nil
+	return due, true
 }
 
 // Run renews in the background until ctx ends. Every cycle re-reads the file:
@@ -232,7 +221,7 @@ func (r *Renewer) Run(ctx context.Context) {
 	backoff := minRetry
 	var lastAttempt time.Time
 	for {
-		cur, err := r.Store.Load(r.Ref)
+		cur, effective, err := r.schedule()
 		if err != nil {
 			r.log("identity: cannot read credential: %v", err)
 			if !sleepCtx(ctx, backoff) {
@@ -242,21 +231,10 @@ func (r *Renewer) Run(ctx context.Context) {
 			continue
 		}
 
-		// An absent renew_after means the control plane will not renew this
-		// certificate (its setup token's stop, or its own expiry, leaves no
-		// room for one): the loop says so once and ends, and the certificate
-		// serves until it expires.
-		due, ok, err := r.due(cur.Meta)
-		if err != nil {
-			r.log("identity: cannot read credential: %v", err)
-			if !sleepCtx(ctx, backoff) {
-				return
-			}
-			backoff = nextRetry(backoff)
-			continue
-		}
+		// Without renew_after the certificate serves until it expires.
+		due, ok := renewalDue(effective)
 		if !ok {
-			r.log("identity: %s does not renew; it expires %s", r.Ref, cur.Meta.NotAfter.Format(time.RFC3339))
+			r.log("identity: %s does not renew; it expires %s", r.Ref, cur.NotAfter.Format(time.RFC3339))
 			return
 		}
 		if wait := time.Until(due); wait > 0 {
@@ -296,7 +274,7 @@ func (r *Renewer) Run(ctx context.Context) {
 				r.OnRemoved(removed)
 				return
 			}
-			if r.OnRefused != nil && definitiveRefusal(err) {
+			if r.OnRefused != nil && DefinitiveRefusal(err) {
 				r.OnRefused(err)
 			}
 			// The certificate stays in use while the renewal retries. A longer

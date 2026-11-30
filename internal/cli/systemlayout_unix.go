@@ -17,6 +17,7 @@ import (
 
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/service"
 )
 
@@ -24,14 +25,23 @@ import (
 // system config, which prepareSystemLayout readies.
 func needsSystemLayout(file config.LocalConfigFile) bool { return needsAgentChild(file) }
 
-// prepareSystemLayout readies the machine-wide state as root, before the
-// agent service runs or a child touches the store: the agent account, status
-// group and session account, the device directory with run.lock and the
-// identity directory owned by the agent account with mode 0700. An unsafe
-// account is refused before any file is written. It is idempotent.
+// prepareSystemLayout readies the machine-wide state, as root, before the
+// agent service runs or root touches the store: the agent account
+// (service.EnsureAccount; on macOS a recreated account takes the ids that own
+// an existing agent state directory, so its spool and pins keep their
+// owner), the status-reader group (service.EnsureStatusGroup), the session
+// account (service.EnsureSessionAccount, whose shape check needs that group),
+// the device directory root:AgentGroup 0750 with run.lock
+// root:AgentGroup 0660 (config.EnsureSystemRunLock), the identity directory
+// owned by root with mode 0700 (ensureIdentityDir), which the agent account
+// cannot open, and the agent state directory (systemStateDir) owned by the
+// account with mode 0700. agent.yaml gets root:AgentGroup 0640 from
+// config.WriteLocal. An unsafe account is refused before any file is written.
+// It is idempotent.
 func prepareSystemLayout(ctx context.Context, file config.LocalConfigFile) error {
-	idDir := filepath.Join(filepath.Dir(file.Path), "identity")
-	acct, err := service.EnsureAccount(ctx, idDir)
+	deviceDir := filepath.Dir(file.Path)
+	stateDir := systemStateDir(deviceDir)
+	acct, err := service.EnsureAccount(ctx, stateDir)
 	if err != nil {
 		return err
 	}
@@ -44,34 +54,46 @@ func prepareSystemLayout(ctx context.Context, file config.LocalConfigFile) error
 	if err := config.EnsureSystemRunLock(file); err != nil {
 		return err
 	}
-	return ensureIdentityDir(idDir, acct)
+	if err := ensureIdentityDir(filepath.Join(deviceDir, "identity")); err != nil {
+		return err
+	}
+	return ensureStateDir(stateDir, acct)
 }
 
-// ensureIdentityDir creates the identity directory owned by acct, mode
-// 0700, or secures an existing one acct owns. An existing empty directory
-// owned by root is given to acct. It refuses any other owner, a non-empty
-// root-owned directory and a link.
-func ensureIdentityDir(path string, acct service.Account) error {
+// ensureStateDir creates the agent state directory owned by acct, mode
+// 0700, or accepts an existing one acct owns with that mode. An existing
+// empty directory owned by root (a crash between Mkdir and Fchown) is given
+// to acct. It refuses any other owner, group or other access, and a link,
+// rather than narrowing them: what such a directory holds cannot be trusted.
+func ensureStateDir(path string, acct service.Account) error {
+	unusable := errcode.New(errcode.AgentStateUnusable)
 	created := true
 	if err := os.Mkdir(path, 0o700); errors.Is(err, fs.ErrExist) {
 		created = false
 	} else if err != nil {
-		return errcode.New(errcode.CredentialStoreUnusable).With(err, "create "+path)
+		return unusable.With(err, "create "+path)
 	}
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+		return errcode.New(errcode.UntrustedPath).With(err, path+" is not a directory; move it aside, then run the command again")
+	}
 	if err != nil {
-		return errcode.New(errcode.CredentialStoreUnusable).With(err, "open "+path)
+		return unusable.With(err, "open "+path)
 	}
 	defer unix.Close(fd)
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return errcode.New(errcode.CredentialStoreUnusable).With(err, "inspect "+path)
+		return unusable.With(err, "inspect "+path)
 	}
 	if int(st.Uid) != acct.UID {
-		// Root's directory is adopted when this call created it, or when it
-		// is empty: a crash between Mkdir and Fchown leaves one behind.
-		adopt := st.Uid == 0 && created
-		if st.Uid == 0 && !created {
+		rootOwned := int(st.Uid) == security.SystemOwner()
+		adopt := rootOwned && created
+		if rootOwned && !created {
+			// Whoever can write the directory could plant an entry in it
+			// between the emptiness check and the chown.
+			if st.Mode&0o022 != 0 {
+				return errcode.New(errcode.UntrustedPath).With(nil, fmt.Sprintf("%s is owned by root with mode %#o, writable by group or others; move it aside, then run the command again", path, st.Mode&0o7777))
+			}
 			if adopt, err = dirEmpty(fd, path); err != nil {
 				return err
 			}
@@ -80,11 +102,56 @@ func ensureIdentityDir(path string, acct service.Account) error {
 			return errcode.New(errcode.UntrustedPath).With(nil, fmt.Sprintf("%s is owned by uid %d, not the account %s; move it aside, then run the command again", path, st.Uid, service.AgentAccount))
 		}
 		if err := unix.Fchown(fd, acct.UID, acct.GID); err != nil {
-			return errcode.New(errcode.CredentialStoreUnusable).With(err, "chown "+path)
+			return unusable.With(err, "chown "+path)
+		}
+		if err := unix.Fchmod(fd, 0o700); err != nil {
+			return unusable.With(err, "secure "+path)
+		}
+		return nil
+	}
+	if st.Mode&0o077 != 0 {
+		return errcode.New(errcode.UntrustedPath).With(nil, fmt.Sprintf("%s has mode %#o, not 0700; move it aside, then run the command again", path, st.Mode&0o7777))
+	}
+	return nil
+}
+
+// ensureIdentityDir creates the system identity directory owned by root, mode
+// 0700, or narrows an existing root-owned one to 0700. It refuses another
+// owner, a link, a non-directory, and a non-empty directory that group or
+// others could write, since its contents cannot be trusted.
+func ensureIdentityDir(path string) error {
+	unusable := errcode.New(errcode.CredentialStoreUnusable)
+	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return unusable.With(err, "create "+path)
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+		return errcode.New(errcode.UntrustedPath).With(err, path+" is not a directory; move it aside, then enrol again")
+	}
+	if err != nil {
+		return unusable.With(err, "open "+path)
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return unusable.With(err, "inspect "+path)
+	}
+	if int(st.Uid) != security.SystemOwner() {
+		return errcode.New(errcode.UntrustedPath).With(nil, fmt.Sprintf("%s is owned by uid %d, not root; move it aside, then enrol again", path, st.Uid))
+	}
+	if st.Mode&0o022 != 0 {
+		empty, err := dirEmpty(fd, path)
+		if err != nil {
+			return err
+		}
+		if !empty {
+			return errcode.New(errcode.UntrustedPath).With(nil, fmt.Sprintf("%s has mode %#o, writable by group or others; move it aside, then enrol again", path, st.Mode&0o7777))
 		}
 	}
-	if err := unix.Fchmod(fd, 0o700); err != nil {
-		return errcode.New(errcode.CredentialStoreUnusable).With(err, "secure "+path)
+	if st.Mode&0o7777 != 0o700 {
+		if err := unix.Fchmod(fd, 0o700); err != nil {
+			return unusable.With(err, "secure "+path)
+		}
 	}
 	return nil
 }
@@ -108,12 +175,14 @@ func dirEmpty(fd int, path string) (bool, error) {
 	return false, nil
 }
 
-// removeAgentDirs removes the identity directory and logDir after
-// `service uninstall --purge`. Both stay while the identity directory holds
-// non-device credentials. The accounts and the status group always stay; the
-// notice names the commands that remove them.
+// removeAgentDirs removes the identity directory, the agent state directory
+// (emptied by the purge) and logDir after `service uninstall --purge`. All
+// stay while the identity directory holds non-device credentials. The
+// accounts and the status group always stay; the notice names the commands
+// that remove them.
 func removeAgentDirs(file config.LocalConfigFile, logDir string) error {
-	idDir := filepath.Join(filepath.Dir(file.Path), "identity")
+	deviceDir := filepath.Dir(file.Path)
+	idDir := filepath.Join(deviceDir, "identity")
 	switch err := os.Remove(idDir); {
 	case err == nil, errors.Is(err, fs.ErrNotExist):
 	case errors.Is(err, syscall.ENOTEMPTY), errors.Is(err, syscall.EEXIST):
@@ -121,6 +190,10 @@ func removeAgentDirs(file config.LocalConfigFile, logDir string) error {
 		return nil
 	default:
 		return errcode.New(errcode.StoreNotPurged).With(err, "remove "+idDir)
+	}
+	stateDir := systemStateDir(deviceDir)
+	if err := os.Remove(stateDir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return errcode.New(errcode.StoreNotPurged).With(err, "remove "+stateDir)
 	}
 	// Its parent, /var/log, is writable by root only; RemoveAll unlinks a
 	// link instead of following it.

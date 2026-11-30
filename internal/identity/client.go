@@ -9,7 +9,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
@@ -34,9 +33,9 @@ const DefaultAPIURL = "https://api.localport.io"
 // APIURLEnv is the environment override for DefaultAPIURL.
 const APIURLEnv = "LOCALPORT_API_URL"
 
-// maxResponseBytes bounds a control plane response body. A certificate
+// MaxResponseBytes bounds a control plane response body. A certificate
 // and its chain are a few kilobytes, and the body is parsed in memory.
-const maxResponseBytes = 1 << 20
+const MaxResponseBytes = 1 << 20
 
 // requestTimeout covers one issuance or renewal round trip. It allows for a
 // slow link and keeps a hung control plane from stalling the renewal loop.
@@ -385,7 +384,7 @@ func (c *Client) postWithHeader(ctx context.Context, path, credHeader, credValue
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes))
 	if err != nil {
 		return errUnreachable.With(&responseReadError{what: "the control plane's response", err: err}, "")
 	}
@@ -432,49 +431,6 @@ const deviceKeysContext = "localport-device-keys-v1"
 var ErrNoTicketKeys = errcode.New(errcode.NoTicketKeys)
 
 const keyFetchNonceSize = 32
-
-// FetchDeviceKeys fetches the device's signed team key set from POST
-// /v1/devices/keys and verifies it against pin, the identity's stored root
-// pin (TicketKeys.Pin). Each attempt carries a fresh random nonce and cur's
-// key's signature over DeviceKeysDigest; the signed set must repeat the
-// nonce, so a replayed answer is refused. Transport failures, 5xx and 429 are
-// retried within DefaultRetryBudget; other refusals return at once as an
-// *APIError. A material that is not a device returns ErrNotDeviceIdentity, an
-// answer without a key set ErrNoTicketKeys, and one that does not verify
-// ErrSignedDocument or ErrSigningRootUntrusted.
-func (c *Client) FetchDeviceKeys(ctx context.Context, cur *Material, pin string) (*DeviceKeys, error) {
-	if cur.Meta.Kind != KindDevice {
-		return nil, fmt.Errorf("%w: %s", ErrNotDeviceIdentity, security.SanitizeDisplay(cur.Meta.Identity))
-	}
-	leaf, err := leafOf(cur.CertPEM)
-	if err != nil {
-		return nil, err
-	}
-	serial := leaf.SerialNumber.Text(16)
-	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}))
-
-	var resp keySetAnswer
-	nonce := make([]byte, keyFetchNonceSize)
-	if err := retry(ctx, DefaultRetryBudget, nil, func() error {
-		if _, err := rand.Read(nonce); err != nil {
-			return fmt.Errorf("key fetch nonce: %w", err)
-		}
-		sig, signErr := cur.Key.Sign(rand.Reader, DeviceKeysDigest(nonce, serial), crypto.SHA256)
-		if signErr != nil {
-			return fmt.Errorf("sign key fetch: %w", signErr)
-		}
-		resp = keySetAnswer{}
-		return c.post(ctx, "/v1/devices/keys", "", "", map[string]string{
-			"cert_pem":  certPEM,
-			"nonce":     encodeB64(nonce),
-			"signature": base64.StdEncoding.EncodeToString(sig),
-		}, &resp)
-	}); err != nil {
-		return nil, err
-	}
-	ref := Ref{Team: cur.Meta.Team, Kind: KindDevice, Identity: cur.Meta.Identity}
-	return resp.verify(ref, pin, nonce, time.Now())
-}
 
 // DeviceKeysDigest is SHA-256(deviceKeysContext || u32 length of nonce ||
 // nonce || serial in lowercase hex), the control plane's construction.

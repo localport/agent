@@ -14,13 +14,9 @@ import (
 	"github.com/localport/agent/internal/security"
 )
 
-// runSet edits one enrolled device's settings in the local config and, as root
-// or an elevated Administrator, makes the run serving the devices apply them
-// (applyConfig: a foreground run's control endpoint, or Manager.Reload of the
-// device service, SIGHUP on Unix and a parameter change on Windows; the agent
-// restarts only the changed devices). Besides a re-enrolment with
-// up, it is the way to change what an enrolled device allows. As root it
-// records its outcome in the system log.
+// runSet changes one enrolled device's settings in the local config. As root
+// or an elevated Administrator it logs its outcome to the system log and
+// makes the run serving the devices apply them, restarting only that device.
 func runSet(args []string) (err error) {
 	var who invoker
 	defer func() {
@@ -31,8 +27,7 @@ func runSet(args []string) (err error) {
 	fs := flag.NewFlagSet("set", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	device := addDeviceFlags(fs)
-	// set's own flags: they act on the device's pinned keys, not its config,
-	// so they are not deviceFlags flags up would share.
+	// These act on the device's pinned keys, not its config, so up has none.
 	resetRDPPin := fs.Bool("rdp-reset-pin", false, "forget the RDP server certificate key trusted for this device; the next connection asks to trust it again")
 	resetVNCPin := fs.Bool("vnc-reset-pin", false, "forget the VNC server key trusted for this device; the next connection asks to trust the key again")
 	fs.Usage = func() { usageSet(fs) }
@@ -54,8 +49,7 @@ func runSet(args []string) (err error) {
 
 	who = currentInvoker(false)
 	if who.privileged {
-		// The reload may end the terminal session this runs in: run to the
-		// end and record the outcome.
+		// The reload can end the localport session this command runs in.
 		ignoreHangup()
 	}
 	file, err := who.localConfigFile()
@@ -97,7 +91,8 @@ func runSet(args []string) (err error) {
 }
 
 // applySettings applies saved settings: as root through applyConfig, which
-// leaves a stopped service stopped; otherwise it asks to restart `localport run`.
+// leaves a stopped service stopped; otherwise it asks to restart the user's
+// run, which reads its config only at start.
 func applySettings(who invoker) error {
 	if !who.privileged {
 		fmt.Fprintf(os.Stderr, "  restart `localport run` to apply it\n")
@@ -119,30 +114,22 @@ func updateDevice(file config.LocalConfigFile, fs *flag.FlagSet, device *deviceF
 	if err != nil {
 		return identity.Ref{}, err
 	}
-	facts, err := readDeviceFacts(file, who, local.Devices)
+	i, err := matchDevice(local.Devices, name)
 	if err != nil {
 		return identity.Ref{}, err
 	}
-	pruned := pruneRemoved(local, facts)
-	i, err := matchDevice(local.Devices, name)
-	if err != nil {
-		// The pruning is kept even when the named device is among the removed.
-		return identity.Ref{}, errors.Join(err, writePruned(file, local, pruned))
-	}
 	d := local.Devices[i]
 	if err := device.apply(fs, &d, who); err != nil {
-		return identity.Ref{}, errors.Join(err, writePruned(file, local, pruned))
+		return identity.Ref{}, err
 	}
 	local.Devices[i] = d
 	if err := config.WriteLocal(file, local, d.Identity); err != nil {
 		return identity.Ref{}, err
 	}
-	reportPruned(pruned)
 	return d.Identity, nil
 }
 
-// lookupDevice names the enrolled device name refers to, from the local
-// config, which it only reads.
+// lookupDevice reads the local config and returns the device name refers to.
 func lookupDevice(file config.LocalConfigFile, name string) (identity.Ref, error) {
 	local, err := config.LoadLocal(file)
 	if err != nil {
@@ -171,15 +158,15 @@ func resetPins(file config.LocalConfigFile, who invoker, ref identity.Ref, kinds
 var desktopKeyNames = map[string]string{"rdp": "RDP server certificate key", "vnc": "VNC server key"}
 
 // resetDesktopPins forgets the server keys of kinds pinned for ref in the
-// credential store beside the invoker's config. Open sessions continue; the
-// next connection asks to trust the server's key again. An unreadable pin
+// agent state directory beside the invoker's config. Open sessions continue;
+// the next connection asks to trust the server's key again. An unreadable pin
 // file is removed by the first reset, which leaves nothing for the rest.
 func resetDesktopPins(who invoker, ref identity.Ref, kinds []string) error {
-	store, err := who.store()
+	state, err := who.agentState()
 	if err != nil {
 		return err
 	}
-	pins, err := store.DesktopPins(ref)
+	pins, err := state.DesktopPins(ref)
 	if err != nil {
 		return err
 	}

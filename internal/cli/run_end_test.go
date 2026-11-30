@@ -20,6 +20,7 @@ import (
 // runner and agent.
 type endHarness struct {
 	store  *identity.Store
+	home   deviceHome
 	ref    identity.Ref
 	runner *deviceRunner
 	agent  *agent.Agent
@@ -39,6 +40,7 @@ func serveOneDevice(t *testing.T, d config.LocalDevice, storeIt bool) *endHarnes
 	if storeIt {
 		storeDevice(t, h.store, h.ref, "http://"+closedAddr(t))
 	}
+	h.home = custodyHome(t, testHome(t, h.store))
 	serving := make(chan struct{})
 	runnerServing = func(r *deviceRunner, a *agent.Agent) {
 		h.runner, h.agent = r, a
@@ -49,7 +51,7 @@ func serveOneDevice(t *testing.T, d config.LocalDevice, storeIt bool) *endHarnes
 	var ctx context.Context
 	ctx, h.cancel = context.WithCancel(context.Background())
 	reload := func() ([]config.LocalDevice, error) { return []config.LocalDevice{d}, nil }
-	go func() { h.done <- serveDevices(ctx, "test", h.store, []config.LocalDevice{d}, true, false, reload) }()
+	go func() { h.done <- serveDevices(ctx, "test", h.home, []config.LocalDevice{d}, true, false, reload) }()
 	select {
 	case <-serving:
 	case err := <-h.done:
@@ -91,6 +93,41 @@ func (h *endHarness) alive(t *testing.T) {
 	}
 }
 
+// scheduledRetry is one registration retry the runner scheduled.
+type scheduledRetry struct {
+	delay time.Duration
+	run   func()
+}
+
+// captureRetries makes the runner hand its registration retries to the
+// returned channel instead of a timer. Set before the end is queued, which
+// orders it before the owner goroutine reads it.
+func (h *endHarness) captureRetries() <-chan scheduledRetry {
+	retries := make(chan scheduledRetry, 4)
+	h.runner.after = func(d time.Duration, f func()) func() bool {
+		retries <- scheduledRetry{d, f}
+		return func() bool { return true }
+	}
+	return retries
+}
+
+// removedAfter waits for the retry scheduled after a removal and checks its
+// delay is the hibernation backoff of attempt.
+func removedAfter(t *testing.T, retries <-chan scheduledRetry, attempt int) scheduledRetry {
+	t.Helper()
+	select {
+	case r := <-retries:
+		base := min(5*time.Minute<<attempt, time.Hour)
+		if r.delay > base || r.delay < base-base/4 {
+			t.Fatalf("retry %d in %v, want within (%v, %v]", attempt, r.delay, base-base/4, base)
+		}
+		return r
+	case <-time.After(10 * time.Second):
+		t.Fatal("the removal scheduled no retry")
+		return scheduledRetry{}
+	}
+}
+
 func testDeviceRef() identity.Ref {
 	return identity.Ref{Team: "01kpq7x2abcd34", Kind: identity.KindDevice, Identity: "tun12345.gw-01"}
 }
@@ -105,108 +142,96 @@ func TestServiceIdlesWithNoDeviceThatCanStart(t *testing.T) {
 	}
 }
 
-// A removal refusal (SE018) of the device's last tunnel forgets its
-// credential and leaves a tombstone; the service keeps running. Its tunnel is
-// stopped and its sessions lock released before the credential is deleted.
-func TestRemovedDeviceIsForgottenAndTheServiceKeepsRunning(t *testing.T) {
+// A removal refusal (SE018) of the device's tunnel stops the device, releases
+// its sessions lock and deletes nothing (credential kept, recordings still
+// accepted). A registration retry on the hibernation backoff serves it again;
+// a second removal doubles the delay.
+func TestRemovedDeviceKeepsItsCredentialAndRetries(t *testing.T) {
 	d := config.LocalDevice{Identity: testDeviceRef(), Enable: []config.Capability{config.CapabilityDesktop}, RDP: "127.0.0.1:3389"}
 	h := serveOneDevice(t, d, true)
 	tn := h.tunnel(t)
-
-	order := make(chan error, 1)
-	h.runner.forget = func(ctx context.Context, ref identity.Ref, code, serial string) (bool, error) {
-		var err error
-		switch {
-		case deviceTunnel(h.agent.Tunnels(), ref.Identity) != nil:
-			err = errors.New("the tunnel still runs")
-		default:
-			// The sessions lock is free only once the device ended.
-			lockDir, lockErr := h.store.LockDir(ref)
-			var lock *session.SessionsLock
-			if lockErr == nil {
-				lock, lockErr = session.LockSessions(lockDir)
-			}
-			if lockErr != nil {
-				err = lockErr
-			} else {
-				_ = lock.Close()
-			}
-		}
-		// Reported once Forget returns, so the test checks a finished
-		// removal.
-		forgot, forgetErr := h.store.Forget(ctx, ref, code, serial)
-		order <- err
-		return forgot, forgetErr
-	}
+	retries := h.captureRetries()
 	h.runner.queueEnd(deviceEnd{identifier: h.ref.Identity, tunnel: tn,
 		err: &tunnel.RegistrationError{Code: identity.CodeDeviceUnknown, Serial: "07"}})
-	select {
-	case err := <-order:
-		if err != nil {
-			t.Fatalf("forget ran before the device ended: %v", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the removal was not handled")
+	first := removedAfter(t, retries, 0)
+	if deviceTunnel(h.agent.Tunnels(), h.ref.Identity) != nil {
+		t.Fatal("the removed device's tunnel still runs")
 	}
-	h.alive(t)
-	if _, err := os.Stat(h.store.Dir(h.ref)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("credential directory after removal: %v, want deleted", err)
-	}
-	if ts, err := h.store.ReadTombstone(h.ref); err != nil || ts == nil || ts.Code != identity.CodeDeviceUnknown {
-		t.Fatalf("tombstone = %+v, %v; want SE018", ts, err)
-	}
-}
-
-// A removal refusal of a certificate other than the stored one (a re-enrolment
-// replaced it) deletes nothing.
-func TestRemovalOfAReplacedCertificateKeepsTheCredential(t *testing.T) {
-	h := serveOneDevice(t, config.LocalDevice{Identity: testDeviceRef()}, true)
-	tn := h.tunnel(t)
-	h.runner.queueEnd(deviceEnd{identifier: h.ref.Identity, tunnel: tn,
-		err: &tunnel.RegistrationError{Code: identity.CodeDeviceCertRevoked, Serial: "ff"}})
-	// The device runs again with the stored credential.
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		if next := deviceTunnel(h.agent.Tunnels(), h.ref.Identity); next != nil && next != tn {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the device did not restart with its stored credential")
-		}
-	}
-	if _, err := h.store.Load(h.ref); err != nil {
-		t.Fatalf("credential after a stale removal: %v", err)
-	}
-}
-
-// A removal the renewer or key refresher reports (no tunnel in the end) also
-// stops the device's tunnel and forgets its credential.
-func TestRemovalFromRenewalForgetsTheDevice(t *testing.T) {
-	d := config.LocalDevice{Identity: testDeviceRef()}
-	h := serveOneDevice(t, d, true)
-	h.tunnel(t)
-	cur, err := h.store.Load(h.ref)
+	lockDir, err := h.home.state.EnsureIdentityDir(h.ref)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.runner.queueEnd(deviceEnd{identifier: h.ref.Identity,
-		err: &identity.RemovedError{Code: identity.CodeDeviceCertRevoked, Serial: cur.Meta.Serial, Err: errors.New("revoked")}})
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		if _, err := os.Stat(h.store.Dir(h.ref)); errors.Is(err, os.ErrNotExist) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the credential was not forgotten")
-		}
+	lock, err := session.LockSessions(lockDir)
+	if err != nil {
+		t.Fatalf("sessions lock of the removed device: %v, want it released", err)
 	}
+	_ = lock.Close()
+	if _, err := h.store.Load(h.ref); err != nil {
+		t.Fatalf("credential after removal: %v, want kept", err)
+	}
+	if !h.runner.isConfigured(h.ref.Identity) {
+		t.Fatal("the uploader rejects the removed device's recordings")
+	}
+	h.alive(t)
+
+	first.run()
+	again := h.tunnel(t)
+	if again == tn {
+		t.Fatal("the retry did not start the device again")
+	}
+	h.runner.queueEnd(deviceEnd{identifier: h.ref.Identity, tunnel: again,
+		err: &tunnel.RegistrationError{Code: identity.CodeDeviceCertRevoked, Serial: "07"}})
+	removedAfter(t, retries, 1)
+}
+
+// A removal the renewer or key refresher reports (no tunnel in the end) also
+// stops the device's tunnel, keeps its credential and schedules a retry.
+func TestRemovalFromRenewalMarksTheDeviceRemoved(t *testing.T) {
+	h := serveOneDevice(t, config.LocalDevice{Identity: testDeviceRef()}, true)
+	h.tunnel(t)
+	retries := h.captureRetries()
+	h.runner.queueEnd(deviceEnd{identifier: h.ref.Identity,
+		err: &identity.RemovedError{Code: identity.CodeDeviceCertRevoked, Serial: "07", Err: errors.New("revoked")}})
+	removedAfter(t, retries, 0)
 	if deviceTunnel(h.agent.Tunnels(), h.ref.Identity) != nil {
 		t.Fatal("the removed device's tunnel still runs")
+	}
+	if _, err := h.store.Load(h.ref); err != nil {
+		t.Fatalf("credential after removal: %v, want kept", err)
+	}
+	h.alive(t)
+}
+
+// A reload retries a removed device at once; the retry scheduled before it
+// then does nothing.
+func TestRemovedDeviceIsRetriedAtReload(t *testing.T) {
+	sig := make(chan os.Signal, 1)
+	prev := notifyReload
+	notifyReload = func() (<-chan os.Signal, func()) { return sig, func() {} }
+	t.Cleanup(func() { notifyReload = prev })
+	h := serveOneDevice(t, config.LocalDevice{Identity: testDeviceRef()}, true)
+	tn := h.tunnel(t)
+	retries := h.captureRetries()
+	h.runner.queueEnd(deviceEnd{identifier: h.ref.Identity, tunnel: tn,
+		err: &tunnel.RegistrationError{Code: identity.CodeDeviceUnknown, Serial: "07"}})
+	stale := removedAfter(t, retries, 0)
+	sig <- os.Interrupt // any value: the channel is the reload signal
+	again := h.tunnel(t)
+	if again == tn {
+		t.Fatal("reload kept the ended tunnel")
+	}
+	stale.run()
+	// A restart replaces the tunnel within milliseconds of the retry.
+	time.Sleep(200 * time.Millisecond)
+	if tunnels := h.agent.Tunnels(); len(tunnels) != 1 || tunnels[0] != again {
+		t.Fatalf("%d tunnels after a retry scheduled before the reload, want the reloaded one alone", len(tunnels))
 	}
 	h.alive(t)
 }
 
 // Any other refusal for good (SE031 not pending) parks the device: its tunnel
 // stops and nothing is deleted.
-func TestRefusedDeviceIsParkedNotForgotten(t *testing.T) {
+func TestRefusedDeviceIsParked(t *testing.T) {
 	h := serveOneDevice(t, config.LocalDevice{Identity: testDeviceRef()}, true)
 	tn := h.tunnel(t)
 	h.runner.queueEnd(deviceEnd{identifier: h.ref.Identity, tunnel: tn,
@@ -219,9 +244,6 @@ func TestRefusedDeviceIsParkedNotForgotten(t *testing.T) {
 	h.alive(t)
 	if _, err := h.store.Load(h.ref); err != nil {
 		t.Fatalf("credential after parking: %v, want kept", err)
-	}
-	if ts, _ := h.store.ReadTombstone(h.ref); ts != nil {
-		t.Fatal("a parked device got a tombstone")
 	}
 }
 
@@ -245,18 +267,4 @@ func TestCodelessParkedDeviceIsRetriedAtReload(t *testing.T) {
 		t.Fatal("reload kept the ended tunnel")
 	}
 	h.alive(t)
-}
-
-// A device with a tombstone and no credential is skipped without a dial.
-func TestTombstonedDeviceIsSkipped(t *testing.T) {
-	base := t.TempDir()
-	store := &identity.Store{Root: filepath.Join(base, "identity"), Base: base, BaseChosen: true}
-	ref := testDeviceRef()
-	storeDevice(t, store, ref, "http://"+closedAddr(t))
-	if ok, err := store.Forget(context.Background(), ref, identity.CodeDeviceUnknown, "07"); !ok || err != nil {
-		t.Fatalf("Forget = %v, %v", ok, err)
-	}
-	if err := serveDevices(context.Background(), "test", store, []config.LocalDevice{{Identity: ref}}, true, false, nil); !errors.Is(err, errNoDeviceStarts) {
-		t.Fatalf("serveDevices = %v, want errNoDeviceStarts for a removed device", err)
-	}
 }

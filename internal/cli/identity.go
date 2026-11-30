@@ -13,6 +13,7 @@ import (
 
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
+	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/ui"
 )
@@ -41,8 +42,7 @@ func runIdentity(args []string) error {
 	}
 }
 
-// runIdentityList prints every stored credential. The table goes to stdout
-// because it is command output. Other agent messages go to stderr.
+// runIdentityList prints the stored credentials to stdout, notes to stderr.
 func runIdentityList(args []string) error {
 	fs := flag.NewFlagSet("identity list", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -106,8 +106,8 @@ func runIdentityList(args []string) error {
 			}
 		}
 	}
-	// Report unreadable directories so they are not mistaken for missing ones.
-	// The exit status stays 0.
+	// An unreadable directory is reported so it is not taken for a missing
+	// one; the exit status stays 0.
 	for _, s := range skipped {
 		fmt.Fprintf(os.Stderr, "  skipped %s: %v\n", s.Path, s.Reason)
 	}
@@ -136,9 +136,18 @@ func runIdentityRenew(args []string) error {
 	ctx, cancel := signalContext(nil)
 	defer cancel()
 
-	material, err := (&identity.Renewer{Store: store, Ref: ref}).RenewOnce(ctx)
+	renewer := &identity.Renewer{Store: store, Ref: ref}
+	if cur, err := store.Load(ref); err != nil {
+		return err
+	} else if cur.Meta.Kind == identity.KindDevice {
+		// A device key is used only through a holder; this process can open
+		// the store, so it holds the key itself.
+		holder := launcher.NewStoreHolder(store, logEventf)
+		defer holder.Close()
+		renewer = &identity.Renewer{Device: identity.NewCustodyDevice(holder, ref), Ref: ref}
+	}
+	material, err := renewer.RenewOnce(ctx)
 	if errors.Is(err, identity.ErrRenewalInProgress) {
-		// Another process holds the renewal. Not a failure.
 		fmt.Fprintf(os.Stderr, "  %s is already being renewed by another process\n", ref)
 		return nil
 	}
@@ -162,12 +171,12 @@ func runIdentityRemove(args []string) error {
 		return errcode.InvalidArgf("identity remove: name exactly one credential")
 	}
 
-	store, err := currentInvoker(false).store()
+	home, err := currentInvoker(false).deviceHome()
 	if err != nil {
 		return err
 	}
-	// Requires an explicit selector. No "remove the only one" convenience:
-	// deleting a credential must not happen because of where a command was run.
+	store := home.store
+	// No default to the only credential: a delete names its target.
 	ref, err := resolveCredential(store, fs.Arg(0), false, false)
 	if err != nil {
 		return err
@@ -176,18 +185,27 @@ func runIdentityRemove(args []string) error {
 	dir := store.Dir(ref)
 	ctx, cancel := signalContext(nil)
 	defer cancel()
-	if err := store.Remove(ctx, ref); err != nil {
+	if err := removeIdentity(ctx, home, ref); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "  removed %s\n", ref)
 	fmt.Fprintf(os.Stderr, "  deleted %s\n", dir)
-	// Removing the file does not revoke; say so, or the operator assumes it did.
 	fmt.Fprintf(os.Stderr, "\n  the certificate is still valid until it is revoked in the dashboard\n")
 	return nil
 }
 
-// printCredential reports a credential and its path. Identity and team name
-// are stripped of terminal escape sequences.
+// removeIdentity deletes ref's credential and, for a device, its state
+// directory first, so a refused state removal leaves both for a retry.
+func removeIdentity(ctx context.Context, home deviceHome, ref identity.Ref) error {
+	if ref.Kind == identity.KindDevice {
+		if err := home.state.Remove(ref); err != nil {
+			return err
+		}
+	}
+	return home.store.Remove(ctx, ref)
+}
+
+// printCredential reports a credential and its path.
 func printCredential(store *identity.Store, ref identity.Ref, meta identity.Meta) {
 	fmt.Fprintf(os.Stderr, "  identity   %s\n", security.SanitizeDisplay(meta.SpiffeID))
 	team := ref.Team
@@ -199,7 +217,8 @@ func printCredential(store *identity.Store, ref identity.Ref, meta identity.Meta
 	fmt.Fprintf(os.Stderr, "  expires    %s\n", meta.NotAfter.Format(time.RFC3339))
 }
 
-// humanUntil renders a deadline relative to now, or "overdue" once passed.
+// humanUntil renders a deadline relative to now: "overdue" once passed,
+// "unknown" when zero.
 func humanUntil(now, t time.Time) string {
 	if t.IsZero() {
 		return "unknown"
@@ -221,13 +240,12 @@ func resolveAPIURL(flagValue string) string {
 	return identity.DefaultAPIURL
 }
 
-// renewalLoops records which credentials already have a renewal loop in this
-// process. A config with five targets on one credential must not start five
-// loops, which would renew it five times against its live-certificate cap.
+// renewalLoops holds the credentials that have a renewal loop in this process.
+// A loop per target sharing a credential would spend its live-certificate cap.
 var renewalLoops sync.Map
 
-// signInNotices records which credentials have already had their sign-in expiry
-// reported, so a config naming five targets says it once.
+// signInNotices holds the credentials whose sign-in expiry was printed, so it
+// prints once however many targets use the credential.
 var signInNotices sync.Map
 
 // noteSignInExpiry prints when the sign-in expires and how to renew it.

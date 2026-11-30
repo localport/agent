@@ -1,12 +1,10 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -37,15 +35,13 @@ const agentChildCommand = "__agent"
 // makes currentInvoker privileged, so the command uses the system paths.
 var asAgentChild bool
 
-// agentChildCommands are the commands a child runs whole, with root's argv,
-// and the store parts of root commands: enrol of `up <join-token>`, purge of
-// `service uninstall --purge`, set-pins of `set`, devices of `up`, `down` and
-// `set`, status-devices of `status`.
-var agentChildCommands = []string{"run", "status", "identity", "login", "setup", "access", "enrol", "purge", "set-pins", "devices", statusDevicesCommand}
+// agentChildCommands are the commands a child runs: run whole, with root's
+// argv, and set-pins, the agent state part of `set`.
+var agentChildCommands = []string{"run", "set-pins"}
 
-// storePartCommands are the agentChildCommands that are a part of a root
-// command, never a command of their own.
-var storePartCommands = []string{"enrol", "purge", "set-pins", "devices", statusDevicesCommand}
+// partCommands are the agentChildCommands that are a part of a root command,
+// never a command of their own.
+var partCommands = []string{"set-pins"}
 
 // needsAgentChild reports whether root works on the system config, so devices
 // are served and agent state written through the agent account. Never on
@@ -66,7 +62,7 @@ var lookupAgentAccount = service.LookupAccount
 // rootRunsAsAgent reports whether command, run whole, re-executes itself as
 // the agent account: root, on a platform with the system layout.
 func rootRunsAsAgent(command string) bool {
-	if !slices.Contains(agentChildCommands, command) || slices.Contains(storePartCommands, command) {
+	if !slices.Contains(agentChildCommands, command) || slices.Contains(partCommands, command) {
 		return false
 	}
 	file, err := systemLocalConfig()
@@ -88,17 +84,8 @@ func runAgentChild(app *App, args []string) error {
 		return errcode.New(errcode.AgentChildOnly).With(nil, "unknown command")
 	}
 	asAgentChild = true
-	switch args[0] {
-	case "enrol":
-		return runEnrolChild(os.Stdin, os.Stdout)
-	case "purge":
-		return runPurgeChild()
-	case "set-pins":
+	if args[0] == "set-pins" {
 		return runSetPinsChild(args[1:])
-	case "devices":
-		return runDevicesChild(os.Stdout)
-	case statusDevicesCommand:
-		return runStatusDevicesChild(args[1:])
 	}
 	return app.Run(args)
 }
@@ -122,23 +109,26 @@ func runSetPinsChild(args []string) error {
 	return resetDesktopPins(currentInvoker(false), ref, args[1:])
 }
 
-// enrolRequest is what up, as root, sends the enrol child on its stdin.
+// enrolRequest is the join token up spends, the API it spends it at and how
+// long it waits for the control plane.
 type enrolRequest struct {
-	JoinToken string        `json:"join_token"`
-	APIURL    string        `json:"api_url"`
-	Wait      time.Duration `json:"wait"`
+	JoinToken string
+	APIURL    string
+	Wait      time.Duration
 }
 
-// enrolResult is what the enrol child writes on its stdout.
+// enrolResult is the enrolled credential's ref and public host.
 type enrolResult struct {
-	Ref  identity.Ref `json:"ref"`
-	Host string       `json:"host,omitempty"`
+	Ref  identity.Ref
+	Host string
 }
 
 // enrolInStore readies the store, spends the join token, saves the issued
-// credential and its session CA keys, and prints the credential. up runs
-// it in-process or, as root, in the enrol child.
-func enrolInStore(store *identity.Store, req enrolRequest) (enrolResult, error) {
+// credential and its session CA keys, and prints the credential. As root on
+// the system layout it writes the root-owned store; the join token never
+// leaves this process.
+func enrolInStore(home deviceHome, req enrolRequest) (enrolResult, error) {
+	store := home.store
 	if err := store.EnsureRoot(); err != nil {
 		return enrolResult{}, err
 	}
@@ -164,6 +154,12 @@ func enrolInStore(store *identity.Store, req enrolRequest) (enrolResult, error) 
 	if err != nil {
 		return enrolResult{}, errcode.New(errcode.CredentialNotSaved).With(err, joinTokenSpent)
 	}
+	// A repeat enrolment of ref replaced its credential; the pins and locks
+	// of the replaced device go with it. The credential is already saved, so
+	// a refusal warns instead of failing the enrolment.
+	if err := home.state.Remove(ref); err != nil {
+		fmt.Fprintf(os.Stderr, "  warning: the previous agent state of %s was not removed: %v\n", ref, err)
+	}
 	storeEnrolledKeys(store, ref, material.DeviceKeys)
 	fmt.Fprintf(os.Stderr, "\n  enrolled\n")
 	printCredential(store, ref, material.Meta)
@@ -174,100 +170,14 @@ func enrolInStore(store *identity.Store, req enrolRequest) (enrolResult, error) 
 	return res, nil
 }
 
-func runEnrolChild(in io.Reader, out io.Writer) error {
-	var req enrolRequest
-	dec := json.NewDecoder(io.LimitReader(in, 64<<10))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		return errcode.New(errcode.AgentChildOnly).With(err, "enrol: read the request")
-	}
-	store, err := currentInvoker(false).store()
-	if err != nil {
-		return err
-	}
-	res, err := enrolInStore(store, req)
-	if err != nil {
-		return err
-	}
-	return json.NewEncoder(out).Encode(res)
-}
-
-// enrolAsAgent runs enrolInStore in the enrol child: the join token goes
-// over the child's stdin, never its argv or environment.
-func enrolAsAgent(req enrolRequest) (enrolResult, error) {
-	raw, err := json.Marshal(req)
-	if err != nil {
-		return enrolResult{}, err
-	}
-	out := &cappedBuffer{max: maxEnrolResult}
-	runErr := runEnrolStorePart([]string{"enrol"}, bytes.NewReader(raw), out)
-	if out.overflowed {
-		return enrolResult{}, enrolOutputRefused(errOutputTooLarge)
-	}
-	if runErr != nil {
-		return enrolResult{}, runErr
-	}
-	res, err := decodeEnrolResult(out.Bytes())
-	if err != nil {
-		return enrolResult{}, enrolOutputRefused(err)
-	}
-	return res, nil
-}
-
-// maxEnrolResult bounds the enrol child's output root reads.
-const maxEnrolResult = 4 << 10
-
-// runEnrolStorePart is runAsAgentAccount for the enrol store part; tests
-// replace it.
-var runEnrolStorePart = runAsAgentAccount
-
-// decodeEnrolResult decodes the enrol child's output strictly: one object, no
-// unknown field, no data after it, a valid device ref.
-func decodeEnrolResult(raw []byte) (enrolResult, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	var res enrolResult
-	if err := dec.Decode(&res); err != nil {
-		return enrolResult{}, err
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return enrolResult{}, errors.New("enrolment result: data after the object")
-	}
-	if _, err := identity.ParseDeviceRef(res.Ref.String()); err != nil {
-		return enrolResult{}, err
-	}
-	res.Host = security.SanitizeDisplay(res.Host)
-	return res, nil
-}
-
-// enrolOutputRefused is a refused enrolment result: the child has spent the
-// join token by then.
-func enrolOutputRefused(err error) error {
-	return errcode.WithRemedy(errcode.New(errcode.AgentChildOutput).With(err, "read the enrolment result"), joinTokenSpent)
-}
-
-// runPurgeChild deletes the device credentials and the recording spool of
-// the system store. Root holds run.lock and the config's lock meanwhile.
-func runPurgeChild() error {
-	store, err := currentInvoker(false).store()
-	if err != nil {
-		return err
-	}
-	if err := purgeStore(store); err != nil {
-		return errcode.New(errcode.StoreNotPurged).With(err, "")
-	}
-	return nil
-}
-
-// purgeStore deletes the device credentials of store, its recording spool and
-// the team directories they leave empty, printing each deletion, all under
-// identity.Store.PurgeDevices, which waits a bounded time for a credential
-// lock holder (an `identity renew` run).
-func purgeStore(store *identity.Store) error {
-	spool := recordingSpoolDir(store)
+// purgeStore deletes the device credentials of home's store, the contents of
+// its agent state directory and the team directories left empty, printing
+// each deletion. It waits a bounded time for a running `identity renew`.
+func purgeStore(home deviceHome) error {
+	store := home.store
 	removed, err := store.PurgeDevices(context.Background(), func() error {
-		if err := os.RemoveAll(spool); err != nil {
-			return fmt.Errorf("remove %s: %w", spool, err)
+		if err := home.state.Purge(); err != nil {
+			return err
 		}
 		return removeEmptyTeamDirs(store.Root)
 	})
@@ -277,7 +187,7 @@ func purgeStore(store *identity.Store) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "  deleted %s; other credentials in %s remain\n", spool, store.Root)
+	fmt.Fprintf(os.Stderr, "  emptied %s; other credentials in %s remain\n", home.state.Root, store.Root)
 	return nil
 }
 

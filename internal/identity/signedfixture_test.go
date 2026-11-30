@@ -91,6 +91,17 @@ func signedKeySet(ref Ref, nonce []byte, set DeviceKeys) keySetAnswer {
 	return keySetAnswer{KeySet: &sd, RootAnswer: testRootAnswer()}
 }
 
+// signedDeviceCert is the device-cert document for device ref over the leaf
+// of certPEM, signed by the test root.
+func signedDeviceCert(ref Ref, certPEM []byte) *SignedDocument {
+	leaf, err := leafOf(certPEM)
+	if err != nil {
+		panic(err)
+	}
+	sd := signDocument(testRootPriv, freshDocument(KindDeviceCert, ref.Team, ref.String(), appendField(nil, leaf.Raw)))
+	return &sd
+}
+
 // keySetFields is signedKeySet as answer fields.
 func keySetFields(ref Ref, nonce []byte, set DeviceKeys) map[string]any {
 	a := signedKeySet(ref, nonce, set)

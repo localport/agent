@@ -61,7 +61,7 @@ func TestReloadAppliesOnlyChangedDevices(t *testing.T) {
 	keep := deviceTunnel(a.Tunnels(), unchanged.Identity)
 
 	store := &identity.Store{Root: t.TempDir()}
-	r := &deviceRunner{parent: ctx, store: store, logEvent: func(string) {}, probed: true, noMux: true, served: map[identity.Ref]*servedDevice{}}
+	r := &deviceRunner{parent: ctx, home: custodyHome(t, testHome(t, store)), logEvent: func(string) {}, probed: true, noMux: true, served: map[identity.Ref]*servedDevice{}}
 	for _, ref := range []identity.Ref{unchanged, changed, removed} {
 		r.served[ref] = &servedDevice{local: config.LocalDevice{Identity: ref}}
 	}
@@ -87,8 +87,9 @@ func TestReloadAppliesOnlyChangedDevices(t *testing.T) {
 // nothing is probed.
 func TestReloadProbesTheLauncherAgain(t *testing.T) {
 	for _, noMux := range []bool{false, true} {
+		store := &identity.Store{Root: t.TempDir()}
 		r := &deviceRunner{logEvent: func(string) {}, probed: true, noMux: noMux, served: map[identity.Ref]*servedDevice{},
-			store: &identity.Store{Root: t.TempDir()}}
+			home: custodyHome(t, testHome(t, store))}
 		r.reload(context.Background(), nil, nil)
 		if r.probed != noMux {
 			t.Errorf("noMux %v: probed = %v after reload, want %v", noMux, r.probed, noMux)
@@ -104,12 +105,8 @@ var desktopPinTargets = map[string]string{"rdp": "127.0.0.1:3389", "vnc": "127.0
 func TestSetPinsChildResetsThePin(t *testing.T) {
 	file := asRoot(t, &fakeManager{installed: true})
 	writeDevices(t, file)
-	store, err := identity.SystemStore(file.Base)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ref := deviceRef("factory.gw-01")
-	pins, err := store.DesktopPins(ref)
+	pins, err := systemTestState(t, file).DesktopPins(ref)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,12 +181,8 @@ func TestSetResetsTheDesktopKeyPin(t *testing.T) {
 			m := &fakeManager{installed: true, mainPID: 1}
 			file := asRoot(t, m)
 			writeDevices(t, file)
-			store, err := identity.SystemStore(file.Base)
-			if err != nil {
-				t.Fatal(err)
-			}
 			ref := deviceRef("factory.gw-01")
-			pins, err := store.DesktopPins(ref)
+			pins, err := systemTestState(t, file).DesktopPins(ref)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -243,7 +236,7 @@ func TestSetResetsTheDesktopKeyPin(t *testing.T) {
 				return
 			}
 			// A reset that fails still leaves the saved setting applied.
-			dir := store.Dir(ref)
+			dir := systemTestState(t, file).IdentityDir(ref)
 			if err := os.Chmod(dir, 0o770); err != nil {
 				t.Fatal(err)
 			}
@@ -278,7 +271,8 @@ func TestReloadEndsSessionsConcurrently(t *testing.T) {
 			return ctx.Err()
 		}
 	}
-	r := &deviceRunner{store: &identity.Store{Root: t.TempDir()}, logEvent: func(string) {}, probed: true, noMux: true,
+	store := &identity.Store{Root: t.TempDir()}
+	r := &deviceRunner{home: custodyHome(t, testHome(t, store)), logEvent: func(string) {}, probed: true, noMux: true,
 		served: map[identity.Ref]*servedDevice{}}
 	for _, ref := range refs {
 		r.served[ref] = &servedDevice{local: config.LocalDevice{Identity: ref}, sessions: &session.Server{}}

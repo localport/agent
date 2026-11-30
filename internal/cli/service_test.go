@@ -71,6 +71,7 @@ func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 		func(p func()) func() { return func() { ignoreHangup = p } }(ignoreHangup),
 		func(p func(bool, string)) func() { return func() { systemLog = p } }(systemLog),
 		func(p func(context.Context) error) func() { return func() { requestReload = p } }(requestReload),
+		func(p func(string) string) func() { return func() { systemStateDir = p } }(systemStateDir),
 	}
 	t.Cleanup(func() {
 		for _, r := range restore {
@@ -87,6 +88,8 @@ func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 	// No foreground run serves the devices unless a test says so; the real
 	// endpoint of the machine running the tests is never reached.
 	requestReload = func(context.Context) error { return launcher.ErrNoForegroundRun }
+	// The machine's own state directory (/var/lib/localport) is never used.
+	systemStateDir = func(deviceDir string) string { return filepath.Join(deviceDir, "state") }
 	return file
 }
 
@@ -391,15 +394,15 @@ func TestPurgeStopsAtAForeignDefinition(t *testing.T) {
 	}
 }
 
-// writeSpool puts a recording entry in the system store's spool (in the
-// identity directory off Windows) and returns the spool directory path.
-func writeSpool(t *testing.T, file config.LocalConfigFile) string {
+// writeSpool puts a recording entry in the system agent state directory's
+// spool and returns the spool directory path.
+func writeSpool(t *testing.T) string {
 	t.Helper()
-	store, err := identity.SystemStore(file.Base)
+	state, err := currentInvoker(true).agentState()
 	if err != nil {
 		t.Fatal(err)
 	}
-	spool := recordingSpoolDir(store)
+	_, spool, _ := state.Spool()
 	entry := filepath.Join(spool, "11111111-1111-4111-8111-111111111111")
 	if err := os.MkdirAll(entry, 0o700); err != nil {
 		t.Fatal(err)
@@ -413,7 +416,7 @@ func writeSpool(t *testing.T, file config.LocalConfigFile) string {
 func TestUninstallKeepsTheDevicesAndRecordingSpool(t *testing.T) {
 	file := asRoot(t, &fakeManager{})
 	writeDevices(t, file)
-	spool := writeSpool(t, file)
+	spool := writeSpool(t)
 	if err := runService([]string{"uninstall"}); err != nil {
 		t.Fatal(err)
 	}
@@ -427,7 +430,7 @@ func TestUninstallKeepsTheDevicesAndRecordingSpool(t *testing.T) {
 func TestPurgeDeletesTheConfigDeviceCredentialsAndRecordingSpoolOnly(t *testing.T) {
 	file := asRoot(t, &fakeManager{uninstallErr: service.ErrNotInstalled})
 	writeDevices(t, file)
-	writeSpool(t, file)
+	writeSpool(t)
 	other := filepath.Join(file.Base, "notes.txt")
 	if err := os.WriteFile(other, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -450,8 +453,11 @@ func TestPurgeDeletesTheConfigDeviceCredentialsAndRecordingSpoolOnly(t *testing.
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
-	if want := []string{filepath.Base(file.LockPath()), "identity", "notes.txt", "run.lock"}; err != nil || !slices.Equal(names, want) {
+	if want := []string{filepath.Base(file.LockPath()), "identity", "notes.txt", "run.lock", "state"}; err != nil || !slices.Equal(names, want) {
 		t.Fatalf("directory after purge = %q, %v, want %q", names, err, want)
+	}
+	if state, err := os.ReadDir(systemStateDir(file.Base)); err != nil || len(state) != 0 {
+		t.Fatalf("agent state directory after purge = %v, %v, want it empty", state, err)
 	}
 	if _, err := os.Stat(filepath.Join(machine, "key.pem")); err != nil {
 		t.Fatalf("purge deleted the machine credential: %v", err)

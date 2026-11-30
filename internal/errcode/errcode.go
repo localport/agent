@@ -199,7 +199,6 @@ const (
 	StoreBusy               Code = "AG149"
 	DeviceNotNamed          Code = "AG150"
 	NoDeviceChosen          Code = "AG151"
-	AgentChildOutput        Code = "AG152"
 	NotJoinToken            Code = "AG153"
 	DeviceLimit             Code = "AG154"
 	JoinTokenWithConfig     Code = "AG155"
@@ -218,6 +217,7 @@ const (
 	SignedDocumentInvalid   Code = "AG168"
 	SigningRootUntrusted    Code = "AG169"
 	KeySetStale             Code = "AG170"
+	AgentStateUnusable      Code = "AG171"
 )
 
 // NewJoinCommand is the remedy for every lost or unusable device credential.
@@ -350,6 +350,7 @@ var registry = []Entry{
 	{SignedDocumentInvalid, "Signed answer invalid", "a signed answer from the control plane does not verify"},
 	{SigningRootUntrusted, "Team signing root not trusted", "the control plane's team signing root is not the pinned one and no valid rotation chain leads to it"},
 	{KeySetStale, "Key set older than stored", "the control plane sent a key set older than the one this device holds"},
+	{AgentStateUnusable, "Agent state unusable", "the agent state directory cannot be created, read or removed"},
 	{AccountMissing, "System account missing", "a localport system account does not exist; run sudo localport service install"},
 	{AccountNotChanged, "System account not changed", "a localport system account or group could not be created, looked up or inspected"},
 	{SystemNeedsRoot, "Needs root", "only root or an elevated Administrator changes the device config directory"},
@@ -365,7 +366,6 @@ var registry = []Entry{
 	{StoreBusy, "Credential store busy", "localport service uninstall --purge is deleting the device credentials; retry when it finishes"},
 	{DeviceNotNamed, "Device not named", "several devices are enrolled on this machine; name one, or give --all"},
 	{NoDeviceChosen, "No device chosen", "no device was chosen"},
-	{AgentChildOutput, "Agent account step output refused", "the step localport runs as the agent account returned output localport does not accept; retry, and reinstall localport if it persists"},
 	{NotJoinToken, "Not a join token", "the argument is not a join token"},
 	{DeviceLimit, "Device limit reached", "this machine already has the maximum number of devices"},
 	{JoinTokenWithConfig, "Join token with --config", "a join token cannot be combined with --config"},
@@ -374,6 +374,17 @@ var registry = []Entry{
 	{NoCredentialChosen, "No credential chosen", "no credential was chosen"},
 	{SystemRunNotPrivileged, "System run needs root", "run --system serves this machine's devices in the foreground only as root or an elevated Administrator: run sudo localport run, or on Windows localport run in an elevated shell"},
 	{ControlEndpointFailed, "Control endpoint unavailable", "the foreground run could not serve its control endpoint, which up, down and set use to apply settings"},
+}
+
+// Lookup returns the sentinel of code, and false when code is not
+// registered. Use it for a code read from another process.
+func Lookup(code Code) (*Error, bool) {
+	for _, e := range registry {
+		if e.Code == code {
+			return &Error{Code: code, Msg: e.Msg}, true
+		}
+	}
+	return nil, false
 }
 
 // New returns the sentinel of a registered code. An unregistered code is a

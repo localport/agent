@@ -45,10 +45,12 @@ type Server struct {
 	// uid in a group. It decides a status reader whose peer credential may be
 	// truncated: on macOS an xucred carries at most 16 groups.
 	GroupMember func(uid, gid uint32) (bool, error)
-	// Keys holds the device keys the monitor signs with; without it a
-	// KindMonitor request is refused CodeUnsupportedKind.
-	Keys KeyHolder
-	Log  func(format string, args ...any)
+	// Holder holds the device credentials the monitor signs with and runs
+	// the store operations on; Keys, without Holder, only signs. With
+	// neither, a KindMonitor request is refused CodeUnsupportedKind.
+	Holder *StoreHolder
+	Keys   KeyHolder
+	Log    func(format string, args ...any)
 
 	slots   chan struct{}
 	monitor *monitorService
@@ -184,11 +186,11 @@ func (s *Server) serveMonitor(ctx context.Context, conn *net.UnixConn) {
 // to the agent.
 func (s *Server) Serve(ctx context.Context, ln *net.UnixListener) error {
 	s.slots = make(chan struct{}, maxHelpers)
-	if s.Keys != nil && s.monitor == nil {
-		s.monitor = newMonitorService(s.Keys, s.Log)
+	if s.monitor == nil {
+		s.monitor = serverMonitor(s.Keys, s.Holder, s.Log)
 	}
 	if s.monitor != nil {
-		defer s.monitor.shutdown()
+		defer s.monitor.stop()
 	}
 	if s.FullDiskAccess != nil && s.revoke == nil {
 		s.revoke = newRevocation(s.FullDiskAccess, s.Log)

@@ -58,8 +58,6 @@ jobs:
           cache-dependency-path: go.sum
       - run: go test ./...
 
-  # The NSIS installer built unsigned exactly as the release builds it, then
-  # installed, upgraded and uninstalled on the elevated runner.
   windows-installer:
     name: Windows installer
     runs-on: windows-2025
@@ -103,8 +101,6 @@ jobs:
         shell: pwsh
         run: scripts/ci/test-windows-installer.ps1 -Installer "out/localport-setup-0.0.0-ci-windows-amd64.exe" -Version "0.0.0-ci"
 
-  # The installer script compiles with NSIS built from source and the Scoop
-  # and winget manifests validate against their pinned schemas.
   packaging:
     name: Packaging check
     runs-on: ubuntu-26.04
@@ -172,7 +168,6 @@ jobs:
         with:
           version: v2.15.0
 
-  # The TestRoot tests, as root with libpam and the localport PAM service.
   test-root:
     name: Test as root (PAM)
     runs-on: ubuntu-26.04
@@ -199,8 +194,6 @@ jobs:
         run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootSystemLayout$' ./internal/cli
       - run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_LOGIN=lptest LOCALPORT_TEST_SESSION_ACCOUNT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 make test-root
 
-  # The TestRoot tests on macOS, as root with OpenDirectory PAM and the
-  # localport PAM services. The runner has passwordless sudo.
   test-root-macos:
     name: Test as root (PAM, macOS)
     runs-on: macos-26
@@ -252,7 +245,6 @@ jobs:
           LOCALPORT_TEST_LOGIN: lptest
           LOCALPORT_REQUIRE_ROOT_TESTS: "1"
 
-  # Compiles the SELinux CIL module against the targeted policy.
   selinux:
     name: SELinux module
     runs-on: ubuntu-26.04
@@ -281,13 +273,20 @@ jobs:
             want="type_transition $c etc_t:dir localport_etc_t localport-device;" expect -T -s "$c" -t etc_t -c dir
             want="type_transition $c localport_etc_t:dir localport_state_t identity;" expect -T -s "$c" -t localport_etc_t -c dir
             want="type_transition $c localport_etc_t:file localport_lock_t run.lock;" expect -T -s "$c" -t localport_etc_t -c file
+            want="type_transition $c var_lib_t:dir localport_var_lib_t localport;" expect -T -s "$c" -t var_lib_t -c dir
           done
+          want="type_transition init_t var_lib_t:dir localport_var_lib_t localport;" expect -T -s init_t -t var_lib_t -c dir
           want="allow localport_t localport_lock_t:file { getattr lock open read write };" expect -A -s localport_t -t localport_lock_t -c file
           want="allow localport_t localport_etc_t:dir { getattr lock open read search };" expect -A -s localport_t -t localport_etc_t -c dir
           denied="$(sesearch -A -s localport_t -t localport_etc_t -c file -p write,append,lock,setattr,create,unlink,rename "$policy")"
           if [ -n "$denied" ]; then echo "localport_t can modify localport_etc_t files:"; echo "$denied"; exit 1; fi
           denied="$(sesearch -A -s localport_t -t localport_etc_t -c dir -p write,add_name,remove_name,rmdir,setattr "$policy")"
           if [ -n "$denied" ]; then echo "localport_t can modify the localport_etc_t directory:"; echo "$denied"; exit 1; fi
+          # The identity directory is the launcher's: the agent domain has no
+          # access of any kind to it.
+          denied="$(sesearch -A -s localport_t -t localport_state_t "$policy")"
+          if [ -n "$denied" ]; then echo "localport_t can reach the identity directory:"; echo "$denied"; exit 1; fi
+          want="allow localport_session_t localport_state_t:file { append create getattr lock map open read rename setattr unlink write };" expect -A -s localport_session_t -t localport_state_t -c file
 
   # systemd's exposure score of the generated device unit (the golden file
   # TestSystemdAgentUnitMatchesGolden pins) and of the documented example
@@ -326,14 +325,9 @@ jobs:
           echo "$RUNNER_TEMP/$name" >>"$GITHUB_PATH"
       - run: make cargo-deny
 
-  # Every cgo localport-session build of the release (glibc, musl, ARMv6,
-  # ad-hoc signed darwin), with the floor and architecture checks they run.
   sessions:
     uses: ./.github/workflows/session.yml
 
-  # Release dry run with throwaway keys: packages, signed repositories and
-  # install tests, from the session and ad-hoc signed darwin binaries `make dist`
-  # requires.
   dryrun:
     name: Release dry run
     needs: sessions

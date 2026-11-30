@@ -235,10 +235,10 @@ func Hello(stream io.ReadWriter, signer ssh.Signer, hostKey ssh.PublicKey) (*Cli
 	return &ClientResumable{Conn: NewResumableConn(), key: cert.Key.Marshal(), hostKey: hostKey, handle: reply.Handle, token: token}, nil
 }
 
-// Resume runs a resume's prelude on stream with signer, the certificate
-// signer of the resume certificate the edge admitted it with (same key as the
-// first connect), and returns the agent's received position for Conn.Attach.
-// Call it only while Conn is detached. A *ResumeError is the agent's refusal.
+// Resume runs a resume's prelude on stream and returns the agent's received
+// position for Conn.Attach. signer holds the resume certificate the edge
+// admitted the stream with, issued for the first connect's key. Call it only
+// while Conn is detached; a refusal is a *ResumeError.
 func (c *ClientResumable) Resume(stream io.ReadWriter, signer ssh.Signer) (uint64, error) {
 	return c.resume(stream, signer, false)
 }
@@ -298,11 +298,13 @@ func (c *ClientResumable) resume(stream io.ReadWriter, signer ssh.Signer, closeC
 	return reply.Position, nil
 }
 
-// readClientPrelude reads a stream's first prelude message, a hello or a resume.
-func readClientPrelude(stream net.Conn) (*prelude.Hello, *prelude.Resume, error) {
-	payload, err := readPreludeRaw(stream)
+// readClientPrelude reads a stream's first prelude message, a hello or a
+// resume; raw is the message as read, for the reply's transcript.
+func readClientPrelude(stream net.Conn) (hello *prelude.Hello, resume *prelude.Resume, raw []byte, err error) {
+	raw, err = readPreludeRaw(stream)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return prelude.ParseClient(payload)
+	hello, resume, err = prelude.ParseClient(raw)
+	return hello, resume, raw, err
 }

@@ -32,6 +32,19 @@ type RequestProof struct {
 	IssuedUnix int64
 }
 
+// Signer makes a device's recording signatures. The key's holder builds each
+// digest from the fields given: OpenDigest, OpenFailedDigest, CompleteDigest,
+// or RequestDigest over the matching *Request payload at its current second.
+type Signer interface {
+	SignOpen(id, sessionID string, wrappedDEK, keySHA256 []byte) ([]byte, error)
+	SignOpenFailed(id, sessionID string, keySHA256 []byte, reason string) ([]byte, error)
+	SignComplete(id string, wrappedDEK []byte, done Completion) ([]byte, error)
+	SignOpenRequest(id, sessionID string, wrappedDEK, certificate, proofSignature []byte) (RequestProof, error)
+	SignFailedOpenRequest(id, sessionID, reason string, proofSignature []byte) (RequestProof, error)
+	SignSegmentRequest(id string, index, size uint32, sum []byte) (RequestProof, error)
+	SignCompleteRequest(id string, done Completion, proofSignature []byte) (RequestProof, error)
+}
+
 // SignRequest signs the request document for recording id with payload, one
 // of the *Request encodings. Each attempt signs anew.
 func SignRequest(signer crypto.Signer, team, id string, issued time.Time, payload []byte) (RequestProof, error) {

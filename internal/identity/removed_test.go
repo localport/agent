@@ -35,10 +35,10 @@ func TestRenewerReportsARemovalRefusalAndEnds(t *testing.T) {
 			srv := newServer(t, refuseWith(t, http.StatusNotFound, code))
 			removed := make(chan *RemovedError, 1)
 			r := &Renewer{
-				Store: store, Ref: deviceRef,
+				Device: custodyDevice(t, store, deviceRef), Ref: deviceRef,
 				OnEvent:   func(l string) { t.Log(l) },
 				OnRemoved: func(e *RemovedError) { removed <- e },
-				client:    &Client{BaseURL: srv.URL, HTTP: srv.Client()},
+				Client:    &Client{BaseURL: srv.URL, HTTP: srv.Client()},
 			}
 			done := make(chan struct{})
 			go func() { defer close(done); r.Run(context.Background()) }()
@@ -56,12 +56,7 @@ func TestRenewerReportsARemovalRefusalAndEnds(t *testing.T) {
 func TestRenewerDoesNotReportADisabledDeviceAsRemoved(t *testing.T) {
 	store, _ := savedDevice(t, newTestCA(t), time.Now().Add(-40*24*time.Hour), time.Now().Add(-time.Hour))
 	srv := newServer(t, refuseWith(t, http.StatusForbidden, CodeDeviceDisabled))
-	cur, err := store.Load(deviceRef)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := &Renewer{Store: store, Ref: deviceRef, client: &Client{BaseURL: srv.URL, HTTP: srv.Client()}}
-	_, err = r.renewLocked(context.Background(), r.client, cur)
+	_, err := renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()})
 	var removed *RemovedError
 	if err == nil || errors.As(err, &removed) {
 		t.Fatalf("renewal refused with SE040 = %v, want an error that is not a RemovedError", err)
@@ -86,56 +81,13 @@ func TestKeyRefresherReportsARemovalRefusal(t *testing.T) {
 	}
 }
 
-// Forget of the stored serial deletes the credential and leaves a tombstone
-// that Tombstones lists; a new enrolment's Save deletes the tombstone.
-func TestForgetDeletesTheCredentialAndSaveClearsTheTombstone(t *testing.T) {
-	ca := newTestCA(t)
-	store, key := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-	cur, err := store.Load(deviceRef)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ok, err := store.Forget(context.Background(), deviceRef, CodeDeviceUnknown, cur.Meta.Serial)
-	if err != nil || !ok {
-		t.Fatalf("Forget = %v, %v; want true, nil", ok, err)
-	}
-	if _, err := os.Stat(store.Dir(deviceRef)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("credential directory after Forget: %v, want not exist", err)
-	}
-	tomb, err := store.ReadTombstone(deviceRef)
-	if err != nil || tomb == nil || tomb.Code != CodeDeviceUnknown {
-		t.Fatalf("tombstone = %+v, %v; want code %s", tomb, err, CodeDeviceUnknown)
-	}
-	refs, err := store.Tombstones()
-	if err != nil || len(refs) != 1 || refs[0] != deviceRef {
-		t.Fatalf("Tombstones = %v, %v; want [%s]", refs, err, deviceRef)
-	}
-
-	if _, err := store.Save(context.Background(), Material{
-		CertPEM: ca.sign(t, &key.PublicKey, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour)),
-		Key:     fileKey{key},
-		Meta:    cur.Meta,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if tomb, err := store.ReadTombstone(deviceRef); err != nil || tomb != nil {
-		t.Fatalf("tombstone after a new Save = %+v, %v; want none", tomb, err)
-	}
-}
-
-// A registration presents a pending renewal first: a removal refusal of that
-// pending certificate forgets the device, and RenewPending reports a removal
-// refusal of it as removed.
-func TestForgetMatchesThePendingCertificate(t *testing.T) {
+// RenewPending reports a removal refusal of the pending certificate as
+// removed, naming the pending serial, and deletes nothing.
+func TestRenewPendingReportsARemovalOfThePendingCertificate(t *testing.T) {
 	ca := newTestCA(t)
 	store, oldKey := savedDevice(t, ca, time.Now().Add(-40*24*time.Hour), time.Now().Add(-time.Hour))
 	srv, _ := renewServer(t, ca, oldKey)
-	cur, err := store.Load(deviceRef)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := &Renewer{Store: store, Ref: deviceRef}
-	if _, err := r.renewLocked(context.Background(), &Client{BaseURL: srv.URL, HTTP: srv.Client()}, cur); err != nil {
+	if _, err := renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()}); err != nil {
 		t.Fatal(err)
 	}
 	pending, err := store.LoadPending(deviceRef)
@@ -144,43 +96,27 @@ func TestForgetMatchesThePendingCertificate(t *testing.T) {
 	}
 
 	refusing := newServer(t, refuseWith(t, http.StatusNotFound, CodeDeviceUnknown))
-	_, err = (&Renewer{Store: store, Ref: deviceRef, client: &Client{BaseURL: refusing.URL, HTTP: refusing.Client()}}).RenewPending(context.Background())
+	_, err = (&Renewer{Device: custodyDevice(t, store, deviceRef), Ref: deviceRef, Client: &Client{BaseURL: refusing.URL, HTTP: refusing.Client()}}).RenewPending(context.Background())
 	var removed *RemovedError
 	if !errors.As(err, &removed) || removed.Serial != pending.Meta.Serial {
 		t.Fatalf("RenewPending refused with SE018 = %v, want a RemovedError for the pending serial", err)
 	}
-
-	ok, err := store.Forget(context.Background(), deviceRef, CodeDeviceUnknown, pending.Meta.Serial)
-	if err != nil || !ok {
-		t.Fatalf("Forget of the pending serial = %v, %v; want true, nil", ok, err)
-	}
-	if _, err := os.Stat(store.Dir(deviceRef)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("credential directory after Forget: %v, want not exist", err)
-	}
-}
-
-// Forget of a serial a re-enrolment already replaced deletes nothing.
-func TestForgetKeepsACredentialWithAnotherSerial(t *testing.T) {
-	store, _ := savedDevice(t, newTestCA(t), time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-	ok, err := store.Forget(context.Background(), deviceRef, CodeDeviceCertRevoked, "not-the-stored-serial")
-	if err != nil || ok {
-		t.Fatalf("Forget = %v, %v; want false, nil", ok, err)
-	}
 	if _, err := store.Load(deviceRef); err != nil {
-		t.Fatalf("credential after a mismatched Forget: %v", err)
+		t.Fatalf("credential after the removal refusal: %v", err)
 	}
-	if tomb, err := store.ReadTombstone(deviceRef); err != nil || tomb != nil {
-		t.Fatalf("tombstone = %+v, %v; want none", tomb, err)
+	if _, err := store.LoadPending(deviceRef); err != nil {
+		t.Fatalf("pending renewal after the removal refusal: %v", err)
 	}
 }
 
-// PurgeDevices holds the store lock exclusively: an enrolment that waits on
-// it meanwhile finds the credential, its tombstone, the lock directory and the
-// store lock deleted before the hold ends, then enrols afresh.
+// While PurgeDevices holds the store lock it deletes the credential, a stray
+// file named for the device, the lock directory and the store lock; an
+// enrolment waiting on that lock then enrols afresh.
 func TestPurgeDevicesWithAnEnrolmentWaiting(t *testing.T) {
 	ca := newTestCA(t)
 	store, _ := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
-	if err := store.writeTombstone(deviceRef, []byte(`{"code":"SE018"}`)); err != nil {
+	stray := store.Dir(deviceRef) + ".removed"
+	if err := os.WriteFile(stray, []byte(`{"code":"SE018"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	key := testKey(t)
@@ -197,7 +133,7 @@ func TestPurgeDevicesWithAnEnrolmentWaiting(t *testing.T) {
 		}
 	}
 	store.storeLockReleasing = func() {
-		gone := []string{store.Dir(deviceRef), store.tombstonePath(deviceRef), filepath.Join(store.Root, LocksDir)}
+		gone := []string{store.Dir(deviceRef), stray, filepath.Join(store.Root, LocksDir)}
 		storeLock := filepath.Join(store.Root, storeLockFile)
 		if purgeRemovesStoreLock {
 			gone = append(gone, storeLock)
@@ -238,24 +174,15 @@ func TestPurgeDevicesLeavesAMissingRootMissing(t *testing.T) {
 	}
 }
 
-// A re-enrolment that waits on the renewal lock while Forget or Remove holds
-// it is never deleted: the delete finishes before the lock is released, then
-// the waiting Save creates the directory afresh and commits.
+// A re-enrolment that waits on the renewal lock while Remove holds it is
+// never deleted: the delete finishes before the lock is released, then the
+// waiting Save creates the directory afresh and commits.
 func TestDeleteWithAnEnrolmentWaiting(t *testing.T) {
-	forget := func(s *Store, serial string) error {
-		ok, err := s.Forget(context.Background(), deviceRef, CodeDeviceCertRevoked, serial)
-		if err == nil && !ok {
-			err = errors.New("Forget forgot nothing")
-		}
-		return err
-	}
 	for _, tc := range []struct {
 		name   string
 		stored bool
 		remove func(*Store, string) error
 	}{
-		{"Forget", true, forget},
-		{"ForgetWithoutACredential", false, forget},
 		{"Remove", true, func(s *Store, _ string) error { return s.Remove(context.Background(), deviceRef) }},
 	} {
 		name, remove := tc.name, tc.remove
@@ -346,9 +273,6 @@ func TestDeleteWithAnEnrolmentWaiting(t *testing.T) {
 			if got.Meta.Serial == oldSerial {
 				t.Fatalf("the stored serial is the removed one, %s", oldSerial)
 			}
-			if tomb, err := store.ReadTombstone(deviceRef); err != nil || tomb != nil {
-				t.Fatalf("tombstone after the enrolment = %+v, %v; want none", tomb, err)
-			}
 		})
 	}
 }
@@ -400,5 +324,17 @@ func TestStoreLockHeldByAPurgeIsStoreBusy(t *testing.T) {
 	}
 	if _, err := store.waitLock(context.Background(), deviceRef, 50*time.Millisecond); !errors.Is(err, ErrStoreBusy) {
 		t.Fatalf("waitLock during a purge = %v, want ErrStoreBusy", err)
+	}
+}
+
+// The hibernation backoff doubles from 5 minutes to its 1 hour cap, each
+// delay within its upper quarter.
+func TestRemovedRetryDelay(t *testing.T) {
+	for attempt, base := range []time.Duration{5 * time.Minute, 10 * time.Minute, 20 * time.Minute, 40 * time.Minute, time.Hour, time.Hour, time.Hour} {
+		for range 50 {
+			if d := RemovedRetryDelay(attempt); d > base || d <= base-base/4 {
+				t.Fatalf("RemovedRetryDelay(%d) = %v, want within (%v, %v]", attempt, d, base-base/4, base)
+			}
+		}
 	}
 }

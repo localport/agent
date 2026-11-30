@@ -19,3 +19,5 @@ func inheritedControl() (*launcher.ControlListener, error) { return nil, service
 func inheritedRunLock(config.LocalConfigFile) (func() error, error) {
 	return nil, service.ErrUnsupported
 }
+
+func inheritedMonitorBroker() (launcher.MonitorOpener, error) { return nil, service.ErrUnsupported }

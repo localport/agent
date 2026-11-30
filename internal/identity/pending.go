@@ -30,12 +30,11 @@ import (
 var ErrNoPending = errors.New("no pending credential")
 
 // ErrCredentialReplaced means the current credential changed while a renewal
-// was in flight, so the renewed certificate belongs to a credential this
-// machine no longer holds.
+// was in flight, so the renewed certificate was not stored.
 var ErrCredentialReplaced = errors.New("the credential was replaced during renewal")
 
-// ErrPendingChanged means the pending credential is not the one the caller
-// registered with. A later renewal replaced it.
+// ErrPendingChanged means a later renewal replaced the pending credential
+// the caller registered with.
 var ErrPendingChanged = errors.New("the pending credential changed")
 
 // saveLockWait bounds how long Save waits for a renewal in flight: the
@@ -63,45 +62,44 @@ func (s *Store) LoadPending(ref Ref) (*Material, error) {
 	return m, nil
 }
 
-// readPair reads the current metadata and the pending metadata that belongs
-// to it. pending is nil when pending.json is absent or was renewed from a
-// credential that is no longer current.
+// readPair reads the current metadata and its pending one; pending is nil
+// when pending.json is absent or renewed from a credential that is not
+// current. pending.json is read first: Promote writes meta.json, then
+// removes pending.json, so a promotion between the reads shows as pending
+// or done, where the other order could show the superseded credential alone.
 func (s *Store) readPair(ref Ref) (cur Meta, pending *Meta, err error) {
 	dir := s.dir(ref)
 	if err := s.trusted(dir); err != nil {
 		return Meta{}, nil, err
 	}
+	p, pendingErr := readMeta(filepath.Join(dir, pendingFile))
+	if pendingErr != nil && !errors.Is(pendingErr, fs.ErrNotExist) {
+		return Meta{}, nil, pendingErr
+	}
+	if s.betweenPairReads != nil {
+		s.betweenPairReads()
+	}
 	cur, err = readMeta(filepath.Join(dir, metaFile))
 	if err != nil {
 		return Meta{}, nil, err
 	}
-	if s.afterMetaRead != nil {
-		s.afterMetaRead()
-	}
-	p, err := readMeta(filepath.Join(dir, pendingFile))
-	if errors.Is(err, fs.ErrNotExist) {
-		return cur, nil, nil
-	}
-	if err != nil {
-		return Meta{}, nil, err
-	}
-	if p.RenewedFrom != cur.Serial {
+	if pendingErr != nil || p.RenewedFrom != cur.Serial {
 		return cur, nil, nil
 	}
 	return cur, &p, nil
 }
 
-// savePending stores m as the pending credential of the current one, whose
-// serial is renewedFrom. It stores the certificate only; m.DeviceKeys is the
-// caller's to pass to TicketKeys.Replace. The caller holds the renewal lock.
-// A pending credential already present is replaced, as the control plane
-// revokes it when it issues the next one. m.Meta is completed in place, so
-// the caller's Material names the files as stored.
-func (s *Store) savePending(m *Material, renewedFrom string) (Ref, error) {
+// savePending stores m as the pending renewal of the current credential,
+// whose serial is renewedFrom, replacing any pending one: the control plane
+// revokes it when it issues the next. StoreDeviceRenewal stores the key set
+// after it. The caller holds the renewal lock. m.Meta is completed in place,
+// so the caller's Material names the files as stored.
+func (s *Store) savePending(m *Material, renewedFrom string) (_ Ref, err error) {
 	ref, dir, err := s.prepare(m)
 	if err != nil {
 		return Ref{}, err
 	}
+	defer s.bumpAfter(&err)
 	m.Meta.RenewedFrom = renewedFrom
 	cur, err := readMeta(filepath.Join(dir, metaFile))
 	if err != nil {
@@ -120,19 +118,14 @@ func (s *Store) savePending(m *Material, renewedFrom string) (Ref, error) {
 	return ref, nil
 }
 
-// Promote makes the pending credential with the given serial current and
-// deletes the previous certificate and key. Call it only after the edge has
-// acknowledged a registration with that credential.
-//
-// Promoting a serial that is already current succeeds. When nothing is
-// pending it also removes a stale pending.json and the superseded pair, which
-// repairs a crash between the two writes below; a pending renewal of the
-// current credential is kept.
-//
-// It returns ErrRenewalInProgress while a renewal holds the lock, ErrNoPending
-// when nothing is pending, ErrPendingChanged when a later renewal replaced the
-// pending credential, and the read error when the credential is unreadable.
-func (s *Store) Promote(ref Ref, serial string) error {
+// Promote makes the pending credential with serial current and deletes the
+// previous certificate and key; call it after the edge acknowledged a
+// registration with it. Promoting the current serial succeeds and, when
+// nothing is pending, finishes a cleanup a crash interrupted. It returns
+// ErrRenewalInProgress while a renewal holds the lock, ErrNoPending when
+// nothing is pending, and ErrPendingChanged when a later renewal replaced
+// the pending credential.
+func (s *Store) Promote(ref Ref, serial string) (err error) {
 	release, held, err := s.tryLock(ref)
 	if err != nil {
 		return err
@@ -141,6 +134,7 @@ func (s *Store) Promote(ref Ref, serial string) error {
 		return ErrRenewalInProgress
 	}
 	defer release()
+	defer s.bumpAfter(&err)
 
 	cur, pending, err := s.readPair(ref)
 	if err != nil {
@@ -187,10 +181,10 @@ func (s *Store) Promote(ref Ref, serial string) error {
 	return nil
 }
 
-// tryLock takes the credential's renewal lock without blocking. It lives in
-// the credential's lock directory (LockDir), so it is scoped to one credential
-// and exists whether or not the credential does, and the OS releases it if
-// the holder dies. It returns ErrStoreBusy while a purge holds the store lock.
+// tryLock takes the credential's renewal lock without blocking. The lock
+// lives in LockDir, so it exists whether or not the credential does, and the
+// OS releases it when the holder dies. It returns ErrStoreBusy while a purge
+// holds the store lock.
 func (s *Store) tryLock(ref Ref) (release func(), held bool, err error) {
 	unshare, err := s.tryShareStore()
 	if err != nil {
@@ -210,12 +204,12 @@ func (s *Store) tryLock(ref Ref) (release func(), held bool, err error) {
 }
 
 // lockCredential takes the store lock shared, then the lock file name of the
-// credential at rel (a path relative to Root), each waiting up to wait. It
-// returns ErrStoreBusy when a purge still holds the store lock then, and busy
-// when another writer holds the credential lock. The returned func releases
-// both.
-// onAttempt, when set, runs after each attempt on the credential lock.
+// credential at rel (relative to Root), waiting up to wait for both. It
+// returns ErrStoreBusy while a purge holds the store lock, busy while another
+// writer holds the credential lock, or ctx.Err(). onAttempt, when set, runs
+// after each attempt on the credential lock. The returned func releases both.
 func (s *Store) lockCredential(ctx context.Context, rel, name string, wait time.Duration, busy error, onAttempt func(held bool)) (func(), error) {
+	start := time.Now()
 	unshare, err := s.shareStore(ctx, wait)
 	if err != nil {
 		return nil, err
@@ -225,7 +219,8 @@ func (s *Store) lockCredential(ctx context.Context, rel, name string, wait time.
 		unshare()
 		return nil, err
 	}
-	release, err := waitLockFile(ctx, path, false, wait, busy, onAttempt)
+	// A spent bound still makes one attempt (waitLockFile tries first).
+	release, err := waitLockFile(ctx, path, false, wait-time.Since(start), busy, onAttempt)
 	if err != nil {
 		unshare()
 		return nil, err
@@ -304,8 +299,7 @@ func lockStillLinked(f *os.File, path string) (bool, error) {
 }
 
 // WaitLockFile takes the file lock at path, retrying for up to wait. It
-// returns busy when the lock is still held then, and ctx.Err() when ctx ends
-// first.
+// returns busy if the lock is still held then, or ctx.Err() if ctx ends.
 func WaitLockFile(ctx context.Context, path string, wait time.Duration, busy error) (func(), error) {
 	return waitLockFile(ctx, path, false, wait, busy, nil)
 }

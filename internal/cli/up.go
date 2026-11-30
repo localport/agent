@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"runtime"
 	"slices"
@@ -25,13 +24,11 @@ import (
 // `up <join-token>` from `up <device>`. identity.TokenPin checks the rest.
 const joinTokenPrefix = identity.JoinTokenPrefix
 
-// runUp enrols this machine as a fleet device with a single-use join token
-// and records it in the local config. As root or an elevated Administrator it
-// then installs and starts the device service, unless --foreground;
-// otherwise it runs the device in the foreground. With --config it runs every
-// tunnel in a config file. A run that installs the service runs to the end
-// through a hangup of its terminal and records its outcome in the system log.
-// Without a join token or --config it resumes paused devices (runPause).
+// runUp enrols this machine as a fleet device with a single-use join token and
+// records it in the local config. As root or an elevated Administrator it then
+// installs and starts the device service, unless --foreground; otherwise it
+// serves the device in this terminal. With --config it runs the tunnels of a
+// config file; without a join token or --config it resumes paused devices.
 func runUp(version string, args []string) (retErr error) {
 	if resumesDevices(args) {
 		return runPause("up", args, false)
@@ -118,10 +115,10 @@ func runUp(version string, args []string) (retErr error) {
 	if _, err := loadLocalOrEmpty(file); err != nil {
 		return err
 	}
-	// As root on the system layout the store belongs to the agent account:
-	// enrolment and the foreground run happen in agent-account children.
-	viaChild := needsAgentChild(file)
-	if viaChild && *noMux {
+	// As root on the system layout, an agent-account child serves the devices
+	// and root enrols in process, since the store is root's.
+	relayRun := needsAgentChild(file)
+	if relayRun && *noMux {
 		return errcode.New(errcode.NoMuxAsRoot)
 	}
 	if needsSystemLayout(file) {
@@ -138,8 +135,10 @@ func runUp(version string, args []string) (retErr error) {
 		}
 	}
 	req := enrolRequest{JoinToken: joinToken, APIURL: resolveAPIURL(*apiURL), Wait: *wait}
-	var store *identity.Store
-	var res enrolResult
+	home, err := who.deviceHome()
+	if err != nil {
+		return err
+	}
 	// A privileged up --foreground holds run.lock from before the token spend
 	// and opens its control endpoint right after, so up, down and set reach
 	// the run while it enrols. heldRun and heldControl are the lock and the
@@ -148,7 +147,7 @@ func runUp(version string, args []string) (retErr error) {
 	var heldRun *os.File
 	var heldControl *startingControl
 	var heldReloads reloadSource
-	if viaChild {
+	if relayRun {
 		if *foreground {
 			lock, release, err := holdRunLock(context.Background(), file, "up --foreground", false)
 			if err != nil {
@@ -162,9 +161,6 @@ func runUp(version string, args []string) (retErr error) {
 			defer func() { retErr = errors.Join(retErr, heldControl.Close()) }()
 		}
 	} else {
-		if store, err = who.store(); err != nil {
-			return err
-		}
 		if who.privileged && *foreground {
 			_, release, err := holdRunLock(context.Background(), file, "up --foreground", false)
 			if err != nil {
@@ -179,33 +175,27 @@ func runUp(version string, args []string) (retErr error) {
 		}
 	}
 	// The config lock, taken after run.lock as every holder of both does,
-	// covers the enrolment through recordDevice: a concurrent up or down reads
-	// the store facts under it, so none prunes this entry on a tombstone the
-	// enrolment is about to replace.
+	// covers the enrolment through recordDevice, so the free place the full
+	// check saw is still free when the entry is written.
 	unlockConfig, err := config.LockLocal(file)
 	if err != nil {
 		return err
 	}
-	facts, err := refuseFullConfig(file, who)
-	if err != nil {
+	if err := refuseFullConfig(file); err != nil {
 		unlockConfig()
 		return err
 	}
-	if viaChild {
-		res, err = enrolAsAgent(req)
-	} else {
-		res, err = enrolInStore(store, req)
-	}
+	res, err := enrolInStore(home, req)
 	if err != nil {
 		unlockConfig()
 		return err
 	}
 	ref := res.Ref
 
-	inForce, err := recordDevice(file, fs, device, who, ref, d, facts)
+	inForce, err := recordDevice(file, fs, device, who, ref, d)
 	unlockConfig()
 	if isDeviceNotRecorded(err) {
-		return errors.Join(err, forgetUnrecorded(store, viaChild, ref))
+		return errors.Join(err, forgetUnrecorded(home, ref))
 	}
 	// The device is in the config whenever its entry is in force, even when
 	// recordDevice kept the stored settings; the service must then restart
@@ -231,20 +221,22 @@ func runUp(version string, args []string) (retErr error) {
 		return nil
 	}
 	fmt.Fprintln(os.Stderr)
-	if viaChild {
+	if relayRun {
 		// The child serves every device of the system config, as run does.
 		args := []string{"run", "--system"}
 		if *noUI {
 			args = append(args, "--noui")
 		}
-		return runHeldAsAgent(args, os.Stdin, os.Stdout, heldRun, heldControl)
+		return runHeldAsAgent(args, os.Stdin, os.Stdout, heldRun, heldControl, home.store)
 	}
 	if who.privileged {
 		// This process holds run.lock and serves the control endpoint (above)
 		// and serves every device of the system config, as the relayed run does.
-		return serveHeld(context.Background(), version, who, file, *noUI, *noMux, heldReloads)
+		return serveHeld(context.Background(), version, who, file, false, *noUI, *noMux, heldReloads)
 	}
-	return serveEnrolled(context.Background(), version, store, []config.LocalDevice{inForce}, *noUI, *noMux, nil)
+	home.custody = openDeviceCustody(home, false)
+	defer home.custody.close()
+	return serveEnrolled(context.Background(), version, home, []config.LocalDevice{inForce}, *noUI, *noMux, nil)
 }
 
 // storeEnrolledKeys writes the enrolment's verified key set and pinned team
@@ -544,38 +536,24 @@ func isDeviceNotRecorded(err error) bool {
 	return errors.As(err, &notRecorded)
 }
 
-// forgetUnrecorded removes the credential of a new identity whose config
-// entry was not written, in the agent account's store when viaChild.
-func forgetUnrecorded(store *identity.Store, viaChild bool, ref identity.Ref) error {
-	var err error
-	if viaChild {
-		err = runAsAgentAccount([]string{"identity", "remove", ref.String()}, nil, io.Discard)
-	} else if err = store.Remove(context.Background(), ref); err == nil {
-		fmt.Fprintf(os.Stderr, "  removed %s, which no config entry uses\n", ref)
-	}
-	if err != nil {
+// forgetUnrecorded removes the credential and agent state of a new identity
+// whose config entry was not written.
+func forgetUnrecorded(home deviceHome, ref identity.Ref) error {
+	if err := removeIdentity(context.Background(), home, ref); err != nil {
 		return errcode.WithRemedy(err, fmt.Sprintf("the credential of %s was not removed; remove it with: localport identity remove %s", ref, ref))
 	}
+	fmt.Fprintf(os.Stderr, "  removed %s, which no config entry uses\n", ref)
 	return nil
 }
 
 // refuseFullConfig refuses an enrolment before the token is spent when the
-// config already lists config.MaxDevices devices that recordDevice would not
-// prune. It returns the store facts it read for a full config, which hold
-// under the config's lock the caller keeps until recordDevice; nil otherwise.
-func refuseFullConfig(file config.LocalConfigFile, who invoker) (map[identity.Ref]deviceFact, error) {
+// config already lists config.MaxDevices devices.
+func refuseFullConfig(file config.LocalConfigFile) error {
 	local, err := loadLocalOrEmpty(file)
 	if err != nil || len(local.Devices) < config.MaxDevices {
-		return nil, err
+		return err
 	}
-	facts, err := readFacts(file, who, local.Devices)
-	if err != nil {
-		return nil, err
-	}
-	if len(local.Devices)-len(pruneRemoved(local, facts)) < config.MaxDevices {
-		return facts, nil
-	}
-	return nil, errcode.WithRemedy(errcode.New(errcode.DeviceLimit).With(nil, fmt.Sprintf("%d devices", config.MaxDevices)),
+	return errcode.WithRemedy(errcode.New(errcode.DeviceLimit).With(nil, fmt.Sprintf("%d devices", config.MaxDevices)),
 		"remove a device from this machine in the dashboard, then run up again; enrolling a device this machine already serves again also needs a free place")
 }
 
@@ -584,36 +562,13 @@ func refuseFullConfig(file config.LocalConfigFile, who invoker) (map[identity.Re
 // identity takes the flags given as set does (each given flag overrides, the
 // rest keep their stored values); a new identity appends fresh, the entry the
 // flags alone describe. When the merge is invalid the config is left
-// unchanged and the error wraps errMergeConflict. facts, when not nil, are
-// the store facts read under the same lock hold before the enrolment;
-// otherwise they are read here. It returns the entry in force.
-func recordDevice(file config.LocalConfigFile, fs *flag.FlagSet, flags *deviceFlags, who invoker, ref identity.Ref, fresh config.LocalDevice, facts map[identity.Ref]deviceFact) (config.LocalDevice, error) {
+// unchanged and the error wraps errMergeConflict. It returns the entry in
+// force.
+func recordDevice(file config.LocalConfigFile, fs *flag.FlagSet, flags *deviceFlags, who invoker, ref identity.Ref, fresh config.LocalDevice) (config.LocalDevice, error) {
 	local, err := loadLocalOrEmpty(file)
 	if err != nil {
 		return config.LocalDevice{}, errcode.WithRemedy(err, joinTokenSpent)
 	}
-	// Entries of forgotten devices go with this write. The credential is kept
-	// whatever happens here, so a failed read only skips the pruning.
-	var pruned []deviceFact
-	if facts == nil {
-		var factsErr error
-		if facts, factsErr = readFacts(file, who, local.Devices); factsErr != nil {
-			fmt.Fprintf(os.Stderr, "  warning: removed devices were not pruned from the config: %s\n", userText(factsErr))
-		}
-	}
-	if facts != nil {
-		// The enrolment replaced ref's credential and tombstone.
-		delete(facts, ref)
-		pruned = pruneRemoved(local, facts)
-	}
-	// keepPruned writes the pruning alone when the entry itself is not
-	// written; a failure only warns, as the read above does.
-	keepPruned := func() {
-		if err := writePruned(file, local, pruned); err != nil {
-			fmt.Fprintf(os.Stderr, "  warning: removed devices were not pruned from the config: %s\n", userText(err))
-		}
-	}
-
 	i := slices.IndexFunc(local.Devices, func(d config.LocalDevice) bool { return d.Identity == ref })
 	if i < 0 {
 		fresh.Identity = ref
@@ -621,25 +576,21 @@ func recordDevice(file config.LocalConfigFile, fs *flag.FlagSet, flags *deviceFl
 		if err := writeLocal(file, local, ref); err != nil {
 			return config.LocalDevice{}, errcode.WithRemedy(errcode.New(errcode.EnrolledNotRecorded).With(&deviceNotRecorded{err}, "device "+ref.String()), joinTokenSpent)
 		}
-		reportPruned(pruned)
 		return fresh, nil
 	}
 
 	stored := local.Devices[i]
 	merged := stored
 	if err := flags.apply(fs, &merged, who); err != nil {
-		keepPruned()
 		return stored, mergeConflict(ref, stored, err)
 	}
 	merged.Paused = false
 	if merged.Equal(stored) {
-		keepPruned()
 		return stored, nil
 	}
 	local.Devices[i] = merged
 	switch err := writeLocal(file, local, ref); {
 	case err == nil:
-		reportPruned(pruned)
 		return merged, nil
 	case errors.Is(err, config.ErrInvalidLocalConfig):
 		return stored, mergeConflict(ref, stored, err)

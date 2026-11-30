@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"time"
+
+	"github.com/localport/agent/internal/identity"
 )
 
 // KindMonitor opens a monitor connection: after the launcher answers
@@ -21,10 +23,21 @@ const KindMonitor = "monitor"
 // version ends the connection after a CodeVersionMismatch reply.
 const MonitorVersion = 1
 
-// MaxMonitorMessage bounds one monitor request or reply body in bytes. A
-// request carries at most one client prelude message (prelude.MaxMessage),
-// base64 encoded, beside small fields.
-const MaxMonitorMessage = 32 << 10
+// MaxMonitorMessage bounds one monitor request or reply body in bytes,
+// checked before the body is read. A watch answer carries the changed
+// materials that fit it (StoreHolder.changes); each request field is also
+// bounded by its own cap.
+const MaxMonitorMessage = 2 << 20
+
+// maxHintKids bounds the kids of one hint request; maxRefText and
+// maxSerialText bound a credential name and a serial; maxWatchDevices the
+// devices of one watch.
+const (
+	maxHintKids     = 256
+	maxRefText      = 512
+	maxSerialText   = 64
+	maxWatchDevices = 64
+)
 
 // Monitor limits.
 const (
@@ -57,6 +70,20 @@ const (
 	CodeBadInput = "bad_input"
 	// CodeKeyUnknown refuses a request naming a key the launcher does not hold.
 	CodeKeyUnknown = "key_unknown"
+
+	// Store request refusals, each an identity error the agent acts on:
+	// ErrRenewalInProgress (a renewal holds the credential's lock),
+	// ErrStoreBusy (a purge holds the store), ErrNoPending, ErrPendingChanged
+	// (the pending credential is another one) and ErrCredentialReplaced. No
+	// store request waits on a lock.
+	CodeRenewalBusy        = "renewal_in_progress"
+	CodeStoreBusy          = "store_busy"
+	CodeNoPending          = "no_pending"
+	CodePendingChanged     = "pending_changed"
+	CodeCredentialReplaced = "credential_replaced"
+	// CodeStoreRefused refuses a store request whose store file cannot be
+	// read or written; Refused.Error carries the failure's errcode code.
+	CodeStoreRefused = "store_refused"
 )
 
 // MonitorRequest is one monitor request: V and exactly one operation. Key
@@ -72,14 +99,82 @@ type MonitorRequest struct {
 	HelloReply  *HelloReplySign  `json:"hello_reply,omitempty"`
 	ResumeReply *ResumeReplySign `json:"resume_reply,omitempty"`
 
-	KeyFetch     *KeyFetchSign `json:"key_fetch,omitempty"`
-	RenewalBegin *RenewalBegin `json:"renewal_begin,omitempty"`
-	RenewalProof *RenewalProof `json:"renewal_proof,omitempty"`
-
 	RecordingOpen       *RecordingOpenSign       `json:"recording_open,omitempty"`
 	RecordingOpenFailed *RecordingOpenFailedSign `json:"recording_open_failed,omitempty"`
 	RecordingComplete   *RecordingCompleteSign   `json:"recording_complete,omitempty"`
 	RecordingRequest    *RecordingRequestSign    `json:"recording_request,omitempty"`
+
+	Material     *MaterialRequest     `json:"material,omitempty"`
+	Promote      *PromoteRequest      `json:"promote,omitempty"`
+	Hint         *HintRequest         `json:"hint,omitempty"`
+	RenewPending *RenewPendingRequest `json:"renew_pending,omitempty"`
+	RefreshKeys  *RefreshKeysRequest  `json:"refresh_keys,omitempty"`
+	Watch        *WatchRequest        `json:"watch,omitempty"`
+}
+
+// Store requests name a device credential by its selector form,
+// `<team>/device/<tunnel>.<prefix>` (identity.ParseDeviceRef). Material,
+// promote and hint answer with the device's public material after the
+// request; a launcher that holds no store (Server.Holder unset) refuses them
+// CodeUnsupportedKind. The holder renews and refreshes key sets itself; no
+// request carries a control plane answer.
+
+// MaterialRequest asks for Device's public material.
+type MaterialRequest struct {
+	Device string `json:"device"`
+}
+
+// RenewPendingRequest asks the holder to renew Device from its pending
+// credential with Serial, which the edge refused; the reply is empty and
+// the result reaches the agent through its watch.
+type RenewPendingRequest struct {
+	Device string `json:"device"`
+	Serial string `json:"serial"`
+}
+
+// RefreshKeysRequest asks the holder to fetch Device's key set now; the
+// reply's Fetch names the fetch to wait for (StoreHolder.RefreshKeys), and
+// its end reaches the agent through its watch as the material's Fetched.
+type RefreshKeysRequest struct {
+	Device string `json:"device"`
+}
+
+// WatchRequest names the devices the connection serves, each with the
+// material version the agent holds (empty for none) and whether it serves
+// the device's sessions. The reply's Watched lists the devices whose
+// material differs, at once, at the next change, or empty after
+// watchTimeout. A device's renewal and key refresh run while a connection's
+// latest watch names it.
+type WatchRequest struct {
+	Devices []WatchedDevice `json:"devices"`
+}
+
+// WatchedDevice is one device of a watch.
+type WatchedDevice struct {
+	Device   string `json:"device"`
+	Version  []byte `json:"version,omitempty"`
+	Sessions bool   `json:"sessions,omitempty"`
+}
+
+// WatchedMaterial is a watched device's material and its version.
+type WatchedMaterial struct {
+	Device   string                   `json:"device"`
+	Version  []byte                   `json:"version"`
+	Material *identity.DeviceMaterial `json:"material"`
+}
+
+// PromoteRequest makes Device's pending credential with Serial current,
+// after the edge acknowledged a registration with it.
+type PromoteRequest struct {
+	Device string `json:"device"`
+	Serial string `json:"serial"`
+}
+
+// HintRequest puts Kids, which the edge named revoked, under a hint in
+// Device's held key set. The reply's Added reports whether one was held.
+type HintRequest struct {
+	Device string   `json:"device"`
+	Kids   []string `json:"kids"`
 }
 
 // OpenContext opens a connection context for one SSH connection served
@@ -126,27 +221,6 @@ type ResumeReplySign struct {
 	Client   []byte `json:"client"`
 	AgentKey []byte `json:"agent_key"`
 	Position uint64 `json:"position"`
-}
-
-// KeyFetchSign asks for the key fetch proof over Nonce and Key's certificate
-// serial (identity.DeviceKeysDigest).
-type KeyFetchSign struct {
-	Key   []byte `json:"key"`
-	Nonce []byte `json:"nonce"`
-}
-
-// RenewalBegin starts a renewal of Key's credential: the launcher generates
-// the next key and answers the certificate request over it.
-type RenewalBegin struct {
-	Key []byte `json:"key"`
-}
-
-// RenewalProof asks for the renewal proof over CSR, the request the last
-// RenewalBegin of Key answered, the launcher's current minute and Key's
-// certificate serial (identity.RenewalDigest).
-type RenewalProof struct {
-	Key []byte `json:"key"`
-	CSR []byte `json:"csr"`
 }
 
 // RecordingOpenSign asks for an open's signature (recording.OpenDigest).
@@ -219,15 +293,24 @@ type RecordingRequestSign struct {
 }
 
 // MonitorReply answers one MonitorRequest: Refused, or the operation's
-// result (Context for OpenContext, Signature for a signing request, CSR for
-// RenewalBegin, Signature and Issued for RecordingRequest; nothing for
-// EndContext).
+// result (Context for OpenContext, Signature for a signing request,
+// Signature and Issued for RecordingRequest, Material for material, promote
+// and hint and Added beside it for hint, Fetching for refresh_keys, Watched
+// for watch; nothing for EndContext and RenewPending).
 type MonitorReply struct {
-	Refused   *Refused `json:"refused,omitempty"`
-	Context   uint32   `json:"context,omitempty"`
-	Signature []byte   `json:"signature,omitempty"`
-	CSR       []byte   `json:"csr,omitempty"`
-	Issued    int64    `json:"issued,omitempty"`
+	Refused   *Refused                 `json:"refused,omitempty"`
+	Context   uint32                   `json:"context,omitempty"`
+	Signature []byte                   `json:"signature,omitempty"`
+	Issued    int64                    `json:"issued,omitempty"`
+	Material  *identity.DeviceMaterial `json:"material,omitempty"`
+	Added     bool                     `json:"added,omitempty"`
+	Fetching  bool                     `json:"fetching,omitempty"`
+	Watched   []WatchedMaterial        `json:"watched,omitempty"`
+}
+
+// empty reports whether r carries no result.
+func (r MonitorReply) empty() bool {
+	return r.Context == 0 && r.Signature == nil && r.Issued == 0 && r.Material == nil && !r.Added && !r.Fetching && r.Watched == nil
 }
 
 // errMonitorFatal is a request that ends the monitor connection: malformed,
@@ -239,8 +322,9 @@ func (r *MonitorRequest) operations() int {
 	n := 0
 	for _, set := range []bool{
 		r.OpenContext != nil, r.EndContext != nil, r.TLS != nil, r.Host != nil, r.HelloReply != nil,
-		r.ResumeReply != nil, r.KeyFetch != nil, r.RenewalBegin != nil, r.RenewalProof != nil,
+		r.ResumeReply != nil,
 		r.RecordingOpen != nil, r.RecordingOpenFailed != nil, r.RecordingComplete != nil, r.RecordingRequest != nil,
+		r.Material != nil, r.Promote != nil, r.Hint != nil, r.RenewPending != nil, r.RefreshKeys != nil, r.Watch != nil,
 	} {
 		if set {
 			n++

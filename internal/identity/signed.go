@@ -17,6 +17,7 @@ import (
 // The kinds of signed document: the context string each document starts with.
 const (
 	KindKeySet           = "localport key-set v1"
+	KindDeviceCert       = "localport device-cert v1"
 	KindMint             = "localport mint v1"
 	KindRootRotation     = "localport root-rotation v1"
 	KindRecordingRequest = "localport recording-request v1"
@@ -360,6 +361,33 @@ func (a keySetAnswer) verify(ref Ref, pin string, nonce []byte, now time.Time) (
 	set.SigningRoot = encodeB64(root)
 	set.walkedFrom = pin
 	return set, nil
+}
+
+// verifyDeviceCert checks that signed, the device-cert document of a renewal
+// answer, certifies leaf (DER) for ref under the root a walks to from pin. The
+// device service relays renewal answers, so this signature is what proves the
+// certificate came from the control plane.
+func verifyDeviceCert(a RootAnswer, signed *SignedDocument, ref Ref, pin string, leaf []byte, now time.Time) error {
+	if signed == nil {
+		return ErrSignedDocument.With(nil, KindDeviceCert+": the renewal answer carries none")
+	}
+	root, err := a.Walk(ref.Team, pin, now)
+	if err != nil {
+		return err
+	}
+	payload, err := VerifySigned(root, *signed, KindDeviceCert, ref.Team, ref.String(), now)
+	if err != nil {
+		return err
+	}
+	f := NewFields(payload)
+	der := f.Field()
+	if err := f.Done(); err != nil {
+		return ErrSignedDocument.With(err, KindDeviceCert+": payload")
+	}
+	if !bytes.Equal(der, leaf) {
+		return ErrSignedDocument.With(nil, KindDeviceCert+": the document signs another certificate")
+	}
+	return nil
 }
 
 // parseKeySet decodes a key-set payload: field(nonce) u64(version) field(recording_key)

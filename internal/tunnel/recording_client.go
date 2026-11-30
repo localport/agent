@@ -3,7 +3,6 @@ package tunnel
 import (
 	"bytes"
 	"context"
-	"crypto"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -51,7 +50,7 @@ const (
 // the conn is gone. Safe for concurrent use.
 type RecordingClient struct {
 	cc     *http.ClientConn
-	signer crypto.Signer
+	signer recording.Signer
 	keys   *recording.AnswerKeys
 	now    func() time.Time
 	closed <-chan struct{}
@@ -65,7 +64,7 @@ type RecordingClient struct {
 
 var _ recording.Client = (*RecordingClient)(nil)
 
-func newRecordingClient(connCtx context.Context, cc *http.ClientConn, signer crypto.Signer, keys *recording.AnswerKeys) *RecordingClient {
+func newRecordingClient(connCtx context.Context, cc *http.ClientConn, signer recording.Signer, keys *recording.AnswerKeys) *RecordingClient {
 	return &RecordingClient{
 		cc:         cc,
 		signer:     signer,
@@ -121,9 +120,8 @@ type pendingAnswer struct {
 	final bool
 }
 
-// signRequest signs one attempt of a request of recording id with payload.
-func (c *RecordingClient) signRequest(id string, payload []byte, index uint32, final bool) (pendingAnswer, error) {
-	proof, err := recording.SignRequest(c.signer, c.keys.Team, id, c.now(), payload)
+// pending builds one attempt's pendingAnswer from what its signing returned.
+func pending(id string, proof recording.RequestProof, err error, index uint32, final bool) (pendingAnswer, error) {
 	if err != nil {
 		return pendingAnswer{}, fmt.Errorf("sign recording request: %w", err)
 	}
@@ -136,11 +134,12 @@ func (c *RecordingClient) signRequest(id string, payload []byte, index uint32, f
 // creates the recording at the first open. channels, when positive, travels
 // in headers the edge reads before it takes a slot.
 func (c *RecordingClient) Open(ctx context.Context, id, sessionID string, wrappedDEK, keySHA256, certificate []byte, channels int32) (recording.Result, error) {
-	sig, err := recording.Sign(c.signer, recording.OpenDigest(id, sessionID, wrappedDEK, keySHA256))
+	sig, err := c.signer.SignOpen(id, sessionID, wrappedDEK, keySHA256)
 	if err != nil {
 		return recording.Result{}, fmt.Errorf("sign recording open: %w", err)
 	}
-	want, err := c.signRequest(id, recording.OpenRequest(sessionID, wrappedDEK, certificate, sig), 0, false)
+	proof, err := c.signer.SignOpenRequest(id, sessionID, wrappedDEK, certificate, sig)
+	want, err := pending(id, proof, err, 0, false)
 	if err != nil {
 		return recording.Result{}, err
 	}
@@ -162,11 +161,12 @@ func (c *RecordingClient) Open(ctx context.Context, id, sessionID string, wrappe
 // with no wrapped DEK and the reason in a header the edge reads before it
 // takes a slot.
 func (c *RecordingClient) OpenFailed(ctx context.Context, f recording.FailedOpen) (recording.Result, error) {
-	sig, err := recording.Sign(c.signer, recording.OpenFailedDigest(f.ID, f.SessionID, f.KeySHA256, f.Reason))
+	sig, err := c.signer.SignOpenFailed(f.ID, f.SessionID, f.KeySHA256, f.Reason)
 	if err != nil {
 		return recording.Result{}, fmt.Errorf("sign recording failed open: %w", err)
 	}
-	want, err := c.signRequest(f.ID, recording.FailedOpenRequest(f.SessionID, f.Reason, sig), 0, true)
+	proof, err := c.signer.SignFailedOpenRequest(f.ID, f.SessionID, f.Reason, sig)
+	want, err := pending(f.ID, proof, err, 0, true)
 	if err != nil {
 		return recording.Result{}, err
 	}
@@ -202,11 +202,12 @@ func channelHeaders(sessionID string, channels int32) http.Header {
 
 // Complete sends the signed complete of recording id.
 func (c *RecordingClient) Complete(ctx context.Context, id string, wrappedDEK []byte, done recording.Completion) (recording.Result, error) {
-	sig, err := recording.Sign(c.signer, recording.CompleteDigest(id, wrappedDEK, done))
+	sig, err := c.signer.SignComplete(id, wrappedDEK, done)
 	if err != nil {
 		return recording.Result{}, fmt.Errorf("sign recording complete: %w", err)
 	}
-	want, err := c.signRequest(id, recording.CompleteRequest(done, sig), 0, true)
+	proof, err := c.signer.SignCompleteRequest(id, done, sig)
+	want, err := pending(id, proof, err, 0, true)
 	if err != nil {
 		return recording.Result{}, err
 	}
@@ -255,7 +256,8 @@ func (c *RecordingClient) putSegment(ctx context.Context, id string, seg recordi
 		return recording.Result{}, err
 	}
 	defer release()
-	want, err := c.signRequest(id, recording.SegmentRequest(seg.Index, uint32(len(seg.Object)), seg.Hash[:]), seg.Index, false)
+	proof, err := c.signer.SignSegmentRequest(id, seg.Index, uint32(len(seg.Object)), seg.Hash[:])
+	want, err := pending(id, proof, err, seg.Index, false)
 	if err != nil {
 		return recording.Result{}, err
 	}

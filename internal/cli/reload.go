@@ -30,81 +30,83 @@ const reloadSessionWait = 5 * time.Second
 // tests replace it.
 var endSessionsForReload = (*session.Server).ShutdownConfigChanged
 
-// servedDevice is one running device: its config entry, its session server
-// (nil when sessions are off), its sessions lock, and its renewal and key
-// refresh loops, which run under their own context so a reload can end them.
+// servedDevice is the run's state for one configured device.
 type servedDevice struct {
 	local config.LocalDevice
-	// paused marks an entry `localport down` paused, removed a device whose
-	// credential was forgotten, parked a device refused for a reason only a
-	// reload, `up` or a restart retries; code is the refusal behind removed or
-	// parked, which may be empty. None of them runs a tunnel.
-	paused    bool
-	removed   bool
-	parked    bool
-	code      string
-	sessions  *session.Server
-	lock      *session.SessionsLock
-	unshare   func() // the store lock hold lock needs; nil once released
-	renewer   *identity.Renewer
-	refresher *identity.KeyRefresher
-	cancel    context.CancelFunc
-	loops     sync.WaitGroup
+	// paused marks an entry `localport down` paused, removed a device refused
+	// with a removal code (its registration is retried by retry, a reload,
+	// `up` or a restart), parked a device refused for a reason only a reload,
+	// `up` or a restart retries; code is the refusal behind removed or parked,
+	// which may be empty. None of them runs a tunnel.
+	paused  bool
+	removed bool
+	parked  bool
+	code    string
+	// removals counts the consecutive removal refusals of this entry with no
+	// registration between them; it sets the next retry's delay. registered
+	// is set once this run of the device registered with its edge.
+	removals   int
+	registered atomic.Bool
+	// retry stops the pending registration retry of a removed device.
+	retry    func() bool
+	sessions *session.Server
+	lock     *session.SessionsLock
+	// watch drives device's renewal and key refresh from start to end.
+	// servesSessions tells it to serve the device's sessions; onRemoved
+	// receives a removal refusal the holder reports.
+	device         *identity.HeldDevice
+	watch          *deviceWatch
+	servesSessions bool
+	onRemoved      func(*identity.RemovedError)
 }
 
-// start runs the device's loops under a child of ctx.
-func (s *servedDevice) start(ctx context.Context) {
-	ctx, s.cancel = context.WithCancel(ctx)
-	if s.renewer != nil {
-		s.loops.Go(func() { s.renewer.Run(ctx) })
-	}
-	if s.refresher != nil {
-		s.loops.Go(func() { s.refresher.Run(ctx) })
+// start adds the device to the run's watch.
+func (s *servedDevice) start() {
+	if s.watch != nil && s.device != nil {
+		s.watch.add(s.device, s.servesSessions, s.onRemoved)
 	}
 }
 
-// end stops the device's loops, waits for them and releases its sessions
-// lock, after its tunnel stopped. A second call does nothing.
+// end cancels the device's pending retry, takes it out of the watch and
+// releases its sessions lock after the tunnel stopped. Repeat calls do nothing.
 func (s *servedDevice) end() {
-	if s.cancel != nil {
-		s.cancel()
+	if s.retry != nil {
+		s.retry()
 	}
-	s.loops.Wait()
+	if s.watch != nil && s.device != nil {
+		s.watch.remove(s.device.Ref())
+	}
 	_ = s.lock.Close()
-	if s.unshare != nil {
-		s.unshare()
-		s.unshare = nil
-	}
 }
 
 // deviceRunner builds and tracks the served devices of one serveDevices call.
-// served is used only by the goroutine that builds the devices and then by
-// the reload loop.
+// served is owned by the goroutine that builds the devices, then by the reload loop.
 type deviceRunner struct {
-	parent   context.Context
-	store    *identity.Store
+	parent context.Context
+	// home is the run's store, state directory and custody.
+	home     deviceHome
 	uploads  *recording.Uploader
 	notices  *tunnel.ClipboardNotices
 	logEvent func(string)
 	probe    sessionProbe
 	probed   bool
-	// fda is the launcher's latest Full Disk Access reading, shared by the
-	// devices with logins: set by each probe and by every session response,
-	// reported by their tunnels. Nil reports none.
+	// fda, shared by the devices with logins, holds the launcher's latest Full
+	// Disk Access reading from a probe or session response; nil reports none.
 	fda *tunnel.FullDiskAccessState
 	// noMux keeps the launcher unprobed: no session runs.
 	noMux  bool
 	served map[identity.Ref]*servedDevice
-	// configured is the device list the uploader accepts recordings for:
-	// the config's, less the removed devices.
+	// configured is the config's device list, which the uploader accepts
+	// recordings for; a removed device keeps its recordings.
 	configured atomic.Pointer[[]config.LocalDevice]
 	// board receives each device's state for the status endpoint; nil publishes none.
 	board *status.Board
 	// reloads subscribes to the run's reload requests; nil is notifyReload.
 	reloads reloadSource
 
-	// forget is store.Forget; tests replace it to observe the end order.
-	forget func(ctx context.Context, ref identity.Ref, code, serial string) (bool, error)
+	// after runs f once d has passed and returns its stop function
+	// (time.AfterFunc); tests replace it.
+	after func(d time.Duration, f func()) (stop func() bool)
 
 	// ends queues device ends for the owner goroutine; endWake signals it.
 	endsMu  sync.Mutex
@@ -112,12 +114,14 @@ type deviceRunner struct {
 	endWake chan struct{}
 }
 
-// deviceEnd is a device tunnel's end, or a removal refusal from its renewal
-// or key refresh loop (tunnel nil).
+// deviceEnd is a device tunnel's end, a removal refusal from its renewal or
+// key refresh loop (tunnel nil), or the registration retry of retry, a
+// removed device.
 type deviceEnd struct {
 	identifier string
 	tunnel     *tunnel.Tunnel
 	err        error
+	retry      *servedDevice
 }
 
 // build makes the runtime spec of d and its served state. A device that
@@ -129,17 +133,12 @@ func (r *deviceRunner) build(d config.LocalDevice) (spec config.DeviceSpec, ok b
 		fmt.Fprintf(os.Stderr, "  skipped: %s is paused; resume it %s\n", d.Identity, elevatedCommand("up"))
 		return config.DeviceSpec{}, false
 	}
-	if code, removed := r.tombstoned(d.Identity); removed {
-		r.served[d.Identity] = &servedDevice{local: d, removed: true, code: code}
-		fmt.Fprintf(os.Stderr, "  skipped: %s was removed (%s); enrol it again %s\n", d.Identity, code, elevatedCommand("up <join-token>"))
-		r.publish(d.Identity, status.StateRemoved, code)
-		return config.DeviceSpec{}, false
-	}
 	if !r.probed && d.UsesLogins() {
 		r.probe, r.probed = probeLauncher(r.parent, r.logEvent), true
 		r.fda.Set(r.probe.fullDiskAccess)
 	}
-	spec, renews, err := deviceSpec(r.store, d, r.probe, r.logEvent)
+	device := identity.NewHeldDevice(r.home.custody.link, d.Identity)
+	spec, err := deviceSpec(device, d, r.probe, r.logEvent)
 	if err != nil {
 		// err names the device.
 		fmt.Fprintf(os.Stderr, "  skipped: %v\n", err)
@@ -148,28 +147,24 @@ func (r *deviceRunner) build(d config.LocalDevice) (spec config.DeviceSpec, ok b
 	if d.UsesLogins() {
 		spec.FullDiskAccess = r.fda
 	}
-	served := &servedDevice{local: d}
-	state, err := deviceSessions(r.store, d.Identity, &spec, r.uploads, r.notices, r.logEvent)
+	served := &servedDevice{local: d, device: device, watch: r.home.custody.watch,
+		onRemoved: func(err *identity.RemovedError) {
+			r.queueEnd(deviceEnd{identifier: d.Identity.Identity, err: err})
+		}}
+	state, err := deviceSessions(r.home, device, &spec, r.uploads, r.notices, r.logEvent)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  device %s: sessions disabled: %v\n", d.Identity, err)
 	} else if state != nil {
-		served.refresher, served.lock, served.unshare = state.refresher, state.lock, state.unshare
+		served.lock, served.servesSessions = state.lock, true
 		served.sessions, _ = spec.SessionHandler.(*session.Server)
 	}
-	onRemoved := func(err *identity.RemovedError) {
-		r.queueEnd(deviceEnd{identifier: d.Identity.Identity, err: err})
-	}
-	if renews {
-		served.renewer = &identity.Renewer{
-			Store: r.store, Ref: d.Identity, OnEvent: r.logEvent, OnRefused: spec.Credential.RenewalRefused,
-			OnRemoved: onRemoved,
-		}
-	}
-	if served.refresher != nil {
-		served.refresher.OnRemoved = onRemoved
-	}
 	identifier := d.Identity.Identity
-	spec.OnStatus = func(st tunnel.Status) { r.publishTunnel(identifier, st) }
+	spec.OnStatus = func(st tunnel.Status) {
+		if st.State == tunnel.StateActive {
+			served.registered.Store(true)
+		}
+		r.publishTunnel(identifier, st)
+	}
 	if r.uploads != nil {
 		spec.FlushRecordings = func(ctx context.Context) { _ = r.uploads.Flush(ctx, identifier) }
 	}
@@ -178,32 +173,12 @@ func (r *deviceRunner) build(d config.LocalDevice) (spec config.DeviceSpec, ok b
 	return spec, true
 }
 
-// tombstoned reports a device whose credential was forgotten: it has a
-// tombstone and no readable credential. A tombstone beside a credential is
-// left from before a crash or a new enrolment; the credential is used, and a
-// removal refusal forgets it again.
-func (r *deviceRunner) tombstoned(ref identity.Ref) (code string, removed bool) {
-	t, err := r.store.ReadTombstone(ref)
-	if err != nil {
-		r.logEvent(fmt.Sprintf("identity: %v", err))
-		return "", false
-	}
-	if t == nil {
-		return "", false
-	}
-	if _, err := r.store.Load(ref); err == nil {
-		return "", false
-	}
-	return t.Code, true
-}
-
 // reload applies devices, a re-read local config: a device whose entry
 // changed or is gone ends its sessions with close {config_changed}, stops its
 // tunnel and loops; a changed or added device then starts. Unchanged devices
 // and their sessions are left alone.
 func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []config.LocalDevice) {
-	// The launcher is probed again on reload: Full Disk Access or the
-	// launcher itself may have changed since the last probe.
+	// Full Disk Access or the launcher may have changed since the last probe.
 	r.probed = r.noMux
 	next := make(map[identity.Ref]config.LocalDevice, len(devices))
 	for _, d := range devices {
@@ -216,9 +191,8 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 	waitCtx, cancelWait := context.WithTimeout(ctx, reloadSessionWait)
 	var draining sync.WaitGroup
 	for ref, s := range r.served {
-		// A parked device is retried; a removed one stays until its entry
-		// changes or goes.
-		if d, ok := next[ref]; ok && d.Equal(s.local) && !s.parked {
+		// A parked or removed device is retried at once.
+		if d, ok := next[ref]; ok && d.Equal(s.local) && !s.parked && !s.removed {
 			continue
 		}
 		if s.sessions != nil {
@@ -239,7 +213,6 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 	}
 	draining.Wait()
 	cancelWait()
-	r.pruneTombstones(devices)
 	var added []config.LocalDevice
 	for _, d := range devices {
 		if _, ok := r.served[d.Identity]; !ok {
@@ -261,13 +234,11 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 			if !ok {
 				continue
 			}
-			r.served[d.Identity].start(ctx)
+			r.served[d.Identity].start()
 			specs = append(specs, spec)
 		}
 		return specs
 	})
-	// build marked the removed devices; the uploader takes no recordings of them.
-	r.storeConfigured(devices)
 	if err != nil {
 		r.logEvent(fmt.Sprintf("reload: %v", err))
 		return
@@ -275,35 +246,10 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 	r.logEvent(fmt.Sprintf("reload: stopped %d device(s), started %d", len(ended), len(added)))
 }
 
-// storeConfigured sets the device list the uploader accepts recordings for:
-// devices less those whose credential was forgotten.
+// storeConfigured sets the device list the uploader accepts recordings for.
 func (r *deviceRunner) storeConfigured(devices []config.LocalDevice) {
-	kept := make([]config.LocalDevice, 0, len(devices))
-	for _, d := range devices {
-		if s, ok := r.served[d.Identity]; !ok || !s.removed {
-			kept = append(kept, d)
-		}
-	}
+	kept := slices.Clone(devices)
 	r.configured.Store(&kept)
-}
-
-// pruneTombstones deletes the tombstones of devices no longer in devices: the
-// root command that removed the entry has read them. The runner owns the
-// store, so root never deletes them itself.
-func (r *deviceRunner) pruneTombstones(devices []config.LocalDevice) {
-	refs, err := r.store.Tombstones()
-	if err != nil {
-		r.logEvent(fmt.Sprintf("identity: %v", err))
-		return
-	}
-	for _, ref := range refs {
-		if slices.ContainsFunc(devices, func(d config.LocalDevice) bool { return d.Identity == ref }) {
-			continue
-		}
-		if err := r.store.DeleteTombstone(ref); err != nil {
-			r.logEvent(fmt.Sprintf("identity: %v", err))
-		}
-	}
 }
 
 // publish sets the board row of ref.
@@ -353,23 +299,32 @@ func (r *deviceRunner) queueEnd(ev deviceEnd) {
 }
 
 // handleEnds runs handleEnd for every queued end. Owner goroutine only.
-func (r *deviceRunner) handleEnds(ctx context.Context, a *agent.Agent) {
+func (r *deviceRunner) handleEnds(a *agent.Agent) {
 	r.endsMu.Lock()
 	ends := r.ends
 	r.ends = nil
 	r.endsMu.Unlock()
 	for _, ev := range ends {
-		r.handleEnd(ctx, a, ev)
+		r.handleEnd(a, ev)
 	}
 }
 
-// handleEnd ends a device refused for good: its tunnel is stopped and
-// awaited, its loops cancelled and awaited and its sessions lock released,
-// then a removal refusal (SE018, SE041) forgets the credential it names and
-// any other refusal parks the device. An end of a tunnel a reload already
-// replaced, or of a device already ended, does nothing.
-func (r *deviceRunner) handleEnd(ctx context.Context, a *agent.Agent, ev deviceEnd) {
+// handleEnd ends a device refused for good, or runs the registration retry
+// of a removed one. An end stops and awaits the device's tunnel, cancels and
+// awaits its loops and releases its sessions lock; then a removal refusal
+// (SE018, SE041) marks the device removed and schedules its registration
+// retry on the hibernation backoff, and any other refusal parks it. Nothing
+// is deleted: the credential and the sealed recordings stay. An end of a
+// tunnel a reload already replaced or of a device already ended, and a retry
+// of a device other than that removed entry, do nothing.
+func (r *deviceRunner) handleEnd(a *agent.Agent, ev deviceEnd) {
 	ref, s := r.servedByIdentifier(ev.identifier)
+	if ev.retry != nil {
+		if s == ev.retry && s.removed {
+			r.retryRemoved(a, ref, s)
+		}
+		return
+	}
 	if s == nil || s.paused || s.removed || s.parked {
 		return
 	}
@@ -377,53 +332,57 @@ func (r *deviceRunner) handleEnd(ctx context.Context, a *agent.Agent, ev deviceE
 	if ev.tunnel != nil && current != ev.tunnel {
 		return
 	}
-	code, serial, forget := endAction(ev.err)
+	code, serial, removed := endAction(ev.err)
 	if current != nil {
-		// Removes it from the agent and waits for it; after Run has returned
-		// every tunnel has already ended.
+		// Stops the tunnel and waits for it. Once Run returned, none is left.
 		_, _ = a.Apply([]*tunnel.Tunnel{current}, nil)
 	}
 	s.end()
-	if !forget {
+	if !removed {
 		s.parked, s.code = true, code
 		r.logEvent(fmt.Sprintf("device %s: stopped until a reload, `localport up` or a restart: %v", ref, ev.err))
 		r.publish(ref, status.StateParked, code)
 		return
 	}
-	forgotten, err := r.forget(context.WithoutCancel(ctx), ref, code, serial)
-	switch {
-	case err != nil:
-		s.parked, s.code = true, code
-		r.logEvent(fmt.Sprintf("device %s: removed (%s), but its credential was not deleted: %v", ref, code, err))
-		r.publish(ref, status.StateParked, code)
-	case !forgotten:
-		// A new enrolment replaced the refused credential: run it.
-		r.logEvent(fmt.Sprintf("device %s: the refused credential was replaced; starting the stored one", ref))
-		delete(r.served, ref)
-		_, _ = a.Apply(nil, func() []config.DeviceSpec {
-			spec, ok := r.build(s.local)
-			if !ok {
-				return nil
-			}
-			r.served[ref].start(ctx)
-			return []config.DeviceSpec{spec}
-		})
-	default:
-		s.removed, s.code = true, code
-		r.logEvent(fmt.Sprintf("device %s: refused with %s (removed or enrolled again); its credential and recordings are deleted. Enrol it again %s", ref, code, elevatedCommand("up <join-token>")))
-		if devices := r.configured.Load(); devices != nil {
-			r.storeConfigured(*devices)
-		}
-		if r.uploads != nil {
-			r.uploads.Forget(ev.identifier)
-		}
-		r.publish(ref, status.StateRemoved, code)
+	attempt := s.removals
+	if s.registered.Load() {
+		attempt = 0
+	}
+	delay := identity.RemovedRetryDelay(attempt)
+	s.removed, s.code, s.removals = true, code, attempt+1
+	s.retry = r.after(delay, func() { r.queueEnd(deviceEnd{identifier: ev.identifier, retry: s}) })
+	r.logEvent(fmt.Sprintf("device %s: certificate %s refused with %s (removed or enrolled again); stopped, its credential and recordings are kept. Registration is retried in %v; to replace the credential, enrol it again %s",
+		ref, serial, code, delay.Round(time.Second), elevatedCommand("up <join-token>")))
+	if r.board != nil {
+		retry := time.Now().Add(delay).UTC()
+		r.board.Set(status.Device{Identity: ref.Identity, State: status.StateRemoved, Code: code, Since: time.Now().UTC(), NextRetry: &retry})
 	}
 }
 
-// endAction classifies a device end: a removal refusal forgets the credential
-// with serial; anything else parks with the edge's code.
-func endAction(err error) (code, serial string, forget bool) {
+// retryRemoved builds removed device s again and starts it, carrying its
+// removal count into the new run.
+func (r *deviceRunner) retryRemoved(a *agent.Agent, ref identity.Ref, s *servedDevice) {
+	s.end()
+	delete(r.served, ref)
+	r.logEvent(fmt.Sprintf("device %s: retrying its registration after %s", ref, s.code))
+	_, err := a.Apply(nil, func() []config.DeviceSpec {
+		spec, ok := r.build(s.local)
+		if !ok {
+			return nil
+		}
+		next := r.served[ref]
+		next.removals = s.removals
+		next.start()
+		return []config.DeviceSpec{spec}
+	})
+	if err != nil {
+		r.logEvent(fmt.Sprintf("device %s: %v", ref, err))
+	}
+}
+
+// endAction classifies a device end: a removal refusal of the certificate
+// serial marks the device removed; anything else parks it with its code.
+func endAction(err error) (code, serial string, removed bool) {
 	if removed, ok := errors.AsType[*identity.RemovedError](err); ok {
 		return removed.Code, removed.Serial, true
 	}
@@ -433,7 +392,6 @@ func endAction(err error) (code, serial string, forget bool) {
 	return "", "", false
 }
 
-// servedByIdentifier finds the served device of a tunnel identifier.
 func (r *deviceRunner) servedByIdentifier(identifier string) (identity.Ref, *servedDevice) {
 	for ref, s := range r.served {
 		if ref.Identity == identifier {
@@ -504,8 +462,8 @@ func (c *controlReloads) request() bool {
 	return true
 }
 
-// subscribe is the reloadSource of the served devices; from its first call on
-// requests are queued.
+// subscribe is the reloadSource of the served devices; requests are queued
+// from its first call.
 func (c *controlReloads) subscribe() (<-chan os.Signal, func()) {
 	c.subscribed.Store(true)
 	return c.sig, func() {}
@@ -528,12 +486,11 @@ func serveControl(ctl *launcher.ControlListener) (reloads reloadSource, stop fun
 	}
 }
 
-// watchReload owns the served devices until ctx ends: it runs handleEnds for
-// queued device ends and, with load set, reloads on every request
-// (r.reloads). A config that fails to load is logged; the running devices
-// stay. It subscribes first, so a signal sent before the agent runs is queued
-// (not lost, and on Unix not the default SIGHUP exit) and handled once the
-// agent has started.
+// watchReload owns the served devices until ctx ends: it handles queued device
+// ends and, with load set, reloads on every request. A config that fails to
+// load is logged and the running devices stay. It subscribes before the agent
+// starts, so an early signal is queued, not lost or, on Unix, taken as the
+// default SIGHUP exit.
 func (r *deviceRunner) watchReload(ctx context.Context, a *agent.Agent, load func() ([]config.LocalDevice, error)) {
 	var sig <-chan os.Signal
 	if load != nil {
@@ -555,7 +512,7 @@ func (r *deviceRunner) watchReload(ctx context.Context, a *agent.Agent, load fun
 		case <-ctx.Done():
 			return
 		case <-r.endWake:
-			r.handleEnds(ctx, a)
+			r.handleEnds(a)
 			continue
 		case <-sig:
 		}

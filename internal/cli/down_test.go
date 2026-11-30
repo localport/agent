@@ -116,9 +116,8 @@ func TestPauseAppliesToTheService(t *testing.T) {
 	}
 }
 
-// configLockHeld reports whether a process holds f's config lock (LockLocal):
-// it opens the lock (the directory on Linux and macOS, the file on Windows)
-// and tries it, releasing it at once when free.
+// configLockHeld reports whether f's config lock (LockLocal) is held, trying
+// it and releasing it at once when free.
 func configLockHeld(f config.LocalConfigFile) (bool, error) {
 	lock, err := os.Open(f.LockPath())
 	if err != nil {
@@ -130,28 +129,6 @@ func configLockHeld(f config.LocalConfigFile) (bool, error) {
 		_ = security.UnlockFile(lock)
 	}
 	return err == nil && !free, err
-}
-
-// The store facts are read under the same config lock as the write, so a
-// concurrent `up <join-token>` cannot be pruned by a stale read.
-func TestDeviceFactsAreReadUnderTheConfigLock(t *testing.T) {
-	file, _ := pauseFixture(t)
-	prev := readFacts
-	t.Cleanup(func() { readFacts = prev })
-	var held bool
-	readFacts = func(f config.LocalConfigFile, who invoker, devices []config.LocalDevice) (map[identity.Ref]deviceFact, error) {
-		var err error
-		if held, err = configLockHeld(f); err != nil {
-			return nil, err
-		}
-		return prev(f, who, devices)
-	}
-	if err := runDown([]string{"gw-01"}); err != nil {
-		t.Fatal(err)
-	}
-	if !held {
-		t.Fatalf("the store facts of %s were read without the config lock held", file.Path)
-	}
 }
 
 // up and down change the machine-wide config: anyone but root is refused
@@ -169,32 +146,6 @@ func TestPauseNeedsRoot(t *testing.T) {
 	}
 	if got := pausedOf(t, file); got[gw01] || m.reloads != 0 {
 		t.Fatalf("a refused command changed the config (%v) or reloaded (%d)", got, m.reloads)
-	}
-}
-
-// A device the store forgot (a tombstone and no credential) leaves the
-// config with the next write.
-func TestPausePrunesRemovedDevices(t *testing.T) {
-	file, _ := pauseFixture(t)
-	store, err := currentInvoker(false).store()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.EnsureRoot(); err != nil {
-		t.Fatal(err)
-	}
-	// The team directory a forgotten credential leaves behind.
-	if err := os.MkdirAll(filepath.Dir(store.Dir(gw02)), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Forget(context.Background(), gw02, identity.CodeDeviceUnknown, ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := runDown([]string{"gw-01"}); err != nil {
-		t.Fatal(err)
-	}
-	if got := pausedOf(t, file); len(got) != 1 || !got[gw01] {
-		t.Fatalf("config after down = %v, want gw-01 alone, paused", got)
 	}
 }
 
@@ -253,54 +204,26 @@ func TestChooseDevices(t *testing.T) {
 	}
 }
 
-// Root reads the store through the devices child and trusts nothing it
-// prints: unknown fields, another version, an invalid removal code, data after
-// the object and output past the cap are refused; refs outside root's config
-// are ignored; strings are sanitized.
-func TestDeviceFactsFromTheChild(t *testing.T) {
-	prevRoot, prevChild := agentChildRoot, runDevicesStorePart
-	t.Cleanup(func() { agentChildRoot, runDevicesStorePart = prevRoot, prevChild })
-	agentChildRoot = func() bool { return true }
-	file := config.LocalConfigFile{System: true}
-	child := func(out string) {
-		runDevicesStorePart = func(args []string, _ io.Reader, w io.Writer) error {
-			if len(args) != 1 || args[0] != "devices" {
-				t.Fatalf("child args = %q", args)
-			}
-			_, err := io.WriteString(w, out)
-			return err
-		}
-	}
-	line := func(ref identity.Ref, extra string) string {
-		return fmt.Sprintf(`{"version":1,"ref":%q,"host":"h\u001b[31m","team":"T"%s}`+"\n", ref.String(), extra)
-	}
-
-	child(line(gw01, `,"removed":"SE018"`) + line(gw02, ""))
-	facts, err := readDeviceFacts(file, invoker{}, []config.LocalDevice{{Identity: gw01}})
+// The facts come from the invoker's store in process: a stored credential
+// gives its host and team, a device without one only its ref.
+func TestDeviceFactsFromTheStore(t *testing.T) {
+	t.Setenv(identity.HomeEnv, t.TempDir())
+	asUnprivileged(t)
+	who := currentInvoker(false)
+	store, err := who.store()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(facts) != 1 || facts[gw01].Removed != "SE018" || strings.ContainsRune(facts[gw01].Host, 0x1b) {
-		t.Fatalf("facts = %+v, want gw-01 only, sanitized", facts)
+	writeDeviceCredential(t, store, gw01, "eu", 0x2a, "meta.json", "")
+	facts, err := readDeviceFacts(who, []config.LocalDevice{{Identity: gw01}, {Identity: gw02}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for name, out := range map[string]string{
-		"unknown field":   line(gw01, `,"key":"x"`),
-		"another version": strings.Replace(line(gw01, ""), `"version":1`, `"version":2`, 1),
-		"removal code":    line(gw01, `,"removed":"SE031"`),
-		"over the cap":    strings.Repeat(line(gw01, ""), maxDeviceFacts/len(line(gw01, ""))+1),
-		"trailing data":   strings.TrimSuffix(line(gw01, ""), "\n") + ` {"version":1}` + "\n",
-	} {
-		child(out)
-		if _, err := readDeviceFacts(file, invoker{}, []config.LocalDevice{{Identity: gw01}}); !errors.Is(err, errcode.New(errcode.AgentChildOutput)) {
-			t.Errorf("%s: readDeviceFacts = %v, want %s", name, err, errcode.AgentChildOutput)
-		}
+	if f := facts[gw01]; f.Ref != gw01.String() || f.Host != "gw-01-factory.eu.localport.dev" || f.Team == "" {
+		t.Errorf("gw-01 fact = %+v, want its stored host and team", f)
 	}
-
-	// A failed child has printed its own error; its AG037 is returned as is.
-	failed := errcode.New(errcode.AgentChildFailed).With(nil, "localport devices")
-	runDevicesStorePart = func([]string, io.Reader, io.Writer) error { return failed }
-	if _, err := readDeviceFacts(file, invoker{}, []config.LocalDevice{{Identity: gw01}}); err != failed {
-		t.Errorf("failed child: readDeviceFacts = %v, want %v unwrapped", err, failed)
+	if f := facts[gw02]; f != (deviceFact{Ref: gw02.String()}) {
+		t.Errorf("gw-02 fact = %+v, want its ref only", f)
 	}
 }
 
@@ -364,9 +287,8 @@ func TestStatusAccountLine(t *testing.T) {
 	}
 }
 
-// For up a device settles once it leaves connecting and paused, and a parked
-// one only once it parked again after up's retry; for down a device settles
-// once paused.
+// For up a device settles once it leaves connecting and paused, a parked one
+// once it parked again after up's retry; for down, once it is paused.
 func TestStatesSettled(t *testing.T) {
 	applied := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
 	before, after := applied.Add(-time.Hour), applied.Add(time.Second)
@@ -417,26 +339,6 @@ func TestUpRefusesADeviceNameAsAJoinToken(t *testing.T) {
 	}
 }
 
-// The devices child's output for a full config of the longest facts fits its
-// cap and decodes.
-func TestFullDeviceFactsFitTheCap(t *testing.T) {
-	facts := make([]deviceFact, config.MaxDevices)
-	for i := range facts {
-		ref := identity.Ref{Team: strings.Repeat("t", 64), Kind: identity.KindDevice,
-			Identity: fmt.Sprintf("%03d%s.%s", i, strings.Repeat("a", 61), strings.Repeat("p", 64))}
-		facts[i] = deviceFact{Version: deviceFactsVersion, Ref: ref.String(), Host: strings.Repeat("h", maxHostName),
-			Team: strings.Repeat(`"`, maxTeamDisplay), Removed: "SE041"}
-	}
-	var out cappedBuffer
-	out.max = maxDeviceFacts
-	if err := writeDeviceFacts(&out, facts); err != nil {
-		t.Fatalf("writeDeviceFacts = %v; %d facts of the longest strings must fit %d bytes", err, len(facts), maxDeviceFacts)
-	}
-	if got, err := decodeDeviceFacts(out.Bytes()); err != nil || len(got) != len(facts) {
-		t.Fatalf("decodeDeviceFacts = %d facts, %v", len(got), err)
-	}
-}
-
 func TestTruncateDisplay(t *testing.T) {
 	for _, c := range []struct {
 		in   string
@@ -455,8 +357,7 @@ func TestTruncateDisplay(t *testing.T) {
 	}
 }
 
-// up refuses before the spend when the config is full, unless a removed
-// device's entry would be pruned.
+// up refuses before the spend when the config is full.
 func TestUpRefusesAFullConfigBeforeTheSpend(t *testing.T) {
 	t.Setenv(identity.HomeEnv, t.TempDir())
 	asUnprivileged(t)
@@ -478,41 +379,10 @@ func TestUpRefusesAFullConfigBeforeTheSpend(t *testing.T) {
 	if *calls != 0 {
 		t.Fatalf("the join token was spent %d times", *calls)
 	}
-	prev := readFacts
-	t.Cleanup(func() { readFacts = prev })
-	removed := local.Devices[0].Identity
-	reads := 0
-	readFacts = func(config.LocalConfigFile, invoker, []config.LocalDevice) (map[identity.Ref]deviceFact, error) {
-		reads++
-		return map[identity.Ref]deviceFact{removed: {Ref: removed.String(), Removed: "SE018"}}, nil
-	}
-	if _, err := refuseFullConfig(file, currentInvoker(false)); err != nil {
-		t.Fatalf("a full config with a removed device = %v, want room", err)
-	}
-	// up spends the token and records the device with the facts the check
-	// read under the same lock hold: the removed entry goes, none are read again.
-	reads = 0
-	prevServe := serveEnrolled
-	t.Cleanup(func() { serveEnrolled = prevServe })
-	serveEnrolled = func(context.Context, string, *identity.Store, []config.LocalDevice, bool, bool, func() ([]config.LocalDevice, error)) error {
-		return nil
-	}
-	if err := runUp("test", upArgs); err != nil {
-		t.Fatalf("up on a full config with a removed device = %v", err)
-	}
-	after, err := config.LoadLocal(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reads != 1 || *calls != 1 || len(after.Devices) != config.MaxDevices-1 ||
-		slices.ContainsFunc(after.Devices, func(d config.LocalDevice) bool { return d.Identity == removed }) {
-		t.Fatalf("facts read %d times, enrolments %d, %d entries; want 1, 1 and %d without %s", reads, *calls, len(after.Devices), config.MaxDevices-1, removed)
-	}
 }
 
-// With a foreground run serving the devices, up and down ask it to reload
-// and never start or reload the installed service, which would wait on the
-// run's run.lock.
+// With a foreground run serving the devices, up and down ask it to reload and
+// never start or reload the installed service, which would wait on run.lock.
 func TestUpAndDownReachAForegroundRunFirst(t *testing.T) {
 	_, m := pauseFixture(t)
 	m.mainPID = 0
@@ -588,7 +458,7 @@ func TestHeldRunSubscribesBeforeItReadsTheConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := newControlReloads()
-	if err := serveHeldDevices(context.Background(), "test", currentInvoker(true), file, true, false, r.subscribe); err == nil {
+	if err := serveHeldDevices(context.Background(), "test", currentInvoker(true), file, true, false, false, r.subscribe); err == nil {
 		t.Fatal("serveHeldDevices loaded a malformed config")
 	}
 	if !r.request() {
@@ -602,7 +472,7 @@ func TestHeldRunSubscribesBeforeItReadsTheConfig(t *testing.T) {
 		serviceSubscribed = true
 		return make(chan os.Signal, 1), func() {}
 	}
-	if err := serveHeldDevices(context.Background(), "test", currentInvoker(true), file, true, false, nil); err == nil {
+	if err := serveHeldDevices(context.Background(), "test", currentInvoker(true), file, true, false, false, nil); err == nil {
 		t.Fatal("serveHeldDevices loaded a malformed config")
 	}
 	if !serviceSubscribed {
@@ -639,25 +509,9 @@ func TestForegroundRunWithoutALauncherIsNotPolled(t *testing.T) {
 	}
 }
 
-// Without a row in the service's document a device's state comes from disk:
-// removed (a tombstone and no credential), paused, or configured. A row wins
-// over disk.
-func TestDeviceStateFallsBackToDisk(t *testing.T) {
-	t.Setenv(identity.HomeEnv, t.TempDir())
-	asUnprivileged(t)
-	store, err := currentInvoker(false).store()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.EnsureRoot(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(store.Dir(gw02)), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Forget(context.Background(), gw02, identity.CodeDeviceUnknown, ""); err != nil {
-		t.Fatal(err)
-	}
+// A device's state is its row in the service's document, a removed device
+// included; without a row it comes from the config: paused or configured.
+func TestDeviceStateFallsBackToTheConfig(t *testing.T) {
 	empty := &status.Document{Version: status.Version}
 	for _, c := range []struct {
 		name string
@@ -667,16 +521,14 @@ func TestDeviceStateFallsBackToDisk(t *testing.T) {
 	}{
 		{"no document, configured", nil, config.LocalDevice{Identity: gw01}, "configured"},
 		{"no row, paused", empty, config.LocalDevice{Identity: gw01, Paused: true}, "paused"},
-		{"no row, removed", empty, config.LocalDevice{Identity: gw02, Paused: true}, "removed: refused with SE018"},
 		{"row wins", &status.Document{Version: status.Version, Devices: []status.Device{{Identity: gw02.Identity, State: status.StateRunning}}},
 			config.LocalDevice{Identity: gw02}, "running"},
+		{"removed row", &status.Document{Version: status.Version, Devices: []status.Device{{Identity: gw02.Identity, State: status.StateRemoved, Code: identity.CodeDeviceUnknown}}},
+			config.LocalDevice{Identity: gw02}, "removed: refused with SE018 (removed or enrolled again); its registration retries on its own"},
 	} {
-		if got := deviceState(c.doc, store, c.d); !strings.HasPrefix(got, c.want) {
+		if got := deviceState(c.doc, c.d); !strings.HasPrefix(got, c.want) {
 			t.Errorf("%s: %q, want it to start with %q", c.name, got, c.want)
 		}
-	}
-	if got := deviceState(nil, nil, config.LocalDevice{Identity: gw02}); got != "configured" {
-		t.Errorf("unreadable store: %q, want configured", got)
 	}
 }
 
@@ -702,24 +554,15 @@ func TestDownAsksWithTheConfigLockFree(t *testing.T) {
 	}
 }
 
-// Root's status prints the service state and the account check itself; the
-// agent account's half, which cannot read /etc/shadow, prints neither.
-func TestAgentChildStatusLeavesTheAccountToRoot(t *testing.T) {
+// Root's status runs in process, printing the service state and checking the
+// agent account once.
+func TestRootStatusPrintsTheAccountInProcess(t *testing.T) {
 	asRoot(t, &fakeManager{installed: true})
-	prevCheck, prevChild := checkAccount, asAgentChild
-	t.Cleanup(func() { checkAccount, asAgentChild = prevCheck, prevChild })
+	prevCheck := checkAccount
+	t.Cleanup(func() { checkAccount = prevCheck })
 	checks := 0
 	checkAccount = func(context.Context) (service.Account, error) { checks++; return service.Account{UID: 450}, nil }
-	asAgentChild = true
 	var out bytes.Buffer
-	if err := printStatus(context.Background(), &out); err != nil {
-		t.Fatal(err)
-	}
-	if checks != 0 || strings.Contains(out.String(), "service ") || strings.Contains(out.String(), "account ") {
-		t.Fatalf("the agent child printed the header (%d account checks): %q", checks, out.String())
-	}
-	asAgentChild = false
-	out.Reset()
 	if err := printStatus(context.Background(), &out); err != nil {
 		t.Fatal(err)
 	}
