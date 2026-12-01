@@ -32,7 +32,7 @@ import (
 )
 
 // Version is the request schema version; any other is refused CodeVersionMismatch.
-const Version = 2
+const Version = 1
 
 // AgentAccount is the system account the network agent runs as: the only
 // peer the launcher serves, and never a session login. It is _localport on
@@ -59,6 +59,10 @@ const (
 	// launcher answers Publishing, the connection carries status frames
 	// (status.go) until it closes. It takes no helper slot.
 	KindStatus = "status"
+	// KindConnect asks a per-run launcher's broker (Server.ServeBroker) for a
+	// fresh launcher connection, answered Connected with its agent end
+	// attached. Validate refuses it: no launcher socket takes it.
+	KindConnect = "connect"
 )
 
 // Refusal codes. The agent maps each to a session error code.
@@ -82,7 +86,30 @@ const (
 	// shell that cannot start as its own responsible process or a files_root
 	// inside a protected folder.
 	CodeFullDiskAccessRequired = "full_disk_access_required"
+	// CodeContextUnknown refuses a helper start whose Context names no
+	// admitted open connection of this launcher's monitor.
+	CodeContextUnknown = "context_unknown"
+	// CodeNotAdmitted refuses a helper start whose kind, login or file access
+	// the connection's admitted certificate does not allow.
+	CodeNotAdmitted = "not_admitted"
 )
+
+// contextNameLen is the length of an admission's name (AdmitRequest): 16
+// random bytes in lowercase hex.
+const contextNameLen = 32
+
+// validContextName reports whether s has an admission name's form.
+func validContextName(s string) bool {
+	if len(s) != contextNameLen {
+		return false
+	}
+	for _, c := range []byte(s) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
 
 // Full Disk Access states a probe reports.
 const (
@@ -121,10 +148,6 @@ type Request struct {
 	// created for this session (SessionPipePrefix and 32 hex digits). Unix
 	// passes the channel as a descriptor and refuses the field.
 	Pipe string `json:"pipe,omitempty"`
-	// HasPassword announces a password trailer after the message (Windows):
-	// the login's password for a full logon (LogonUser) instead of S4U.
-	// Unix refuses it.
-	HasPassword bool `json:"password,omitempty"`
 	// FilesDownload and FilesUpload are an sftp session's access, from the
 	// certificate's files@localport.io option: reading file contents and
 	// changing the file system. Only an sftp request carries them.
@@ -134,10 +157,11 @@ type Request struct {
 	// literal, no zone), empty when unknown. The helper passes it to PAM
 	// (PAM_RHOST), SSH_CLIENT, SSH_CONNECTION and utmp.
 	ClientAddr string `json:"client_addr,omitempty"`
-	// Password travels outside JSON, as a raw length-prefixed trailer
-	// (writeSecret, readSecret), so no encoder buffer ever holds it; each
-	// hop zeroes its copy once used and nothing stores it.
-	Password []byte `json:"-"`
+	// Context names the admitted connection the session belongs to (the
+	// name ConnContext.Admit returned); every session kind carries it, and
+	// the launcher starts the session only within that admission, with the
+	// admission's logon token when it has one (Windows, LogonRequest).
+	Context string `json:"context,omitempty"`
 }
 
 // Limits a session request's fields must meet.
@@ -145,7 +169,8 @@ const (
 	maxTerminalSize = 1000
 	maxDeviceRef    = 128
 	maxLogin        = 256
-	MaxPassword     = 256
+	// MaxPassword bounds a logon request's password trailer (LogonRequest).
+	MaxPassword = 256
 	// MaxCommand bounds an exec command line so the request fits MaxMessage.
 	MaxCommand = 2 << 10
 	// MaxEnvVars, MaxEnvValue and MaxEnvBytes bound a request's environment to
@@ -208,7 +233,7 @@ func (r Request) Validate() error {
 	switch r.Kind {
 	case KindProbe, KindStatus, KindMonitor:
 		if r.Device != "" || r.Login != "" || r.Cols != 0 || r.Rows != 0 || r.Term != "" || r.Command != "" ||
-			r.Pipe != "" || r.HasPassword || len(r.Password) != 0 || len(r.Env) != 0 || r.ClientAddr != "" {
+			r.Pipe != "" || len(r.Env) != 0 || r.ClientAddr != "" || r.Context != "" {
 			return Refusal(CodeBadRequest)
 		}
 		return nil
@@ -249,10 +274,9 @@ func (r Request) validateCommon() error {
 	case r.Device == "" || len(r.Device) > maxDeviceRef,
 		r.Login == "" || len(r.Login) > maxLogin,
 		r.Pipe != "" && !pipePattern.MatchString(r.Pipe),
-		r.HasPassword != (len(r.Password) > 0),
-		len(r.Password) > MaxPassword,
 		!ValidEnv(r.Env),
-		r.ClientAddr != "" && !ValidClientAddr(r.ClientAddr):
+		r.ClientAddr != "" && !ValidClientAddr(r.ClientAddr),
+		!validContextName(r.Context):
 		return Refusal(CodeBadRequest)
 	}
 	return nil
@@ -290,7 +314,8 @@ func ValidClientAddr(addr string) bool {
 }
 
 // Response is one launcher message. Exactly one of Started, Refused, Probe,
-// Exit, Publishing and Monitoring is set; Messages may stand beside Started or Refused.
+// Exit, Publishing, Monitoring and Connected is set; Messages may stand beside
+// Started or Refused.
 type Response struct {
 	Started *Started `json:"started,omitempty"`
 	Refused *Refused `json:"refused,omitempty"`
@@ -300,12 +325,15 @@ type Response struct {
 	Publishing bool `json:"publishing,omitempty"`
 	// Monitoring accepts a KindMonitor request: monitor messages follow.
 	Monitoring bool `json:"monitoring,omitempty"`
+	// Connected accepts a KindConnect broker request: the attached descriptor
+	// is a launcher connection that takes one request.
+	Connected bool `json:"connected,omitempty"`
 	// Messages are the session setup's PAM messages for the client, in
 	// order (HelperReply.Messages).
 	Messages []string `json:"messages,omitempty"`
-	// FullDiskAccess is the launcher's reading for this terminal, exec or sftp
-	// request (macOS), beside Started or Refused; empty where the platform has
-	// none or a refusal came before the reading.
+	// FullDiskAccess is the launcher's reading for this terminal, exec, sftp
+	// or forward request (macOS), beside Started or Refused; empty where the
+	// platform has none or a refusal came before the reading.
 	FullDiskAccess string `json:"full_disk_access,omitempty"`
 }
 
@@ -575,7 +603,7 @@ func readResponse(r io.Reader) (Response, error) {
 		return Response{}, fmt.Errorf("launcher: bad response: %w", err)
 	}
 	set := 0
-	for _, p := range []bool{resp.Started != nil, resp.Refused != nil, resp.Probe != nil, resp.Exit != nil, resp.Publishing, resp.Monitoring} {
+	for _, p := range []bool{resp.Started != nil, resp.Refused != nil, resp.Probe != nil, resp.Exit != nil, resp.Publishing, resp.Monitoring, resp.Connected} {
 		if p {
 			set++
 		}

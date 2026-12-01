@@ -113,7 +113,7 @@ func TestLocalConfigRoundTrips(t *testing.T) {
 
 // A local config with comments and a comma-separated allow_ports loads.
 func TestLocalConfigReadsTheDocumentedShape(t *testing.T) {
-	cfg, err := parseLocal([]byte(`version: 2
+	cfg, err := parseLocal([]byte(`version: 1
 devices:
   - identity: `+testIdentity+`
     host: 192.168.1.50        # optional
@@ -236,17 +236,17 @@ func TestLocalConfigValidation(t *testing.T) {
 		logins17[i] = fmt.Sprintf("u%d", i)
 	}
 	device := func(fields string) string {
-		return "version: 2\ndevices:\n  - identity: " + testIdentity + "\n" + fields
+		return "version: 1\ndevices:\n  - identity: " + testIdentity + "\n" + fields
 	}
 	cases := []struct {
 		name, body, goos string
 		// want is a substring of the refusal that names the rule.
 		want string
 	}{
-		{"version 1", "version: 1\ndevices:\n  - identity: " + testIdentity + "\n", "linux", "unsupported local config version 1"},
+		{"version 2", "version: 2\ndevices:\n  - identity: " + testIdentity + "\n", "linux", "unsupported local config version 2"},
 		{"unknown key", device("    hosts: 10.0.0.2\n"), "linux", "field hosts not found"},
-		{"identity of another kind", "version: 2\ndevices:\n  - identity: 01kpq7x2abcd34/client/gw-01\n", "linux", "device 1: identity \"01kpq7x2abcd34/client/gw-01\" is not of the form <team>/device/<tunnel>.<prefix>"},
-		{"identity without tunnel", "version: 2\ndevices:\n  - identity: 01kpq7x2abcd34/device/gw-01\n", "linux", "device 1: identity \"01kpq7x2abcd34/device/gw-01\" is not of the form <team>/device/<tunnel>.<prefix>"},
+		{"identity of another kind", "version: 1\ndevices:\n  - identity: 01kpq7x2abcd34/client/gw-01\n", "linux", "device 1: identity \"01kpq7x2abcd34/client/gw-01\" is not of the form <team>/device/<tunnel>.<prefix>"},
+		{"identity without tunnel", "version: 1\ndevices:\n  - identity: 01kpq7x2abcd34/device/gw-01\n", "linux", "device 1: identity \"01kpq7x2abcd34/device/gw-01\" is not of the form <team>/device/<tunnel>.<prefix>"},
 		{"duplicate device", device("") + "  - identity: " + testIdentity + "\n", "linux", "is listed twice"},
 		{"host with port", device("    host: 10.0.0.2:502\n"), "linux", "host takes an address without a port"},
 		{"host with scheme", device("    host: tcp://10.0.0.2\n"), "linux", "host takes an address without a scheme"},
@@ -284,7 +284,7 @@ func TestLocalConfigValidation(t *testing.T) {
 		{"agent account as a login", device("    enable: [terminal]\n    logins: [" + agentaccount.Name + "]\n"), "linux", `login "` + agentaccount.Name + `" is a localport system account`},
 		{"session account as a login", device("    enable: [terminal]\n    logins: [" + agentaccount.Session + "]\n"), "linux", `login "` + agentaccount.Session + `" is a localport system account`},
 		{"files_root relative", device("    files_root: home/pi\n"), "linux", `files_root: "home/pi" is not an absolute path`},
-		{"second document", device("") + "---\nversion: 2\ndevices: []\n", "linux", "more than one YAML document"},
+		{"second document", device("") + "---\nversion: 1\ndevices: []\n", "linux", "more than one YAML document"},
 		{"second document unparsable", device("") + "---\n: [\n", "linux", "more than one YAML document"},
 	}
 	for _, tc := range cases {
@@ -415,7 +415,7 @@ func TestUserLocalConfigNeedsADevice(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(f.Path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(f.Path, []byte("version: 2\ndevices: []\n"), 0o600); err != nil {
+	if err := os.WriteFile(f.Path, []byte("version: 1\ndevices: []\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadLocal(f); !errors.Is(err, ErrInvalidLocalConfig) || !strings.Contains(err.Error(), "lists no devices") {

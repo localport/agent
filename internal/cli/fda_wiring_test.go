@@ -20,6 +20,7 @@ import (
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/session"
+	"github.com/localport/agent/internal/sessioncert"
 	"github.com/localport/agent/internal/tunnel"
 )
 
@@ -117,7 +118,7 @@ func terminalSigner(t *testing.T, ticketKey ed25519.PrivateKey, spki []byte, log
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev, _ := json.Marshal(map[string]string{"tunnel": "tun12345", "prefix": "gw-01", "spki_sha256": session.SPKIHash(spki)})
+	dev, _ := json.Marshal(map[string]string{"tunnel": "tun12345", "prefix": "gw-01", "spki_sha256": sessioncert.SPKIHash(spki)})
 	cert := &ssh.Certificate{
 		Key: client.PublicKey(), Serial: 78, CertType: ssh.UserCert, ValidPrincipals: []string{login},
 		ValidAfter: uint64(time.Now().Add(-time.Minute).Unix()), ValidBefore: uint64(time.Now().Add(time.Minute).Unix()),

@@ -17,6 +17,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/localport/agent/internal/launcher"
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 // beforeListenerRegistration, when set by a test, runs in listen once the
@@ -202,9 +203,9 @@ func (f *forwarder) ensure() (*launcher.ForwardClient, error) {
 	if a := c.adm.Load(); a.Rec != nil {
 		attempted = true
 		var err error
-		rec, err = s.startRecording(uuidText(newRecordingID()), a.sessionID, a.admission, s.cfg.clock.Now(), a.recordedStarts.Add(1))
+		rec, err = s.startRecording(uuidText(newRecordingID()), a.sessionID, a.Admission, s.cfg.clock.Now(), a.recordedStarts.Add(1))
 		if err != nil {
-			if a.Rec.Policy == RecPolicyStrict {
+			if a.Rec.Policy == sessioncert.RecPolicyStrict {
 				s.log("session: %s: forwarding refused: %v", a.sessionID, err)
 				return fail(errForwardRecording)
 			}
@@ -217,11 +218,8 @@ func (f *forwarder) ensure() (*launcher.ForwardClient, error) {
 		s.log("session: forward channel: %v", err)
 		return fail(errors.New(CodeKindUnavailable))
 	}
-	req := launcher.Request{Kind: launcher.KindForward, Device: s.cfg.Device, Login: c.login, Pipe: pipe, ClientAddr: c.adm.Load().clientAddr}
-	if len(c.password) > 0 {
-		// The launcher client zeroes its copy once sent.
-		req.HasPassword, req.Password = true, bytes.Clone(c.password)
-	}
+	req := launcher.Request{Kind: launcher.KindForward, Device: s.cfg.Device, Login: c.login, Pipe: pipe, ClientAddr: c.adm.Load().clientAddr,
+		Context: c.launcherContext}
 	ctx, cancel := context.WithTimeout(f.ctx, startTimeout)
 	sess, err := s.launcher.Start(ctx, req, theirs)
 	cancel()

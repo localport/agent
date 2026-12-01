@@ -3,6 +3,7 @@ package launcher
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
@@ -375,6 +376,16 @@ func (h *StoreHolder) hintMark(ref identity.Ref) uint64 {
 func (h *StoreHolder) Material(ref identity.Ref) (*identity.DeviceMaterial, error) {
 	m, _, err := h.material(ref)
 	return m, err
+}
+
+// CAKeys returns the session CA keys of ref's key set, read again when the
+// store generation changed (material).
+func (h *StoreHolder) CAKeys(ref identity.Ref) ([]ed25519.PublicKey, error) {
+	_, keys, err := h.material(ref)
+	if err != nil {
+		return nil, err
+	}
+	return keys.CAKeys(), nil
 }
 
 // material reads ref's public material and lifecycle state and returns its

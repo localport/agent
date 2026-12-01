@@ -19,7 +19,7 @@ import (
 
 const (
 	// ObjectVersion is the first byte of every segment object.
-	ObjectVersion = 2
+	ObjectVersion = 1
 	// CodecNone and CodecDeflate are the second byte: the payload is the
 	// plaintext as is, or raw deflate of it.
 	CodecNone    = 0
@@ -33,7 +33,7 @@ const (
 	dekLen            = chacha20poly1305.KeySize
 	deflateLevel      = 6
 	wrapInfoContext   = "localport-recording-v1"
-	openContext       = "localport-recording-open-v2"
+	openContext       = "localport-recording-open-v1"
 	openFailedContext = "localport-recording-open-failed-v1"
 	completeContext   = "localport-recording-complete-v1"
 )
@@ -250,8 +250,7 @@ func OpenDigest(id, sessionID string, wrappedDEK, keySHA256 []byte) []byte {
 }
 
 // OpenFailedDigest is the digest the device signs for a failed open:
-// SHA-256(lp(context) || lp(id) || lp(session_id) || lp(key_sha256) ||
-// lp(reason)).
+// SHA-256(lp(context) || lp(id) || lp(session_id) || lp(key_sha256) || lp(reason)).
 func OpenFailedDigest(id, sessionID string, keySHA256 []byte, reason string) []byte {
 	var msg []byte
 	msg = lengthPrefixed(msg, []byte(openFailedContext))

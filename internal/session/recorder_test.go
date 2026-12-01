@@ -10,13 +10,16 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/chacha20poly1305"
+
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/recording"
-	"golang.org/x/crypto/chacha20poly1305"
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 // fakeHandoff records what the recorder hands over; with refuse set it fails
@@ -77,7 +80,7 @@ func newTestRecorder(t *testing.T, policy string, h recordingHandoff) (*sessionR
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newSessionRecorder(h, sealer, policy == RecPolicyStrict, t.Logf), priv
+	return newSessionRecorder(h, sealer, policy == sessioncert.RecPolicyStrict, t.Logf), priv
 }
 
 // decryptRecording returns the asciicast text of recording testRecordingID.
@@ -127,7 +130,7 @@ func decryptRecordingID(t *testing.T, priv hpke.PrivateKey, id string, wrapped [
 // exit lines; the last segment is final and the completion clean.
 func TestRecorderRecordsADecryptableSession(t *testing.T) {
 	h := &fakeHandoff{}
-	r, priv := newTestRecorder(t, RecPolicyBestEffort, h)
+	r, priv := newTestRecorder(t, sessioncert.RecPolicyBestEffort, h)
 	r.start(time.Now(), 80, 24, "", nil)
 	r.output([]byte("hello\r\n"), nil)
 	r.resize(100, 30)
@@ -183,7 +186,7 @@ func TestRecordedTerminal(t *testing.T) {
 // whose data is the event's JSON; the start's command reaches the header.
 func TestRecorderRecordsFileEvents(t *testing.T) {
 	h := &fakeHandoff{}
-	r, priv := newTestRecorder(t, RecPolicyBestEffort, h)
+	r, priv := newTestRecorder(t, sessioncert.RecPolicyBestEffort, h)
 	r.start(time.Now(), 80, 24, "", new("uname -a"))
 	event := `{"op":"exec","command":"uname -a"}`
 	r.file([]byte(event), nil)
@@ -212,7 +215,7 @@ func TestRecorderRecordsFileEvents(t *testing.T) {
 // 22-byte object: version, codec, a sealed 4-byte zero length and its tag.
 func TestRecorderSealsAnEmptyFinalSegment(t *testing.T) {
 	h := &fakeHandoff{}
-	r, _ := newTestRecorder(t, RecPolicyBestEffort, h)
+	r, _ := newTestRecorder(t, sessioncert.RecPolicyBestEffort, h)
 	r.end()
 	if len(h.segs) != 1 || !h.segs[0].Final || len(h.segs[0].Object) != 22 || h.done == nil || !h.done.Final || h.done.Segments != 1 {
 		t.Fatalf("segments %+v, completion %+v; want one empty final segment", h.segs, h.done)
@@ -228,9 +231,9 @@ func TestRecorderStopsOnASpoolRefusal(t *testing.T) {
 		refuse         error
 		fails          bool
 	}{
-		{RecPolicyBestEffort, recording.ReasonSpoolFull, recording.ErrSpoolFull, false},
-		{RecPolicyBestEffort, recording.ReasonDiskLow, recording.ErrDiskLow, false},
-		{RecPolicyStrict, recording.ReasonRecordingFailed, recording.ErrSpoolFull, true},
+		{sessioncert.RecPolicyBestEffort, recording.ReasonSpoolFull, recording.ErrSpoolFull, false},
+		{sessioncert.RecPolicyBestEffort, recording.ReasonDiskLow, recording.ErrDiskLow, false},
+		{sessioncert.RecPolicyStrict, recording.ReasonRecordingFailed, recording.ErrSpoolFull, true},
 	} {
 		t.Run(c.policy+"/"+c.reason, func(t *testing.T) {
 			h := &fakeHandoff{refuseAt: 1, refuse: c.refuse}
@@ -268,7 +271,7 @@ func TestRecorderStopsOnASpoolRefusal(t *testing.T) {
 
 func TestRecorderAbortDiscardsTheDEK(t *testing.T) {
 	h := &fakeHandoff{}
-	r, _ := newTestRecorder(t, RecPolicyBestEffort, h)
+	r, _ := newTestRecorder(t, sessioncert.RecPolicyBestEffort, h)
 	r.start(time.Now(), 80, 24, "", nil)
 	r.output([]byte("hello"), nil)
 	r.abort()
@@ -369,7 +372,7 @@ func waitQueueEmpty(t *testing.T, r *sessionRecorder) {
 // waits strictBackpressure, then the session ends with recording_failed.
 func TestRecorderBackpressureOnAStalledHandoff(t *testing.T) {
 	t.Run("best effort", func(t *testing.T) {
-		r, _, chunk := stallRecorder(t, RecPolicyBestEffort)
+		r, _, chunk := stallRecorder(t, sessioncert.RecPolicyBestEffort)
 		began := time.Now()
 		r.output(chunk, nil)
 		if took := time.Since(began); took > time.Second {
@@ -390,7 +393,7 @@ func TestRecorderBackpressureOnAStalledHandoff(t *testing.T) {
 		old := strictBackpressure
 		strictBackpressure = 300 * time.Millisecond
 		t.Cleanup(func() { strictBackpressure = old })
-		r, _, chunk := stallRecorder(t, RecPolicyStrict)
+		r, _, chunk := stallRecorder(t, sessioncert.RecPolicyStrict)
 		returned := make(chan time.Duration, 1)
 		began := time.Now()
 		go func() {
@@ -416,7 +419,7 @@ func TestRecorderBackpressureOnAStalledHandoff(t *testing.T) {
 // A Strict output tap waiting for queue space returns as soon as the
 // session's end path closes halt.
 func TestRecorderStrictWaitEndsWithTheSession(t *testing.T) {
-	r, _, chunk := stallRecorder(t, RecPolicyStrict)
+	r, _, chunk := stallRecorder(t, sessioncert.RecPolicyStrict)
 	halt := make(chan struct{})
 	returned := make(chan struct{})
 	go func() {
@@ -440,7 +443,7 @@ func TestRecorderStrictWaitEndsWithTheSession(t *testing.T) {
 // they were tapped at.
 func TestRecorderKeepsOrderAndTimesThroughABacklog(t *testing.T) {
 	h := newStallHandoff()
-	r, priv := newTestRecorder(t, RecPolicyBestEffort, h)
+	r, priv := newTestRecorder(t, sessioncert.RecPolicyBestEffort, h)
 	t.Cleanup(h.unblock)
 	began := time.Now()
 	r.start(began, 80, 24, "", nil)
@@ -494,7 +497,7 @@ func TestRecorderEndIsBoundedOnAStalledHandoff(t *testing.T) {
 	recorderEndTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { recorderEndTimeout = old })
 	h := newStallHandoff()
-	r, _ := newTestRecorder(t, RecPolicyBestEffort, h)
+	r, _ := newTestRecorder(t, sessioncert.RecPolicyBestEffort, h)
 	t.Cleanup(h.unblock)
 	r.start(time.Now(), 80, 24, "", nil)
 	r.output([]byte("hello"), nil)
@@ -526,7 +529,7 @@ func TestRecorderEndIsBoundedOnAStalledHandoff(t *testing.T) {
 // Resizes queued behind a stalled handoff collapse into the latest one, so
 // they cannot grow the queue without output between them.
 func TestRecorderCollapsesQueuedResizes(t *testing.T) {
-	r, _, _ := stallRecorder(t, RecPolicyBestEffort)
+	r, _, _ := stallRecorder(t, sessioncert.RecPolicyBestEffort)
 	r.mu.Lock()
 	n := len(r.queue)
 	r.mu.Unlock()
@@ -540,16 +543,26 @@ func TestRecorderCollapsesQueuedResizes(t *testing.T) {
 	}
 }
 
-// panicHandoff panics on every Segment.
+// panicHandoff panics on every Segment with panicSecret as the value.
 type panicHandoff struct{ fakeHandoff }
 
-func (h *panicHandoff) Segment(recording.Segment) error { panic("test handoff") }
+// panicSecret stands for session data a panic value may hold.
+const panicSecret = "secret-session-bytes"
+
+func (h *panicHandoff) Segment(recording.Segment) error { panic(panicSecret) }
 
 // A panic in the recorder goroutine stops the recording as a handoff
 // failure does: the entry ends incomplete and a Strict session ends.
 func TestRecorderPanicIsAHandoffFailure(t *testing.T) {
 	h := &panicHandoff{}
-	r, _ := newTestRecorder(t, RecPolicyStrict, h)
+	r, _ := newTestRecorder(t, sessioncert.RecPolicyStrict, h)
+	var logMu sync.Mutex
+	var logged []string
+	r.log = func(format string, args ...any) {
+		logMu.Lock()
+		logged = append(logged, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
 	r.start(time.Now(), 80, 24, "", nil)
 	r.output(bytes.Repeat([]byte("x"), recording.MaxPlaintext), nil)
 	select {
@@ -565,6 +578,16 @@ func TestRecorderPanicIsAHandoffFailure(t *testing.T) {
 	}
 	if h.done == nil || !h.done.Incomplete || h.done.Reason != recording.ReasonRecordingFailed {
 		t.Fatalf("completion %+v, want incomplete %s", h.done, recording.ReasonRecordingFailed)
+	}
+	// The panic is logged by its type and stack, never its value.
+	logMu.Lock()
+	all := strings.Join(logged, "\n")
+	logMu.Unlock()
+	if !strings.Contains(all, "panic: string\n") || !strings.Contains(all, "goroutine ") {
+		t.Fatalf("panic log %q, want the value's type and the stack", all)
+	}
+	if strings.Contains(all, panicSecret) {
+		t.Fatalf("panic log carries the panic value: %q", all)
 	}
 }
 
@@ -599,7 +622,7 @@ func recordedEvents(t *testing.T, text string) []recordedEvent {
 // the close time, the time the completion carries.
 func TestRecorderEndsWithAnEndMarker(t *testing.T) {
 	h := &fakeHandoff{}
-	r, priv := newTestRecorder(t, RecPolicyBestEffort, h)
+	r, priv := newTestRecorder(t, sessioncert.RecPolicyBestEffort, h)
 	began := time.Now()
 	r.start(began, 80, 24, "", nil)
 	r.output([]byte("hello\r\n"), nil)
@@ -626,7 +649,7 @@ func TestRecorderEndsWithAnEndMarker(t *testing.T) {
 // A held partial UTF-8 sequence is flushed before the end marker.
 func TestRecorderFlushesThePartialSequenceBeforeTheEndMarker(t *testing.T) {
 	h := &fakeHandoff{}
-	r, priv := newTestRecorder(t, RecPolicyBestEffort, h)
+	r, priv := newTestRecorder(t, sessioncert.RecPolicyBestEffort, h)
 	r.start(time.Now(), 80, 24, "", nil)
 	r.output([]byte("a\xe2\x82"), nil)
 	r.end()
@@ -640,7 +663,7 @@ func TestRecorderFlushesThePartialSequenceBeforeTheEndMarker(t *testing.T) {
 // segment and the marker alone is the final one.
 func TestRecorderEndMarkerCutsAFullSegment(t *testing.T) {
 	h := &fakeHandoff{}
-	r, priv := newTestRecorder(t, RecPolicyBestEffort, h)
+	r, priv := newTestRecorder(t, sessioncert.RecPolicyBestEffort, h)
 	began := time.Now()
 	r.start(began, 80, 24, "", nil)
 	// An ASCII output line under a second in is its data plus 15 bytes;

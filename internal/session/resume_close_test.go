@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -78,8 +79,7 @@ func TestACloseResumeEndsTheConnection(t *testing.T) {
 		t.Fatalf("close resume: %v", err)
 	}
 	waitNoSessions(t, f.srv, "a close resume left the connection running")
-	// A received closeTag's end: the client's close, no reason (detach
-	// timeout, refusal, loss).
+	// A client close has no reason; a detach timeout, refusal or loss would.
 	select {
 	case reason := <-ends:
 		if reason != "" {
@@ -119,11 +119,16 @@ func TestARefusedCloseResumeLeavesTheConnectionDetached(t *testing.T) {
 		edit  func(*certOpts)
 		wrap  func(ssh.Signer) ssh.Signer
 		token bool
+		// want matches the attempt's error; nil means CloseResumeRefused.
+		want func(error) bool
 	}{
-		{name: "a bad proof", token: true},
+		{name: "a bad proof", token: true, want: func(err error) bool { return errors.Is(err, ErrProofReplyUnverified) }},
 		{name: "another subject", edit: func(o *certOpts) { o.subject = "user:bob" }},
 		{name: "a bad signature", wrap: func(s ssh.Signer) ssh.Signer { return otherKeySigner{Signer: s, other: other} }},
 	} {
+		if tc.want == nil {
+			tc.want = func(err error) bool { return resumeCode(err) == CloseResumeRefused }
+		}
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSSHFixture(t, func(c *ServerConfig) { c.clock = &manualClock{} })
 			rc := f.connectResumable(t)
@@ -132,8 +137,8 @@ func TestARefusedCloseResumeLeavesTheConnectionDetached(t *testing.T) {
 			if tc.token {
 				rc.cr.token = bytes.Repeat([]byte{7}, len(token))
 			}
-			if err := rc.closeResume(t, tc.edit, tc.wrap); resumeCode(err) != CloseResumeRefused {
-				t.Fatalf("close resume = %v, want %s", err, CloseResumeRefused)
+			if err := rc.closeResume(t, tc.edit, tc.wrap); !tc.want(err) {
+				t.Fatalf("close resume = %v, want it refused", err)
 			}
 			rc.cr.token = token
 			if f.srv.LiveSessions() != 1 {

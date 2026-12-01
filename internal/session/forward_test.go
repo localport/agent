@@ -20,6 +20,7 @@ import (
 
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/recording"
+	"github.com/localport/agent/internal/sessioncert"
 	"github.com/localport/agent/internal/sessionhelper"
 )
 
@@ -219,9 +220,8 @@ func TestStreamLocalRefusedWhereUnsupported(t *testing.T) {
 	_ = c.Close()
 }
 
-// Remote forwards bind on loopback as the login; the bound port of a port 0
-// request comes back; cancel closes the listener; a unix socket listener is
-// served too.
+// Remote forwards bind on loopback as the login and report the port bound for
+// port 0; cancel closes the listener, and unix socket listeners work too.
 func TestRemoteForward(t *testing.T) {
 	f := forwardFixture(t, nil)
 	client := f.connect(t, f.forwardOpts(false, true))
@@ -419,10 +419,9 @@ func TestShutdownWorstCaseIsTheSumOfTheEndBounds(t *testing.T) {
 	var paused atomic.Bool
 	f.clientConn = func(c net.Conn) net.Conn { return pausedReads{c, &paused, release} }
 	t.Cleanup(func() { wrapRecordingHandoff.Store(nil) })
-	// Deferred, so it runs before every cleanup (the client closes, the
-	// fixture's Shutdown and uploader stop): the stalled recorders and
-	// client reads continue. Shutdown abandoned the recorders, so the test
-	// waits for their terminal handoffs before the cleanups remove the spool.
+	// Deferred to run before the cleanups: it releases the stalled recorders
+	// and client reads, then waits for the recorders Shutdown abandoned to hand
+	// off before the cleanups remove the spool.
 	defer func() {
 		close(release)
 		deadline := time.Now().Add(5 * time.Second)
@@ -437,7 +436,7 @@ func TestShutdownWorstCaseIsTheSumOfTheEndBounds(t *testing.T) {
 
 	tcp := echoServer(t, "tcp", "127.0.0.1:0")
 	o := f.forwardOpts(true, false)
-	o.rec = &certRec{Policy: RecPolicyBestEffort, PubSHA256: keySum}
+	o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyBestEffort, PubSHA256: keySum}
 	c := f.connect(t, o)
 	fc, err := c.Dial("tcp", tcp.Addr().String())
 	if err != nil {
@@ -485,7 +484,7 @@ func TestForwardRecordingEvents(t *testing.T) {
 	serveForwards(t, f.launcher)
 	tcp := echoServer(t, "tcp", "127.0.0.1:0")
 	o := f.forwardOpts(true, false)
-	o.rec = &certRec{Policy: RecPolicyStrict, PubSHA256: keySum}
+	o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: keySum}
 	c := f.connect(t, o)
 	fc, err := c.Dial("tcp", tcp.Addr().String())
 	if err != nil {
@@ -516,14 +515,13 @@ func TestForwardRecordingEvents(t *testing.T) {
 	}
 }
 
-// A Strict forwards recording that fails ends the connection with
-// recording_failed.
+// A failing Strict forwards recording ends the connection with recording_failed.
 func TestStrictForwardRecordingFailureEndsTheConnection(t *testing.T) {
 	h := &fakeHandoff{}
-	rec, _ := newTestRecorder(t, RecPolicyStrict, h)
+	rec, _ := newTestRecorder(t, sessioncert.RecPolicyStrict, h)
 	s := NewServer(ServerConfig{})
 	c := &conn{s: s, failed: make(chan string, 1), channels: map[*channel]struct{}{}}
-	c.adm.Store(&connAdmission{admission: &admission{Kind: "ssh"}})
+	c.adm.Store(&connAdmission{Admission: &sessioncert.Admission{Kind: "ssh"}})
 	var wg sync.WaitGroup
 	c.fwd = newForwarder(c, nil, &wg)
 	ours, theirs, err := launcher.SocketPair()
@@ -556,7 +554,7 @@ func TestStrictForwardRecordingFailureEndsTheConnection(t *testing.T) {
 func TestTrackRefusesADirectionTheAdmissionDisallows(t *testing.T) {
 	s := NewServer(ServerConfig{Capabilities: []string{"forwarding"}})
 	c := &conn{s: s, failed: make(chan string, 1), channels: map[*channel]struct{}{}}
-	c.adm.Store(&connAdmission{admission: &admission{Kind: "ssh", ForwardRemote: true}})
+	c.adm.Store(&connAdmission{Admission: &sessioncert.Admission{Kind: "ssh", ForwardRemote: true}})
 	var wg sync.WaitGroup
 	c.fwd = newForwarder(c, nil, &wg)
 	local, _ := tcpPair(t)

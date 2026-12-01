@@ -35,6 +35,7 @@ import (
 
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/recording"
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 const testLogin = "pi"
@@ -193,7 +194,7 @@ type sshFixture struct {
 	cfg      *ServerConfig
 	launcher *fakeLauncher
 	ca       ed25519.PrivateKey
-	device   Device
+	device   sessioncert.Device
 	hostKey  ssh.PublicKey
 	events   chan string
 	// contexts are the host contexts the server opened.
@@ -220,7 +221,7 @@ func newSSHFixture(t *testing.T, edit func(*ServerConfig)) *sshFixture {
 	tlsCert := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
 	caPub, ca, _ := ed25519.GenerateKey(rand.Reader)
 	f := &sshFixture{launcher: newFakeLauncher(), ca: ca, events: make(chan string, 64),
-		device: Device{Prefix: "gw-01", SPKISHA256: SPKIHash(leaf.RawSubjectPublicKeyInfo)}}
+		device: sessioncert.Device{Prefix: "gw-01", SPKISHA256: sessioncert.SPKIHash(leaf.RawSubjectPublicKeyInfo)}}
 	f.hostKey, _ = ssh.NewPublicKey(&key.PublicKey)
 	hostSigner, err := ssh.NewSignerFromSigner(key)
 	if err != nil {
@@ -276,7 +277,7 @@ type certOpts struct {
 	after   time.Time
 	before  time.Time
 	extraCO bool
-	rec     *certRec
+	rec     *sessioncert.Rec
 	signer  ed25519.PrivateKey
 	// fwdLocal and fwdRemote add the forwarding extensions.
 	fwdLocal, fwdRemote bool
@@ -331,43 +332,43 @@ func (f *sshFixture) mint(t *testing.T, o certOpts) (ssh.Signer, *ssh.Certificat
 		Key: client.PublicKey(), Serial: o.serial, CertType: ssh.UserCert, KeyId: "mint-1",
 		ValidPrincipals: []string{o.login}, ValidAfter: uint64(o.after.Unix()), ValidBefore: uint64(o.before.Unix()),
 		Permissions: ssh.Permissions{
-			CriticalOptions: map[string]string{optionDevice: string(dev)},
-			Extensions:      map[string]string{extKind: o.kind, extSubject: `{"subject":"` + subject + `"}`, "permit-pty": ""},
+			CriticalOptions: map[string]string{sessioncert.OptionDevice: string(dev)},
+			Extensions:      map[string]string{sessioncert.ExtKind: o.kind, sessioncert.ExtSubject: `{"subject":"` + subject + `"}`, "permit-pty": ""},
 		},
 	}
 	if o.resumes != "" {
-		cert.CriticalOptions[optionResume] = o.resumes
+		cert.CriticalOptions[sessioncert.OptionResume] = o.resumes
 	}
 	if o.extraCO {
 		cert.CriticalOptions["force-command"] = "/bin/true"
 	}
 	if !o.noIdle {
-		cert.CriticalOptions[optionIdle] = testIdle
+		cert.CriticalOptions[sessioncert.OptionIdle] = testIdle
 		if o.idle != nil {
-			cert.CriticalOptions[optionIdle] = *o.idle
+			cert.CriticalOptions[sessioncert.OptionIdle] = *o.idle
 		}
 	}
-	if carriesFiles(o.kind) && !o.noFiles || o.files != nil {
-		cert.CriticalOptions[optionFiles] = "download,upload"
+	if sessioncert.CarriesFiles(o.kind) && !o.noFiles || o.files != nil {
+		cert.CriticalOptions[sessioncert.OptionFiles] = "download,upload"
 		if o.files != nil {
-			cert.CriticalOptions[optionFiles] = *o.files
+			cert.CriticalOptions[sessioncert.OptionFiles] = *o.files
 		}
 	}
-	if carriesClipboard(o.kind) && !o.noClipboard || o.clipboard != nil {
-		cert.CriticalOptions[optionClipboard] = "copy,paste"
+	if sessioncert.CarriesClipboard(o.kind) && !o.noClipboard || o.clipboard != nil {
+		cert.CriticalOptions[sessioncert.OptionClipboard] = "copy,paste"
 		if o.clipboard != nil {
-			cert.CriticalOptions[optionClipboard] = *o.clipboard
+			cert.CriticalOptions[sessioncert.OptionClipboard] = *o.clipboard
 		}
 	}
 	if o.fwdLocal {
-		cert.Extensions[extForwardLocal] = ""
+		cert.Extensions[sessioncert.ExtForwardLocal] = ""
 	}
 	if o.fwdRemote {
-		cert.Extensions[extForwardRemote] = ""
+		cert.Extensions[sessioncert.ExtForwardRemote] = ""
 	}
 	if o.rec != nil {
 		raw, _ := json.Marshal(o.rec)
-		cert.Extensions[extRec] = string(raw)
+		cert.Extensions[sessioncert.ExtRec] = string(raw)
 	}
 	caSigner, err := ssh.NewSignerFromKey(o.signer)
 	if err != nil {
@@ -676,7 +677,7 @@ func TestUserauthRefusals(t *testing.T) {
 		{"login not enabled", func(o *certOpts) { o.login = "root" }, 0},
 		{"kind not enabled", func(o *certOpts) { o.kind = "rdp" }, 0},
 		{"desktop certificate with a device login", func(o *certOpts) { o.kind = "vnc" }, 0},
-		{"recording key not held", func(o *certOpts) { o.rec = &certRec{Policy: RecPolicyStrict, PubSHA256: "AAAA"} }, 0},
+		{"recording key not held", func(o *certOpts) { o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: "AAAA"} }, 0},
 		{"files certificate without its files option", func(o *certOpts) { o.kind, o.noFiles = "files", true }, 0},
 		{"files option malformed", func(o *certOpts) { o.kind, o.files = "files", new("upload,download") }, 0},
 		{"terminal certificate with a files option", func(o *certOpts) { o.files = new("download") }, 0},
@@ -961,36 +962,51 @@ func TestFileEventsOnlyFromTheFileServer(t *testing.T) {
 	readFor(t, stderr, "\r\nlocalport: session ended: "+CloseHelperFailed+"\r\n")
 }
 
-// A password login answers one keyboard-interactive prompt after its
-// certificate, and every channel's launcher request carries the answer;
-// keyboard-interactive without the certificate step never prompts; a login
-// that is not a password login is never prompted.
+// A password login prompts once by keyboard-interactive after its certificate
+// and hands the answer to HostContext.Logon, never to a launcher request. A
+// wrong password fails the method and a retry within MaxAuthTries succeeds;
+// keyboard-interactive alone and a login outside PasswordLogins never prompt.
 func TestPasswordLogins(t *testing.T) {
 	f := newSSHFixture(t, func(c *ServerConfig) { c.PasswordLogins = []string{testLogin} })
+	f.contexts.password = "s3cret"
 	o := f.defaults()
 	o.kind = "ssh"
 	signer, _ := f.mint(t, o)
 	prompts := 0
+	answers := []string{"wrong", "s3cret"}
 	answer := func(_, _ string, questions []string, echos []bool) ([]string, error) {
-		prompts++
 		if len(questions) != 1 || questions[0] != passwordPrompt || echos[0] {
 			t.Errorf("prompt %q echo %v", questions, echos)
 		}
-		return []string{"s3cret"}, nil
+		a := answers[prompts%len(answers)]
+		prompts++
+		return []string{a}, nil
 	}
 	client, err := f.dial(t, o.serial, signer, func(c *ssh.ClientConfig) {
-		c.Auth = append(c.Auth, ssh.KeyboardInteractive(answer))
+		c.Auth = append(c.Auth, ssh.RetryableAuthMethod(ssh.KeyboardInteractive(answer), 2))
 	})
-	if err != nil || prompts != 1 {
-		t.Fatalf("certificate then password: %v, %d prompts", err, prompts)
+	if err != nil || prompts != 2 {
+		t.Fatalf("certificate, a wrong password, then the password: %v, %d prompts", err, prompts)
+	}
+	if got := f.contexts.logons(); !slices.Equal(got, []string{"wrong", "s3cret"}) {
+		t.Fatalf("logons %q, want the wrong password then the password", got)
 	}
 	sess, _ := client.NewSession()
 	if err := sess.Run("ls -l /tmp"); err == nil {
 		t.Fatal("run: want exit status 3")
 	}
-	if req := f.launcher.lastRequest(t); !req.HasPassword || string(req.Password) != "s3cret" {
-		t.Fatalf("launcher request password %v %q", req.HasPassword, req.Password)
+	if req := f.launcher.lastRequest(t); req.Context == "" {
+		t.Fatal("the launcher request names no admission")
 	}
+
+	// A wrong password only: the method fails and the connection never logs in.
+	answers, prompts = []string{"wrong"}, 0
+	if _, err := f.dial(t, o.serial, signer, func(c *ssh.ClientConfig) {
+		c.Auth = append(c.Auth, ssh.KeyboardInteractive(answer))
+	}); err == nil {
+		t.Fatal("a wrong password authenticated")
+	}
+	answers = []string{"s3cret"}
 
 	// Keyboard-interactive alone: the server offers it only after a verified
 	// certificate, so the prompt never runs.
@@ -1325,9 +1341,10 @@ func (s forgedSigner) Sign(r io.Reader, data []byte) (*ssh.Signature, error) {
 	return s.other.Sign(r, data)
 }
 
-// A hello whose signature does not verify is refused before its certificate
-// is checked: a certificate from an unknown CA key triggers no CA refresh.
-func TestBadHelloSignatureCausesNoCARefresh(t *testing.T) {
+// A finish that does not verify with the hello certificate's key is refused
+// before the certificate's CA is checked: a certificate from an unknown CA
+// key triggers no CA refresh.
+func TestForgedFinishCausesNoCARefresh(t *testing.T) {
 	var refreshes atomic.Int32
 	f := newSSHFixture(t, func(c *ServerConfig) {
 		c.RefreshKeys = func(context.Context) error { refreshes.Add(1); return nil }
@@ -1339,10 +1356,40 @@ func TestBadHelloSignatureCausesNoCARefresh(t *testing.T) {
 	_, otherKey, _ := ed25519.GenerateKey(rand.Reader)
 	other, _ := ssh.NewSignerFromKey(otherKey)
 	if _, err := f.dial(t, 42, forgedSigner{cert: cert, other: other}, nil); err == nil {
-		t.Fatal("a forged hello connected")
+		t.Fatal("a forged finish connected")
 	}
 	if n := refreshes.Load(); n != 0 {
-		t.Fatalf("a forged hello caused %d CA refreshes", n)
+		t.Fatalf("a forged finish caused %d CA refreshes", n)
+	}
+}
+
+// A resume whose certificate no held CA key signed, even after the one
+// refresh it triggers, is refused before it claims the connection: a resume
+// under a CA its sender made never holds the handle against the real client.
+func TestUnknownCAResumeClaimsNothing(t *testing.T) {
+	var refreshes, claims atomic.Int32
+	f := newSSHFixture(t, func(c *ServerConfig) {
+		c.RefreshKeys = func(context.Context) error { refreshes.Add(1); return nil }
+	})
+	rc := f.connectResumable(t)
+	rc.cut(t)
+	hook := func() { claims.Add(1) }
+	afterAttemptClaimCleared.Store(&hook)
+	t.Cleanup(func() { afterAttemptClaimCleared.Store(nil) })
+
+	_, unknownCA, _ := ed25519.GenerateKey(rand.Reader)
+	o := f.defaults()
+	o.key, o.serial, o.resumes, o.signer = rc.key, 77, "2a", unknownCA
+	signer, _ := f.mint(t, o)
+	if _, err := rc.cr.Resume(f.serveStream(t, 77), signer); resumeCode(err) != CloseResumeRefused {
+		t.Fatalf("resume under an unknown CA = %v, want %s", err, CloseResumeRefused)
+	}
+	afterAttemptClaimCleared.Store(nil)
+	if n, c := refreshes.Load(), claims.Load(); n != 1 || c != 0 {
+		t.Fatalf("a resume under an unknown CA caused %d CA refreshes and %d claims, want 1 and 0", n, c)
+	}
+	if err := rc.resume(t, nil); err != nil || !rc.alive() {
+		t.Fatalf("a good resume after the unknown-CA one: %v", err)
 	}
 }
 
@@ -1626,13 +1673,13 @@ func recordingFixture(t *testing.T, client *captureClient) (*sshFixture, string,
 // starts: a fresh recording id per channel, the notice's session id as the
 // connection. Opening the session channel alone opens nothing.
 func TestRecordingOpensOnePerChannel(t *testing.T) {
-	for _, policy := range []string{RecPolicyStrict, RecPolicyBestEffort} {
+	for _, policy := range []string{sessioncert.RecPolicyStrict, sessioncert.RecPolicyBestEffort} {
 		t.Run(policy, func(t *testing.T) {
 			client := &captureClient{opens: make(chan capturedOpen, 2)}
 			f, keySum, spoolDir := recordingFixture(t, client)
 			o := f.defaults()
 			o.kind = "ssh"
-			o.rec = &certRec{Policy: policy, PubSHA256: keySum}
+			o.rec = &sessioncert.Rec{Policy: policy, PubSHA256: keySum}
 			signer, cert := f.mint(t, o)
 			c, err := f.dial(t, 42, signer, nil)
 			if err != nil {
@@ -1695,7 +1742,7 @@ func TestSFTPRecordingHoldsFileEventsOnly(t *testing.T) {
 	f, keySum, _ := recordingFixture(t, client)
 	o := f.defaults()
 	o.kind = "ssh"
-	o.rec = &certRec{Policy: RecPolicyBestEffort, PubSHA256: keySum}
+	o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyBestEffort, PubSHA256: keySum}
 	sess, err := f.connect(t, o).NewSession()
 	if err != nil {
 		t.Fatal(err)
@@ -1732,7 +1779,7 @@ func TestBestEffortRecordingOpenFailureRunsUnrecorded(t *testing.T) {
 	f, keySum, spoolDir := recordingFixture(t, client)
 	o := f.defaults()
 	o.kind = "ssh"
-	o.rec = &certRec{Policy: RecPolicyBestEffort, PubSHA256: keySum}
+	o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyBestEffort, PubSHA256: keySum}
 	c := f.connect(t, o)
 	sess, err := c.NewSession()
 	if err != nil {
@@ -1756,7 +1803,7 @@ func TestBestEffortRecordingOpenFailureRunsUnrecorded(t *testing.T) {
 // after admission) is final: Best effort runs the channel unrecorded and
 // Strict refuses it, both with no spool entry.
 func TestRecordingOpenRefusedAsNotFound(t *testing.T) {
-	for _, policy := range []string{RecPolicyBestEffort, RecPolicyStrict} {
+	for _, policy := range []string{sessioncert.RecPolicyBestEffort, sessioncert.RecPolicyStrict} {
 		t.Run(policy, func(t *testing.T) {
 			client := &captureClient{
 				opens:  make(chan capturedOpen, 1),
@@ -1765,13 +1812,13 @@ func TestRecordingOpenRefusedAsNotFound(t *testing.T) {
 			f, keySum, spoolDir := recordingFixture(t, client)
 			o := f.defaults()
 			o.kind = "ssh"
-			o.rec = &certRec{Policy: policy, PubSHA256: keySum}
+			o.rec = &sessioncert.Rec{Policy: policy, PubSHA256: keySum}
 			c := f.connect(t, o)
 			sess, err := c.NewSession()
 			if err != nil {
 				t.Fatalf("channel: %v", err)
 			}
-			if policy == RecPolicyStrict {
+			if policy == sessioncert.RecPolicyStrict {
 				stderr, _ := sess.StderrPipe()
 				if err := sess.Start("ls -l /tmp"); err == nil {
 					t.Fatal("a Strict channel ran with its recording refused")
@@ -1807,7 +1854,7 @@ func TestStrictRecordingLateOpenRefusesTheChannel(t *testing.T) {
 	f, keySum, spoolDir := recordingFixture(t, client)
 	o := f.defaults()
 	o.kind = "ssh"
-	o.rec = &certRec{Policy: RecPolicyStrict, PubSHA256: keySum}
+	o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: keySum}
 	c := f.connect(t, o)
 	for i := range 2 {
 		sess, err := c.NewSession()
@@ -1867,16 +1914,55 @@ func TestCertValidityWindowMalformed(t *testing.T) {
 			if err := cert.SignCert(rand.Reader, caSigner); err != nil {
 				t.Fatal(err)
 			}
-			_, err := verifyCert(cert, testLogin, cas, f.device, 42, now)
+			_, err := sessioncert.Verify(cert, testLogin, cas, f.device, 42, now)
 			if tc.ok {
 				if err != nil {
-					t.Fatalf("verifyCert = %v", err)
+					t.Fatalf("Verify = %v", err)
 				}
 				return
 			}
-			if !errors.Is(err, errCertRefused) || !strings.Contains(err.Error(), "validity window malformed") {
-				t.Fatalf("verifyCert = %v, want the malformed window refusal", err)
+			if !errors.Is(err, sessioncert.ErrRefused) || !strings.Contains(err.Error(), "validity window malformed") {
+				t.Fatalf("Verify = %v, want the malformed window refusal", err)
 			}
 		})
+	}
+}
+
+// A connection's certificate is checked at admission only: after its
+// ValidBefore the connection still opens channels and rekeys.
+func TestAdmittedConnectionOutlivesItsCertificate(t *testing.T) {
+	clock := &manualClock{}
+	f := newSSHFixture(t, func(c *ServerConfig) { c.clock = clock })
+	o := f.defaults()
+	o.kind = "ssh" // a terminal certificate serves one channel
+	signer, cert := f.mint(t, o)
+	// The smallest threshold x/crypto allows: a few echoes force a key exchange.
+	client, err := f.dial(t, o.serial, signer, func(c *ssh.ClientConfig) { c.RekeyThreshold = 256 })
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	clock.advance(time.Until(time.Unix(int64(cert.ValidBefore), 0)) + time.Hour)
+	before := f.contexts.hostSigns.Load()
+	for i := range 2 {
+		sess, err := client.NewSession()
+		if err != nil {
+			t.Fatalf("session %d after expiry: %v", i, err)
+		}
+		if err := sess.RequestPty("xterm", 24, 80, nil); err != nil {
+			t.Fatalf("session %d pty-req: %v", i, err)
+		}
+		in, _ := sess.StdinPipe()
+		out, _ := sess.StdoutPipe()
+		if err := sess.Shell(); err != nil {
+			t.Fatalf("session %d shell: %v", i, err)
+		}
+		line := strings.Repeat("x", 512)
+		_, _ = in.Write([]byte(line))
+		readFor(t, out, line)
+		// Kept open: the connection ends with its last channel.
+		defer sess.Close()
+	}
+	if after := f.contexts.hostSigns.Load(); after <= before {
+		t.Fatalf("host signatures %d before and %d after the traffic, want a rekey after expiry", before, after)
 	}
 }

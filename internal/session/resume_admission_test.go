@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 // closedWithin reports whether reading c ends within d: the peer closed it.
@@ -72,8 +74,7 @@ func TestAResumeNarrowsForwarding(t *testing.T) {
 	_ = c.Close()
 
 	rc.cut(t)
-	// The grant lost both forwarding directions: the resume certificate
-	// carries neither extension.
+	// The resume certificate carries neither forwarding extension.
 	if err := rc.resume(t, func(o *certOpts) { o.kind = "ssh" }); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
@@ -165,7 +166,7 @@ func TestAResumeDuringAListenRefusesTheListener(t *testing.T) {
 	var bound uint32
 	hook := func(fw *forwarder, l *remoteListener) {
 		bound = l.port
-		fw.c.readmit(&connAdmission{admission: &admission{Kind: "ssh", Idle: testIdleTimeout}, sessionID: fw.c.adm.Load().sessionID})
+		fw.c.readmit(&connAdmission{Admission: &sessioncert.Admission{Kind: "ssh", Idle: testIdleTimeout}, sessionID: fw.c.adm.Load().sessionID})
 	}
 	beforeListenerRegistration.Store(&hook)
 	t.Cleanup(func() { beforeListenerRegistration.Store(nil) })
@@ -198,7 +199,7 @@ func TestAResumeDuringAListenRefusesTheListener(t *testing.T) {
 func TestAChannelAfterAResumeRecordsUnderTheResumeStream(t *testing.T) {
 	client := &captureClient{opens: make(chan capturedOpen, 2)}
 	f, keySum, _ := recordingFixture(t, client)
-	rec := &certRec{Policy: RecPolicyStrict, PubSHA256: keySum}
+	rec := &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: keySum}
 	o := f.defaults()
 	o.kind, o.rec = "ssh", rec
 	rc := f.connectResumableAs(t, o)
@@ -272,12 +273,11 @@ func TestAResumeNarrowingFilesEndsSFTPChannels(t *testing.T) {
 	}
 }
 
-// The recording of an SFTP channel a narrowing resume ends states why it
-// ended.
+// The recording of an SFTP channel ended by a narrowing resume states why.
 func TestAResumeNarrowingFilesMarksTheEndedChannelsRecording(t *testing.T) {
 	client := &captureClient{opens: make(chan capturedOpen, 1)}
 	f, keySum, _ := recordingFixture(t, client)
-	rec := &certRec{Policy: RecPolicyBestEffort, PubSHA256: keySum}
+	rec := &sessioncert.Rec{Policy: sessioncert.RecPolicyBestEffort, PubSHA256: keySum}
 	o := f.defaults()
 	o.kind, o.rec = "ssh", rec
 	rc := f.connectResumableAs(t, o)

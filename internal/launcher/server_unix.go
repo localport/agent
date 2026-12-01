@@ -185,20 +185,7 @@ func (s *Server) serveMonitor(ctx context.Context, conn *net.UnixConn) {
 // request in flight. Running helpers outlive it: each holds its own channel
 // to the agent.
 func (s *Server) Serve(ctx context.Context, ln *net.UnixListener) error {
-	s.slots = make(chan struct{}, maxHelpers)
-	if s.monitor == nil {
-		s.monitor = serverMonitor(s.Keys, s.Holder, s.Log)
-	}
-	if s.monitor != nil {
-		defer s.monitor.stop()
-	}
-	if s.FullDiskAccess != nil && s.revoke == nil {
-		s.revoke = newRevocation(s.FullDiskAccess, s.Log)
-	}
-	if s.revoke != nil {
-		s.revoke.open(ctx)
-		defer s.revoke.close()
-	}
+	defer s.begin(ctx)()
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	defer stop()
 	for {
@@ -221,6 +208,31 @@ func (s *Server) Serve(ctx context.Context, ln *net.UnixListener) error {
 	}
 }
 
+// begin readies s to serve until ctx ends: the helper slots, the monitor
+// over Keys or Holder unless a test set one, and the revocation watcher when
+// FullDiskAccess is set. The returned end closes the watcher, then stops the
+// monitor, which closes its connections and waits for requests in flight.
+func (s *Server) begin(ctx context.Context) (end func()) {
+	s.slots = make(chan struct{}, maxHelpers)
+	if s.monitor == nil {
+		s.monitor = serverMonitor(s.Keys, s.Holder, s.Log)
+	}
+	if s.FullDiskAccess != nil && s.revoke == nil {
+		s.revoke = newRevocation(s.FullDiskAccess, s.Log)
+	}
+	if s.revoke != nil {
+		s.revoke.open(ctx)
+	}
+	return func() {
+		if s.revoke != nil {
+			s.revoke.close()
+		}
+		if s.monitor != nil {
+			s.monitor.stop()
+		}
+	}
+}
+
 func (s *Server) handle(ctx context.Context, conn *net.UnixConn) {
 	defer conn.Close()
 	uid, pid, err := peerCred(conn)
@@ -232,11 +244,20 @@ func (s *Server) handle(ctx context.Context, conn *net.UnixConn) {
 		s.Log("launcher: refused a connection from uid %d (pid %d): not the agent account", uid, pid)
 		return
 	}
+	s.serveRequest(ctx, conn, false)
+}
+
+// serveRequest reads one request on conn, from a peer already trusted, and
+// answers it. A brokered connection (ServeBroker's KindConnect) takes the
+// session kinds and KindProbe only: status stays on the installed launcher's
+// status socket and monitors have their own broker request. The caller
+// closes conn.
+func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered bool) {
 	var (
 		req     Request
 		channel *os.File
 	)
-	err = readWithin(conn, requestTimeout, func() (err error) {
+	err := readWithin(conn, requestTimeout, func() (err error) {
 		req, channel, err = recvRequest(conn)
 		return err
 	})
@@ -254,8 +275,12 @@ func (s *Server) handle(ctx context.Context, conn *net.UnixConn) {
 		s.refuse(conn, CodeOf(err))
 		return
 	}
-	// The channel is the passed descriptor, and PAM never takes a password.
-	if req.Pipe != "" || req.HasPassword {
+	if brokered && (req.Kind == KindStatus || req.Kind == KindMonitor) {
+		s.refuse(conn, CodeUnsupportedKind)
+		return
+	}
+	// The channel is the passed descriptor.
+	if req.Pipe != "" {
 		s.refuse(conn, CodeBadRequest)
 		return
 	}
@@ -286,6 +311,12 @@ func (s *Server) handle(ctx context.Context, conn *net.UnixConn) {
 	}
 	if channel == nil {
 		s.refuse(conn, CodeBadRequest)
+		return
+	}
+	// No Unix monitor serves logons, so no admission holds a token.
+	if _, err := s.monitor.checkStart(req); err != nil {
+		s.Log("launcher: refused %s for device %q login %q: %v", req.Kind, req.Device, req.Login, err)
+		s.refuse(conn, CodeOf(err))
 		return
 	}
 	fda := s.readFullDiskAccess(req.Kind)

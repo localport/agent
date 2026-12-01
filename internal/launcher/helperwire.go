@@ -78,11 +78,10 @@ type HelperRequest struct {
 	FullDiskAccess string `json:"full_disk_access,omitempty"`
 	// Pipe is the session channel pipe the helper opens (Windows).
 	Pipe string `json:"pipe,omitempty"`
-	// HasPassword announces a password trailer after the message (Windows).
-	HasPassword bool `json:"password,omitempty"`
-	// Password selects a LogonUser logon over S4U (Windows). It travels as
-	// a raw trailer, never in JSON; the helper zeroes it after the logon.
-	Password []byte `json:"-"`
+	// Token is the handle value of the primary token of the admission's
+	// password logon, passed in the helper's explicit inheritance list
+	// (Windows); zero logs on with S4U. The helper owns and closes it.
+	Token uint64 `json:"token,omitempty"`
 }
 
 // HelperReply is the helper's one control message: started, or a refusal
@@ -136,7 +135,7 @@ func authorize(load func() (*config.LocalConfig, error), sessionAccount string, 
 		return HelperRequest{}, Refusal(CodeKindNotEnabled)
 	}
 	h := HelperRequest{Kind: req.Kind, Login: req.Login, Cols: req.Cols, Rows: req.Rows, Term: req.Term, Command: req.Command,
-		Env: req.Env, ClientAddr: req.ClientAddr, Pipe: req.Pipe, HasPassword: req.HasPassword, Password: req.Password}
+		Env: req.Env, ClientAddr: req.ClientAddr, Pipe: req.Pipe}
 	if sessionKind(req.Kind) {
 		h.FullDiskAccess = fullDiskAccess
 	}
@@ -157,14 +156,7 @@ func authorize(load func() (*config.LocalConfig, error), sessionAccount string, 
 
 // WriteHelperRequest writes the launcher's request to a helper's control channel.
 func WriteHelperRequest(control io.Writer, req HelperRequest) error {
-	req.HasPassword = len(req.Password) > 0
-	if err := writeMessage(control, req); err != nil {
-		return err
-	}
-	if req.HasPassword {
-		return writeSecret(control, req.Password)
-	}
-	return nil
+	return writeMessage(control, req)
 }
 
 // ProgressProfile is the one HelperProgress stage: the Windows helper is
@@ -276,11 +268,6 @@ func ReadHelperRequest(control io.Reader) (HelperRequest, error) {
 	}
 	if req.FullDiskAccess != "" && (!sessionKind(req.Kind) || !validFullDiskAccess(req.FullDiskAccess)) {
 		return HelperRequest{}, errors.New("bad helper request full disk access")
-	}
-	if req.HasPassword {
-		if req.Password, err = readSecret(control); err != nil {
-			return HelperRequest{}, err
-		}
 	}
 	return req, nil
 }

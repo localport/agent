@@ -3,6 +3,8 @@ package session
 import (
 	"encoding/binary"
 	"slices"
+
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 // CLIPRDR_HEADER msgType and msgFlags values (MS-RDPECLIP 2.2.1).
@@ -44,7 +46,7 @@ const (
 	// direction, as IronRDP bounds its own (ironrdp-cliprdr
 	// MAX_PENDING_FORMAT_DATA_REQUESTS).
 	rdpMaxClipQueue = 64
-	// cbTempDirLen is the wszTempDir field of a Temporary Directory PDU.
+	// cbTempDirLen is the size of a Temporary Directory PDU's wszTempDir.
 	cbTempDirLen = 520
 )
 
@@ -61,7 +63,7 @@ const (
 	clipPaste
 )
 
-// listDir is the direction of a format list from side, which owns the data.
+// listDir is the direction of a format list sent by from, which owns the data.
 func listDir(from rdpSide) clipDir {
 	if from == rdpServer {
 		return clipCopy
@@ -77,39 +79,36 @@ func (d clipDir) owner() rdpSide {
 	return rdpClient
 }
 
-func (d clipDir) allowed(a clipboardAccess) bool {
+func (d clipDir) allowed(a sessioncert.ClipboardAccess) bool {
 	if d == clipCopy {
 		return a.Copy
 	}
 	return a.Paste
 }
 
-// rdpClipboard is the cliprdr state of a connection, guarded by the
-// filter's mu.
+// rdpClipboard is a connection's cliprdr state, guarded by the filter's mu.
 type rdpClipboard struct {
 	// flags are the general capability flags each side sent.
 	flags [2]uint32
 	// formats is, per direction, the text formats of the last list the agent
 	// forwarded to the receiver; nil when the receiver's view is empty.
 	formats [2][]uint32
-	// answers is, per direction, the Format List Responses the receiver
-	// owes, in order: true for an empty list the agent sent, whose answer
-	// it absorbs.
+	// answers is, per direction, the Format List Responses the receiver owes,
+	// in order; true marks one to an agent-sent empty list, which is absorbed.
 	answers [2][]bool
 	// lists is, per direction, the sender's lists still owed an answer, in
-	// order: true for one the agent refused, whose Format List Response OK
+	// order; true marks one the agent refused, whose Format List Response OK
 	// waits for the receiver's answers to every earlier forwarded list.
 	lists [2][]bool
 	// requests is, per direction, the outstanding Format Data Requests in
-	// order: true for one the agent refused, whose RESPONSE_FAIL waits for
+	// order; true marks one the agent refused, whose RESPONSE_FAIL waits for
 	// the answers to every earlier request.
 	requests [2][]bool
-	// note reports each transfer decision: its direction, outcome and the
-	// data bytes it was about. Nil reports none.
+	// note, when set, reports each transfer decision with its direction,
+	// outcome and data size.
 	note func(d clipDir, outcome string, n int)
 }
 
-// noteDecision reports one transfer decision when a reporter is set.
 func (s *rdpClipboard) noteDecision(d clipDir, outcome string, n int) {
 	if s.note != nil {
 		s.note(d, outcome, n)
@@ -141,10 +140,10 @@ func cliprdrPDU(typ, flags uint16, data []byte) []byte {
 	return append(b, data...)
 }
 
-// decide applies the clipboard policy to one cliprdr message from side, or,
-// with discarded > 0, to a successful Format Data Response of that many data
-// bytes discarded past its bound. It returns the PDUs to send.
-func (s *rdpClipboard) decide(from rdpSide, msg []byte, discarded int, access clipboardAccess) ([]rdpFrame, error) {
+// decide applies the clipboard policy to a cliprdr message, or, with
+// discarded > 0, to a successful Format Data Response whose data the filter
+// discarded past its bound. It returns the frames to send.
+func (s *rdpClipboard) decide(from rdpSide, msg []byte, discarded int, access sessioncert.ClipboardAccess) ([]rdpFrame, error) {
 	frames := s.narrow(access)
 	if discarded > 0 {
 		return s.dataResponse(frames, from, true, access, nil, discarded)
@@ -262,9 +261,9 @@ func (s *rdpClipboard) decide(from rdpSide, msg []byte, discarded int, access cl
 	return nil, rdpViolation("cliprdr message type %#x", typ)
 }
 
-// narrow empties the receiver's view of a direction the connection no
-// longer allows, as a refused list does.
-func (s *rdpClipboard) narrow(access clipboardAccess) []rdpFrame {
+// narrow empties the receiver's view of each direction access does not allow,
+// as a refused list does.
+func (s *rdpClipboard) narrow(access sessioncert.ClipboardAccess) []rdpFrame {
 	var frames []rdpFrame
 	for _, d := range []clipDir{clipCopy, clipPaste} {
 		if !d.allowed(access) && s.formats[d] != nil {
@@ -274,8 +273,7 @@ func (s *rdpClipboard) narrow(access clipboardAccess) []rdpFrame {
 	return frames
 }
 
-// emptyView sends the receiver of d an empty format list and absorbs its
-// answer.
+// emptyView sends d's receiver an empty format list and absorbs its answer.
 func (s *rdpClipboard) emptyView(d clipDir) rdpFrame {
 	s.formats[d] = nil
 	s.answers[d] = append(s.answers[d], true)
@@ -326,10 +324,9 @@ func (s *rdpClipboard) caps(from rdpSide, flags uint16, data []byte) ([]byte, er
 	return out, nil
 }
 
-// formatList forwards a list's text formats when its direction is allowed
-// and any remain; otherwise it answers the sender itself and empties the
-// receiver's view.
-func (s *rdpClipboard) formatList(frames []rdpFrame, from rdpSide, flags uint16, data []byte, access clipboardAccess) ([]rdpFrame, error) {
+// formatList forwards a list's text formats when its direction is allowed and
+// any remain; otherwise it answers the sender and empties the receiver's view.
+func (s *rdpClipboard) formatList(frames []rdpFrame, from rdpSide, flags uint16, data []byte, access sessioncert.ClipboardAccess) ([]rdpFrame, error) {
 	long := s.flags[rdpServer]&s.flags[rdpClient]&cbUseLongFormatNames != 0
 	if flags != 0 && (flags != cbASCIINames || long) {
 		return nil, rdpViolation("cliprdr Format List flags %#x", flags)
@@ -391,7 +388,7 @@ func (s *rdpClipboard) formatList(frames []rdpFrame, from rdpSide, flags uint16,
 // failures queued behind it. size is the response's data length; data is
 // shorter when the filter discarded it past its bound. A successful response
 // is a transfer decision and is reported; the responder's own failure is not.
-func (s *rdpClipboard) dataResponse(frames []rdpFrame, from rdpSide, ok bool, access clipboardAccess, data []byte, size int) ([]rdpFrame, error) {
+func (s *rdpClipboard) dataResponse(frames []rdpFrame, from rdpSide, ok bool, access sessioncert.ClipboardAccess, data []byte, size int) ([]rdpFrame, error) {
 	d := listDir(from)
 	if len(s.requests[d]) == 0 {
 		return nil, rdpViolation("cliprdr Format Data Response from the %s without a request", from.name())

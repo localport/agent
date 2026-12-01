@@ -64,7 +64,7 @@ var ErrInvalidLocalConfig = errcode.New(errcode.InvalidLocalConfig)
 func invalidLocal(err error) error { return ErrInvalidLocalConfig.With(err, "") }
 
 // LocalConfigVersion is the schema version of the local device config.
-const LocalConfigVersion = 2
+const LocalConfigVersion = 1
 
 // localConfigName is the local config's file name inside its directory.
 const localConfigName = "agent.yaml"
@@ -195,12 +195,11 @@ type localFile struct {
 }
 
 type localDeviceFile struct {
-	Identity   string   `yaml:"identity"`
-	Host       string   `yaml:"host,omitempty"`
-	AllowPorts string   `yaml:"allow_ports,omitempty"`
-	Enable     []string `yaml:"enable,omitempty"`
-	Logins     []string `yaml:"logins,omitempty"`
-	// PasswordLogins is LocalDevice.PasswordLogins.
+	Identity       string   `yaml:"identity"`
+	Host           string   `yaml:"host,omitempty"`
+	AllowPorts     string   `yaml:"allow_ports,omitempty"`
+	Enable         []string `yaml:"enable,omitempty"`
+	Logins         []string `yaml:"logins,omitempty"`
 	PasswordLogins []string `yaml:"password_logins,omitempty"`
 	FilesRoot      string   `yaml:"files_root,omitempty"`
 	RDP            string   `yaml:"rdp,omitempty"`
@@ -209,16 +208,13 @@ type localDeviceFile struct {
 	Paused         bool     `yaml:"paused,omitempty"`
 }
 
-// LoadLocal reads and validates the local config. The directory walk and the
-// file read refuse a symlink, a file or directory owned by another account,
-// and a file group or other can reach (on Windows, a DACL granting anyone
-// else). A missing file returns an error wrapping fs.ErrNotExist.
-//
-// The system config (System) instead needs a root-owned directory nobody else
-// can write and a root-owned regular file that group and other cannot write
-// and other cannot read; the agent account reads it through its group. On
-// Windows both are owned by Administrators and the device service may only
-// read them (security.ReadSystemFile).
+// LoadLocal reads and validates the local config; a missing file wraps
+// fs.ErrNotExist. A user config and its directories must be owned by this
+// account, closed to everyone else and not symlinks. The system config needs a
+// root-owned directory nobody else can write and a root-owned file that group
+// and other cannot write and other cannot read, so the agent account reads it
+// through its group. On Windows, Administrators own both and the device
+// service may only read them.
 func LoadLocal(f LocalConfigFile) (*LocalConfig, error) {
 	var raw []byte
 	var err error
@@ -398,8 +394,8 @@ func ensureSystemDir(f LocalConfigFile) (int, error) {
 }
 
 // EnsureSystemRunLock creates or secures the system config directory and its
-// run.lock (root:security.AgentGroup 0660), so the agent account can lock it. Root
-// only; install and up run it before the agent service starts.
+// run.lock (root:security.AgentGroup 0660) so the agent account can lock it.
+// Root only; install and up run it before the agent service starts.
 func EnsureSystemRunLock(f LocalConfigFile) error {
 	lock, err := openLock(f, f.RunLockPath())
 	if err != nil {
@@ -654,13 +650,12 @@ func validDesktopTarget(value string) error {
 // localLockWait bounds how long LockLocal waits for another writer.
 const localLockWait = 2 * time.Minute
 
-// LockLocal takes the local config's write lock beside it (openConfigLock:
-// LockPath, which cannot be deleted while held), creating the directory
-// owner-only when missing (for the system config, root only). set, up and down hold it across their read-modify-write,
-// `up <join-token>` from before the token spend to its write, and service
-// uninstall --purge while it deletes the config, so none drops another's entry.
-// It waits up to localLockWait. A process that also holds run.lock takes
-// run.lock first (see LockRun).
+// LockLocal takes the local config's write lock (LockPath), waiting up to
+// localLockWait, and creates the directory owner-only when missing (root only
+// for the system config). Every read-modify-write of the config holds it so no
+// writer drops another's entry: set, up, down, `up <join-token>` from before
+// the token spend, and service uninstall --purge. A process that also needs
+// the run lock takes it first (LockRun).
 func LockLocal(f LocalConfigFile) (release func(), err error) {
 	lock, err := openConfigLock(f)
 	if err != nil {
@@ -689,18 +684,13 @@ func (f LocalConfigFile) RunLockPath() string {
 	return filepath.Join(filepath.Dir(f.Path), "run.lock")
 }
 
-// LockRun takes the exclusive run lock of the config directory (openRunLock:
-// the directory itself on Linux and macOS, run.lock on Windows, neither of
-// which can be deleted while held), creating the directory owner-only when
-// missing (for the system config, root creates it and run.lock and the agent
-// account opens the existing run.lock), so only one process serves the
-// devices of a config. It waits up to wait (zero tries once) and then returns
-// ErrRunLocked. The holder records its PID in run.lock (RunLockHolder). The
-// descriptors are close-on-exec (not inheritable on Windows), so session
-// children never hold them. release clears the record, then unlocks and
-// closes; the holder calls it before it exits. Lock order: the run lock
-// before the config lock (LockLocal); a process holding the config lock only
-// tries the run lock.
+// LockRun takes the run lock of the config directory so only one process
+// serves a config's devices. It waits up to wait (zero tries once), then
+// returns ErrRunLocked. The lock is the directory on Linux and macOS and
+// run.lock on Windows, neither deletable while held, and session children
+// never inherit it. The holder records its PID in run.lock (RunLockHolder);
+// release clears the record, then unlocks. Lock order: run lock, then config
+// lock (LockLocal); a holder of the config lock only tries the run lock.
 func LockRun(f LocalConfigFile, wait time.Duration) (release func() error, err error) {
 	return LockRunContext(context.Background(), f, wait)
 }

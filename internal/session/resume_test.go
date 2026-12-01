@@ -16,8 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/localport/agent/internal/prelude"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/localport/agent/internal/prelude"
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 // cutConn writes at most limit bytes in all, then fails and closes: a stream
@@ -426,7 +428,7 @@ func TestResumeRefusals(t *testing.T) {
 		{"another login", func(o *certOpts) { o.login = "ops" }},
 		// The device holds no recording key: a first connect would refuse it.
 		{"a recording key not held", func(o *certOpts) {
-			o.rec = &certRec{Policy: RecPolicyStrict, PubSHA256: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
+			o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
 		}},
 		{"another key", func(o *certOpts) { o.key = otherKey }},
 		{"another notice serial", func(o *certOpts) { o.serial = 78 }},
@@ -460,20 +462,32 @@ func TestResumeRefusals(t *testing.T) {
 	}
 }
 
-func TestThreeFailedProofsEndTheConnection(t *testing.T) {
+// A failed proof touches nothing, any number of times: a live stream stays
+// attached and keeps relaying, a detached connection stays resumable. The
+// agent's proof reply never verifies without the token, so a client with the
+// wrong one acts on none of its fields.
+func TestFailedProofsLeaveTheConnection(t *testing.T) {
 	f := newSSHFixture(t, nil)
 	rc := f.connectResumable(t)
-	rc.cut(t)
 	token := rc.cr.token
-	rc.cr.token = bytes.Repeat([]byte{7}, len(token))
-	for i := range maxProofFailures {
-		if err := rc.resume(t, nil); resumeCode(err) != CloseResumeRefused {
-			t.Fatalf("proof %d with the wrong token = %v, want %s", i+1, err, CloseResumeRefused)
+	failProofs := func(what string) {
+		t.Helper()
+		rc.cr.token = bytes.Repeat([]byte{7}, len(token))
+		for i := range 5 {
+			if err := rc.resume(t, nil); !errors.Is(err, ErrProofReplyUnverified) {
+				t.Fatalf("%s: proof %d with the wrong token = %v, want the proof reply's MAC refused", what, i+1, err)
+			}
 		}
+		rc.cr.token = token
 	}
-	rc.cr.token = token
-	if err := rc.resume(t, nil); resumeCode(err) != CloseResumeLost {
-		t.Fatalf("resume after %d failed proofs = %v, want %s (connection ended)", maxProofFailures, err, CloseResumeLost)
+	failProofs("live stream")
+	if !rc.alive() {
+		t.Fatal("failed proofs detached the live stream")
+	}
+	rc.cut(t)
+	failProofs("detached")
+	if err := rc.resume(t, nil); err != nil || !rc.alive() {
+		t.Fatalf("a good resume after the failed proofs: %v", err)
 	}
 }
 
@@ -815,8 +829,8 @@ func TestALostPositionEndsTheConnectionOnlyAfterTheProof(t *testing.T) {
 	}
 	token := rc.cr.token
 	rc.cr.token = bytes.Repeat([]byte{9}, len(token))
-	if err := rc.resume(t, nil); resumeCode(err) != CloseResumeRefused {
-		t.Fatalf("lost position with a bad proof = %v, want %s", err, CloseResumeRefused)
+	if err := rc.resume(t, nil); !errors.Is(err, ErrProofReplyUnverified) {
+		t.Fatalf("lost position with a bad proof = %v, want the proof refused", err)
 	}
 	rc.cr.token = token
 	rc.cr.Conn.mu.Lock()

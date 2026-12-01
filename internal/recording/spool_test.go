@@ -380,12 +380,12 @@ func TestSpoolScanDropsCorruptEntries(t *testing.T) {
 	}
 }
 
-// An entry spooled before segment object version 2 (no object_version, or
-// another version) is dropped by the scan; its segments no reader accepts.
+// The scan drops an entry with no object_version or another one, since no
+// reader accepts its segments.
 func TestSpoolScanDropsOtherObjectVersions(t *testing.T) {
 	for name, edit := range map[string]func(map[string]any){
 		"absent":    func(m map[string]any) { delete(m, "object_version") },
-		"version 1": func(m map[string]any) { m["object_version"] = 1 },
+		"version 2": func(m map[string]any) { m["object_version"] = 2 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := spoolDir(t)

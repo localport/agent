@@ -11,12 +11,14 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 // A build with no launcher refuses a session kind it cannot serve.
 func TestLocalRefusalWithoutALauncher(t *testing.T) {
 	s := &Server{cfg: ServerConfig{Capabilities: []string{"terminal"}}}
-	err := s.localRefusal(&admission{Kind: "terminal", Login: "pi"})
+	err := s.localRefusal(&sessioncert.Admission{Kind: "terminal", Login: "pi"})
 	if err == nil || !strings.Contains(err.Error(), "this build serves no session") {
 		t.Fatalf("localRefusal = %v", err)
 	}
@@ -33,7 +35,7 @@ func TestShutdownEndsAKeyRefresh(t *testing.T) {
 		{"unknown CA", func(s *Server) {
 			pub, _, _ := ed25519.GenerateKey(rand.Reader)
 			caKey, _ := ssh.NewPublicKey(pub)
-			_, _ = s.withCARefresh(&ssh.Certificate{SignatureKey: caKey}, func() (*admission, error) { return nil, errors.New("unknown CA") })
+			_, _ = s.withCARefresh(&ssh.Certificate{SignatureKey: caKey}, func() (*sessioncert.Admission, error) { return nil, errors.New("unknown CA") })
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

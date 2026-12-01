@@ -5,6 +5,7 @@ package launcher
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -93,6 +94,51 @@ func TestMonitorEndsAtLauncherShutdown(t *testing.T) {
 	}
 	if n := s.monitor.openMonitors(); n != 0 {
 		t.Fatalf("%d monitor connections open after Serve returned", n)
+	}
+}
+
+// Over the launcher's pipe, the agent's close of its monitor ends a watch in
+// flight at once on both ends: the read deadline interrupts the launcher's
+// pending pipe read, the device's lifecycle stops, and shutdown does not wait
+// out the watch.
+func TestWatchOverThePipeEndsOnTheAgentsClose(t *testing.T) {
+	h, keys := newStoreHolder(t)
+	ref := anyKey(keys).Ref
+	me := currentSID(t)
+	name := testPipeName(t)
+	l := listen(t, name, me)
+	s := &Server{AgentSID: me, Holder: h, Log: t.Logf}
+	sctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(sctx, l) }()
+	m, err := openMonitorPipe(t, name, me)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	watched := make(chan error, 1)
+	go func() {
+		_, err := m.Watch([]WatchedDevice{{Device: ref.String(), Version: currentVersion(t, h, ref)}})
+		watched <- err
+	}()
+	waitFor(t, "the watch to start the lifecycle", func() bool { return lifecycles(h) == 1 })
+	start := time.Now()
+	_ = m.Close()
+	select {
+	case err := <-watched:
+		if !errors.Is(err, ErrMonitorClosed) {
+			t.Errorf("Watch after Close = %v, want ErrMonitorClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("Close did not end the watch in flight")
+	}
+	waitFor(t, "the launcher to end the closed pipe's watch", func() bool { return lifecycles(h) == 0 })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("close and shutdown took %v, want no wait for the watch", took)
 	}
 }
 

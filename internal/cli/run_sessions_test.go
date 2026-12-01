@@ -27,6 +27,7 @@ import (
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/session"
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 // A renewed certificate acknowledged while its promotion is refused (the
@@ -92,7 +93,7 @@ func TestDeviceSessionsUseTheRegisteredCertificate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dev, _ := json.Marshal(map[string]string{"tunnel": "tun12345", "prefix": "gw-01", "spki_sha256": session.SPKIHash(spki)})
+		dev, _ := json.Marshal(map[string]string{"tunnel": "tun12345", "prefix": "gw-01", "spki_sha256": sessioncert.SPKIHash(spki)})
 		cert := &ssh.Certificate{
 			Key: client.PublicKey(), Serial: serial, CertType: ssh.UserCert, ValidPrincipals: []string{me.Username},
 			ValidAfter: uint64(time.Now().Add(-time.Minute).Unix()), ValidBefore: uint64(time.Now().Add(time.Minute).Unix()),

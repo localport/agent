@@ -1,7 +1,6 @@
 package session
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -19,6 +18,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/localport/agent/internal/launcher"
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 // Reasons a channel's start fails with, written to its stderr.
@@ -117,7 +117,7 @@ type channel struct {
 	helper  *os.File
 	session *launcher.Session
 	// files is the access an sftp channel's file server was started with.
-	files filesAccess
+	files sessioncert.FilesAccess
 	// wmu serializes frame writes to the helper.
 	wmu sync.Mutex
 
@@ -258,15 +258,12 @@ func validSize(cols, rows uint32) bool {
 func (ch *channel) start(kind, command string) bool {
 	s := ch.c.s
 	adm := ch.c.adm.Load()
-	req := launcher.Request{Kind: kind, Device: s.cfg.Device, Login: ch.c.login, Command: command, Env: ch.env, ClientAddr: adm.clientAddr}
-	var files filesAccess
+	req := launcher.Request{Kind: kind, Device: s.cfg.Device, Login: ch.c.login, Command: command, Env: ch.env, ClientAddr: adm.clientAddr,
+		Context: ch.c.launcherContext}
+	var files sessioncert.FilesAccess
 	if kind == launcher.KindSFTP {
 		files = adm.Files
 		req.FilesDownload, req.FilesUpload = files.Download, files.Upload
-	}
-	if len(ch.c.password) > 0 {
-		// The launcher client zeroes its copy once sent.
-		req.HasPassword, req.Password = true, bytes.Clone(ch.c.password)
 	}
 	cols, rows := uint16(defaultCols), uint16(defaultRows)
 	if ch.pty != nil && kind != launcher.KindSFTP {
@@ -313,7 +310,7 @@ func (ch *channel) start(kind, command string) bool {
 	// finds ch.files set (conn.readmit ends the channel) or is seen here: the
 	// admission is stored before readmit reads ch.files under ch.mu.
 	current := ch.c.adm.Load()
-	narrowed := kind == launcher.KindSFTP && !current.Files.covers(files)
+	narrowed := kind == launcher.KindSFTP && !current.Files.Covers(files)
 	// The same stored-admission check as narrowed: a resume that named a
 	// recording either finds ch.started set or is seen here.
 	required := current.violatedBy(recordingStateOf(rec, ch.recAttempted))
@@ -373,8 +370,9 @@ func (ch *channel) startRelay() {
 
 // openRecording opens this channel's own recording when the certificate the
 // connection runs under names one: a fresh recording id and that admission's
-// session id. A Strict channel whose recording cannot open is refused (false),
-// so no helper runs unrecorded; a Best effort one runs unrecorded (nil, true).
+// session id. A Strict channel whose recording cannot open is not started
+// (false; the caller refuses it recording_unavailable), so no helper runs
+// unrecorded; a Best effort one runs unrecorded (nil, true).
 func (ch *channel) openRecording() (*sessionRecorder, bool) {
 	c := ch.c
 	a := c.adm.Load()
@@ -385,11 +383,11 @@ func (ch *channel) openRecording() (*sessionRecorder, bool) {
 	ch.recAttempted = true
 	ch.mu.Unlock()
 	id := uuidText(newRecordingID())
-	rec, err := c.s.startRecording(id, a.sessionID, a.admission, c.s.cfg.clock.Now(), a.recordedStarts.Add(1))
+	rec, err := c.s.startRecording(id, a.sessionID, a.Admission, c.s.cfg.clock.Now(), a.recordedStarts.Add(1))
 	if err == nil {
 		return rec, true
 	}
-	if a.Rec.Policy == RecPolicyStrict {
+	if a.Rec.Policy == sessioncert.RecPolicyStrict {
 		c.s.log("session: %s: channel refused: %v", a.sessionID, err)
 		ch.refuse(CodeRecordingUnavailable)
 		return nil, false

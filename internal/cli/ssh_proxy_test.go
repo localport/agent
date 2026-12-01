@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/session"
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 // proxyEdge is a device behind a test edge: a real session server, a
@@ -53,8 +55,20 @@ type proxyEdge struct {
 func newProxyEdge(t *testing.T) *proxyEdge {
 	t.Helper()
 	// The device key is held by an in-process custody, as an unprivileged
-	// run holds it; the session server signs through its contexts.
-	home := custodyHome(t, testHome(t, sessionsStore(t)))
+	// run holds it; the session server signs through its contexts, and the
+	// custody admits connections against the stored key set's session CA.
+	caPub, caPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ca, _ := ssh.NewSignerFromKey(caPriv)
+	store := sessionsStore(t)
+	keys, err := store.TicketKeys(sessionsRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := keys.Replace(context.Background(), keys.HintMark(), identity.DeviceKeys{SigningRoot: "1N81LwA_YLKU5bnQ6BkB4tG7InMEtw3c1PTMXFBCZmw",
+		TicketKeys: []identity.TicketKey{{KID: "k1", PublicKey: base64.RawURLEncoding.EncodeToString(caPub)}}}); err != nil {
+		t.Fatal(err)
+	}
+	home := custodyHome(t, testHome(t, store))
 	device := heldTestDevice(t, home, sessionsRef)
 	m, err := device.Material()
 	if err != nil {
@@ -65,9 +79,7 @@ func newProxyEdge(t *testing.T) *proxyEdge {
 		t.Fatal(err)
 	}
 	leaf := tlsCert.Leaf
-	caPub, caPriv, _ := ed25519.GenerateKey(rand.Reader)
-	ca, _ := ssh.NewSignerFromKey(caPriv)
-	e := &proxyEdge{t: t, ca: ca, spki: session.SPKIHash(leaf.RawSubjectPublicKeyInfo), serial: 0x40}
+	e := &proxyEdge{t: t, ca: ca, spki: sessioncert.SPKIHash(leaf.RawSubjectPublicKeyInfo), serial: 0x40}
 	e.hostKey, _ = ssh.NewPublicKey(leaf.PublicKey)
 	sessions := home.custody.sessions
 	e.srv = session.NewServer(session.ServerConfig{

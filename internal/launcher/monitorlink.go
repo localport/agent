@@ -16,11 +16,10 @@ import (
 // launcher, InProcess.Open for a holder this process serves.
 type MonitorOpener func(ctx context.Context) (*Monitor, error)
 
-// MonitorLink is one of the agent's monitor connections, opened on first use
-// and opened again on the call after it ended (a launcher restart, a failed
-// exchange). A call on a connection that ends fails; the next call reopens.
-// A ConnContext belongs to the connection it opened on and ends with it. It
-// implements identity.DeviceHolder and is safe for concurrent use.
+// MonitorLink is one of the agent's monitor connections, opened on first use.
+// A call on a connection that ends (a launcher restart, a failed exchange)
+// fails and the next call reopens it. It carries no connection contexts
+// (SessionMonitors). It is an identity.DeviceHolder, safe for concurrent use.
 type MonitorLink struct {
 	open MonitorOpener
 
@@ -76,15 +75,6 @@ func (l *MonitorLink) signature(req MonitorRequest) ([]byte, error) {
 // (Monitor.TLSSigner), on whichever connection is open when it signs.
 func (l *MonitorLink) TLSSigner(leaf *x509.Certificate) crypto.Signer {
 	return &deviceSigner{m: l, leaf: leaf, key: SPKIHash(leaf)}
-}
-
-// OpenContext opens a connection context (Monitor.OpenContext).
-func (l *MonitorLink) OpenContext(leaf *x509.Certificate) (*ConnContext, error) {
-	m, err := l.monitor()
-	if err != nil {
-		return nil, err
-	}
-	return m.OpenContext(leaf)
 }
 
 // Material is Monitor.Material.
@@ -231,48 +221,68 @@ func (d *DeviceLinks) Hint(ref identity.Ref, kids []string) (bool, *identity.Dev
 	return d.store.Hint(ref, kids)
 }
 
-// sessionLinks is how many monitor connections carry connection contexts:
-// with maxConnContexts each they reach the launcher's maxContexts, and with
-// the agent's three DeviceLinks links they stay under maxMonitors.
-const sessionLinks = maxContexts / maxConnContexts
-
-// SessionMonitors opens connection contexts on up to sessionLinks monitor
-// connections, each opened when the ones before it are full.
+// SessionMonitors opens each connection context on a monitor connection of
+// its own, as OpenSSH runs one monitor per connection: a request that waits
+// in the launcher (a Windows logon) holds up no other connection. The context
+// owns its connection and closes it at End.
 type SessionMonitors struct {
-	links []*MonitorLink
+	open MonitorOpener
+
+	mu     sync.Mutex
+	live   map[*Monitor]struct{}
+	closed bool
 }
 
 // NewSessionMonitors returns a context opener that opens connections with open.
 func NewSessionMonitors(open MonitorOpener) *SessionMonitors {
-	p := &SessionMonitors{links: make([]*MonitorLink, sessionLinks)}
-	for i := range p.links {
-		p.links[i] = NewMonitorLink(open)
-	}
-	return p
+	return &SessionMonitors{open: open, live: make(map[*Monitor]struct{})}
 }
 
-// OpenContext opens a context on the first connection with room. It returns
-// the last refusal or failure when none has room.
+// OpenContext opens a monitor connection and a context on it. A failed
+// context open closes the connection.
 func (p *SessionMonitors) OpenContext(leaf *x509.Certificate) (*ConnContext, error) {
-	var last error
-	for _, l := range p.links {
-		c, err := l.OpenContext(leaf)
-		if err == nil {
-			return c, nil
-		}
-		last = err
-		if CodeOf(err) != CodeContextLimit {
-			return nil, err
-		}
+	m, err := p.open(context.Background())
+	if err != nil {
+		return nil, err
 	}
-	return nil, last
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = m.Close()
+		return nil, ErrMonitorClosed
+	}
+	p.live[m] = struct{}{}
+	p.mu.Unlock()
+	c, err := m.OpenContext(leaf)
+	if err != nil {
+		p.release(m)
+		return nil, err
+	}
+	c.release = func() { p.release(m) }
+	return c, nil
 }
 
-// Close ends every connection and with them every context.
+// release closes m and forgets it.
+func (p *SessionMonitors) release(m *Monitor) {
+	p.mu.Lock()
+	delete(p.live, m)
+	p.mu.Unlock()
+	_ = m.Close()
+}
+
+// Close ends every open connection and its contexts. Later opens fail.
 func (p *SessionMonitors) Close() error {
+	p.mu.Lock()
+	p.closed = true
+	live := make([]*Monitor, 0, len(p.live))
+	for m := range p.live {
+		live = append(live, m)
+	}
+	clear(p.live)
+	p.mu.Unlock()
 	var errs []error
-	for _, l := range p.links {
-		errs = append(errs, l.Close())
+	for _, m := range live {
+		errs = append(errs, m.Close())
 	}
 	return errors.Join(errs...)
 }

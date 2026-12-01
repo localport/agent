@@ -5,6 +5,8 @@ package session
 import (
 	"encoding/binary"
 	"testing"
+
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 // clipCaps runs the cliprdr capability exchange: both sides' capabilities
@@ -51,7 +53,7 @@ func pasteRequested(r *rdpRun) {
 // Each direction forwards text both ways only when its grant allows it; a
 // refused list is answered by the agent and never reaches the receiver.
 func TestRDPClipboardDirections(t *testing.T) {
-	for name, access := range map[string]clipboardAccess{
+	for name, access := range map[string]sessioncert.ClipboardAccess{
 		"both": allClipboard, "copy": {Copy: true}, "paste": {Paste: true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -166,7 +168,7 @@ func TestRDPClipboardReceiverView(t *testing.T) {
 		r := newRDPRun(t, rdpProtocolSSL, allClipboard)
 		r.connect("base")
 		copyListed(r)
-		r.f.c.adm.Store(&connAdmission{admission: &admission{Kind: "rdp", Clipboard: clipboardAccess{Paste: true}}})
+		r.f.c.adm.Store(&connAdmission{Admission: &sessioncert.Admission{Kind: "rdp", Clipboard: sessioncert.ClipboardAccess{Paste: true}}})
 		r.send(rdpClient, rdpPDU(t, "c.req_unicode"))
 		r.expect(rdpClient, rdpPDU(t, "s.list_empty_long"))
 		r.expect(rdpClient, rdpPDU(t, "s.resp_fail"))
@@ -177,7 +179,7 @@ func TestRDPClipboardReceiverView(t *testing.T) {
 		r := newRDPRun(t, rdpProtocolSSL, allClipboard)
 		r.connect("base")
 		copyRequested(r)
-		r.f.c.adm.Store(&connAdmission{admission: &admission{Kind: "rdp", Clipboard: clipboardAccess{Paste: true}}})
+		r.f.c.adm.Store(&connAdmission{Admission: &sessioncert.Admission{Kind: "rdp", Clipboard: sessioncert.ClipboardAccess{Paste: true}}})
 		r.send(rdpServer, rdpPDU(t, "s.resp_text"))
 		r.expect(rdpClient, rdpPDU(t, "s.list_empty_long"))
 		r.expect(rdpClient, rdpPDU(t, "s.resp_fail"))

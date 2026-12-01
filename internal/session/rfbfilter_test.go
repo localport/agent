@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 // noDeadlineConn is a target connection whose deadlines do nothing.
@@ -26,9 +28,9 @@ type filterRun struct {
 	toServer, toClientOut bytes.Buffer
 }
 
-func newFilterRun(clipboard clipboardAccess, version string, auth uint32, fromClient, fromServer []byte) *filterRun {
+func newFilterRun(clipboard sessioncert.ClipboardAccess, version string, auth uint32, fromClient, fromServer []byte) *filterRun {
 	c := &conn{s: NewServer(ServerConfig{}), failed: make(chan string, 1), channels: map[*channel]struct{}{}}
-	c.adm.Store(&connAdmission{admission: &admission{Kind: "vnc", Clipboard: clipboard}})
+	c.adm.Store(&connAdmission{Admission: &sessioncert.Admission{Kind: "vnc", Clipboard: clipboard}})
 	h := &desktopHandshake{c: c, target: noDeadlineConn{}, timeout: time.Minute,
 		fromClient: bufio.NewReader(bytes.NewReader(fromClient)), fromTarget: bufio.NewReader(bytes.NewReader(fromServer))}
 	r := &filterRun{}
@@ -69,8 +71,7 @@ const (
 
 var securityOK = be32(0)
 
-// Every framing-table row forwards each side's bytes unchanged through
-// ServerInit, and a failed result ends it with its reason forwarded.
+// Each security type forwards both sides' bytes unchanged through ServerInit.
 func TestRFBHandshakeFraming(t *testing.T) {
 	init := rfbServerInit()
 	tightInit := join(init, be16(1), be16(2), be16(1), be16(0), fill(16*4))
@@ -102,7 +103,7 @@ func TestRFBHandshakeFraming(t *testing.T) {
 		{"tight unix logon", rfbV38, rfbSecTight, join(be32(rfbSecUnixLogon), plain, []byte{1}), join(be32(0), auths(1), securityOK, tightInit)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newFilterRun(clipboardAccess{}, tc.version, tc.auth, tc.client, tc.server)
+			r := newFilterRun(sessioncert.ClipboardAccess{}, tc.version, tc.auth, tc.client, tc.server)
 			if err := r.handshake(); err != nil {
 				t.Fatalf("handshake: %v", err)
 			}
@@ -141,7 +142,7 @@ func TestRFBHandshakeRefusals(t *testing.T) {
 		{"vencrypt refused", rfbV38, rfbSecNone, nil, rfbRefusedNoReason, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newFilterRun(clipboardAccess{}, tc.version, tc.auth, tc.client, tc.server)
+			r := newFilterRun(sessioncert.ClipboardAccess{}, tc.version, tc.auth, tc.client, tc.server)
 			r.check.refusal = tc.refusal
 			if err := r.handshake(); !errors.Is(err, errRFBClosed) {
 				t.Fatalf("handshake: %v, want the refusal's end", err)
@@ -180,7 +181,7 @@ func TestRFBHandshakeBounds(t *testing.T) {
 		{"tight init caps", rfbSecTight, []byte{1}, join(be32(0), be32(0), securityOK, init, be16(rfbMaxTightInitCaps+1), be16(0), be16(0), be16(0))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newFilterRun(clipboardAccess{}, rfbV38, tc.auth, tc.client, tc.server)
+			r := newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, tc.auth, tc.client, tc.server)
 			wantViolation(t, r.handshake())
 		})
 	}
@@ -205,19 +206,19 @@ func TestRFBSetEncodingsRewrite(t *testing.T) {
 	want := []int32{rfbEncCopyRect, rfbEncTight, rfbEncTightPNG, rfbEncZRLE, rfbEncHextile, rfbEncRRE, rfbEncZlib, rfbEncRaw,
 		-32 + 6, -256 + 2, rfbEncDesktopSize, rfbEncLastRect, rfbEncQEMUKeyEvent, rfbEncQEMULed, rfbEncExtendedDesktopSize, rfbEncXvp,
 		rfbEncFence, rfbEncContinuousUpdates, rfbEncDesktopName, rfbEncCursor, rfbEncXCursor}
-	r := newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, setEncodings(sent...), nil)
+	r := newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, setEncodings(sent...), nil)
 	wantClosed(t, r.clientMessages())
 	if got := r.toServer.Bytes(); !bytes.Equal(got, setEncodings(want...)) {
 		t.Fatalf("server got % x, want % x", got, setEncodings(want...))
 	}
 	for _, removed := range []int32{jpeg, h264, extendedMouse, trle, cursorWithAlpha} {
-		f := newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, setEncodings(sent...), update(rect(1, 1, removed)))
+		f := newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, setEncodings(sent...), update(rect(1, 1, removed)))
 		wantClosed(t, f.clientMessages())
 		wantViolation(t, f.serverMessages())
 	}
 	long := append(be32(uint32(rfbClientSetEncodings)<<24), be32(0)...)
 	binary.BigEndian.PutUint16(long[2:], rfbMaxEncodings+1)
-	wantViolation(t, newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, long, nil).clientMessages())
+	wantViolation(t, newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, long, nil).clientMessages())
 }
 
 func setEncodings(list ...int32) []byte {
@@ -283,7 +284,7 @@ func TestRFBRectangleFraming(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := join(update(tc.rect, tc.rect), bell)
-			r := newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, allEncodings(), server)
+			r := newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, allEncodings(), server)
 			wantClosed(t, r.clientMessages())
 			wantClosed(t, r.serverMessages())
 			if !bytes.Equal(r.toClientOut.Bytes(), server) {
@@ -297,7 +298,7 @@ func TestRFBRectangleFraming(t *testing.T) {
 func TestRFBLastRect(t *testing.T) {
 	head := []byte{rfbServerUpdate, 0, 0xff, 0xff}
 	server := join(head, rect(1, 1, rfbEncRaw, fill(4)), rect(0, 0, rfbEncLastRect), []byte{rfbServerBell})
-	r := newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, allEncodings(), server)
+	r := newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, allEncodings(), server)
 	wantClosed(t, r.clientMessages())
 	wantClosed(t, r.serverMessages())
 	if !bytes.Equal(r.toClientOut.Bytes(), server) {
@@ -320,7 +321,7 @@ func TestRFBRectangleRefusals(t *testing.T) {
 		{"fence as a rectangle", rect(0, 0, rfbEncFence)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, join(allEncodings(), setEncodings(-30)), update(tc.rect))
+			r := newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, join(allEncodings(), setEncodings(-30)), update(tc.rect))
 			wantClosed(t, r.clientMessages())
 			wantViolation(t, r.serverMessages())
 		})
@@ -330,18 +331,17 @@ func TestRFBRectangleRefusals(t *testing.T) {
 // Raw is offered without a SetEncodings; every other encoding needs one.
 func TestRFBRectangleNeedsItsEncoding(t *testing.T) {
 	raw := update(rect(1, 1, rfbEncRaw, fill(4)))
-	wantClosed(t, newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, nil, raw).serverMessages())
-	wantViolation(t, newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, nil, update(rect(1, 1, rfbEncHextile, []byte{0}))).serverMessages())
+	wantClosed(t, newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, nil, raw).serverMessages())
+	wantViolation(t, newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, nil, update(rect(1, 1, rfbEncHextile, []byte{0}))).serverMessages())
 }
 
-// A rectangle's body reaches the client as it arrives, before the rest of it
-// exists.
+// A rectangle's body reaches the client as it arrives, not once complete.
 func TestRFBRectangleStreams(t *testing.T) {
 	serverSide, filterSide := net.Pipe()
 	defer serverSide.Close()
 	defer filterSide.Close()
 	var out syncBuffer
-	r := newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, nil, nil)
+	r := newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, nil, nil)
 	r.toClient.r = bufio.NewReader(filterSide)
 	r.toClient.w.Reset(&out)
 	go func() { _ = r.serverMessages() }()
@@ -383,13 +383,13 @@ func TestRFBClientMessages(t *testing.T) {
 	gated := map[string]bool{"continuous updates": true, "fence": true, "xvp": true, "desktop size": true, "qemu extended key": true}
 	for name, msg := range messages {
 		t.Run(name, func(t *testing.T) {
-			r := newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, join(offered, msg), nil)
+			r := newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, join(offered, msg), nil)
 			wantClosed(t, r.clientMessages())
 			if got := r.toServer.Bytes()[len(offered):]; !bytes.Equal(got, msg) {
 				t.Fatalf("server got % x, want % x", got, msg)
 			}
 			if gated[name] {
-				wantViolation(t, newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, msg, nil).clientMessages())
+				wantViolation(t, newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, msg, nil).clientMessages())
 			}
 		})
 	}
@@ -400,7 +400,7 @@ func TestRFBClientMessages(t *testing.T) {
 		"long fence":       join([]byte{rfbClientFence}, fill(7), []byte{rfbMaxFence + 1}),
 	} {
 		t.Run(name, func(t *testing.T) {
-			r := newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, join(offered, msg), nil)
+			r := newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, join(offered, msg), nil)
 			wantViolation(t, r.clientMessages())
 			if err := r.toTarget.flush(); err != nil {
 				t.Fatal(err)
@@ -416,13 +416,13 @@ func TestRFBClientMessages(t *testing.T) {
 func TestRFBServerMessages(t *testing.T) {
 	server := join([]byte{rfbServerColourMap, 0}, be16(0), be16(2), fill(12), []byte{rfbServerBell, rfbServerEndOfContinuous},
 		[]byte{rfbServerFence}, fill(7), []byte{2}, fill(2), []byte{rfbServerXvp}, fill(3))
-	r := newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, nil, server)
+	r := newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, nil, server)
 	wantClosed(t, r.serverMessages())
 	if !bytes.Equal(r.toClientOut.Bytes(), server) {
 		t.Fatalf("client got % x", r.toClientOut.Bytes())
 	}
 	for _, msg := range [][]byte{{99}, join([]byte{rfbServerFence}, fill(7), []byte{rfbMaxFence + 1})} {
-		wantViolation(t, newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, nil, msg).serverMessages())
+		wantViolation(t, newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, nil, msg).serverMessages())
 	}
 }
 
@@ -434,7 +434,7 @@ func cutText(kind byte, length int32, body []byte) []byte {
 // option values; a refused one is consumed and the stream stays framed.
 func TestRFBCutTextPerDirection(t *testing.T) {
 	text := []byte("clip")
-	for _, clipboard := range []clipboardAccess{{}, {Copy: true}, {Paste: true}, {Copy: true, Paste: true}} {
+	for _, clipboard := range []sessioncert.ClipboardAccess{{}, {Copy: true}, {Paste: true}, {Copy: true, Paste: true}} {
 		fromServer := join(cutText(rfbServerCutText, 4, text), []byte{rfbServerBell})
 		fromClient := join(cutText(rfbClientCutText, 4, text), []byte{rfbClientKeyEvent}, fill(7))
 		r := newFilterRun(clipboard, rfbV38, rfbSecNone, fromClient, fromServer)
@@ -461,7 +461,7 @@ func TestRFBCutTextPerDirection(t *testing.T) {
 // A CutText past 1 MiB is consumed even when allowed, at exactly the bound it
 // passes, and a negative length ends the session.
 func TestRFBCutTextBounds(t *testing.T) {
-	both := clipboardAccess{Copy: true, Paste: true}
+	both := sessioncert.ClipboardAccess{Copy: true, Paste: true}
 	atBound := cutText(rfbServerCutText, rfbMaxCutText, fill(rfbMaxCutText))
 	r := newFilterRun(both, rfbV38, rfbSecNone, nil, join(atBound, []byte{rfbServerBell}))
 	wantClosed(t, r.serverMessages())
@@ -481,13 +481,13 @@ func TestRFBCutTextBounds(t *testing.T) {
 // A resume that narrows the clipboard applies at the next CutText.
 func TestRFBCutTextFollowsTheCurrentAdmission(t *testing.T) {
 	first := cutText(rfbServerCutText, 1, []byte("a"))
-	r := newFilterRun(clipboardAccess{Copy: true}, rfbV38, rfbSecNone, nil, first)
+	r := newFilterRun(sessioncert.ClipboardAccess{Copy: true}, rfbV38, rfbSecNone, nil, first)
 	wantClosed(t, r.serverMessages())
 	if !bytes.Equal(r.toClientOut.Bytes(), first) {
 		t.Fatalf("client got % x before the narrowing", r.toClientOut.Bytes())
 	}
 	r.toClientOut.Reset()
-	r.c.adm.Store(&connAdmission{admission: &admission{Kind: "vnc"}})
+	r.c.adm.Store(&connAdmission{Admission: &sessioncert.Admission{Kind: "vnc"}})
 	r.toClient.r = bufio.NewReader(bytes.NewReader(first))
 	wantClosed(t, r.serverMessages())
 	if r.toClientOut.Len() != 0 {
@@ -502,7 +502,7 @@ func TestRFBSetPixelFormatRules(t *testing.T) {
 	format := func(bits byte) []byte {
 		return join([]byte{rfbClientSetPixelFormat}, fill(3), []byte{bits, bits, 0, 1}, be16(31), be16(31), be16(31), fill(6))
 	}
-	r := newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, format(16), nil)
+	r := newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, format(16), nil)
 	wantClosed(t, r.clientMessages())
 	if r.pixelFormat.Load().bytes != 2 {
 		t.Fatalf("the framing format has %d bytes per pixel, want 2", r.pixelFormat.Load().bytes)
@@ -510,7 +510,7 @@ func TestRFBSetPixelFormatRules(t *testing.T) {
 
 	request := join([]byte{rfbClientUpdateRequest}, fill(9))
 	server := join(update(rect(2, 1, rfbEncRaw, fill(8))), cutText(rfbServerCutText, 2, []byte("no")), []byte{rfbServerBell})
-	r = newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, join(request, format(8)), server)
+	r = newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, join(request, format(8)), server)
 	wantViolation(t, r.clientMessages())
 	if err := r.toTarget.flush(); err != nil {
 		t.Fatal(err)
@@ -529,20 +529,20 @@ func TestRFBSetPixelFormatRules(t *testing.T) {
 
 	offered := setEncodings(rfbEncContinuousUpdates)
 	enable := join([]byte{rfbClientEnableContinuous}, fill(9))
-	r = newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, join(offered, enable, format(8)), nil)
+	r = newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, join(offered, enable, format(8)), nil)
 	wantViolation(t, r.clientMessages())
 	if r.pixelFormat.Load().bytes != 4 {
 		t.Fatal("a SetPixelFormat after EnableContinuousUpdates changed the framing format")
 	}
 
 	// A server may answer a SetEncodings with pixels, a cursor for one.
-	r = newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, join(setEncodings(rfbEncCursor), format(8)), nil)
+	r = newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, join(setEncodings(rfbEncCursor), format(8)), nil)
 	wantViolation(t, r.clientMessages())
 	if r.pixelFormat.Load().bytes != 4 {
 		t.Fatal("a SetPixelFormat after SetEncodings changed the framing format")
 	}
 
-	wantViolation(t, newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, format(24), nil).clientMessages())
+	wantViolation(t, newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, format(24), nil).clientMessages())
 }
 
 // A 24-bit format of 8-bit channels passes at byte-aligned shifts, which
@@ -551,13 +551,13 @@ func TestRFBSetPixelFormatShifts(t *testing.T) {
 	format := func(red, green, blue byte) []byte {
 		return join([]byte{rfbClientSetPixelFormat}, fill(3), []byte{32, 24, 0, 1}, be16(255), be16(255), be16(255), []byte{red, green, blue}, fill(3))
 	}
-	r := newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, format(0, 8, 16), nil)
+	r := newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, format(0, 8, 16), nil)
 	wantClosed(t, r.clientMessages())
 	if r.pixelFormat.Load().tight != 3 {
 		t.Fatalf("Tight pixels of %d bytes, want 3", r.pixelFormat.Load().tight)
 	}
 	for _, shifts := range [][3]byte{{1, 8, 16}, {0, 9, 16}, {0, 8, 17}} {
-		r := newFilterRun(clipboardAccess{}, rfbV38, rfbSecNone, format(shifts[0], shifts[1], shifts[2]), nil)
+		r := newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, format(shifts[0], shifts[1], shifts[2]), nil)
 		wantViolation(t, r.clientMessages())
 	}
 }
@@ -743,7 +743,7 @@ func TestDesktopResumeNarrowsTheClipboard(t *testing.T) {
 	readFor(t, ch, string(allowed))
 	rc.cut(t)
 	none := ""
-	if err := rc.resume(t, func(o *certOpts) { o.kind, o.login, o.clipboard = "vnc", desktopPrincipal, &none }); err != nil {
+	if err := rc.resume(t, func(o *certOpts) { o.kind, o.login, o.clipboard = "vnc", sessioncert.DesktopPrincipal, &none }); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
 	if _, err := server.Write(join(cutText(rfbServerCutText, 2, []byte("no")), []byte{rfbServerBell})); err != nil {
@@ -752,8 +752,7 @@ func TestDesktopResumeNarrowsTheClipboard(t *testing.T) {
 	readFor(t, ch, string([]byte{rfbServerBell}))
 }
 
-// A desktop certificate needs a valid clipboard option; another kind may not
-// carry one.
+// A desktop certificate needs a valid clipboard option; other kinds carry none.
 func TestDesktopClipboardOptionRefusals(t *testing.T) {
 	target := newVNCTarget(t)
 	f := desktopFixture(t, target.ln.Addr().String(), nil)

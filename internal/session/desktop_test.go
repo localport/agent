@@ -20,6 +20,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/localport/agent/internal/identity"
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 // vncTarget is a target VNC server: it runs handshake on each connection,
@@ -198,7 +199,7 @@ func desktopFixture(t *testing.T, addr string, edit func(*ServerConfig)) *sshFix
 
 func (f *sshFixture) vncOpts() certOpts {
 	o := f.defaults()
-	o.kind, o.login = "vnc", desktopPrincipal
+	o.kind, o.login = "vnc", sessioncert.DesktopPrincipal
 	return o
 }
 
@@ -304,10 +305,13 @@ func TestDesktopAdmission(t *testing.T) {
 		ok      bool
 	}{
 		{"vnc", []string{"vnc"}, nil, true},
-		{"recorded", []string{"vnc"}, func(o *certOpts) { o.rec = &certRec{Policy: RecPolicyStrict, PubSHA256: "AAAA"} }, false},
+		{"recorded", []string{"vnc"}, func(o *certOpts) { o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: "AAAA"} }, false},
 		{"no vnc target", []string{"rdp"}, nil, false},
 		{"rdp", []string{"rdp", "vnc"}, rdp, true},
-		{"rdp recorded", []string{"rdp"}, func(o *certOpts) { rdp(o); o.rec = &certRec{Policy: RecPolicyStrict, PubSHA256: "AAAA"} }, false},
+		{"rdp recorded", []string{"rdp"}, func(o *certOpts) {
+			rdp(o)
+			o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: "AAAA"}
+		}, false},
 		{"rdp other login", []string{"rdp"}, func(o *certOpts) { rdp(o); o.login = "root" }, false},
 		{"no rdp target", []string{"vnc"}, rdp, false},
 	} {
@@ -886,7 +890,7 @@ func TestDesktopResume(t *testing.T) {
 	}
 	desktopPing(t, ch)
 	rc.cut(t)
-	if err := rc.resume(t, func(o *certOpts) { o.kind, o.login = "vnc", desktopPrincipal }); err != nil {
+	if err := rc.resume(t, func(o *certOpts) { o.kind, o.login = "vnc", sessioncert.DesktopPrincipal }); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
 	desktopPing(t, ch)

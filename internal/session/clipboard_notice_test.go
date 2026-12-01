@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 // clipboardLog records the clipboard decisions a connection reports.
@@ -15,8 +17,7 @@ type clipboardLog struct {
 	decisions []ClipboardDecision
 }
 
-// reportTo makes s report its clipboard decisions to l. Set before the
-// filter runs.
+// reportTo sends s's clipboard decisions to l; call it before the filter runs.
 func (l *clipboardLog) reportTo(s *Server) {
 	s.cfg.OnClipboard = func(d ClipboardDecision) {
 		l.mu.Lock()
@@ -67,19 +68,19 @@ func (l *clipboardLog) want(t *testing.T, want ...clipDecision) {
 	}
 }
 
-// Every VNC CutText is reported once with its direction, length and
-// outcome, whatever the grant; the session id is the connection's stream's.
+// Every VNC CutText is reported once with its direction, length and outcome,
+// whatever the grant, under the connection's session id.
 func TestRFBReportsEveryCutTextDecision(t *testing.T) {
 	text := []byte("clip")
 	for _, tc := range []struct {
-		access     clipboardAccess
+		access     sessioncert.ClipboardAccess
 		copyResult string
 		pasteRes   string
 	}{
-		{clipboardAccess{}, clipboardDeniedPolicy, clipboardDeniedPolicy},
-		{clipboardAccess{Copy: true}, clipboardAllowed, clipboardDeniedPolicy},
-		{clipboardAccess{Paste: true}, clipboardDeniedPolicy, clipboardAllowed},
-		{clipboardAccess{Copy: true, Paste: true}, clipboardAllowed, clipboardAllowed},
+		{sessioncert.ClipboardAccess{}, clipboardDeniedPolicy, clipboardDeniedPolicy},
+		{sessioncert.ClipboardAccess{Copy: true}, clipboardAllowed, clipboardDeniedPolicy},
+		{sessioncert.ClipboardAccess{Paste: true}, clipboardDeniedPolicy, clipboardAllowed},
+		{sessioncert.ClipboardAccess{Copy: true, Paste: true}, clipboardAllowed, clipboardAllowed},
 	} {
 		r := newFilterRun(tc.access, rfbV38, rfbSecNone,
 			cutText(rfbClientCutText, 4, text), cutText(rfbServerCutText, 4, text))
@@ -101,7 +102,7 @@ func TestRFBReportsEveryCutTextDecision(t *testing.T) {
 
 // A CutText past the bound is reported denied_size, at the bound allowed.
 func TestRFBReportsTheCutTextBound(t *testing.T) {
-	both := clipboardAccess{Copy: true, Paste: true}
+	both := sessioncert.ClipboardAccess{Copy: true, Paste: true}
 	for _, tc := range []struct {
 		n    int
 		want string
@@ -115,7 +116,7 @@ func TestRFBReportsTheCutTextBound(t *testing.T) {
 }
 
 // reportingRDPRun is an rdpRun whose decisions go to log.
-func reportingRDPRun(t *testing.T, access clipboardAccess) (*rdpRun, *clipboardLog) {
+func reportingRDPRun(t *testing.T, access sessioncert.ClipboardAccess) (*rdpRun, *clipboardLog) {
 	log := &clipboardLog{}
 	r := newRDPRun(t, rdpProtocolSSL, access, func(f *rdpFilter) { log.reportTo(f.c.s) })
 	r.connect("base")
@@ -139,7 +140,7 @@ func TestRDPReportsDataResponses(t *testing.T) {
 
 	// The grant narrows between the request and the response.
 	copyRequested(r)
-	r.f.c.adm.Store(&connAdmission{admission: &admission{Kind: "rdp", Clipboard: clipboardAccess{Paste: true}}})
+	r.f.c.adm.Store(&connAdmission{Admission: &sessioncert.Admission{Kind: "rdp", Clipboard: sessioncert.ClipboardAccess{Paste: true}}})
 	r.send(rdpServer, resp)
 	if got := log.await(t, 1); got[0].outcome != clipboardDeniedPolicy || got[0].direction != clipboardCopy {
 		t.Fatalf("decisions %+v, want one copy denied_policy", got)
@@ -160,7 +161,7 @@ func TestRDPReportsRefusedRequests(t *testing.T) {
 	r.pass(rdpServer, rdpPDU(t, "s.resp_fail"))
 	log.want(t)
 
-	r, log = reportingRDPRun(t, clipboardAccess{Paste: true})
+	r, log = reportingRDPRun(t, sessioncert.ClipboardAccess{Paste: true})
 	clipCaps(r)
 	r.send(rdpServer, rdpPDU(t, "s.list_mixed_long"))
 	r.expect(rdpServer, rdpPDU(t, "c.list_ok"))
@@ -189,8 +190,8 @@ func TestRDPReportsTheResponseBound(t *testing.T) {
 	}
 }
 
-// A file contents request is reported denied_format in the requester's
-// direction.
+// A file contents request is reported denied_format: copy when the client asks,
+// paste when the server does.
 func TestRDPReportsFileContentsRequests(t *testing.T) {
 	r, log := reportingRDPRun(t, allClipboard)
 	clipCaps(r)

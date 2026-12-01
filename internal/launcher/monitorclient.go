@@ -15,6 +15,7 @@ import (
 
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
+	"github.com/localport/agent/internal/prelude"
 	"github.com/localport/agent/internal/recording"
 )
 
@@ -87,6 +88,12 @@ func (m *Monitor) fail(err error) error {
 // returned as a *RefusalError; a version mismatch also closes the
 // connection and returns ErrLauncherVersion.
 func (m *Monitor) call(req MonitorRequest, check func(MonitorReply) bool) (MonitorReply, error) {
+	return m.callWith(req, nil, check)
+}
+
+// callWith is call with secret, a logon's password, sent as the raw trailer
+// after the message.
+func (m *Monitor) callWith(req MonitorRequest, secret []byte, check func(MonitorReply) bool) (MonitorReply, error) {
 	req.V = MonitorVersion
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -97,12 +104,21 @@ func (m *Monitor) call(req MonitorRequest, check func(MonitorReply) bool) (Monit
 		return MonitorReply{}, m.err
 	}
 	timeout := monitorCallTimeout
-	if req.Watch != nil {
+	switch {
+	case req.Watch != nil:
 		// A watch is answered at the latest after watchTimeout.
 		timeout += watchTimeout
+	case req.Logon != nil:
+		// LogonUser may wait on a domain controller; the bound is the one a
+		// helper start gives its logon.
+		timeout = helperStartTimeout
 	}
 	_ = m.conn.SetDeadline(time.Now().Add(timeout))
-	if err := writeMonitorMessage(m.conn, req); err != nil {
+	err := writeMonitorMessage(m.conn, req)
+	if err == nil && req.Logon != nil {
+		err = writeSecret(m.conn, secret)
+	}
+	if err != nil {
 		return MonitorReply{}, m.fail(err)
 	}
 	reply, err := readMonitorReply(m.conn)
@@ -231,6 +247,9 @@ type ConnContext struct {
 	// its session id; the launcher ends the monitor connection on a resume
 	// reply before it, so one is refused here.
 	hostSigned atomic.Bool
+	// release closes the monitor connection the context owns
+	// (SessionMonitors); nil when the context shares its connection.
+	release func()
 }
 
 // errNoSession refuses a resume reply on a context whose SSH handshake has
@@ -267,8 +286,8 @@ func (m *Monitor) OpenContext(leaf *x509.Certificate) (*ConnContext, error) {
 }
 
 // End reports the context's end to the launcher, or acknowledges its expiry,
-// once its requests in flight returned. Only the first End is sent; a later
-// one returns nil.
+// once its requests in flight returned, then closes the monitor connection
+// the context owns. Only the first End is sent; a later one returns nil.
 func (c *ConnContext) End() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -276,6 +295,9 @@ func (c *ConnContext) End() error {
 		return nil
 	}
 	c.ended = true
+	if c.release != nil {
+		defer c.release()
+	}
 	_, err := c.m.call(MonitorRequest{EndContext: &EndContext{Context: c.id}}, func(r MonitorReply) bool {
 		return r.Context == 0 && r.Signature == nil && r.Issued == 0
 	})
@@ -311,19 +333,69 @@ func (c *ConnContext) parseSignature(raw []byte) (*ssh.Signature, error) {
 	return &sig, nil
 }
 
-// SignHelloReply returns the hello reply's signature in SSH wire form for
-// client, the raw client hello, and the reply's agentKey and handle.
-func (c *ConnContext) SignHelloReply(client, agentKey, handle []byte) ([]byte, error) {
-	return c.preludeSignature(MonitorRequest{HelloReply: &HelloReplySign{Context: c.id, Client: client, AgentKey: agentKey, Handle: handle}})
+// SignHelloReply returns the hello reply's nonce, drawn by the launcher, and
+// the reply's signature in SSH wire form for client, the raw client hello,
+// and the reply's agentKey and handle.
+func (c *ConnContext) SignHelloReply(client, agentKey, handle []byte) (nonce, sig []byte, err error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.ended {
+		return nil, nil, Refusal(CodeContextEnded)
+	}
+	reply, err := c.m.call(MonitorRequest{HelloReply: &HelloReplySign{Context: c.id, Client: client, AgentKey: agentKey, Handle: handle}},
+		func(r MonitorReply) bool {
+			return len(r.Nonce) == prelude.NonceLen && len(r.Signature) > 0 && r.Context == 0 && r.Admitted == "" && r.Issued == 0
+		})
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := c.parseSignature(reply.Signature); err != nil {
+		return nil, nil, err
+	}
+	return reply.Nonce, reply.Signature, nil
+}
+
+// Admit asks the launcher to admit the connection with finish, the client's
+// finish signature, and serial, the certificate serial the edge named. It
+// returns the admission's name, which every helper start of the connection
+// carries (Request.Context); a refusal is CodeAdmissionRefused.
+func (c *ConnContext) Admit(finish []byte, serial uint64) (string, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.ended {
+		return "", Refusal(CodeContextEnded)
+	}
+	reply, err := c.m.call(MonitorRequest{Admit: &AdmitRequest{Context: c.id, Finish: finish, Serial: serial}},
+		func(r MonitorReply) bool {
+			return validContextName(r.Admitted) && r.Signature == nil && r.Nonce == nil && r.Context == 0 && r.Issued == 0
+		})
+	return reply.Admitted, err
+}
+
+// Logon asks the launcher to log the admitted login on with password
+// (Windows) and hold the token for the connection's helper starts. A wrong
+// password or a refused account is CodeAccountRefused; the caller may try
+// again. The caller zeroes password.
+func (c *ConnContext) Logon(password []byte) error {
+	if len(password) == 0 || len(password) > MaxPassword {
+		return Refusal(CodeBadRequest)
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.ended {
+		return Refusal(CodeContextEnded)
+	}
+	_, err := c.m.callWith(MonitorRequest{Logon: &LogonRequest{Context: c.id}}, password, func(r MonitorReply) bool { return r.empty() })
+	return err
 }
 
 // SignResumeReply returns a resume reply's signature in SSH wire form for
-// client, the raw client resume, and the reply's agentKey and position.
-func (c *ConnContext) SignResumeReply(client, agentKey []byte, position uint64) ([]byte, error) {
+// client, the raw client resume, and the reply's agentKey.
+func (c *ConnContext) SignResumeReply(client, agentKey []byte) ([]byte, error) {
 	if !c.hostSigned.Load() {
 		return nil, errNoSession
 	}
-	return c.preludeSignature(MonitorRequest{ResumeReply: &ResumeReplySign{Context: c.id, Client: client, AgentKey: agentKey, Position: position}})
+	return c.preludeSignature(MonitorRequest{ResumeReply: &ResumeReplySign{Context: c.id, Client: client, AgentKey: agentKey}})
 }
 
 func (c *ConnContext) preludeSignature(req MonitorRequest) ([]byte, error) {

@@ -11,21 +11,32 @@ import (
 	"time"
 )
 
-// Client reaches the launcher at Path.
+// Client reaches the launcher at Path, or through a per-run launcher's broker.
 type Client struct {
 	Path string
+	// connect, when set, opens each connection through a broker, not Path.
+	connect func(context.Context) (*net.UnixConn, error)
 }
 
 // DefaultClient is the launcher at SocketPath.
 func DefaultClient() Client { return Client{Path: SocketPath} }
 
 func (c Client) dial(ctx context.Context) (*net.UnixConn, error) {
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "unix", c.Path)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	var uc *net.UnixConn
+	if c.connect != nil {
+		conn, err := c.connect(ctx)
+		if err != nil {
+			return nil, err
+		}
+		uc = conn
+	} else {
+		var d net.Dialer
+		conn, err := d.DialContext(ctx, "unix", c.Path)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
+		uc = conn.(*net.UnixConn)
 	}
-	uc := conn.(*net.UnixConn)
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = uc.SetDeadline(deadline)
 	}

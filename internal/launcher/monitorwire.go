@@ -41,13 +41,16 @@ const (
 
 // Monitor limits.
 const (
-	// maxMonitors bounds the monitor connections one launcher serves at once.
-	maxMonitors = 8
 	// maxConnContexts bounds the open and expired contexts of one monitor
-	// connection, and maxContexts the open contexts of the whole launcher.
-	maxConnContexts = 64
+	// connection, since the agent opens each context on a connection of its
+	// own (SessionMonitors); maxContexts bounds them launcher-wide.
+	maxConnContexts = 1
 	maxContexts     = 256
-	// contextIdleTimeout ends a context that has had no signature request.
+	// maxMonitors bounds the monitor connections one launcher serves at once:
+	// one per context and the agent's three DeviceLinks connections.
+	maxMonitors = maxContexts + 3
+	// contextIdleTimeout ends a context that is not admitted within it of its
+	// open, or of its hello reply's nonce (the prelude timeout).
 	contextIdleTimeout = 10 * time.Second
 	// shutdownGrace bounds how long launcher shutdown waits for monitor
 	// requests in flight.
@@ -70,6 +73,9 @@ const (
 	CodeBadInput = "bad_input"
 	// CodeKeyUnknown refuses a request naming a key the launcher does not hold.
 	CodeKeyUnknown = "key_unknown"
+	// CodeAdmissionRefused refuses an admit whose finish or certificate does
+	// not verify; the context stays unadmitted and the agent ends it.
+	CodeAdmissionRefused = "admission_refused"
 
 	// Store request refusals, each an identity error the agent acts on:
 	// ErrRenewalInProgress (a renewal holds the credential's lock),
@@ -97,7 +103,9 @@ type MonitorRequest struct {
 	TLS         *TLSSign         `json:"tls,omitempty"`
 	Host        *HostSign        `json:"host,omitempty"`
 	HelloReply  *HelloReplySign  `json:"hello_reply,omitempty"`
+	Admit       *AdmitRequest    `json:"admit,omitempty"`
 	ResumeReply *ResumeReplySign `json:"resume_reply,omitempty"`
+	Logon       *LogonRequest    `json:"logon,omitempty"`
 
 	RecordingOpen       *RecordingOpenSign       `json:"recording_open,omitempty"`
 	RecordingOpenFailed *RecordingOpenFailedSign `json:"recording_open_failed,omitempty"`
@@ -213,14 +221,39 @@ type HelloReplySign struct {
 	Handle   []byte `json:"handle"`
 }
 
+// AdmitRequest asks the launcher to admit the context's connection: Finish
+// is the client's finish signature over the hello reply the context signed,
+// Serial the certificate serial the edge's notice named. The answer's
+// Admitted names the admission for helper starts (Request.Context).
+type AdmitRequest struct {
+	Context uint32 `json:"context"`
+	Finish  []byte `json:"finish"`
+	Serial  uint64 `json:"serial"`
+}
+
 // ResumeReplySign asks for a resume reply's signature on the resumed
 // connection's context: Client is the raw client resume payload, AgentKey
-// and Position the reply's fields, its status prelude.StatusOK.
+// the reply's field, its status prelude.StatusOK.
 type ResumeReplySign struct {
 	Context  uint32 `json:"context"`
 	Client   []byte `json:"client"`
 	AgentKey []byte `json:"agent_key"`
-	Position uint64 `json:"position"`
+}
+
+// LogonRequest asks the launcher to log the admitted login of the context on
+// with the login's password (Windows), which follows the message as a raw
+// writeSecret trailer, never in JSON. The launcher holds the token for the
+// context's helper starts until the context ends; the reply is empty.
+type LogonRequest struct {
+	Context uint32 `json:"context"`
+}
+
+// readLogonPassword reads a logon request's password trailer within
+// requestTimeout. The caller clears the returned buffer.
+func readLogonPassword(conn monitorStream) ([]byte, error) {
+	_ = conn.SetReadDeadline(time.Now().Add(requestTimeout))
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+	return readSecret(conn)
 }
 
 // RecordingOpenSign asks for an open's signature (recording.OpenDigest).
@@ -294,13 +327,16 @@ type RecordingRequestSign struct {
 
 // MonitorReply answers one MonitorRequest: Refused, or the operation's
 // result (Context for OpenContext, Signature for a signing request,
-// Signature and Issued for RecordingRequest, Material for material, promote
-// and hint and Added beside it for hint, Fetching for refresh_keys, Watched
-// for watch; nothing for EndContext and RenewPending).
+// Signature and Nonce for HelloReply, Admitted for Admit, Signature and
+// Issued for RecordingRequest, Material for material, promote and hint and
+// Added beside it for hint, Fetching for refresh_keys, Watched for watch;
+// nothing for EndContext, Logon and RenewPending).
 type MonitorReply struct {
 	Refused   *Refused                 `json:"refused,omitempty"`
 	Context   uint32                   `json:"context,omitempty"`
 	Signature []byte                   `json:"signature,omitempty"`
+	Nonce     []byte                   `json:"nonce,omitempty"`
+	Admitted  string                   `json:"admitted,omitempty"`
 	Issued    int64                    `json:"issued,omitempty"`
 	Material  *identity.DeviceMaterial `json:"material,omitempty"`
 	Added     bool                     `json:"added,omitempty"`
@@ -310,7 +346,8 @@ type MonitorReply struct {
 
 // empty reports whether r carries no result.
 func (r MonitorReply) empty() bool {
-	return r.Context == 0 && r.Signature == nil && r.Issued == 0 && r.Material == nil && !r.Added && !r.Fetching && r.Watched == nil
+	return r.Context == 0 && r.Signature == nil && r.Nonce == nil && r.Admitted == "" && r.Issued == 0 &&
+		r.Material == nil && !r.Added && !r.Fetching && r.Watched == nil
 }
 
 // errMonitorFatal is a request that ends the monitor connection: malformed,
@@ -322,7 +359,7 @@ func (r *MonitorRequest) operations() int {
 	n := 0
 	for _, set := range []bool{
 		r.OpenContext != nil, r.EndContext != nil, r.TLS != nil, r.Host != nil, r.HelloReply != nil,
-		r.ResumeReply != nil,
+		r.Admit != nil, r.ResumeReply != nil, r.Logon != nil,
 		r.RecordingOpen != nil, r.RecordingOpenFailed != nil, r.RecordingComplete != nil, r.RecordingRequest != nil,
 		r.Material != nil, r.Promote != nil, r.Hint != nil, r.RenewPending != nil, r.RefreshKeys != nil, r.Watch != nil,
 	} {

@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"sync"
@@ -39,6 +40,7 @@ import (
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/prelude"
 	"github.com/localport/agent/internal/recording"
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 // Reasons a connection ends with, written to its open channels' stderr and recorded.
@@ -201,15 +203,21 @@ func (wallClock) NewTimer(d time.Duration) (<-chan time.Time, func() bool) {
 }
 
 // HostContext is one SSH connection's context in the holder of the device
-// key (launcher.ConnContext): the connection's host signatures and its
-// prelude replies, the hello reply and each resume reply, are made on it. A
-// connection's context is ended once, when the connection ends without an
-// end record or when its end record is dropped; a request after End is
-// refused.
+// key (launcher.ConnContext); the connection's admission, host signatures and
+// prelude replies are made on it. SignHelloReply returns the holder's nonce
+// with the signature; Admit admits the connection from the client's finish
+// over that reply and returns the admission's name. The holder signs host
+// keys only for an admitted connection. End runs once, when the connection
+// ends without an end record or its record is dropped; requests after it fail.
 type HostContext interface {
 	HostSigner() ssh.Signer
-	SignHelloReply(client, agentKey, handle []byte) ([]byte, error)
-	SignResumeReply(client, agentKey []byte, position uint64) ([]byte, error)
+	SignHelloReply(client, agentKey, handle []byte) (nonce, sig []byte, err error)
+	Admit(finish []byte, serial uint64) (string, error)
+	SignResumeReply(client, agentKey []byte) ([]byte, error)
+	// Logon hands a password login's password to root, which logs the
+	// admitted login on with it and holds the token for the connection's
+	// helper starts (Windows); the caller zeroes password.
+	Logon(password []byte) error
 	End() error
 }
 
@@ -298,6 +306,9 @@ type resumable struct {
 	resumeBinding
 	// host is the connection's host key context, set at the first connect.
 	host HostContext
+	// launcherContext names the connection's admission in the holder of the
+	// device key (HostContext.Admit); every helper start carries it.
+	launcherContext string
 	// ended delivers an end decided outside run: detach timeout, a resume
 	// refused or lost.
 	ended chan string
@@ -310,10 +321,9 @@ type resumable struct {
 	// timer runs only while it is zero.
 	running int
 	// resuming is one resume's claim, held from beginResume until its stream
-	// is installed or it failed: positions are in the signed prelude, so a
-	// second resume meanwhile answers resume_busy.
+	// is installed or it failed: its proof reply carries the positions it
+	// settled, so a second resume meanwhile answers resume_busy.
 	resuming bool
-	failures int
 	expired  bool
 	removed  bool
 	// endDecided is set once the connection's end is decided (run's end, a
@@ -367,16 +377,15 @@ type endRecord struct {
 	host HostContext
 	// stopTimer stops the record's expiry timer.
 	stopTimer func()
-	// resuming and failures are a live handle's claim and proof failures.
+	// resuming is a live handle's claim.
 	resuming bool
-	failures int
 }
 
 // endRecordable reports whether an end leaves a record. A client's close and
 // the reasons a resume stream already answered leave none.
 func endRecordable(reason string) bool {
 	switch reason {
-	case "", CloseResumeRefused, CloseResumeLost, CloseRecordingRequired:
+	case "", CloseResumeLost, CloseRecordingRequired:
 		return false
 	}
 	return true
@@ -555,6 +564,12 @@ func (s *Server) log(format string, args ...any) {
 	}
 }
 
+// panicDetail is how a recovered panic is logged: the value's type and the
+// stack, never the value, which may hold session data.
+func panicDetail(p any) string {
+	return fmt.Sprintf("%T\n%s", p, debug.Stack())
+}
+
 // noteFullDiskAccess passes a session start's launcher reading on; an empty
 // one (off macOS, or a refusal before the reading) is dropped.
 func (s *Server) noteFullDiskAccess(reading string) {
@@ -582,7 +597,7 @@ func (s *Server) Serve(stream net.Conn, id [16]byte, serial uint64, clientAddr s
 	defer s.unregister(h)
 	defer func() {
 		if r := recover(); r != nil {
-			s.log("session: handler panic: %v", r)
+			s.log("session: handler panic: %s", panicDetail(r))
 			_ = stream.Close()
 		}
 	}()
@@ -603,19 +618,19 @@ func (s *Server) Serve(stream net.Conn, id [16]byte, serial uint64, clientAddr s
 // hostIdentity returns the certificate of the device's last acknowledged
 // registration, whose key is a new connection's host key, and the Device
 // that session certificates must name.
-func (s *Server) hostIdentity() (*x509.Certificate, Device, error) {
+func (s *Server) hostIdentity() (*x509.Certificate, sessioncert.Device, error) {
 	cert, ok := s.cfg.Certificate()
 	if !ok || len(cert.Certificate) == 0 {
-		return nil, Device{}, fmt.Errorf("no acknowledged registration to serve sessions with")
+		return nil, sessioncert.Device{}, fmt.Errorf("no acknowledged registration to serve sessions with")
 	}
 	leaf := cert.Leaf
 	if leaf == nil {
 		var err error
 		if leaf, err = x509.ParseCertificate(cert.Certificate[0]); err != nil {
-			return nil, Device{}, fmt.Errorf("device certificate: %w", err)
+			return nil, sessioncert.Device{}, fmt.Errorf("device certificate: %w", err)
 		}
 	}
-	return leaf, Device{Prefix: s.cfg.Prefix, SPKISHA256: SPKIHash(leaf.RawSubjectPublicKeyInfo)}, nil
+	return leaf, sessioncert.Device{Prefix: s.cfg.Prefix, SPKISHA256: sessioncert.SPKIHash(leaf.RawSubjectPublicKeyInfo)}, nil
 }
 
 // openHostContext opens the host context of a connection served with leaf's key.
@@ -634,19 +649,18 @@ func (s *Server) openHostContext(leaf *x509.Certificate) (HostContext, error) {
 func parsePreludeCert(raw []byte) (*ssh.Certificate, error) {
 	pub, err := ssh.ParsePublicKey(raw)
 	if err != nil {
-		return nil, refuseCert("prelude certificate: %v", err)
+		return nil, sessioncert.Refuse("prelude certificate: %v", err)
 	}
 	cert, ok := pub.(*ssh.Certificate)
 	if !ok || len(cert.ValidPrincipals) != 1 {
-		return nil, refuseCert("prelude certificate: not a certificate with one principal")
+		return nil, sessioncert.Refuse("prelude certificate: not a certificate with one principal")
 	}
 	return cert, nil
 }
 
-// serveNew runs a first connect: it admits the certificate the client signed
-// the hello with (raw is the hello as read), takes a session slot, opens the
-// connection's host context, answers under the host key and starts the
-// connection, then runs the stream until it ends.
+// serveNew runs a first connect (raw is the hello as read) and then its stream
+// until it ends. A refusal before the hello reply is a refused hello reply;
+// one after it is a refused finish reply.
 func (s *Server) serveNew(h *handler, stream net.Conn, hello *prelude.Hello, raw []byte, id [16]byte, serial uint64, clientAddr string) {
 	refuse := func(format string, args ...any) {
 		s.log("session: first connect refused: "+format, args...)
@@ -662,15 +676,21 @@ func (s *Server) serveNew(h *handler, stream net.Conn, hello *prelude.Hello, raw
 		refuse("%v", err)
 		return
 	}
-	// Before admit, whose CA refresh a forged hello must not trigger.
-	if !verifyPrelude(cert.Key, prelude.ClientSigContext, prelude.Transcript(hello.NoSig()), hello.Sig) {
-		refuse("the hello signature does not verify with the certificate's key")
-		return
-	}
-	adm, err := s.admit(cert, cert.ValidPrincipals[0], device, serial)
-	if err != nil {
-		refuse("%v", err)
-		return
+	// The hello proves nothing yet: a certificate of a held CA is verified
+	// now, so a malformed or expired one is refused at once; one of an
+	// unknown CA only after the finish proves the key, so a forged hello
+	// never triggers a key refresh. The device's own config (admit's
+	// localRefusal) is applied after the finish too: its refusal names a
+	// code, which only the key's holder may learn.
+	held := s.caKeys()
+	if adm, err := sessioncert.Verify(cert, cert.ValidPrincipals[0], held, device, serial, s.cfg.clock.Now()); sessioncert.SignedByCA(cert, held) {
+		if err == nil {
+			err = s.configRefusal(adm)
+		}
+		if err != nil {
+			refuse("%v", err)
+			return
+		}
 	}
 	if !s.takeSlot(h) {
 		refuse("no session slot")
@@ -701,22 +721,35 @@ func (s *Server) serveNew(h *handler, stream net.Conn, hello *prelude.Hello, raw
 	handle := make([]byte, prelude.HandleLen)
 	_, _ = rand.Read(handle) // crypto/rand.Read never returns an error
 	reply := prelude.HelloReply{Status: prelude.StatusOK, AgentKey: priv.PublicKey().Bytes(), Handle: handle, HostKey: host.HostSigner().PublicKey().Marshal()}
-	th := prelude.Transcript(hello.NoSig(), reply.NoSig())
+	if reply.Nonce, reply.Sig, err = host.SignHelloReply(raw, reply.AgentKey, reply.Handle); err != nil {
+		refuse("host key signature: %v", err)
+		return
+	}
+	th := prelude.FirstTranscript(*hello, reply)
 	token, err := resumeToken(priv, hello.ClientKey, th)
 	if err != nil {
 		refuse("%v", err)
 		return
 	}
-	if reply.Sig, err = host.SignHelloReply(raw, reply.AgentKey, reply.Handle); err != nil {
-		refuse("host key signature: %v", err)
+	if err := writePrelude(stream, reply); err != nil {
 		return
 	}
-	if err := writePrelude(stream, reply); err != nil || !s.endHandshake(h) {
+	adm, launcherContext, err := s.admitFinish(stream, host, cert, th, device, serial)
+	if err != nil {
+		s.log("session: first connect refused: %v", err)
+		_ = writePrelude(stream, prelude.FinishReply{Status: prelude.StatusRefused})
+		return
+	}
+	if !s.endHandshake(h) {
+		return
+	}
+	if err := writePrelude(stream, prelude.FinishReply{Status: prelude.StatusOK}); err != nil {
 		return
 	}
 	_ = stream.SetDeadline(time.Time{})
 
 	e := &resumable{rc: NewResumableConn(), handle: string(handle), host: host, ownsHost: true, ended: make(chan string, 1),
+		launcherContext: launcherContext,
 		resumeBinding: resumeBinding{token: token, subject: adm.Subject, kind: adm.Kind,
 			login: adm.Login, certKey: cert.Key.Marshal(), serial: serial}}
 	ch := &handler{stop: make(chan struct{}), handshaking: true, abort: func() { e.rc.End(errConnEnded) }}
@@ -736,10 +769,35 @@ func (s *Server) serveNew(h *handler, stream net.Conn, hello *prelude.Hello, raw
 	s.runStream(e, run)
 }
 
-// serveResume runs a resume: the handle's connection, a resume certificate
-// for its original serial, subject and key signed by that key, a fresh reply
-// signed on the connection's host context (raw is the resume as read), then
-// the token proof, before any byte is resent.
+// admitFinish reads the client's finish, checks it over th with the
+// certificate's key here (before admit's CA refresh can run for it), admits
+// the certificate under the local config and then asks the holder of the
+// device key to admit the connection on its own nonce. It returns the
+// admission and the holder's name for it, which helper starts carry.
+func (s *Server) admitFinish(stream net.Conn, host HostContext, cert *ssh.Certificate, th []byte, device sessioncert.Device, serial uint64) (*sessioncert.Admission, string, error) {
+	var finish prelude.Finish
+	if err := readPrelude(stream, &finish); err != nil {
+		return nil, "", fmt.Errorf("finish: %w", err)
+	}
+	if !verifyPrelude(cert.Key, prelude.ClientSigContext, th, finish.Sig) {
+		return nil, "", errors.New("the finish does not verify with the certificate's key")
+	}
+	adm, err := s.admit(cert, cert.ValidPrincipals[0], device, serial)
+	if err != nil {
+		return nil, "", err
+	}
+	launcherContext, err := host.Admit(finish.Sig, serial)
+	if err != nil {
+		return nil, "", fmt.Errorf("admission by the key holder: %w", err)
+	}
+	return adm, launcherContext, nil
+}
+
+// serveResume runs a resume (raw is the resume as read). It checks the resume
+// certificate against the connection's serial, subject and key, signs a fresh
+// reply on the connection's host context, then verifies the token proof
+// before any byte is resent. Only a verified proof detaches a live stream; the
+// proof reply carries the received position under the token's MAC.
 func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw []byte, id [16]byte, serial uint64, clientAddr string) {
 	refuse := func(status uint32, format string, args ...any) {
 		s.log("session: resume refused: "+format, args...)
@@ -750,8 +808,8 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw
 		refuse(prelude.StatusRefused, "%v", err)
 		return
 	}
-	// The signature is checked before the claim and the CA refresh, so a
-	// forged resume neither blocks a real one nor triggers a refresh.
+	// The signature is checked before the CA check, its refresh and the
+	// claim, so a resume that does not verify triggers none of them.
 	cert, err := parsePreludeCert(m.Cert)
 	if err != nil {
 		refuse(prelude.StatusRefused, "%v", err)
@@ -759,6 +817,18 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw
 	}
 	if !verifyPrelude(cert.Key, prelude.ClientSigContext, prelude.Transcript(m.NoSig()), m.Sig) {
 		refuse(prelude.StatusRefused, "the resume signature does not verify with the certificate's key")
+		return
+	}
+	// A certificate of no held CA key, after one refresh for an unknown key,
+	// claims nothing, so a resume under a CA its sender made never holds the
+	// handle against the real client.
+	if _, err := s.withCARefresh(cert, func() (*sessioncert.Admission, error) {
+		if !sessioncert.SignedByCA(cert, s.caKeys()) {
+			return nil, sessioncert.Refuse("the resume certificate is signed by no held CA key")
+		}
+		return nil, nil
+	}); err != nil {
+		refuse(prelude.StatusRefused, "%v", err)
 		return
 	}
 	handle := string(m.Handle)
@@ -783,8 +853,8 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw
 		refuse(prelude.StatusRefused, "the connection's host key context ended")
 		return
 	}
-	adm, err := s.withCARefresh(cert, func() (*admission, error) {
-		return verifyResumeCert(cert, s.caKeys(), device, serial, bound.serial, s.cfg.clock.Now())
+	adm, err := s.withCARefresh(cert, func() (*sessioncert.Admission, error) {
+		return sessioncert.VerifyResume(cert, s.caKeys(), device, serial, bound.serial, s.cfg.clock.Now())
 	})
 	switch {
 	case err != nil:
@@ -800,23 +870,14 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw
 		refuse(prelude.StatusRefused, "%v", err)
 		return
 	}
-	// A resume for a live stream detaches it first, which settles positions.
-	// A position outside the buffer ends the connection only once the proof
-	// shows the client sent it, not on a replayed message. A record signs the
-	// position the connection ended with.
-	lost, received := false, bound.received
-	if e != nil {
-		e.rc.Detach()
-		lost, received = !e.rc.CanResumeFrom(m.Position), e.rc.Received()
-	}
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		refuse(prelude.StatusRefused, "%v", err)
 		return
 	}
-	reply := prelude.ResumeReply{Status: prelude.StatusOK, AgentKey: priv.PublicKey().Bytes(), Position: received}
+	reply := prelude.ResumeReply{Status: prelude.StatusOK, AgentKey: priv.PublicKey().Bytes()}
 	th := prelude.Transcript(m.NoSig(), reply.NoSig())
-	if reply.Sig, err = bound.host.SignResumeReply(raw, reply.AgentKey, reply.Position); err != nil {
+	if reply.Sig, err = bound.host.SignResumeReply(raw, reply.AgentKey); err != nil {
 		refuse(prelude.StatusRefused, "host key signature: %v", err)
 		return
 	}
@@ -827,18 +888,24 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw
 	if err := readPrelude(stream, &proof); err != nil {
 		return
 	}
+	answer := proofAnswer{stream: stream, token: bound.token, th: th}
+	// A failed proof touches nothing: the live stream stays attached and the
+	// connection runs on. Attempts are bounded by the one resume a connection
+	// takes at a time and the handshake timeout.
 	if !hmac.Equal(proof.Proof, resumeProof(bound.token, th)) {
 		s.log("session: resume refused: the token proof does not verify")
-		_ = writePrelude(stream, prelude.ProofReply{Status: prelude.StatusRefused})
-		if rec != nil {
-			s.recordProofFailed(handle, rec)
-		} else if s.proofFailed(e) {
-			e.endWith(CloseResumeRefused)
-		}
+		answer.send(prelude.StatusRefused, 0, "")
 		return
 	}
 	if hook := afterResumeProof.Load(); hook != nil {
 		(*hook)(e)
+	}
+	// Only a proven resume detaches a live stream, which settles positions. A
+	// record answers with the position the connection ended with.
+	lost, received := false, bound.received
+	if e != nil {
+		e.rc.Detach()
+		lost, received = !e.rc.CanResumeFrom(m.Position), e.rc.Received()
 	}
 	if rec == nil {
 		// The connection may have ended detached during this attempt (its
@@ -848,7 +915,7 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw
 		s.unlock()
 	}
 	if rec != nil {
-		s.answerRecord(stream, handle, rec, m.Close)
+		s.answerRecord(answer, handle, rec, m.Close)
 		return
 	}
 	if m.Close {
@@ -856,7 +923,7 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw
 		// lost position does not matter to an end. The conn takes no later
 		// stream, so the token is spent.
 		s.log("session: resume closed the connection")
-		_ = writePrelude(stream, prelude.ProofReply{Status: prelude.StatusOK})
+		answer.send(prelude.StatusOK, 0, "")
 		s.decideAnsweredEnd(e)
 		// Queued before the release can expire e, so run ends with the
 		// client's close ("") and not detach_timeout.
@@ -866,7 +933,7 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw
 	}
 	if lost {
 		s.log("session: resume refused: position %d is outside the send buffer", m.Position)
-		_ = writePrelude(stream, prelude.ProofReply{Status: prelude.StatusLost})
+		answer.send(prelude.StatusLost, 0, "")
 		s.endAnswered(e, CloseResumeLost)
 		e.rc.End(ErrResumeLost)
 		return
@@ -875,11 +942,11 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw
 		return
 	}
 	// The connection continues under the resume certificate and this stream's
-	// session id, which the edge attests for recordings, before any byte of
-	// the stream is read.
-	// From readmit to settleResume run decides no idle end, so a resume past the
-	// idle timeout ends `idle` over its installed stream, not as a lost install.
-	violated := s.readmit(e, &connAdmission{admission: adm, sessionID: uuidText(id), clientAddr: clientAddr})
+	// session id, which the edge attests for recordings, before any byte of the
+	// stream is read. From readmit to settleResume run decides no idle end, so a
+	// resume past the idle timeout ends `idle` over its installed stream, not as
+	// a lost install.
+	violated := s.readmit(e, &connAdmission{Admission: adm, sessionID: uuidText(id), clientAddr: clientAddr})
 	settled := false
 	defer func() {
 		if !settled {
@@ -888,7 +955,7 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw
 	}()
 	if violated {
 		s.log("session: resume refused: %s: the resume names a recording that a running channel or forwards helper does not have", CloseRecordingRequired)
-		_ = writePrelude(stream, prelude.ProofReply{Status: prelude.StatusLost})
+		answer.send(prelude.StatusLost, 0, "")
 		s.endAnswered(e, CloseRecordingRequired)
 		e.rc.End(ErrResumeLost)
 		return
@@ -902,16 +969,16 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw
 	r := s.recordLocked(handle)
 	s.unlock()
 	if r != nil {
-		s.answerRecord(stream, handle, r, false)
+		s.answerRecord(answer, handle, r, false)
 		return
 	}
 	_ = stream.SetDeadline(time.Time{})
 	// Installed while this resume still holds its claim, so no other resume
-	// runs between the positions it signed and the stream taking over. An
+	// runs between the positions it settled and the stream taking over. An
 	// expired or removed connection's conn has ended and refuses the stream.
 	run, _ := e.rc.Install(stream, m.Position)
 	if run == nil {
-		_ = writePrelude(stream, prelude.ProofReply{Status: prelude.StatusLost})
+		answer.send(prelude.StatusLost, 0, "")
 		return
 	}
 	// The connection is attached again: its detach deadline is gone, and the
@@ -924,7 +991,7 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw
 	}
 	// A failed write ends the stream at once; run still runs it, so its end
 	// detaches the connection as any lost stream.
-	_ = writePrelude(stream, prelude.ProofReply{Status: prelude.StatusOK})
+	answer.send(prelude.StatusOK, received, "")
 	s.settleResume(e)
 	settled = true
 	s.unclaim(e)
@@ -959,17 +1026,33 @@ func (s *Server) settleResume(e *resumable) {
 // answerRecord answers a verified resume of an end record and deletes it: a
 // close resume is answered prelude.StatusOK, any other prelude.StatusEnded
 // with the reason.
-func (s *Server) answerRecord(stream net.Conn, handle string, r *endRecord, closeConn bool) {
+func (s *Server) answerRecord(answer proofAnswer, handle string, r *endRecord, closeConn bool) {
 	s.mu.Lock()
 	s.dropRecordLocked(handle, r)
 	s.unlock()
 	if closeConn {
 		s.log("session: resume closed an ended connection")
-		_ = writePrelude(stream, prelude.ProofReply{Status: prelude.StatusOK})
+		answer.send(prelude.StatusOK, 0, "")
 		return
 	}
 	s.log("session: resume answered: the connection ended %s", r.reason)
-	_ = writePrelude(stream, prelude.ProofReply{Status: prelude.StatusEnded, Reason: r.reason})
+	answer.send(prelude.StatusEnded, 0, r.reason)
+}
+
+// proofAnswer writes a resume's proof reply under the connection's token: th
+// is the resume transcript, and the reply's MAC binds its status, position
+// and reason to it (prelude.ProofReplyMAC).
+type proofAnswer struct {
+	stream net.Conn
+	token  []byte
+	th     []byte
+}
+
+// send writes the proof reply; a failed write ends the stream.
+func (a proofAnswer) send(status uint32, position uint64, reason string) {
+	r := prelude.ProofReply{Status: status, Position: position, Reason: reason}
+	r.MAC = prelude.ProofReplyMAC(a.token, a.th, r)
+	_ = writePrelude(a.stream, r)
 }
 
 // endRecordAttempt ends a resume attempt's claim on an end record.
@@ -977,17 +1060,6 @@ func (s *Server) endRecordAttempt(r *endRecord) {
 	s.mu.Lock()
 	r.resuming = false
 	s.unlock()
-}
-
-// recordProofFailed counts a failed proof against an end record; at
-// maxProofFailures the record is deleted.
-func (s *Server) recordProofFailed(handle string, r *endRecord) {
-	s.mu.Lock()
-	defer s.unlock()
-	r.failures++
-	if r.failures >= maxProofFailures {
-		s.dropRecordLocked(handle, r)
-	}
 }
 
 // mark queues label on every recording of e's connection, if run started.
@@ -1200,20 +1272,6 @@ func (e *resumable) expire() {
 	e.rc.End(errConnEnded)
 }
 
-// proofFailed counts a failed proof against e and reports whether it reached
-// maxProofFailures. At the limit e's end is decided in the same critical
-// section: resume_refused leaves no record, and neither does a later expiry.
-func (s *Server) proofFailed(e *resumable) bool {
-	s.mu.Lock()
-	defer s.unlock()
-	e.failures++
-	if e.failures < maxProofFailures {
-		return false
-	}
-	e.endDecided = true
-	return true
-}
-
 // endAnswered ends e for a reason its resume stream already answered:
 // resume_lost or recording_required.
 func (s *Server) endAnswered(e *resumable, reason string) {
@@ -1239,13 +1297,11 @@ func (s *Server) serveConn(h *handler, e *resumable, id [16]byte, serial uint64,
 	defer func() { s.removeConn(e, h, stoppedBy) }()
 	defer func() {
 		if r := recover(); r != nil {
-			s.log("session: connection panic: %v", r)
+			s.log("session: connection panic: %s", panicDetail(r))
 		}
 	}()
 	handshake := time.AfterFunc(handshakeTimeout, func() { e.rc.End(errHandshakeTimeout) })
-	secret := &connSecret{}
-	defer secret.clear()
-	cfg, err := s.serverConfig(e.host, serial, secret, admitted, func(d time.Duration) { handshake.Reset(d) })
+	cfg, err := s.serverConfig(e.host, serial, admitted, func(d time.Duration) { handshake.Reset(d) })
 	if err != nil {
 		handshake.Stop()
 		s.log("session: %v", err)
@@ -1268,7 +1324,7 @@ func (s *Server) serveConn(h *handler, e *resumable, id [16]byte, serial uint64,
 		return
 	}
 	defer conn.Close()
-	s.run(h, conn, chans, reqs, &connAdmission{admission: admissionOf(conn.Permissions), sessionID: uuidText(id), clientAddr: clientAddr}, secret.password, e)
+	s.run(h, conn, chans, reqs, &connAdmission{Admission: admissionOf(conn.Permissions), sessionID: uuidText(id), clientAddr: clientAddr}, e)
 }
 
 // removeConn forgets an ended connection, gives an attached stream
@@ -1304,16 +1360,6 @@ func (s *Server) removeConn(e *resumable, h *handler, stoppedBy string) {
 	s.unregister(h)
 }
 
-// connSecret holds one connection's login password (a password login): set
-// by the keyboard-interactive step, copied into each channel's launcher
-// request, zeroed when the connection ends. The copy inside x/crypto's
-// answer strings cannot be zeroed.
-type connSecret struct {
-	password []byte
-}
-
-func (c *connSecret) clear() { clear(c.password) }
-
 // passwordPrompt is the one keyboard-interactive prompt of a password login.
 const passwordPrompt = "Windows password: "
 
@@ -1328,7 +1374,7 @@ const passwordPrompt = "Windows password: "
 // exists only after key possession is proven; root logs the login on with the
 // answer (HostContext.Logon). The agent zeroes its copy after the handoff; the
 // copy inside x/crypto's answer strings cannot be zeroed.
-func (s *Server) serverConfig(host HostContext, serial uint64, secret *connSecret, admitted *ssh.Certificate, rearmHandshake func(time.Duration)) (*ssh.ServerConfig, error) {
+func (s *Server) serverConfig(host HostContext, serial uint64, admitted *ssh.Certificate, rearmHandshake func(time.Duration)) (*ssh.ServerConfig, error) {
 	_, device, err := s.hostIdentity()
 	if err != nil {
 		return nil, err
@@ -1347,7 +1393,7 @@ func (s *Server) serverConfig(host HostContext, serial uint64, secret *connSecre
 				key = cert.Key
 			}
 			if !bytes.Equal(key.Marshal(), bound) {
-				return nil, refuseCert("a key other than the prelude's")
+				return nil, sessioncert.Refuse("a key other than the prelude's")
 			}
 			return &ssh.Permissions{}, nil
 		},
@@ -1357,7 +1403,7 @@ func (s *Server) serverConfig(host HostContext, serial uint64, secret *connSecre
 				s.log("session: userauth refused: %v", err)
 				return nil, err
 			}
-			perms := adm.permissions()
+			perms := permissionsOf(adm)
 			if !slices.Contains(s.cfg.PasswordLogins, meta.User()) {
 				return perms, nil
 			}
@@ -1370,10 +1416,15 @@ func (s *Server) serverConfig(host HostContext, serial uint64, secret *connSecre
 						return nil, err
 					}
 					if len(answers) != 1 || answers[0] == "" || len(answers[0]) > launcher.MaxPassword {
-						return nil, refuseCert("the password answer is empty or too long")
+						return nil, sessioncert.Refuse("the password answer is empty or too long")
 					}
-					secret.clear()
-					secret.password = []byte(answers[0])
+					password := []byte(answers[0])
+					err = host.Logon(password)
+					clear(password)
+					if err != nil {
+						s.log("session: password logon for %q refused: %v", meta.User(), err)
+						return nil, sessioncert.Refuse("the password logon was refused")
+					}
 					return perms, nil
 				},
 			}}
@@ -1386,9 +1437,9 @@ func (s *Server) serverConfig(host HostContext, serial uint64, secret *connSecre
 // admit verifies cert (refreshing the CA keys once for an unknown CA) and
 // applies the local config: the kind enabled and served by this build, the
 // login enabled, and a recording key that matches.
-func (s *Server) admit(cert *ssh.Certificate, user string, device Device, serial uint64) (*admission, error) {
-	adm, err := s.withCARefresh(cert, func() (*admission, error) {
-		return verifyCert(cert, user, s.caKeys(), device, serial, s.cfg.clock.Now())
+func (s *Server) admit(cert *ssh.Certificate, user string, device sessioncert.Device, serial uint64) (*sessioncert.Admission, error) {
+	adm, err := s.withCARefresh(cert, func() (*sessioncert.Admission, error) {
+		return sessioncert.Verify(cert, user, s.caKeys(), device, serial, s.cfg.clock.Now())
 	})
 	if err != nil {
 		return nil, err
@@ -1400,38 +1451,49 @@ func (s *Server) admit(cert *ssh.Certificate, user string, device Device, serial
 }
 
 // localRefusal applies the local config to a verified admission, fresh or
-// resume: the kind enabled and served by this build, the login enabled, and
-// a recording key that matches (refreshing the keys once on a mismatch).
-func (s *Server) localRefusal(adm *admission) error {
+// resume: configRefusal, then a recording key that matches (refreshing the
+// keys once on a mismatch).
+func (s *Server) localRefusal(adm *sessioncert.Admission) error {
+	if err := s.configRefusal(adm); err != nil {
+		return err
+	}
+	if adm.Rec != nil && !s.recordingKeyMatches(adm.Rec.PubSHA256) {
+		return sessioncert.Refuse("the recording key is not the held team key")
+	}
+	return nil
+}
+
+// configRefusal applies the local config rules that need no key refresh: the
+// kind enabled and served by this build, the login enabled, and no recording
+// of a desktop session.
+func (s *Server) configRefusal(adm *sessioncert.Admission) error {
 	switch {
 	case !s.kindEnabled(adm.Kind):
-		return refuseCert("kind %q is not enabled on this device", adm.Kind)
+		return sessioncert.Refuse("kind %q is not enabled on this device", adm.Kind)
 	case isDesktopKind(adm.Kind):
 		// The agent process dials the target: no login or launcher applies.
 		switch {
-		case adm.Login != desktopPrincipal:
-			return refuseCert("a desktop certificate names login %q", desktopPrincipal)
+		case adm.Login != sessioncert.DesktopPrincipal:
+			return sessioncert.Refuse("a desktop certificate names login %q", sessioncert.DesktopPrincipal)
 		case adm.Rec != nil:
-			return refuseCert("a desktop session is never recorded")
+			return sessioncert.Refuse("a desktop session is never recorded")
 		}
 		return nil
 	case adm.Kind != "terminal" && adm.Kind != "ssh" && adm.Kind != "files":
-		return refuseCert("kind %q is not served by this agent", adm.Kind)
+		return sessioncert.Refuse("kind %q is not served by this agent", adm.Kind)
 	case s.launcher == nil:
-		return refuseCert("this build serves no session")
+		return sessioncert.Refuse("this build serves no session")
 	case !slices.Contains(s.cfg.Logins, adm.Login):
-		return refuseCert("login %q is not enabled on this device", adm.Login)
-	case adm.Rec != nil && !s.recordingKeyMatches(adm.Rec.PubSHA256):
-		return refuseCert("the recording key is not the held team key")
+		return sessioncert.Refuse("login %q is not enabled on this device", adm.Login)
 	}
 	return nil
 }
 
 // withCARefresh runs verify, and once more after a CA key refresh when it
 // failed for a certificate signed by no held CA key.
-func (s *Server) withCARefresh(cert *ssh.Certificate, verify func() (*admission, error)) (*admission, error) {
+func (s *Server) withCARefresh(cert *ssh.Certificate, verify func() (*sessioncert.Admission, error)) (*sessioncert.Admission, error) {
 	adm, err := verify()
-	if err != nil && s.cfg.RefreshKeys != nil && !signedByCA(cert, s.caKeys()) {
+	if err != nil && s.cfg.RefreshKeys != nil && !sessioncert.SignedByCA(cert, s.caKeys()) {
 		ctx, cancel := s.keyRefreshContext()
 		if rerr := s.cfg.RefreshKeys(ctx); rerr != nil {
 			s.log("session: CA key refresh for an unknown CA key: %v", rerr)
@@ -1471,8 +1533,8 @@ func (s *Server) caKeys() []ed25519.PublicKey {
 	return s.cfg.CAKeys()
 }
 
-// permissions carries a into the connection's Permissions.
-func (a *admission) permissions() *ssh.Permissions {
+// permissionsOf carries a into the connection's Permissions.
+func permissionsOf(a *sessioncert.Admission) *ssh.Permissions {
 	ext := map[string]string{permKind: a.Kind, permSubject: a.Subject, permCert: base64.RawURLEncoding.EncodeToString(a.Cert),
 		permIdle: strconv.FormatInt(int64(a.Idle/time.Second), 10)}
 	if a.Rec != nil {
@@ -1501,12 +1563,12 @@ func (a *admission) permissions() *ssh.Permissions {
 
 // admissionOf reads the identity userauth stored; Login is the conn's user,
 // which userauth checked against the certificate's principal.
-func admissionOf(p *ssh.Permissions) *admission {
+func admissionOf(p *ssh.Permissions) *sessioncert.Admission {
 	ext := p.Extensions
-	a := &admission{Kind: ext[permKind], Subject: ext[permSubject]}
+	a := &sessioncert.Admission{Kind: ext[permKind], Subject: ext[permSubject]}
 	a.Cert, _ = base64.RawURLEncoding.DecodeString(ext[permCert])
 	if pol, ok := ext[permRecPol]; ok {
-		a.Rec = &certRec{Policy: pol, PubSHA256: ext[permRecPub]}
+		a.Rec = &sessioncert.Rec{Policy: pol, PubSHA256: ext[permRecPub]}
 	}
 	_, a.ForwardLocal = ext[permFwdLocal]
 	_, a.ForwardRemote = ext[permFwdRemote]
@@ -1514,9 +1576,9 @@ func admissionOf(p *ssh.Permissions) *admission {
 	_, a.Files.Upload = ext[permFilesUpload]
 	_, a.Clipboard.Copy = ext[permClipboardCopy]
 	_, a.Clipboard.Paste = ext[permClipboardPaste]
-	// permissions wrote a value checkCert accepted. A value that does not
-	// parse leaves Idle zero, which ends the connection at its first idle check.
-	a.Idle, _ = parseIdle(ext[permIdle])
+	// permissionsOf wrote a value sessioncert.Verify accepted; one that does not
+	// parse leaves Idle zero, and the first idle check ends the connection.
+	a.Idle, _ = sessioncert.ParseIdle(ext[permIdle])
 	return a
 }
 
@@ -1705,9 +1767,9 @@ type conn struct {
 	// re-arms the idle timer for the current admission's timeout.
 	readmitted chan struct{}
 	login      string
-	// password is a password login's password (connSecret), nil otherwise;
-	// each channel's launcher request gets its own copy.
-	password []byte
+	// launcherContext names the connection's admission in the holder of the
+	// device key (resumable.launcherContext); every launcher request carries it.
+	launcherContext string
 
 	lastActivity atomic.Int64
 
@@ -1739,7 +1801,7 @@ type conn struct {
 // stream it admitted, in UUID text form; each recording a channel opens
 // names that id, which the edge attests together with the certificate.
 type connAdmission struct {
-	*admission
+	*sessioncert.Admission
 	sessionID string
 	// clientAddr is the client's `ip:port` from the stream's notice, empty
 	// when unknown; every launcher request of the connection carries it.
@@ -1772,14 +1834,14 @@ func (c *conn) readmit(a *connAdmission) bool {
 		return true
 	}
 	c.fwd.closeDisallowed(conns, listeners, client)
-	// An SFTP channel's file server holds the access it started with; one the
-	// new admission no longer covers ends (a channel starting now sees the new
-	// admission at its hand-off instead). Its recording gets the reason as a
-	// marker before the end. The end runs apart from this resume, whose stream
-	// is not installed yet: the reason's stderr write waits on the send buffer.
+	// An SFTP channel's file server keeps the access it started with, so one
+	// the new admission does not cover ends; a channel starting now sees the
+	// new admission at its hand-off. Its recording gets the reason as a marker
+	// first. The end runs apart from this resume, whose stream is not installed
+	// yet: the reason's stderr write waits on the send buffer.
 	for _, ch := range channels {
 		ch.mu.Lock()
-		narrowed := !ch.stopped.Load() && ch.kind == launcher.KindSFTP && !a.Files.covers(ch.files)
+		narrowed := !ch.stopped.Load() && ch.kind == launcher.KindSFTP && !a.Files.Covers(ch.files)
 		rec := ch.rec
 		ch.mu.Unlock()
 		if narrowed {
@@ -1831,8 +1893,8 @@ func (c *conn) fail(reason string) {
 // forwards, writes the reason to every open channel's stderr (a detached conn
 // is dropped first, so nothing waits for a stream; the writes are bounded by
 // endWriteTimeout), closes the connection and joins the channels and forwards.
-func (s *Server) run(h *handler, sc *ssh.ServerConn, chans <-chan ssh.NewChannel, reqs <-chan *ssh.Request, adm *connAdmission, password []byte, e *resumable) {
-	c := &conn{s: s, login: sc.User(), password: password, readmitted: make(chan struct{}, 1),
+func (s *Server) run(h *handler, sc *ssh.ServerConn, chans <-chan ssh.NewChannel, reqs <-chan *ssh.Request, adm *connAdmission, e *resumable) {
+	c := &conn{s: s, login: sc.User(), launcherContext: e.launcherContext, readmitted: make(chan struct{}, 1),
 		channels: map[*channel]struct{}{}, allClosed: make(chan struct{}, 1), failed: make(chan string, 1)}
 	var wg sync.WaitGroup
 	c.fwd = newForwarder(c, sc, &wg)

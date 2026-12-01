@@ -28,10 +28,12 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/localport/agent/internal/sessioncert"
 )
 
-// golden returns a PDU of testdata/rdcleanpath.golden, encoded by
-// ironrdp-rdcleanpath (testdata/rdcleanpath).
+// golden returns a PDU of testdata/rdcleanpath.golden, the output of the
+// IronRDP program in testdata/rdcleanpath.
 func golden(t *testing.T, name string) []byte {
 	t.Helper()
 	b, err := os.ReadFile("testdata/rdcleanpath.golden")
@@ -62,8 +64,8 @@ var (
 	x224Request = []byte{0x03, 0x00, 0x00, 0x13, 0x0e, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00}
 	// x224Failure is a Connection Confirm with RDP_NEG_FAILURE HYBRID_REQUIRED_BY_SERVER.
 	x224Failure = []byte{0x03, 0x00, 0x00, 0x13, 0x0e, 0xd0, 0x00, 0x00, 0x12, 0x34, 0x00, rdpNegFailure, 0x00, 0x08, 0x00, 0x05, 0x00, 0x00, 0x00}
-	// x224NoNegotiation is a Connection Confirm with no negotiation
-	// structure: Standard RDP Security.
+	// x224NoNegotiation is a Connection Confirm without a negotiation
+	// structure, which selects Standard RDP Security.
 	x224NoNegotiation = []byte{0x03, 0x00, 0x00, 0x0b, 0x06, 0xd0, 0x00, 0x00, 0x12, 0x34, 0x00}
 )
 
@@ -311,7 +313,7 @@ func rdpFixture(t *testing.T, addr string, edit func(*ServerConfig)) *sshFixture
 
 func (f *sshFixture) rdpOpts() certOpts {
 	o := f.defaults()
-	o.kind, o.login = "rdp", desktopPrincipal
+	o.kind, o.login = "rdp", sessioncert.DesktopPrincipal
 	return o
 }
 
@@ -736,8 +738,7 @@ func TestDesktopClientEOFDuringHandshake(t *testing.T) {
 	})
 }
 
-// extPSKKeyExchangeModes is the TLS psk_key_exchange_modes extension
-// (RFC 8446 4.2.9).
+// extPSKKeyExchangeModes is the psk_key_exchange_modes extension, RFC 8446 4.2.9.
 const extPSKKeyExchangeModes = 45
 
 // tls13Target answers the X.224 request with a CredSSP confirm and runs a

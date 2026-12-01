@@ -11,6 +11,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/localport/agent/internal/launcher"
 )
 
 // Bindings x/sys/windows does not carry.
@@ -278,6 +280,45 @@ func passwordLogonToken(l login, password []byte) (windows.Token, error) {
 	}
 	return primaryToken(token)
 }
+
+// PasswordLogon is the launcher's logon function (launcher.Server.Logon):
+// it logs name on with password through LogonUser, NETWORK_CLEARTEXT as
+// Win32-OpenSSH does, and returns the primary token. A logon the OS refuses
+// for the account or password is launcher.CodeAccountRefused. password is
+// zeroed on every path.
+func PasswordLogon(name string, password []byte) (launcher.LogonToken, error) {
+	l, err := parseLogin(name)
+	if err != nil {
+		clear(password)
+		return nil, fmt.Errorf("%w: %w", launcher.Refusal(launcher.CodeAccountRefused), err)
+	}
+	t, err := passwordLogonToken(l, password)
+	if errors.Is(err, errAccount) {
+		return nil, fmt.Errorf("%w: %w", launcher.Refusal(launcher.CodeAccountRefused), err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return logonToken{t}, nil
+}
+
+// logonToken is a password logon's primary token as the launcher holds it.
+type logonToken struct{ t windows.Token }
+
+// Duplicate returns an inheritable primary token for one helper start, as
+// the explicit inheritance list requires (PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+// takes inheritable handles only).
+func (l logonToken) Duplicate() (uintptr, error) {
+	sa := windows.SecurityAttributes{InheritHandle: 1}
+	sa.Length = uint32(unsafe.Sizeof(sa))
+	var p windows.Token
+	if err := windows.DuplicateTokenEx(l.t, windows.MAXIMUM_ALLOWED, &sa, windows.SecurityImpersonation, windows.TokenPrimary, &p); err != nil {
+		return 0, err
+	}
+	return uintptr(p), nil
+}
+
+func (l logonToken) Close() error { return l.t.Close() }
 
 // primaryToken duplicates t as a primary token and closes t.
 func primaryToken(t windows.Token) (windows.Token, error) {

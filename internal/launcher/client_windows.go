@@ -100,12 +100,10 @@ func (c Client) OpenMonitor(ctx context.Context) (*Monitor, error) {
 // answer. channel must be nil: Windows passes the channel by name. A refusal
 // is a *RefusalError.
 func (c Client) Start(ctx context.Context, req Request, channel *os.File) (*Session, error) {
-	defer clear(req.Password)
 	if channel != nil {
 		return nil, errors.New("launcher: Windows passes the session channel by pipe name")
 	}
 	req.V = Version
-	req.HasPassword = len(req.Password) > 0
 	if req.Kind != KindProbe && req.Pipe == "" {
 		return nil, Refusal(CodeBadRequest)
 	}
@@ -118,11 +116,7 @@ func (c Client) Start(ctx context.Context, req Request, channel *os.File) (*Sess
 	if err != nil {
 		return nil, err
 	}
-	err = writeMessage(conn, req)
-	if err == nil && req.HasPassword {
-		err = writeSecret(conn, req.Password)
-	}
-	if err != nil {
+	if err := writeMessage(conn, req); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}

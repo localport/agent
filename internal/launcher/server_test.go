@@ -21,6 +21,7 @@ import (
 
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/identity"
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 // TestMain runs this test binary as a fake helper when the launcher starts it
@@ -114,6 +115,10 @@ func serve(t *testing.T, uid uint32, load func() (*config.LocalConfig, error), e
 	for _, edit := range edits {
 		edit(s)
 	}
+	// Set before Serve, which keeps it, so admitted can register admissions
+	// without racing the serving goroutine. A start needs one: give such a
+	// server keys (withKeys).
+	s.monitor = serverMonitor(s.Keys, s.Holder, s.Log)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(ctx, ln) }()
@@ -134,7 +139,15 @@ func ctx(t *testing.T) context.Context {
 }
 
 func terminalRequest(login string) Request {
-	return Request{Kind: KindTerminal, Device: testDevice, Login: login, Cols: 80, Rows: 24, Term: "xterm-256color"}
+	return Request{Kind: KindTerminal, Device: testDevice, Login: login, Cols: 80, Rows: 24, Term: "xterm-256color", Context: testContextName}
+}
+
+// admitted registers an admission on s's monitor for req's login that allows
+// every helper kind, and returns req naming it.
+func admitted(s *Server, req Request) Request {
+	req.Context = s.monitor.admit(&sessioncert.Admission{Kind: "ssh", Login: req.Login,
+		Files: sessioncert.FilesAccess{Download: true, Upload: true}, ForwardLocal: true}, req.Device)
+	return req
 }
 
 func TestProbeAnswersTheAgentAccount(t *testing.T) {
@@ -200,13 +213,13 @@ func TestRequestWithTwoDescriptorsIsRefused(t *testing.T) {
 }
 
 func TestStartRelaysTheHelpersChannel(t *testing.T) {
-	c, _ := serve(t, uint32(os.Getuid()), testConfig(t, config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal}, Logins: []string{"pi"}}))
+	c, s := serve(t, uint32(os.Getuid()), testConfig(t, config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal}, Logins: []string{"pi"}}), withKeys(&testKeys{}))
 	ours, theirs, err := SocketPair()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ours.Close()
-	sess, err := c.Start(ctx(t), terminalRequest("pi"), theirs)
+	sess, err := c.Start(ctx(t), admitted(s, terminalRequest("pi")), theirs)
 	theirs.Close()
 	if err != nil {
 		t.Fatalf("Start: %v", err)
@@ -266,7 +279,7 @@ func TestRevocationEndsGrantedSessions(t *testing.T) {
 	ticks := make(chan time.Time)
 	var r *revocation
 	var ends atomic.Int32
-	c, _ := serve(t, uint32(os.Getuid()), testConfig(t, config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal, config.CapabilityFiles}, Logins: []string{"granted"}}),
+	c, srv := serve(t, uint32(os.Getuid()), testConfig(t, config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal, config.CapabilityFiles}, Logins: []string{"granted"}}),
 		func(s *Server) {
 			s.FullDiskAccess = func() string {
 				v := reading.Load().(string)
@@ -278,12 +291,12 @@ func TestRevocationEndsGrantedSessions(t *testing.T) {
 			r = fakeTicks(s, ticks)
 			end := r.end
 			r.end = func() { ends.Add(1); end() }
-		})
+		}, withKeys(&testKeys{}))
 	exec := Request{Kind: KindExec, Device: testDevice, Login: "granted", Command: "id"}
 	var channels []*os.File
 	sftp := Request{Kind: KindSFTP, Device: testDevice, Login: "granted"}
 	for _, req := range []Request{terminalRequest("granted"), exec, sftp} {
-		sess, ch := startOn(t, c, req)
+		sess, ch := startOn(t, c, admitted(srv, req))
 		if sess.FullDiskAccess != FullDiskAccessGranted {
 			t.Fatalf("%s started with reading %q", req.Kind, sess.FullDiskAccess)
 		}
@@ -351,15 +364,26 @@ func TestStartRefusesWhatTheConfigDoesNotEnable(t *testing.T) {
 		{"the session account is no device's own login", config.LocalDevice{Enable: terminal, Logins: []string{SessionAccount}}, terminalRequest(SessionAccount), CodeLoginNotEnabled},
 		{"helper refusal", config.LocalDevice{Enable: terminal, Logins: []string{"refuse"}}, terminalRequest("refuse"), CodeAccountRefused},
 		{"helper refusal after the request read bound", config.LocalDevice{Enable: terminal, Logins: []string{"slow-refuse"}}, terminalRequest("slow-refuse"), CodeAccountRefused},
+		// The admission checks come first: these devices allow the start.
+		{"no admission of that name", config.LocalDevice{Enable: terminal, Logins: []string{"pi"}}, terminalRequest("pi"), CodeContextUnknown},
+		{"admitted for another login", config.LocalDevice{Enable: terminal, Logins: []string{"pi"}}, terminalRequest("pi"), CodeNotAdmitted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, _ := serve(t, uint32(os.Getuid()), testConfig(t, tc.device))
+			c, s := serve(t, uint32(os.Getuid()), testConfig(t, tc.device), withKeys(&testKeys{}))
 			ours, theirs, err := SocketPair()
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer ours.Close()
-			_, err = c.Start(ctx(t), tc.req, theirs)
+			req := tc.req
+			switch tc.code {
+			case CodeContextUnknown:
+			case CodeNotAdmitted:
+				req.Context = admitted(s, terminalRequest("bob")).Context
+			default:
+				req = admitted(s, req)
+			}
+			_, err = c.Start(ctx(t), req, theirs)
 			theirs.Close()
 			if got := CodeOf(err); got != tc.code {
 				t.Fatalf("Start = %v, want code %s", err, tc.code)
@@ -421,7 +445,7 @@ func TestAuthorizeFullDiskAccess(t *testing.T) {
 // A forward request (the networking helper) needs forwarding enabled, not just
 // terminal, and carries no terminal, command or environment.
 func TestAuthorizeForwardRequests(t *testing.T) {
-	fwd := Request{V: Version, Kind: KindForward, Device: terminalRequest("pi").Device, Login: "pi"}
+	fwd := Request{V: Version, Kind: KindForward, Device: terminalRequest("pi").Device, Login: "pi", Context: testContextName}
 	if err := fwd.Validate(); err != nil {
 		t.Fatalf("validate: %v", err)
 	}
@@ -453,7 +477,7 @@ func TestRequestValidation(t *testing.T) {
 	if err := ok.Validate(); err != nil {
 		t.Fatalf("valid request: %v", err)
 	}
-	for _, v := range []int{0, Version - 1, Version + 1} {
+	for _, v := range []int{0, Version + 1} {
 		r := ok
 		r.V = v
 		if CodeOf(r.Validate()) != CodeVersionMismatch {
@@ -562,7 +586,7 @@ func TestRequestValidation(t *testing.T) {
 
 // An unknown field or trailing data in a request is refused.
 func TestDecodeRequestIsStrict(t *testing.T) {
-	for _, body := range []string{`{"v":2,"kind":"probe","env":"X"}`, `{"v":2,"kind":"probe"} {}`} {
+	for _, body := range []string{`{"v":1,"kind":"probe","env":"X"}`, `{"v":1,"kind":"probe"} {}`} {
 		if _, err := decodeRequest([]byte(body)); CodeOf(err) != CodeBadRequest {
 			t.Errorf("%s: %v, want bad_request", body, err)
 		}

@@ -14,15 +14,12 @@ import (
 	"io"
 	"net"
 
-	"github.com/localport/agent/internal/prelude"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/localport/agent/internal/prelude"
 )
 
-const (
-	resumeTokenLabel = "localport-resume-v1"
-	// maxProofFailures failed resume proofs end the connection resume_refused.
-	maxProofFailures = 3
-)
+const resumeTokenLabel = "localport-resume-v1"
 
 // Close reasons of a resumable connection and refusal codes of a resume.
 const (
@@ -34,6 +31,10 @@ const (
 	// prelude.StatusEnded; its Reason is the connection's end reason.
 	CloseResumeEnded = "resume_ended"
 )
+
+// ErrProofReplyUnverified means a proof reply's MAC does not verify with the
+// resume token; none of its fields are used.
+var ErrProofReplyUnverified = errors.New("session prelude: the agent's proof reply does not verify with the resume token")
 
 // maxEndReasonLen bounds an end reason a client accepts from a proof reply.
 const maxEndReasonLen = 64
@@ -205,9 +206,6 @@ func Hello(stream io.ReadWriter, signer ssh.Signer, hostKey ssh.PublicKey) (*Cli
 		return nil, err
 	}
 	hello := prelude.Hello{Version: prelude.Version, ClientKey: priv.PublicKey().Bytes(), Cert: cert.Marshal()}
-	if hello.Sig, err = signPrelude(signer, prelude.ClientSigContext, prelude.Transcript(hello.NoSig())); err != nil {
-		return nil, err
-	}
 	if err := writePrelude(stream, hello); err != nil {
 		return nil, err
 	}
@@ -218,15 +216,29 @@ func Hello(stream io.ReadWriter, signer ssh.Signer, hostKey ssh.PublicKey) (*Cli
 	if err := statusError(reply.Status); err != nil {
 		return nil, err
 	}
-	if len(reply.Handle) != prelude.HandleLen {
+	if len(reply.Handle) != prelude.HandleLen || len(reply.Nonce) != prelude.NonceLen {
 		return nil, prelude.ErrMalformed
 	}
 	if !bytes.Equal(reply.HostKey, hostKey.Marshal()) {
 		return nil, presentedKeyError(reply.HostKey)
 	}
-	th := prelude.Transcript(hello.NoSig(), reply.NoSig())
+	th := prelude.FirstTranscript(hello, reply)
 	if !verifyPrelude(hostKey, prelude.AgentSigContext, th, reply.Sig) {
 		return nil, errors.New("session prelude: the agent's signature does not verify with the pinned host key")
+	}
+	finish := prelude.Finish{}
+	if finish.Sig, err = signPrelude(signer, prelude.ClientSigContext, th); err != nil {
+		return nil, err
+	}
+	if err := writePrelude(stream, finish); err != nil {
+		return nil, err
+	}
+	var admitted prelude.FinishReply
+	if err := readPrelude(stream, &admitted); err != nil {
+		return nil, err
+	}
+	if err := statusError(admitted.Status); err != nil {
+		return nil, err
 	}
 	token, err := resumeToken(priv, reply.AgentKey, th)
 	if err != nil {
@@ -277,16 +289,17 @@ func (c *ClientResumable) resume(stream io.ReadWriter, signer ssh.Signer, closeC
 	if len(reply.AgentKey) != 32 || !verifyPrelude(c.hostKey, prelude.AgentSigContext, th, reply.Sig) {
 		return 0, errors.New("session prelude: the agent's resume signature does not verify with the pinned host key")
 	}
-	if !closeConn && !c.Conn.CanResumeFrom(reply.Position) {
-		c.Conn.End(ErrResumeLost)
-		return 0, &ResumeError{Code: CloseResumeLost}
-	}
 	if err := writePrelude(stream, prelude.Proof{Proof: resumeProof(c.token, th)}); err != nil {
 		return 0, err
 	}
 	var done prelude.ProofReply
 	if err := readPrelude(stream, &done); err != nil {
 		return 0, err
+	}
+	// Only the agent holding the token makes this MAC; nothing in the reply
+	// is acted on before it verifies.
+	if !hmac.Equal(done.MAC, prelude.ProofReplyMAC(c.token, th, done)) {
+		return 0, ErrProofReplyUnverified
 	}
 	if done.Status == prelude.StatusEnded {
 		c.Conn.End(ErrResumeLost)
@@ -295,7 +308,14 @@ func (c *ClientResumable) resume(stream io.ReadWriter, signer ssh.Signer, closeC
 	if err := statusError(done.Status); err != nil {
 		return 0, err
 	}
-	return reply.Position, nil
+	// The agent installed this stream on its side; a position outside this
+	// end's buffer loses the connection, which the agent ends at its detach
+	// timeout once the stream closes.
+	if !closeConn && !c.Conn.CanResumeFrom(done.Position) {
+		c.Conn.End(ErrResumeLost)
+		return 0, &ResumeError{Code: CloseResumeLost}
+	}
+	return done.Position, nil
 }
 
 // readClientPrelude reads a stream's first prelude message, a hello or a

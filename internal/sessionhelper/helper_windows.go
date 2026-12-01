@@ -46,7 +46,12 @@ func Run(log func(string, ...any)) int {
 		log("sessionhelper: read the request: %v", err)
 		return 1
 	}
-	defer clear(req.Password)
+	// The helper owns the inherited logon token from here, on every path.
+	var token windows.Token
+	if req.Token != 0 {
+		token = windows.Token(req.Token)
+		defer token.Close()
+	}
 	refuse := func(code string, err error) int {
 		log("sessionhelper: %s for %q: %v", code, req.Login, err)
 		_ = launcher.WriteHelperReply(os.Stdout, launcher.HelperReply{Refused: code})
@@ -74,19 +79,15 @@ func Run(log func(string, ...any)) int {
 	if err != nil {
 		return refuse(launcher.CodeAccountUnavailable, err)
 	}
-	var token windows.Token
-	if len(req.Password) > 0 {
-		token, err = passwordLogonToken(l, req.Password)
-	} else {
-		token, err = s4uLogonToken(l)
-	}
-	if err != nil {
-		if errors.Is(err, errAccount) {
-			return refuse(launcher.CodeAccountRefused, err)
+	if token == 0 {
+		if token, err = s4uLogonToken(l); err != nil {
+			if errors.Is(err, errAccount) {
+				return refuse(launcher.CodeAccountRefused, err)
+			}
+			return refuse(launcher.CodeInternal, err)
 		}
-		return refuse(launcher.CodeInternal, err)
+		defer token.Close()
 	}
-	defer token.Close()
 	// A first logon or a roaming profile can take minutes to load: the
 	// launcher extends its start bound once on this message.
 	if err := launcher.WriteHelperProgress(os.Stdout, launcher.ProgressProfile); err != nil {

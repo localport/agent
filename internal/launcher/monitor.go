@@ -5,15 +5,18 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -24,7 +27,22 @@ import (
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/prelude"
 	"github.com/localport/agent/internal/recording"
+	"github.com/localport/agent/internal/sessioncert"
 )
+
+// LogonToken is the token of a Windows password logon, held by the launcher
+// for one admission until its context ends.
+type LogonToken interface {
+	// Duplicate returns a new inheritable primary token handle for one helper
+	// start; the caller closes it once the helper started.
+	Duplicate() (uintptr, error)
+	Close() error
+}
+
+// LogonFunc logs login on with password (Windows LogonUser) and returns its
+// token. A logon the OS refuses for the account or password is
+// Refusal(CodeAccountRefused). The caller zeroes password.
+type LogonFunc func(login string, password []byte) (LogonToken, error)
 
 // KeyHolder gives the monitor's signing service the device's keys. Every
 // key is a P-256 ECDSA key.
@@ -33,6 +51,9 @@ type KeyHolder interface {
 	// awaits promotion, a pending one, whose certificate's SPKIHash is spki
 	// (32 bytes), or Refusal(CodeKeyUnknown) when none is held.
 	Key(spki []byte) (HeldKey, error)
+	// CAKeys returns the session CA keys of ref's held key set, which a
+	// connection's certificate must be signed by to be admitted.
+	CAKeys(ref identity.Ref) ([]ed25519.PublicKey, error)
 }
 
 // HeldKey is one held credential: its key, its certificate, the identity
@@ -79,6 +100,8 @@ type monitorService struct {
 	store *StoreHolder
 	clock monitorClock
 	log   func(format string, args ...any)
+	// logon serves logon requests; nil refuses them CodeUnsupportedKind.
+	logon LogonFunc
 
 	mu sync.Mutex
 	// live holds the open monitor connections; closed is set by shutdown,
@@ -88,6 +111,18 @@ type monitorService struct {
 	closed   bool
 	drained  chan struct{}
 	contexts int
+	// admitted holds every admitted open context by the name its admit
+	// answered with; a helper start names one (Request.Context).
+	admitted map[string]*admission
+}
+
+// admission is an admitted context's certificate admission, the device whose
+// key admitted it (an identity.Ref string, as Request.Device names it) and,
+// after a logon, its token. All change only under monitorService.mu.
+type admission struct {
+	adm    *sessioncert.Admission
+	device string
+	token  LogonToken
 }
 
 func newMonitorService(keys KeyHolder, log func(format string, args ...any)) *monitorService {
@@ -193,10 +228,110 @@ func (s *monitorService) takeContext() bool {
 	return true
 }
 
-func (s *monitorService) releaseContext() {
+// releaseContext frees cc's launcher-wide context slot, drops its admission,
+// so no helper starts on it after its end, and closes its logon token.
+func (s *monitorService) releaseContext(cc *connContext) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.contexts--
-	s.mu.Unlock()
+	if cc.admitted == "" {
+		return
+	}
+	if a := s.admitted[cc.admitted]; a != nil && a.token != nil {
+		if err := a.token.Close(); err != nil {
+			s.log("launcher monitor: close a logon token: %v", err)
+		}
+	}
+	delete(s.admitted, cc.admitted)
+}
+
+// admit records adm for device under a new unguessable name it returns.
+func (s *monitorService) admit(adm *sessioncert.Admission, device string) string {
+	var name [16]byte
+	_, _ = rand.Read(name[:]) // crypto/rand.Read never returns an error
+	ref := hex.EncodeToString(name[:])
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.admitted == nil {
+		s.admitted = make(map[string]*admission)
+	}
+	s.admitted[ref] = &admission{adm: adm, device: device}
+	return ref
+}
+
+// admittedLogin is the login of the admission named ref; ok is false when
+// none has that name.
+func (s *monitorService) admittedLogin(ref string) (login string, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.admitted[ref]
+	if !ok {
+		return "", false
+	}
+	return a.adm.Login, true
+}
+
+// holdToken gives the admission named ref its logon token. It reports false,
+// leaving token to the caller, when no admission has that name.
+func (s *monitorService) holdToken(ref string, token LogonToken) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.admitted[ref]
+	if ok {
+		a.token = token
+	}
+	return ok
+}
+
+// checkStart refuses a helper start its named admission does not allow:
+// CodeContextUnknown when s is nil or no open context has that name (its end
+// was recorded first, or another root admitted it), CodeNotAdmitted when it
+// names another device than the one whose key admitted the connection, or a
+// login, kind or file access outside the admitted certificate's. For an
+// admission with a logon token it returns a duplicate the caller owns, made
+// under the lock releaseContext closes the token under, so a start racing the
+// end gets a valid copy or a refusal.
+func (s *monitorService) checkStart(req Request) (token uintptr, err error) {
+	if s == nil {
+		return 0, Refusal(CodeContextUnknown)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.admitted[req.Context]
+	switch {
+	case !ok:
+		return 0, Refusal(CodeContextUnknown)
+	case req.Device != a.device, !admitsStart(a.adm, req):
+		return 0, Refusal(CodeNotAdmitted)
+	case a.token == nil:
+		return 0, nil
+	}
+	if token, err = a.token.Duplicate(); err != nil {
+		return 0, fmt.Errorf("duplicate the logon token: %w", err)
+	}
+	return token, nil
+}
+
+// admitsStart reports whether adm allows req: the certificate's login, a
+// helper kind its kind serves (terminal: a terminal; files: sftp; ssh: a
+// terminal, a command, sftp, and the forward server when it allows a
+// forward), and for sftp no file access beyond the certificate's.
+func admitsStart(adm *sessioncert.Admission, req Request) bool {
+	if req.Login != adm.Login {
+		return false
+	}
+	switch req.Kind {
+	case KindTerminal:
+		return adm.Kind == "terminal" || adm.Kind == "ssh"
+	case KindExec:
+		return adm.Kind == "ssh"
+	case KindSFTP:
+		return (adm.Kind == "ssh" || adm.Kind == "files") &&
+			adm.Files.Covers(sessioncert.FilesAccess{Download: req.FilesDownload, Upload: req.FilesUpload})
+	case KindForward:
+		return adm.Kind == "ssh" && (adm.ForwardLocal || adm.ForwardRemote)
+	}
+	return false
 }
 
 // monitorStream is a monitor connection's transport.
@@ -228,7 +363,15 @@ func (s *monitorService) serve(ctx context.Context, conn monitorStream) {
 		case err != nil:
 			return
 		}
-		reply, err := c.handle(req)
+		var password []byte
+		if req.Logon != nil {
+			if password, err = readLogonPassword(conn); err != nil {
+				s.log("launcher monitor: logon password trailer: %v; closing the connection", err)
+				return
+			}
+		}
+		reply, err := c.handle(req, password)
+		clear(password)
 		if err != nil {
 			s.log("%v; closing the connection", err)
 			return
@@ -262,23 +405,36 @@ type monitorConn struct {
 	last    uint32
 }
 
-// connContext is one SSH connection's signing state.
+// connContext is one SSH connection's signing and admission state. The
+// prelude timer (stopIdle) runs from the open, restarts at the hello reply's
+// nonce and stops at admission.
 type connContext struct {
 	key      []byte
 	stopIdle func() bool
-	// used is set by the first signature request; until then the idle timer
-	// runs.
-	used        bool
+	// helloSigned is set by the hello reply, which records the client's
+	// certificate and the transcript its finish must sign.
 	helloSigned bool
 	handle      []byte
+	cert        *ssh.Certificate
+	transcript  []byte
+	// admitTried is set by the first admit: a context takes one.
+	admitTried bool
+	// admitted names the admission once the finish and certificate verified;
+	// empty until then.
+	admitted string
 	// sessionID is the SSH session id: the first host signature's hash.
 	sessionID []byte
+	// loggedOn is set by the logon that gave the admission its token.
+	loggedOn bool
 }
 
-// handle answers one request. An error ends the connection.
-func (c *monitorConn) handle(req MonitorRequest) (MonitorReply, error) {
+// handle answers one request; password is a logon request's trailer. An
+// error ends the connection.
+func (c *monitorConn) handle(req MonitorRequest, password []byte) (MonitorReply, error) {
 	s := c.svc
 	switch {
+	case req.Logon != nil:
+		return s.answer(nil, c.logon(*req.Logon, password))
 	case req.OpenContext != nil:
 		return c.openContext(req.OpenContext.Key)
 	case req.EndContext != nil:
@@ -286,7 +442,19 @@ func (c *monitorConn) handle(req MonitorRequest) (MonitorReply, error) {
 	case req.Host != nil:
 		return s.answer(c.signHost(*req.Host))
 	case req.HelloReply != nil:
-		return s.answer(c.signHelloReply(*req.HelloReply))
+		nonce, sig, err := c.signHelloReply(*req.HelloReply)
+		reply, err := s.answer(sig, err)
+		if reply.Refused == nil {
+			reply.Nonce = nonce
+		}
+		return reply, err
+	case req.Admit != nil:
+		ref, err := c.admit(*req.Admit)
+		reply, err := s.answer(nil, err)
+		if reply.Refused == nil {
+			reply.Admitted = ref
+		}
+		return reply, err
 	case req.ResumeReply != nil:
 		return s.answer(c.signResumeReply(*req.ResumeReply))
 	case req.TLS != nil:
@@ -514,18 +682,25 @@ func (c *monitorConn) openContext(key []byte) (MonitorReply, error) {
 	return MonitorReply{Context: id}, nil
 }
 
-// expire ends context id when it is still cc and has had no signature
-// request, and keeps id as expired until the agent ends it.
+// expire ends context id when it is still cc and not admitted, and keeps id
+// as expired until the agent ends it.
 func (c *monitorConn) expire(id uint32, cc *connContext) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.contexts[id] != cc || cc.used {
+	if c.contexts[id] != cc || cc.admitted != "" {
 		return
 	}
 	delete(c.contexts, id)
 	c.expired[id] = struct{}{}
-	c.svc.releaseContext()
-	c.svc.log("launcher monitor: context %d ended: no signature request within %v", id, contextIdleTimeout)
+	c.svc.releaseContext(cc)
+	c.svc.log("launcher monitor: context %d ended: not admitted within %v", id, contextIdleTimeout)
+}
+
+// restartPrelude restarts context id's prelude timer, from the hello
+// reply's nonce. Call with c.mu held.
+func (c *monitorConn) restartPrelude(id uint32, cc *connContext) {
+	cc.stopIdle()
+	cc.stopIdle = c.svc.clock.AfterFunc(contextIdleTimeout, func() { c.expire(id, cc) })
 }
 
 // endContext ends context id at the agent's report or acknowledges its expiry.
@@ -542,7 +717,7 @@ func (c *monitorConn) endContext(id uint32) error {
 	}
 	cc.stopIdle()
 	delete(c.contexts, id)
-	c.svc.releaseContext()
+	c.svc.releaseContext(cc)
 	return nil
 }
 
@@ -556,7 +731,7 @@ func (c *monitorConn) close() {
 	for id, cc := range c.contexts {
 		cc.stopIdle()
 		delete(c.contexts, id)
-		c.svc.releaseContext()
+		c.svc.releaseContext(cc)
 	}
 	clear(c.expired)
 }
@@ -572,10 +747,6 @@ func (c *monitorConn) use(id uint32) (*connContext, error) {
 		}
 		return nil, fmt.Errorf("%w: request on context %d, which is not open", errMonitorFatal, id)
 	}
-	if !cc.used {
-		cc.used = true
-		cc.stopIdle()
-	}
 	return cc, nil
 }
 
@@ -588,10 +759,10 @@ func (c *monitorConn) hostSigner(cc *connContext) (ssh.Signer, error) {
 	return ssh.NewSignerFromSigner(k.Signer)
 }
 
-// signHost signs an exchange hash on its context, after the hello reply. The
-// first latches the session id; later ones are rekeys, signed while the
-// context is open with no count or rate bound, as OpenSSH's privsep monitor
-// signs them.
+// signHost signs an exchange hash on its context, once admitted: the prelude
+// admits a connection before its SSH handshake starts. The first latches the
+// session id; later ones are rekeys, signed while the context is open with no
+// count or rate bound, as OpenSSH's privsep monitor signs them.
 func (c *monitorConn) signHost(r HostSign) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -599,8 +770,8 @@ func (c *monitorConn) signHost(r HostSign) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !cc.helloSigned {
-		return nil, fmt.Errorf("%w: host signature before the hello reply on context %d", errMonitorFatal, r.Context)
+	if cc.admitted == "" {
+		return nil, fmt.Errorf("%w: host signature before admission on context %d", errMonitorFatal, r.Context)
 	}
 	if len(r.Data) != sha256.Size {
 		return nil, Refusal(CodeBadInput)
@@ -619,34 +790,153 @@ func (c *monitorConn) signHost(r HostSign) ([]byte, error) {
 	return ssh.Marshal(sig), nil
 }
 
-// signHelloReply signs a context's one hello reply: the transcript of the
-// client hello and a StatusOK reply under the context's host key.
-func (c *monitorConn) signHelloReply(r HelloReplySign) ([]byte, error) {
+// signHelloReply makes a context's one hello reply: it draws the nonce and
+// signs the transcript of the client hello and a StatusOK reply under the
+// context's host key, records the certificate and transcript the finish must
+// match, and restarts the prelude timer.
+func (c *monitorConn) signHelloReply(r HelloReplySign) (nonce, sig []byte, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	cc, err := c.use(r.Context)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if cc.helloSigned {
-		return nil, fmt.Errorf("%w: second hello reply on context %d", errMonitorFatal, r.Context)
+		return nil, nil, fmt.Errorf("%w: second hello reply on context %d", errMonitorFatal, r.Context)
 	}
 	hello, _, err := parseClientPrelude(r.Client)
 	if err != nil || hello == nil || len(r.AgentKey) != prelude.KeyLen || len(r.Handle) != prelude.HandleLen {
-		return nil, Refusal(CodeBadInput)
+		return nil, nil, Refusal(CodeBadInput)
+	}
+	cert, err := parseClientCert(hello.Cert)
+	if err != nil {
+		return nil, nil, err
 	}
 	signer, err := c.hostSigner(cc)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	reply := prelude.HelloReply{Status: prelude.StatusOK, AgentKey: r.AgentKey, Handle: r.Handle, HostKey: signer.PublicKey().Marshal()}
-	sig, err := signPrelude(signer, prelude.Transcript(hello.NoSig(), reply.NoSig()))
-	if err != nil {
-		return nil, err
+	nonce = make([]byte, prelude.NonceLen)
+	_, _ = rand.Read(nonce) // crypto/rand.Read never returns an error
+	reply := prelude.HelloReply{Status: prelude.StatusOK, Nonce: nonce, AgentKey: r.AgentKey, Handle: r.Handle, HostKey: signer.PublicKey().Marshal()}
+	th := prelude.FirstTranscript(*hello, reply)
+	if sig, err = signPrelude(signer, th); err != nil {
+		return nil, nil, err
 	}
 	cc.helloSigned = true
 	cc.handle = bytes.Clone(r.Handle)
-	return sig, nil
+	cc.cert, cc.transcript = cert, th
+	c.restartPrelude(r.Context, cc)
+	return nonce, sig, nil
+}
+
+// parseClientCert parses a hello's certificate: a user certificate with one
+// principal, else CodeBadInput.
+func parseClientCert(raw []byte) (*ssh.Certificate, error) {
+	pub, err := ssh.ParsePublicKey(raw)
+	if err != nil {
+		return nil, Refusal(CodeBadInput)
+	}
+	cert, ok := pub.(*ssh.Certificate)
+	if !ok || len(cert.ValidPrincipals) != 1 {
+		return nil, Refusal(CodeBadInput)
+	}
+	return cert, nil
+}
+
+// admit admits a context's connection once. The finish must verify with the
+// hello certificate's key over the transcript of the reply this context signed
+// (so over its nonce), and the certificate must pass sessioncert.Verify
+// against the held key set's CA keys, this device's key and the serial at the
+// launcher's clock. It returns the admission's name. Any failure is logged and
+// refused CodeAdmissionRefused; the context takes no second admit.
+func (c *monitorConn) admit(r AdmitRequest) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cc, err := c.use(r.Context)
+	if err != nil {
+		return "", err
+	}
+	if !cc.helloSigned || cc.admitTried {
+		return "", fmt.Errorf("%w: admit out of sequence on context %d", errMonitorFatal, r.Context)
+	}
+	cc.admitTried = true
+	if len(r.Finish) > maxSignInput {
+		return "", Refusal(CodeBadInput)
+	}
+	k, err := c.svc.held(cc.key)
+	if err != nil {
+		return "", err
+	}
+	adm, err := c.verifyAdmission(cc, k, r)
+	if err != nil {
+		c.svc.log("launcher monitor: context %d not admitted: %v", r.Context, err)
+		return "", Refusal(CodeAdmissionRefused)
+	}
+	cc.stopIdle()
+	cc.admitted = c.svc.admit(adm, k.Ref.String())
+	return cc.admitted, nil
+}
+
+// logon logs the admitted certificate's login, never one the agent names, on
+// with password and holds the token on the admission until the context ends.
+// Only an admitted context without a token may log on, else the connection
+// ends. A refused logon leaves no token and the agent may retry. c.mu is held
+// across the logon; the context has this connection to itself
+// (SessionMonitors), so a slow logon delays no other connection.
+func (c *monitorConn) logon(r LogonRequest, password []byte) error {
+	if c.svc.logon == nil {
+		return Refusal(CodeUnsupportedKind)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cc, err := c.use(r.Context)
+	if err != nil {
+		return err
+	}
+	if cc.admitted == "" || cc.loggedOn {
+		return fmt.Errorf("%w: logon out of sequence on context %d", errMonitorFatal, r.Context)
+	}
+	login, ok := c.svc.admittedLogin(cc.admitted)
+	if !ok {
+		return fmt.Errorf("context %d: admission %w", r.Context, errNotHeld)
+	}
+	token, err := c.svc.logon(login, password)
+	if err != nil {
+		c.svc.log("launcher monitor: context %d: logon refused: %v", r.Context, err)
+		return err
+	}
+	// releaseContext runs under c.mu, held here, so the admission is still held.
+	if !c.svc.holdToken(cc.admitted, token) {
+		_ = token.Close()
+		return fmt.Errorf("context %d: admission %w", r.Context, errNotHeld)
+	}
+	cc.loggedOn = true
+	return nil
+}
+
+// errNotHeld is an admission missing from the service while its context is
+// open, which releaseContext's ordering rules out.
+var errNotHeld = errors.New("not held")
+
+// verifyAdmission checks r's finish and cc's certificate for held key k.
+func (c *monitorConn) verifyAdmission(cc *connContext, k HeldKey, r AdmitRequest) (*sessioncert.Admission, error) {
+	var sig ssh.Signature
+	if err := ssh.Unmarshal(r.Finish, &sig); err != nil {
+		return nil, fmt.Errorf("finish: %w", err)
+	}
+	if err := cc.cert.Key.Verify(prelude.SigData(prelude.ClientSigContext, cc.transcript), &sig); err != nil {
+		return nil, fmt.Errorf("the finish does not verify with the certificate's key: %w", err)
+	}
+	cas, err := c.svc.keys.CAKeys(k.Ref)
+	if err != nil {
+		return nil, fmt.Errorf("held CA keys: %w", err)
+	}
+	// The edge names a device by the prefix of its identity name, as the
+	// agent's device spec does.
+	_, prefix, _ := strings.Cut(k.Name, ".")
+	device := sessioncert.Device{Prefix: prefix, SPKISHA256: sessioncert.SPKIHash(k.Leaf.RawSubjectPublicKeyInfo)}
+	return sessioncert.Verify(cc.cert, cc.cert.ValidPrincipals[0], cas, device, r.Serial, c.svc.clock.Now())
 }
 
 // signResumeReply signs a StatusOK resume reply on the resumed connection's
@@ -669,7 +959,7 @@ func (c *monitorConn) signResumeReply(r ResumeReplySign) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	reply := prelude.ResumeReply{Status: prelude.StatusOK, AgentKey: r.AgentKey, Position: r.Position}
+	reply := prelude.ResumeReply{Status: prelude.StatusOK, AgentKey: r.AgentKey}
 	return signPrelude(signer, prelude.Transcript(resume.NoSig(), reply.NoSig()))
 }
 

@@ -3,11 +3,14 @@
 package session
 
 import (
+	"crypto/rand"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +25,12 @@ import (
 type testHostContexts struct {
 	t      testing.TB
 	signer ssh.Signer
+	// refuseAdmit fails every Admit, as when the launcher's own checks refuse.
+	refuseAdmit atomic.Bool
+	// password is the one password Logon accepts.
+	password string
+	// hostSigns counts the SSH host signatures made, one per key exchange.
+	hostSigns atomic.Int32
 
 	mu     sync.Mutex
 	opened []*testHostContext
@@ -52,8 +61,50 @@ func (h *testHostContexts) counts() (opened, ended int) {
 type testHostContext struct {
 	owner *testHostContexts
 
-	mu    sync.Mutex
-	ended bool
+	mu         sync.Mutex
+	ended      bool
+	certKey    ssh.PublicKey
+	transcript []byte
+	// admitted is the admission name Admit returned.
+	admitted string
+	// logons are the passwords Logon received; loggedOn is set by the one
+	// that matched owner.password.
+	logons   []string
+	loggedOn bool
+}
+
+// Logon accepts owner.password on an admitted context, once, as the
+// launcher's logon does; any other password is refused.
+func (c *testHostContext) Logon(password []byte) error {
+	if err := c.live(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.admitted == "" || c.loggedOn {
+		return errors.New("test host context: logon out of sequence")
+	}
+	c.logons = append(c.logons, string(password))
+	if string(password) != c.owner.password {
+		return errTestLogonRefused
+	}
+	c.loggedOn = true
+	return nil
+}
+
+var errTestLogonRefused = errors.New("test host context: logon refused")
+
+// logons returns every password Logon received, oldest context first.
+func (h *testHostContexts) logons() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var all []string
+	for _, c := range h.opened {
+		c.mu.Lock()
+		all = append(all, c.logons...)
+		c.mu.Unlock()
+	}
+	return all
 }
 
 var errTestContextEnded = errors.New("test host context: request after End")
@@ -77,22 +128,61 @@ func (s testHostSigner) Sign(rand io.Reader, data []byte) (*ssh.Signature, error
 	if err := s.c.live(); err != nil {
 		return nil, err
 	}
+	s.c.owner.hostSigns.Add(1)
 	return s.c.owner.signer.Sign(rand, data)
 }
 
-func (c *testHostContext) SignHelloReply(client, agentKey, handle []byte) ([]byte, error) {
+// SignHelloReply draws the nonce and signs the reply as the launcher does,
+// and keeps the certificate key and transcript Admit checks the finish with.
+func (c *testHostContext) SignHelloReply(client, agentKey, handle []byte) (nonce, sig []byte, err error) {
 	if err := c.live(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	hello, _, err := prelude.ParseClient(client)
 	if err != nil || hello == nil {
-		return nil, errors.New("test host context: not a client hello")
+		return nil, nil, errors.New("test host context: not a client hello")
 	}
-	reply := prelude.HelloReply{Status: prelude.StatusOK, AgentKey: agentKey, Handle: handle, HostKey: c.owner.signer.PublicKey().Marshal()}
-	return signPrelude(c.owner.signer, prelude.AgentSigContext, prelude.Transcript(hello.NoSig(), reply.NoSig()))
+	cert, err := parsePreludeCert(hello.Cert)
+	if err != nil {
+		return nil, nil, err
+	}
+	nonce = make([]byte, prelude.NonceLen)
+	_, _ = rand.Read(nonce)
+	reply := prelude.HelloReply{Status: prelude.StatusOK, Nonce: nonce, AgentKey: agentKey, Handle: handle, HostKey: c.owner.signer.PublicKey().Marshal()}
+	th := prelude.FirstTranscript(*hello, reply)
+	if sig, err = signPrelude(c.owner.signer, prelude.AgentSigContext, th); err != nil {
+		return nil, nil, err
+	}
+	c.mu.Lock()
+	c.certKey, c.transcript = cert.Key, th
+	c.mu.Unlock()
+	return nonce, sig, nil
 }
 
-func (c *testHostContext) SignResumeReply(client, agentKey []byte, position uint64) ([]byte, error) {
+// Admit checks the finish over the signed reply's transcript, as the
+// launcher does, and returns a fresh admission name; owner.refuseAdmit
+// refuses every admit.
+func (c *testHostContext) Admit(finish []byte, _ uint64) (string, error) {
+	if err := c.live(); err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.transcript == nil || c.admitted != "" {
+		return "", errors.New("test host context: admit out of sequence")
+	}
+	if c.owner.refuseAdmit.Load() || !verifyPrelude(c.certKey, prelude.ClientSigContext, c.transcript, finish) {
+		return "", errTestAdmitRefused
+	}
+	var name [16]byte
+	_, _ = rand.Read(name[:])
+	c.admitted = hex.EncodeToString(name[:])
+	return c.admitted, nil
+}
+
+var errTestAdmitRefused = errors.New("test host context: admission refused")
+
+func (c *testHostContext) SignResumeReply(client, agentKey []byte) ([]byte, error) {
 	if err := c.live(); err != nil {
 		return nil, err
 	}
@@ -100,7 +190,7 @@ func (c *testHostContext) SignResumeReply(client, agentKey []byte, position uint
 	if err != nil || resume == nil {
 		return nil, errors.New("test host context: not a client resume")
 	}
-	reply := prelude.ResumeReply{Status: prelude.StatusOK, AgentKey: agentKey, Position: position}
+	reply := prelude.ResumeReply{Status: prelude.StatusOK, AgentKey: agentKey}
 	return signPrelude(c.owner.signer, prelude.AgentSigContext, prelude.Transcript(resume.NoSig(), reply.NoSig()))
 }
 

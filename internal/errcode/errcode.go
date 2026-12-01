@@ -218,6 +218,7 @@ const (
 	SigningRootUntrusted    Code = "AG169"
 	KeySetStale             Code = "AG170"
 	AgentStateUnusable      Code = "AG171"
+	RunLauncherStopped      Code = "AG172"
 )
 
 // NewJoinCommand is the remedy for every lost or unusable device credential.
@@ -351,6 +352,7 @@ var registry = []Entry{
 	{SigningRootUntrusted, "Team signing root not trusted", "the control plane's team signing root is not the pinned one and no valid rotation chain leads to it"},
 	{KeySetStale, "Key set older than stored", "the control plane sent a key set older than the one this device holds"},
 	{AgentStateUnusable, "Agent state unusable", "the agent state directory cannot be created, read or removed"},
+	{RunLauncherStopped, "Run launcher stopped", "the session launcher this foreground run started as root did not start or exited before the run (its error is above)"},
 	{AccountMissing, "System account missing", "a localport system account does not exist; run sudo localport service install"},
 	{AccountNotChanged, "System account not changed", "a localport system account or group could not be created, looked up or inspected"},
 	{SystemNeedsRoot, "Needs root", "only root or an elevated Administrator changes the device config directory"},

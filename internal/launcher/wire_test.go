@@ -2,19 +2,20 @@ package launcher
 
 import (
 	"bytes"
-	"encoding/base64"
 	"errors"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
 // Validate bounds the Windows fields: a pipe only under the session prefix
-// with 32 hex digits, a password of at most 256 bytes, neither on a probe.
-func TestValidatePipeAndPassword(t *testing.T) {
-	base := Request{V: Version, Kind: KindTerminal, Device: "d", Login: "alice", Cols: 80, Rows: 24, Term: "xterm"}
+// with 32 hex digits, never on a probe; a request carries no password (the
+// password goes to the monitor's logon, LogonRequest).
+func TestValidatePipe(t *testing.T) {
+	base := Request{V: Version, Kind: KindTerminal, Device: "d", Login: "alice", Cols: 80, Rows: 24, Term: "xterm", Context: testContextName}
 	pipe := SessionPipePrefix + strings.Repeat("ab", 16)
 	for _, tc := range []struct {
 		name string
@@ -23,17 +24,10 @@ func TestValidatePipeAndPassword(t *testing.T) {
 	}{
 		{"no pipe", func(*Request) {}, true},
 		{"session pipe", func(r *Request) { r.Pipe = pipe }, true},
-		{"password", func(r *Request) {
-			r.Pipe, r.HasPassword, r.Password = pipe, true, []byte(strings.Repeat("p", MaxPassword))
-		}, true},
-		{"password without its flag", func(r *Request) { r.Password = []byte("p") }, false},
-		{"flag without a password", func(r *Request) { r.HasPassword = true }, false},
 		{"other pipe", func(r *Request) { r.Pipe = `\\.\pipe\localport-session` }, false},
 		{"upper-case hex", func(r *Request) { r.Pipe = SessionPipePrefix + strings.Repeat("AB", 16) }, false},
 		{"remote pipe", func(r *Request) { r.Pipe = `\\host\pipe\localport-session-` + strings.Repeat("ab", 16) }, false},
-		{"long password", func(r *Request) { r.HasPassword, r.Password = true, []byte(strings.Repeat("p", MaxPassword+1)) }, false},
 		{"probe with pipe", func(r *Request) { *r = Request{V: Version, Kind: KindProbe, Pipe: pipe} }, false},
-		{"probe with password", func(r *Request) { *r = Request{V: Version, Kind: KindProbe, Password: []byte("x")} }, false},
 	} {
 		r := base
 		tc.edit(&r)
@@ -41,12 +35,16 @@ func TestValidatePipeAndPassword(t *testing.T) {
 			t.Errorf("%s: Validate = %v, want ok %v", tc.name, err, tc.ok)
 		}
 	}
+	body := `{"v":` + strconv.Itoa(Version) + `,"kind":"terminal","device":"d","login":"alice","password":true}`
+	if _, err := decodeRequest([]byte(body)); CodeOf(err) != CodeBadRequest {
+		t.Fatalf("request with a password flag: %v, want %s", err, CodeBadRequest)
+	}
 }
 
 // Only an sftp request carries the file access; any other kind with either
 // flag is refused.
 func TestValidateFilesAccess(t *testing.T) {
-	sftp := Request{V: Version, Kind: KindSFTP, Device: "d", Login: "alice", FilesDownload: true, FilesUpload: true}
+	sftp := Request{V: Version, Kind: KindSFTP, Device: "d", Login: "alice", FilesDownload: true, FilesUpload: true, Context: testContextName}
 	if err := sftp.Validate(); err != nil {
 		t.Fatalf("sftp with access: %v", err)
 	}
@@ -62,34 +60,23 @@ func TestValidateFilesAccess(t *testing.T) {
 	}
 }
 
-// The password travels as a raw trailer: the JSON message never carries it,
-// and the reader gets it back intact.
-func TestHelperRequestPasswordTrailer(t *testing.T) {
+// A helper request names the inherited logon token by its handle value and
+// carries no password: a request with a password field does not decode.
+func TestHelperRequestToken(t *testing.T) {
 	var buf bytes.Buffer
-	secret := []byte("s3cret-pass")
-	if err := WriteHelperRequest(&buf, HelperRequest{Kind: KindTerminal, Login: "alice", Password: secret}); err != nil {
+	if err := WriteHelperRequest(&buf, HelperRequest{Kind: KindTerminal, Login: "alice", Token: 0x1a4}); err != nil {
 		t.Fatal(err)
-	}
-	body, err := readBody(bytes.NewReader(buf.Bytes()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(body, secret) || bytes.Contains(body, []byte(base64.StdEncoding.EncodeToString(secret))) {
-		t.Fatalf("the JSON message carries the password: %s", body)
 	}
 	got, err := ReadHelperRequest(&buf)
-	if err != nil {
+	if err != nil || got.Token != 0x1a4 || buf.Len() != 0 {
+		t.Fatalf("read %+v, %v, %d bytes left", got, err, buf.Len())
+	}
+	var old bytes.Buffer
+	if err := writeMessage(&old, map[string]any{"kind": KindTerminal, "login": "alice", "password": true}); err != nil {
 		t.Fatal(err)
 	}
-	if !got.HasPassword || string(got.Password) != string(secret) {
-		t.Fatalf("read %+v", got)
-	}
-	var none bytes.Buffer
-	if err := WriteHelperRequest(&none, HelperRequest{Kind: KindTerminal, Login: "alice"}); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := ReadHelperRequest(&none); err != nil || got.HasPassword || got.Password != nil || none.Len() != 0 {
-		t.Fatalf("without a password: %+v, %v, %d bytes left", got, err, none.Len())
+	if _, err := ReadHelperRequest(&old); err == nil {
+		t.Fatal("a helper request with a password flag decoded")
 	}
 }
 
@@ -107,7 +94,7 @@ func TestValidateClientAddr(t *testing.T) {
 		"host.example:22":   false,
 		"203.0.113.9:22\n":  false,
 	} {
-		r := Request{V: Version, Kind: KindTerminal, Device: "team/device/t.p", Login: "pi", Cols: 80, Rows: 24, Term: "xterm", ClientAddr: addr}
+		r := Request{V: Version, Kind: KindTerminal, Device: "team/device/t.p", Login: "pi", Cols: 80, Rows: 24, Term: "xterm", ClientAddr: addr, Context: testContextName}
 		if err := r.Validate(); (err == nil) != ok || (err != nil && CodeOf(err) != CodeBadRequest) {
 			t.Errorf("client address %q: %v, valid want %v", addr, err, ok)
 		}
@@ -117,11 +104,42 @@ func TestValidateClientAddr(t *testing.T) {
 	}
 }
 
+// testContextName has an admission name's form and names no admission.
+var testContextName = strings.Repeat("ab", 16)
+
+// A session start names an admission of 32 lower-case hex digits; a probe,
+// status or monitor request names none.
+func TestValidateContext(t *testing.T) {
+	base := Request{V: Version, Kind: KindTerminal, Device: "d", Login: "alice", Cols: 80, Rows: 24, Term: "xterm"}
+	for name, tc := range map[string]struct {
+		context string
+		ok      bool
+	}{
+		"admission name": {testContextName, true},
+		"none":           {"", false},
+		"31 digits":      {testContextName[:31], false},
+		"33 digits":      {testContextName + "a", false},
+		"upper-case hex": {strings.ToUpper(testContextName), false},
+		"not hex":        {strings.Repeat("zz", 16), false},
+	} {
+		r := base
+		r.Context = tc.context
+		if err := r.Validate(); (err == nil) != tc.ok || (err != nil && CodeOf(err) != CodeBadRequest) {
+			t.Errorf("%s: Validate = %v, want ok %v", name, err, tc.ok)
+		}
+	}
+	for _, kind := range []string{KindProbe, KindStatus, KindMonitor} {
+		if err := (Request{V: Version, Kind: kind, Context: testContextName}).Validate(); CodeOf(err) != CodeBadRequest {
+			t.Errorf("%s naming an admission: %v, want bad_request", kind, err)
+		}
+	}
+}
+
 // A request of another version is refused as a version mismatch before its
 // fields are checked, so a newer agent's unknown field does not hide it, and
 // the client reports it as AG055 with the refusal still matchable.
 func TestVersionMismatch(t *testing.T) {
-	for _, body := range []string{`{"v":3,"kind":"terminal","future_field":1}`, `{"v":1,"kind":"probe"}`} {
+	for _, body := range []string{`{"v":2,"kind":"terminal","future_field":1}`, `{"v":0,"kind":"probe"}`} {
 		if _, err := decodeRequest([]byte(body)); CodeOf(err) != CodeVersionMismatch {
 			t.Errorf("%s: %v, want version_mismatch", body, err)
 		}

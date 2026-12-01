@@ -13,10 +13,12 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/localport/agent/internal/sessioncert"
 )
 
-// rdpGoldens are the PDUs of testdata/rdpfilter.golden, encoded by IronRDP
-// (testdata/rdpfilter), in file order.
+// rdpGoldens are the PDUs of testdata/rdpfilter.golden in file order, the
+// output of the IronRDP program in testdata/rdpfilter.
 var rdpGoldens = sync.OnceValues(func() (map[string][]byte, []string) {
 	b, err := os.ReadFile("testdata/rdpfilter.golden")
 	if err != nil {
@@ -101,8 +103,7 @@ func newPipeReader(c net.Conn) *pipeReader {
 	return p
 }
 
-// next returns the next n bytes, or fewer when the side closed or 5 s
-// passed.
+// next returns the next n bytes, or fewer once the side closed or after 5 s.
 func (p *pipeReader) next(n int) []byte {
 	deadline := time.AfterFunc(5*time.Second, func() {
 		p.mu.Lock()
@@ -137,14 +138,14 @@ type rdpRun struct {
 	agent [2]net.Conn // the agent's end toward each side
 	got   [2]*pipeReader
 	ended chan string
-	// clipReady: the cliprdr capability exchange ran.
+	// clipReady records that clipCaps ran.
 	clipReady bool
 }
 
-func newRDPRun(t *testing.T, protocol uint32, access clipboardAccess, edit ...func(*rdpFilter)) *rdpRun {
+func newRDPRun(t *testing.T, protocol uint32, access sessioncert.ClipboardAccess, edit ...func(*rdpFilter)) *rdpRun {
 	t.Helper()
 	c := &conn{s: NewServer(ServerConfig{}), failed: make(chan string, 1), channels: map[*channel]struct{}{}}
-	c.adm.Store(&connAdmission{admission: &admission{Kind: "rdp", Clipboard: access}})
+	c.adm.Store(&connAdmission{Admission: &sessioncert.Admission{Kind: "rdp", Clipboard: access}})
 	agentClient, testClient := net.Pipe()
 	agentServer, testServer := net.Pipe()
 	r := &rdpRun{t: t, ended: make(chan string, 2)}
@@ -250,7 +251,7 @@ func tsRequest(fields map[byte][]byte) []byte {
 }
 
 var (
-	allClipboard = clipboardAccess{Copy: true, Paste: true}
+	allClipboard = sessioncert.ClipboardAccess{Copy: true, Paste: true}
 	tsNego       = tsRequest(map[byte][]byte{1: []byte("negotiate token")})
 	tsChallenge  = tsRequest(map[byte][]byte{1: []byte("challenge token")})
 	tsAuth       = tsRequest(map[byte][]byte{2: []byte("credentials"), 3: []byte("pub key auth")})
@@ -355,10 +356,10 @@ func TestRDPFilterServerCredSSPRefusals(t *testing.T) {
 // when a clipboard direction is allowed; any other ends the connection
 // before the target sees the Connect Initial.
 func TestRDPFilterStaticChannels(t *testing.T) {
-	copyOnly, pasteOnly := clipboardAccess{Copy: true}, clipboardAccess{Paste: true}
+	copyOnly, pasteOnly := sessioncert.ClipboardAccess{Copy: true}, sessioncert.ClipboardAccess{Paste: true}
 	for name, tc := range map[string]struct {
 		variant string
-		access  clipboardAccess
+		access  sessioncert.ClipboardAccess
 		refused bool
 	}{
 		"both":                      {variant: "base", access: allClipboard},
@@ -446,12 +447,12 @@ func TestRDPFilterChannelIDs(t *testing.T) {
 func TestRDPFilterChannelNames(t *testing.T) {
 	for name, tc := range map[string]struct {
 		from, to string
-		access   clipboardAccess
+		access   sessioncert.ClipboardAccess
 		refused  bool
 	}{
-		"CLIPRDR with a direction":    {from: "cliprdr", to: "CLIPRDR", access: clipboardAccess{Copy: true}},
+		"CLIPRDR with a direction":    {from: "cliprdr", to: "CLIPRDR", access: sessioncert.ClipboardAccess{Copy: true}},
 		"CLIPRDR without a direction": {from: "cliprdr", to: "CLIPRDR", refused: true},
-		"DRDYNVC":                     {from: "drdynvc", to: "DRDYNVC", access: clipboardAccess{Paste: true}},
+		"DRDYNVC":                     {from: "drdynvc", to: "DRDYNVC", access: sessioncert.ClipboardAccess{Paste: true}},
 		"rdpsnd":                      {from: "cliprdr", to: "rdpsnd\x00", access: allClipboard, refused: true},
 		"rail":                        {from: "drdynvc", to: "rail\x00\x00\x00", access: allClipboard, refused: true},
 		"encomsp":                     {from: "drdynvc", to: "encomsp", access: allClipboard, refused: true},
@@ -532,8 +533,7 @@ func TestRDPFilterCompressedChunk(t *testing.T) {
 				r := newRDPRun(t, rdpProtocolSSL, allClipboard)
 				r.connect("base")
 				pdu := rdpPDU(t, name)
-				// TPKT 4, X.224 3, MCS 6, PER length 1, then
-				// CHANNEL_PDU_HEADER.
+				// CHANNEL_PDU_HEADER flags, after TPKT 4, X.224 3, MCS 6, PER 1.
 				binary.LittleEndian.PutUint32(pdu[18:], binary.LittleEndian.Uint32(pdu[18:])|v)
 				r.send(rdpServer, pdu)
 				r.wantEnd(CloseDesktopProtocolViolation)
@@ -774,8 +774,7 @@ func TestRDPFilterDynamicChannels(t *testing.T) {
 		r := open(t)
 		r.pass(rdpServer, rdpPDU(t, "s.dvc_create_display"))
 		r.pass(rdpClient, rdpPDU(t, "c.dvc_create_ok"))
-		// Data First: cmd 2, Len form 1 (two bytes), channel 3, length 10, 20
-		// bytes.
+		// Data First on channel 3 with a two-byte length of 10 and 20 bytes.
 		pdu := append([]byte{dvcDataFirst<<4 | 1<<2, 3, 10, 0}, make([]byte, 20)...)
 		r.send(rdpClient, r.svc(rdpClient, rdpDrdynvc, pdu, 0))
 		r.wantEnd(CloseDesktopProtocolViolation)

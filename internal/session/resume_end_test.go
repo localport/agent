@@ -6,13 +6,15 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net"
 	"testing"
 	"time"
 
-	"github.com/localport/agent/internal/prelude"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/localport/agent/internal/prelude"
 )
 
 // validAt returns a certificate edit valid at the agent's clock now.
@@ -254,8 +256,8 @@ func TestRemovingAConnectionShutdownEndedLeavesARecord(t *testing.T) {
 }
 
 // A connection records one end. Once its end is decided, by a record (even
-// one a resume spent), by run, by an end its resume stream answered or by the
-// proof failure limit, a later expiry records nothing.
+// one a resume spent), by run or by an end its resume stream answered, a
+// later expiry records nothing.
 func TestAConnectionRecordsOneEnd(t *testing.T) {
 	for name, decide := range map[string]func(*Server, *resumable){
 		"spent record": func(s *Server, e *resumable) {
@@ -270,11 +272,6 @@ func TestAConnectionRecordsOneEnd(t *testing.T) {
 		"answered resume_lost":              func(s *Server, e *resumable) { s.endAnswered(e, CloseResumeLost) },
 		"answered recording_required":       func(s *Server, e *resumable) { s.endAnswered(e, CloseRecordingRequired) },
 		"answered close resume":             func(s *Server, e *resumable) { s.decideAnsweredEnd(e) },
-		"proof failure limit": func(s *Server, e *resumable) {
-			for range maxProofFailures {
-				s.proofFailed(e)
-			}
-		},
 	} {
 		s := NewServer(ServerConfig{clock: &manualClock{}})
 		e := &resumable{rc: NewResumableConn(), handle: "h", ended: make(chan string, 1)}
@@ -286,36 +283,6 @@ func TestAConnectionRecordsOneEnd(t *testing.T) {
 		if r != nil {
 			t.Fatalf("%s: expiry left record %q, want none", name, r.reason)
 		}
-	}
-}
-
-// A detached connection whose resume attempts reach the proof failure limit
-// as its detach deadline passes ends resume_refused with no record, whichever
-// of run's end and the attempt's expiry comes first: a correct resume is lost.
-func TestRefusedProofsAtTheDeadlineLeaveNoRecord(t *testing.T) {
-	clock := &manualClock{}
-	f := newSSHFixture(t, func(c *ServerConfig) { c.clock = clock })
-	rc := f.connectResumable(t)
-	cutDetached(t, rc)
-	attempts := 0
-	hook := func() {
-		if attempts++; attempts == maxProofFailures {
-			clock.advance(detachTimeout + time.Second)
-		}
-	}
-	afterAttemptClaimCleared.Store(&hook)
-	t.Cleanup(func() { afterAttemptClaimCleared.Store(nil) })
-	token := rc.cr.token
-	rc.cr.token = bytes.Repeat([]byte{9}, len(token))
-	for range maxProofFailures {
-		if err := rc.resume(t, nil); resumeCode(err) != CloseResumeRefused {
-			t.Fatalf("a wrong proof = %v, want %s", err, CloseResumeRefused)
-		}
-	}
-	afterAttemptClaimCleared.Store(nil)
-	rc.cr.token = token
-	if err := rc.resume(t, nil); resumeCode(err) != CloseResumeLost {
-		t.Fatalf("a correct proof after the limit at the deadline = %v, want %s", err, CloseResumeLost)
 	}
 }
 
@@ -380,23 +347,24 @@ func TestAnExpiredEndRecordIsLost(t *testing.T) {
 	}
 }
 
-// A failed proof against a record is refused as against a live handle; at
-// maxProofFailures the record is deleted and a correct proof is lost.
-func TestFailedProofsDeleteTheEndRecord(t *testing.T) {
+// A failed proof against a record is refused as against a live handle and
+// leaves the record, any number of times: a correct proof is then answered
+// with the end reason.
+func TestFailedProofsKeepTheEndRecord(t *testing.T) {
 	clock := &idleClock{}
 	f := newSSHFixture(t, func(c *ServerConfig) { c.clock = clock })
 	ends := connEnds(t)
 	rc := endDetachedIdle(t, f, clock, ends)
 	token := rc.cr.token
 	rc.cr.token = bytes.Repeat([]byte{9}, len(token))
-	for range maxProofFailures {
-		if err := rc.resume(t, validAt(clock)); resumeCode(err) != CloseResumeRefused {
-			t.Fatalf("a wrong proof against a record = %v, want %s", err, CloseResumeRefused)
+	for i := range 5 {
+		if err := rc.resume(t, validAt(clock)); !errors.Is(err, ErrProofReplyUnverified) {
+			t.Fatalf("wrong proof %d against a record = %v, want the proof reply's MAC refused", i+1, err)
 		}
 	}
 	rc.cr.token = token
-	if err := rc.resume(t, validAt(clock)); resumeCode(err) != CloseResumeLost {
-		t.Fatalf("a correct proof after the limit = %v, want %s", err, CloseResumeLost)
+	if err := rc.resume(t, validAt(clock)); endedReason(err) != CloseIdle {
+		t.Fatalf("a correct proof after failed ones = %v, want ended %s", err, CloseIdle)
 	}
 }
 
@@ -430,7 +398,8 @@ func TestEndRecordsAreCapped(t *testing.T) {
 
 // Before the proof a resume of a record gets exactly the replies a live
 // handle's gets: an ok resume reply of the same shape, and a wrong proof's
-// refusal with no reason. The end is told only after a verified proof.
+// refusal with no position, no reason and a MAC, which differs per
+// connection only by its token. The end is told only after a verified proof.
 func TestAnEndRecordRevealsNothingBeforeTheProof(t *testing.T) {
 	clock := &idleClock{}
 	f := newSSHFixture(t, func(c *ServerConfig) { c.clock = clock })
@@ -450,8 +419,11 @@ func TestAnEndRecordRevealsNothingBeforeTheProof(t *testing.T) {
 			t.Fatalf("%s resume reply = %+v, %v; want StatusOK with a key and nothing else", name, reply, err)
 		}
 	}
-	if !bytes.Equal(liveProof, endedProof) {
-		t.Fatalf("wrong-proof replies differ:\nlive  %x\nended %x", liveProof, endedProof)
+	for name, raw := range map[string][]byte{"live": liveProof, "ended": endedProof} {
+		var r prelude.ProofReply
+		if err := ssh.Unmarshal(raw, &r); err != nil || r.Status != prelude.StatusRefused || r.Position != 0 || r.Reason != "" || len(r.MAC) != 32 {
+			t.Fatalf("%s wrong-proof reply = %+v, %v; want a refusal with a MAC and nothing else", name, r, err)
+		}
 	}
 }
 

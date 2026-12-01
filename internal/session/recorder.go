@@ -11,6 +11,7 @@ import (
 
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/recording"
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 // CloseRecordingFailed ends a Strict connection whose recording failed: a
@@ -55,7 +56,7 @@ func (a *connAdmission) violatedBy(state recordingState) bool {
 	if a.Rec == nil {
 		return false
 	}
-	return state == recordingNever || (state == recordingFailed && a.Rec.Policy == RecPolicyStrict)
+	return state == recordingNever || (state == recordingFailed && a.Rec.Policy == sessioncert.RecPolicyStrict)
 }
 
 const (
@@ -94,7 +95,7 @@ var newRecordingSealer = recording.NewSealer
 // recorded start count, which the open carries. The entry exists only when it
 // returns a recorder. A start that fails with an uploader present queues one
 // failed open, as does a later abort of the returned recorder.
-func (s *Server) startRecording(id, sessionID string, adm *admission, start time.Time, channels int32) (*sessionRecorder, error) {
+func (s *Server) startRecording(id, sessionID string, adm *sessioncert.Admission, start time.Time, channels int32) (*sessionRecorder, error) {
 	if s.cfg.Uploader == nil || s.cfg.RecordingKey == nil {
 		return nil, errRecordingUnavailable.With(nil, "no uploader")
 	}
@@ -104,10 +105,10 @@ func (s *Server) startRecording(id, sessionID string, adm *admission, start time
 		reportFailed(recording.ReasonRecordingFailed)
 		return nil, errRecordingUnavailable.With(nil, "the held recording key changed")
 	}
-	// Both policies open before the channel's helper starts. The edge attests the
-	// live connection, so the control plane checks the certificate at its
-	// admission however late the channel starts; strictOpenTimeout bounds the wait.
-	strict := adm.Rec.Policy == RecPolicyStrict
+	// Both policies open before the channel's helper starts. The edge attests
+	// the live connection, so the control plane checks the certificate at its
+	// admission however late the channel starts.
+	strict := adm.Rec.Policy == sessioncert.RecPolicyStrict
 	ctx, cancel := context.WithTimeout(context.Background(), strictOpenTimeout)
 	defer cancel()
 	sealer, err := newRecordingSealer(id, key)
@@ -154,7 +155,7 @@ func startFailureReason(err error) string {
 
 // reportFailedOpen queues recording id's failed open with the certificate's
 // key hash, which the control plane checks the signature against.
-func (s *Server) reportFailedOpen(id, sessionID string, adm *admission, reason string, channels int32) {
+func (s *Server) reportFailedOpen(id, sessionID string, adm *sessioncert.Admission, reason string, channels int32) {
 	sum, err := base64.RawURLEncoding.DecodeString(adm.Rec.PubSHA256)
 	if err != nil {
 		s.log("session: recording %s: failed start not reported: %v", id, err)
@@ -516,7 +517,7 @@ func (r *sessionRecorder) run() {
 	}()
 	defer func() {
 		if p := recover(); p != nil {
-			r.log("session: recording %s panic: %v", r.sealer.ID(), p)
+			r.log("session: recording %s panic: %s", r.sealer.ID(), panicDetail(p))
 			r.closeWith(recFail, recording.ReasonRecordingFailed)
 			r.stop(recording.ReasonRecordingFailed)
 		}

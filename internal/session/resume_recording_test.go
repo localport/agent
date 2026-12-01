@@ -16,6 +16,7 @@ import (
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/prelude"
 	"github.com/localport/agent/internal/recording"
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 func waitChannelStarted(t *testing.T, s *Server) *channel {
@@ -76,14 +77,14 @@ func startHeldChannel(t *testing.T, f *sshFixture, rc *resumeConn) *channel {
 	return waitChannelStarted(t, f.srv)
 }
 
-func withRec(rec *certRec) func(*certOpts) {
+func withRec(rec *sessioncert.Rec) func(*certOpts) {
 	return func(o *certOpts) { o.kind, o.rec = "ssh", rec }
 }
 
 // A channel started under an admission with no recording ends the connection
 // at a resume that names one, under either policy.
 func TestAResumeNamingARecordingEndsANeverRecordedChannel(t *testing.T) {
-	for _, policy := range []string{RecPolicyStrict, RecPolicyBestEffort} {
+	for _, policy := range []string{sessioncert.RecPolicyStrict, sessioncert.RecPolicyBestEffort} {
 		t.Run(policy, func(t *testing.T) {
 			client := &captureClient{opens: make(chan capturedOpen, 2)}
 			f, keySum, _ := recordingFixture(t, client)
@@ -92,7 +93,7 @@ func TestAResumeNamingARecordingEndsANeverRecordedChannel(t *testing.T) {
 			rc := f.connectResumableAs(t, o)
 			startHeldChannel(t, f, rc)
 			rc.cut(t)
-			if err := rc.resume(t, withRec(&certRec{Policy: policy, PubSHA256: keySum})); resumeCode(err) != CloseResumeLost {
+			if err := rc.resume(t, withRec(&sessioncert.Rec{Policy: policy, PubSHA256: keySum})); resumeCode(err) != CloseResumeLost {
 				t.Fatalf("resume = %v, want %s", err, CloseResumeLost)
 			}
 			wantConnectionEnded(t, f)
@@ -101,7 +102,7 @@ func TestAResumeNamingARecordingEndsANeverRecordedChannel(t *testing.T) {
 }
 
 func TestAResumeNamingARecordingEndsANeverRecordedForward(t *testing.T) {
-	for _, policy := range []string{RecPolicyStrict, RecPolicyBestEffort} {
+	for _, policy := range []string{sessioncert.RecPolicyStrict, sessioncert.RecPolicyBestEffort} {
 		t.Run(policy, func(t *testing.T) {
 			client := &captureClient{opens: make(chan capturedOpen, 2)}
 			f, keySum, _ := recordingFixture(t, client)
@@ -122,7 +123,7 @@ func TestAResumeNamingARecordingEndsANeverRecordedForward(t *testing.T) {
 			pingPong(t, fc)
 			rc.cut(t)
 			err = rc.resume(t, func(o *certOpts) {
-				o.kind, o.fwdLocal, o.rec = "ssh", true, &certRec{Policy: policy, PubSHA256: keySum}
+				o.kind, o.fwdLocal, o.rec = "ssh", true, &sessioncert.Rec{Policy: policy, PubSHA256: keySum}
 			})
 			if resumeCode(err) != CloseResumeLost {
 				t.Fatalf("resume = %v, want %s", err, CloseResumeLost)
@@ -144,14 +145,14 @@ func recordedResumeCase(t *testing.T, sealerFails bool, edit func(*channel), pol
 	client := &captureClient{opens: make(chan capturedOpen, 2), failedOpens: make(chan recording.FailedOpen, 2)}
 	f, keySum, _ := recordingFixture(t, client)
 	o := f.defaults()
-	o.kind, o.rec = "ssh", &certRec{Policy: RecPolicyBestEffort, PubSHA256: keySum}
+	o.kind, o.rec = "ssh", &sessioncert.Rec{Policy: sessioncert.RecPolicyBestEffort, PubSHA256: keySum}
 	rc := f.connectResumableAs(t, o)
 	ch := startHeldChannel(t, f, rc)
 	if edit != nil {
 		edit(ch)
 	}
 	rc.cut(t)
-	return f, rc, rc.resume(t, withRec(&certRec{Policy: policy, PubSHA256: keySum}))
+	return f, rc, rc.resume(t, withRec(&sessioncert.Rec{Policy: policy, PubSHA256: keySum}))
 }
 
 // A recording that failed, at the start or mid-stream, ends the connection at
@@ -169,14 +170,14 @@ func TestAResumeWithAFailedRecording(t *testing.T) {
 		edit        func(*channel)
 	}{{"failed start", true, nil}, {"failed mid-stream", false, failMidStream}} {
 		t.Run(tc.name+"/strict", func(t *testing.T) {
-			f, _, err := recordedResumeCase(t, tc.sealerFails, tc.edit, RecPolicyStrict)
+			f, _, err := recordedResumeCase(t, tc.sealerFails, tc.edit, sessioncert.RecPolicyStrict)
 			if resumeCode(err) != CloseResumeLost {
 				t.Fatalf("resume = %v, want %s", err, CloseResumeLost)
 			}
 			wantConnectionEnded(t, f)
 		})
 		t.Run(tc.name+"/best effort", func(t *testing.T) {
-			_, rc, err := recordedResumeCase(t, tc.sealerFails, tc.edit, RecPolicyBestEffort)
+			_, rc, err := recordedResumeCase(t, tc.sealerFails, tc.edit, sessioncert.RecPolicyBestEffort)
 			if err != nil || !rc.alive() {
 				t.Fatalf("resume = %v, alive %v", err, rc.alive())
 			}
@@ -186,7 +187,7 @@ func TestAResumeWithAFailedRecording(t *testing.T) {
 
 // Live recordings resume under Strict.
 func TestAResumeWithLiveRecordingsContinues(t *testing.T) {
-	_, rc, err := recordedResumeCase(t, false, nil, RecPolicyStrict)
+	_, rc, err := recordedResumeCase(t, false, nil, sessioncert.RecPolicyStrict)
 	if err != nil || !rc.alive() {
 		t.Fatalf("resume = %v, alive %v", err, rc.alive())
 	}
@@ -199,7 +200,7 @@ func TestForwarderRecordingViolationNeedsARunningHelper(t *testing.T) {
 	c := &conn{s: s, failed: make(chan string, 1), channels: map[*channel]struct{}{}}
 	var wg sync.WaitGroup
 	c.fwd = newForwarder(c, nil, &wg)
-	strict := &connAdmission{admission: &admission{Kind: "ssh", Rec: &certRec{Policy: RecPolicyStrict}}}
+	strict := &connAdmission{Admission: &sessioncert.Admission{Kind: "ssh", Rec: &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict}}}
 	if c.fwd.recordingViolatedLocked(strict) {
 		t.Fatal("a connection with no forwards helper is a violation")
 	}
@@ -232,18 +233,18 @@ func TestAResumeIgnoresAStoppedChannel(t *testing.T) {
 	ch := startHeldChannel(t, f, rc)
 	ch.stopped.Store(true)
 	rc.cut(t)
-	if err := rc.resume(t, withRec(&certRec{Policy: RecPolicyStrict, PubSHA256: keySum})); err != nil || !rc.alive() {
+	if err := rc.resume(t, withRec(&sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: keySum})); err != nil || !rc.alive() {
 		t.Fatalf("resume = %v", err)
 	}
 	ch.stopped.Store(false)
 }
 
 func TestRecordingStateOf(t *testing.T) {
-	ended, _ := newTestRecorder(t, RecPolicyStrict, &fakeHandoff{})
+	ended, _ := newTestRecorder(t, sessioncert.RecPolicyStrict, &fakeHandoff{})
 	ended.closeWith(recEnd, "")
-	failed, _ := newTestRecorder(t, RecPolicyBestEffort, &fakeHandoff{})
+	failed, _ := newTestRecorder(t, sessioncert.RecPolicyBestEffort, &fakeHandoff{})
 	failed.closeWith(recFail, recording.ReasonRecordingFailed)
-	aborted, _ := newTestRecorder(t, RecPolicyStrict, &fakeHandoff{})
+	aborted, _ := newTestRecorder(t, sessioncert.RecPolicyStrict, &fakeHandoff{})
 	aborted.closeWith(recAbort, "")
 	for _, tc := range []struct {
 		rec       *sessionRecorder
@@ -260,9 +261,9 @@ func TestRecordingStateOf(t *testing.T) {
 			t.Errorf("recordingStateOf(%v, %v) = %d, want %d", tc.rec, tc.attempted, got, tc.want)
 		}
 	}
-	strict := &connAdmission{admission: &admission{Rec: &certRec{Policy: RecPolicyStrict}}}
-	best := &connAdmission{admission: &admission{Rec: &certRec{Policy: RecPolicyBestEffort}}}
-	none := &connAdmission{admission: &admission{}}
+	strict := &connAdmission{Admission: &sessioncert.Admission{Rec: &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict}}}
+	best := &connAdmission{Admission: &sessioncert.Admission{Rec: &sessioncert.Rec{Policy: sessioncert.RecPolicyBestEffort}}}
+	none := &connAdmission{Admission: &sessioncert.Admission{}}
 	for _, tc := range []struct {
 		a     *connAdmission
 		state recordingState
@@ -300,7 +301,7 @@ func TestAResumeDuringAChannelStartRefusesThatStart(t *testing.T) {
 		t.Fatal("the launcher was not asked")
 	}
 	rc.cut(t)
-	if err := rc.resume(t, withRec(&certRec{Policy: RecPolicyStrict, PubSHA256: keySum})); err != nil {
+	if err := rc.resume(t, withRec(&sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: keySum})); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
 	close(f.launcher.hold)
@@ -315,8 +316,8 @@ func TestAResumeDuringAChannelStartRefusesThatStart(t *testing.T) {
 	}
 }
 
-// A resume that lands during ensure refuses that forward without failing the
-// forwarder: the next forward starts under the new admission and records.
+// A resume that lands while the forwards helper starts refuses that forward
+// without failing the forwarder: the next forward records under the resume.
 func TestAResumeDuringEnsureRefusesOnlyThatForward(t *testing.T) {
 	client := &captureClient{opens: make(chan capturedOpen, 2)}
 	f, keySum, _ := recordingFixture(t, client)
@@ -342,7 +343,7 @@ func TestAResumeDuringEnsureRefusesOnlyThatForward(t *testing.T) {
 		t.Fatal("the launcher was not asked")
 	}
 	rc.cut(t)
-	rec := &certRec{Policy: RecPolicyStrict, PubSHA256: keySum}
+	rec := &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: keySum}
 	if err := rc.resume(t, func(o *certOpts) { o.kind, o.fwdLocal, o.rec = "ssh", true, rec }); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
@@ -378,7 +379,7 @@ func TestAForwardAfterAResumeRecordsUnderTheResumeStream(t *testing.T) {
 		_ = f.srv.Shutdown(ctx)
 	})
 	tcp := echoServer(t, "tcp", "127.0.0.1:0")
-	rec := &certRec{Policy: RecPolicyStrict, PubSHA256: keySum}
+	rec := &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: keySum}
 	o := f.forwardOpts(true, false)
 	o.rec = rec
 	rc := f.connectResumableAs(t, o)
@@ -450,14 +451,14 @@ func newNarrowingFixture(t *testing.T, stopped bool) (*conn, *channel, *blockedW
 	w := &blockedWriter{release: make(chan struct{}), writing: make(chan struct{})}
 	t.Cleanup(func() { close(w.release) })
 	helper := newHelperPipe(t)
-	rec, _ := newTestRecorder(t, RecPolicyBestEffort, &fakeHandoff{})
+	rec, _ := newTestRecorder(t, sessioncert.RecPolicyBestEffort, &fakeHandoff{})
 	s := NewServer(ServerConfig{})
 	c := &conn{s: s, failed: make(chan string, 1), channels: map[*channel]struct{}{}}
-	c.adm.Store(&connAdmission{admission: &admission{Kind: "ssh"}})
+	c.adm.Store(&connAdmission{Admission: &sessioncert.Admission{Kind: "ssh"}})
 	c.fwd = newForwarder(c, nil, nil)
 	ch := &channel{
 		c: c, ch: narrowingChannel{stderr: w}, helper: helper.file, halted: make(chan struct{}), started: true, rec: rec,
-		kind: launcher.KindSFTP, files: filesAccess{Download: true, Upload: true},
+		kind: launcher.KindSFTP, files: sessioncert.FilesAccess{Download: true, Upload: true},
 	}
 	if stopped {
 		ch.stopped.Store(true)
@@ -472,7 +473,7 @@ func TestNarrowingEndDoesNotWaitOnTheSendBuffer(t *testing.T) {
 	c, _, w, helper, _ := newNarrowingFixture(t, false)
 	returned := make(chan bool, 1)
 	go func() {
-		returned <- c.readmit(&connAdmission{admission: &admission{Kind: "ssh", Files: filesAccess{Download: true}}})
+		returned <- c.readmit(&connAdmission{Admission: &sessioncert.Admission{Kind: "ssh", Files: sessioncert.FilesAccess{Download: true}}})
 	}()
 	select {
 	case violated := <-returned:
@@ -497,7 +498,7 @@ func TestNarrowingEndDoesNotWaitOnTheSendBuffer(t *testing.T) {
 // A stopped channel gets no files_narrowed marker.
 func TestNarrowingSkipsAStoppedChannel(t *testing.T) {
 	c, _, _, helper, rec := newNarrowingFixture(t, true)
-	if c.readmit(&connAdmission{admission: &admission{Kind: "ssh", Files: filesAccess{Download: true}}}) {
+	if c.readmit(&connAdmission{Admission: &sessioncert.Admission{Kind: "ssh", Files: sessioncert.FilesAccess{Download: true}}}) {
 		t.Fatal("reported a violation")
 	}
 	rec.mu.Lock()
@@ -521,7 +522,7 @@ func TestAViolationDoesNotTouchTheChannels(t *testing.T) {
 	ch.mu.Unlock()
 	returned := make(chan bool, 1)
 	go func() {
-		returned <- c.readmit(&connAdmission{admission: &admission{Kind: "ssh", Files: filesAccess{Download: true}, Rec: &certRec{Policy: RecPolicyStrict}}})
+		returned <- c.readmit(&connAdmission{Admission: &sessioncert.Admission{Kind: "ssh", Files: sessioncert.FilesAccess{Download: true}, Rec: &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict}}})
 	}()
 	select {
 	case violated := <-returned:
@@ -620,6 +621,7 @@ func TestKeyboardInteractiveHasItsOwnBound(t *testing.T) {
 	t.Cleanup(func() { handshakeTimeout, interactiveAuthTimeout = savedHandshake, savedInteractive })
 	handshakeTimeout, interactiveAuthTimeout = 200*time.Millisecond, 3*time.Second
 	f := newSSHFixture(t, func(c *ServerConfig) { c.PasswordLogins = []string{testLogin} })
+	f.contexts.password = "s3cret"
 	o := f.defaults()
 	o.kind = "ssh"
 	signer, _ := f.mint(t, o)

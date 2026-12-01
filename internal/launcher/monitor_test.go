@@ -6,6 +6,7 @@ import (
 	"crypto"
 	"crypto/ecdh"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
@@ -18,6 +19,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,14 +27,23 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/prelude"
 	"github.com/localport/agent/internal/recording"
+	"github.com/localport/agent/internal/sessioncert"
 )
 
-// testKeys is an in-memory KeyHolder.
+// testKeys is an in-memory KeyHolder; every key set has the CA keys cas.
 type testKeys struct {
 	mu   sync.Mutex
 	keys []HeldKey
+	cas  []ed25519.PublicKey
+}
+
+func (k *testKeys) CAKeys(identity.Ref) ([]ed25519.PublicKey, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.cas, nil
 }
 
 func (k *testKeys) Key(spki []byte) (HeldKey, error) {
@@ -76,7 +87,8 @@ func newHeldKey(t *testing.T) HeldKey {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return HeldKey{Signer: key, Leaf: leaf, Name: "tun12345.gw-01", Team: "01kpq7x2abcd34"}
+	return HeldKey{Signer: key, Leaf: leaf, Name: "tun12345.gw-01", Team: "01kpq7x2abcd34",
+		Ref: identity.Ref{Team: "01kpq7x2abcd34", Kind: identity.KindDevice, Identity: "tun12345.gw-01"}}
 }
 
 // fakeClock runs AfterFunc callbacks when Advance passes their time.
@@ -136,6 +148,8 @@ type monitorHarness struct {
 	keys  *testKeys
 	clock *fakeClock
 	key   HeldKey
+	// ca signs the session certificates mint makes; keys holds its public key.
+	ca ssh.Signer
 	// signs counts the signatures the held key made.
 	signs *atomic.Int64
 }
@@ -155,9 +169,83 @@ func newMonitorHarness(t *testing.T) *monitorHarness {
 	key := newHeldKey(t)
 	signs := new(atomic.Int64)
 	key.Signer = countingSigner{key.Signer, signs}
-	keys := &testKeys{keys: []HeldKey{key}}
+	caPub, caKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := ssh.NewSignerFromKey(caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := &testKeys{keys: []HeldKey{key}, cas: []ed25519.PublicKey{caPub}}
 	clock := newFakeClock()
-	return &monitorHarness{svc: &monitorService{keys: keys, clock: clock, log: t.Logf}, keys: keys, clock: clock, key: key, signs: signs}
+	return &monitorHarness{svc: &monitorService{keys: keys, clock: clock, log: t.Logf}, keys: keys, clock: clock, key: key, ca: ca, signs: signs}
+}
+
+// testSerial is the serial of the certificates mint makes, which the edge
+// names in an admit.
+const testSerial = 0x51
+
+// testClient is a connection's client: its key and its session certificate.
+type testClient struct {
+	signer ssh.Signer
+	cert   *ssh.Certificate
+}
+
+// mint makes an ssh certificate for login alice on h's device, valid at the
+// harness clock and signed by h's CA, after edit (when not nil) changed it.
+func (h *monitorHarness) mint(t *testing.T, edit func(*ssh.Certificate)) testClient {
+	t.Helper()
+	_, clientKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := ssh.NewSignerFromKey(clientKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, prefix, _ := strings.Cut(h.key.Name, ".")
+	dev, err := json.Marshal(map[string]string{"tunnel": "tun12345", "prefix": prefix, "spki_sha256": sessioncert.SPKIHash(h.key.Leaf.RawSubjectPublicKeyInfo)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := h.clock.Now()
+	cert := &ssh.Certificate{
+		Key: client.PublicKey(), Serial: testSerial, CertType: ssh.UserCert, KeyId: "mint-1",
+		ValidPrincipals: []string{"alice"}, ValidAfter: uint64(now.Add(-time.Minute).Unix()), ValidBefore: uint64(now.Add(time.Hour).Unix()),
+		Permissions: ssh.Permissions{
+			CriticalOptions: map[string]string{sessioncert.OptionDevice: string(dev), sessioncert.OptionIdle: "1800", sessioncert.OptionFiles: "download"},
+			Extensions:      map[string]string{sessioncert.ExtKind: "ssh", sessioncert.ExtSubject: `{"subject":"user:alice"}`, sessioncert.ExtForwardLocal: ""},
+		},
+	}
+	if edit != nil {
+		edit(cert)
+	}
+	if err := cert.SignCert(rand.Reader, h.ca); err != nil {
+		t.Fatal(err)
+	}
+	return testClient{signer: client, cert: cert}
+}
+
+// hello is the raw client hello of cl.
+func (cl testClient) hello(t *testing.T) []byte {
+	return ssh.Marshal(prelude.Hello{Version: prelude.Version, ClientKey: agentKey(t), Cert: cl.cert.Marshal()})
+}
+
+// finish is cl's finish signature, in SSH wire form, over the transcript of
+// raw hello and the StatusOK reply of nonce, agentKey and handle under host.
+func (cl testClient) finish(t *testing.T, raw []byte, host ssh.PublicKey, nonce, agentKey, handle []byte) []byte {
+	t.Helper()
+	var hello prelude.Hello
+	if err := ssh.Unmarshal(raw, &hello); err != nil {
+		t.Fatal(err)
+	}
+	reply := prelude.HelloReply{Status: prelude.StatusOK, Nonce: nonce, AgentKey: agentKey, Handle: handle, HostKey: host.Marshal()}
+	sig, err := cl.signer.Sign(rand.Reader, prelude.SigData(prelude.ClientSigContext, prelude.FirstTranscript(hello, reply)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ssh.Marshal(sig)
 }
 
 func (h *monitorHarness) openContexts() int {
@@ -193,18 +281,32 @@ func (h *monitorHarness) monitor(t *testing.T) *Monitor {
 	return newMonitor(conn)
 }
 
-// openContext opens a context and signs its hello reply.
+// openContext opens a context, signs its hello reply for a minted client and
+// admits it; it returns the context, its handle and its admission's name.
 func (h *monitorHarness) openContext(t *testing.T, m *Monitor) (*ConnContext, []byte) {
+	t.Helper()
+	c, handle, _ := h.admitted(t, m, h.mint(t, nil))
+	return c, handle
+}
+
+// admitted opens a context for cl, signs its hello reply and admits it.
+func (h *monitorHarness) admitted(t *testing.T, m *Monitor, cl testClient) (c *ConnContext, handle []byte, name string) {
 	t.Helper()
 	c, err := m.OpenContext(h.key.Leaf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	handle := bytes.Repeat([]byte{7}, prelude.HandleLen)
-	if _, err := c.SignHelloReply(rawHello(t), agentKey(t), handle); err != nil {
+	handle = bytes.Repeat([]byte{7}, prelude.HandleLen)
+	hello, key := cl.hello(t), agentKey(t)
+	nonce, _, err := c.SignHelloReply(hello, key, handle)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return c, handle
+	name, err = c.Admit(cl.finish(t, hello, hostKey(t, h.key), nonce, key, handle), testSerial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, handle, name
 }
 
 func agentKey(t *testing.T) []byte {
@@ -218,7 +320,7 @@ func agentKey(t *testing.T) []byte {
 
 // rawHello is a hello whose certificate does not parse.
 func rawHello(t *testing.T) []byte {
-	return ssh.Marshal(prelude.Hello{Version: prelude.Version, ClientKey: agentKey(t), Cert: []byte("cert"), Sig: []byte("sig")})
+	return ssh.Marshal(prelude.Hello{Version: prelude.Version, ClientKey: agentKey(t), Cert: []byte("cert")})
 }
 
 func rawResume(t *testing.T, handle []byte) []byte {
@@ -477,7 +579,8 @@ func TestMonitorHelloReply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hello := rawHello(t)
+	hello := h.mint(t, nil).hello(t)
+	twoPrincipals := h.mint(t, func(c *ssh.Certificate) { c.ValidPrincipals = []string{"alice", "bob"} }).hello(t)
 	key, handle := agentKey(t), bytes.Repeat([]byte{5}, prelude.HandleLen)
 	for _, tc := range []struct {
 		name                string
@@ -487,22 +590,268 @@ func TestMonitorHelloReply(t *testing.T) {
 		{"empty client message", nil, key, handle},
 		{"resume as the client message", rawResume(t, handle), key, handle},
 		{"well-formed hello over the prelude limit", ssh.Marshal(prelude.Hello{Version: prelude.Version, ClientKey: agentKey(t), Cert: make([]byte, prelude.MaxMessage)}), key, handle},
+		{"certificate that does not parse", rawHello(t), key, handle},
+		{"certificate of two principals", twoPrincipals, key, handle},
 		{"agent key of 31 bytes", hello, key[:31], handle},
 		{"handle of 15 bytes", hello, key, handle[:15]},
 	} {
-		_, err := c.SignHelloReply(tc.client, tc.key, tc.handle)
+		_, _, err := c.SignHelloReply(tc.client, tc.key, tc.handle)
 		wantRefusal(t, tc.name, err, CodeBadInput)
 	}
-	raw, err := c.SignHelloReply(hello, key, handle)
+	nonce, raw, err := c.SignHelloReply(hello, key, handle)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(nonce) != prelude.NonceLen || bytes.Equal(nonce, make([]byte, prelude.NonceLen)) {
+		t.Fatalf("nonce %x, want %d random bytes", nonce, prelude.NonceLen)
+	}
 	pub := hostKey(t, h.key)
-	parsed, _, _ := prelude.ParseClient(hello)
-	reply := prelude.HelloReply{Status: prelude.StatusOK, AgentKey: key, Handle: handle, HostKey: pub.Marshal()}
-	verifyWire(t, pub, prelude.SigData(prelude.AgentSigContext, prelude.Transcript(parsed.NoSig(), reply.NoSig())), raw)
-	_, err = c.SignHelloReply(hello, key, handle)
+	var parsed prelude.Hello
+	if err := ssh.Unmarshal(hello, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	reply := prelude.HelloReply{Status: prelude.StatusOK, Nonce: nonce, AgentKey: key, Handle: handle, HostKey: pub.Marshal()}
+	verifyWire(t, pub, prelude.SigData(prelude.AgentSigContext, prelude.FirstTranscript(parsed, reply)), raw)
+	_, _, err = c.SignHelloReply(hello, key, handle)
 	wantClosed(t, "second hello reply", err, m)
+}
+
+// A host signature needs an admission: after the hello reply and before
+// the admit, it ends the connection.
+func TestMonitorHostSignatureBeforeAdmissionEndsTheConnection(t *testing.T) {
+	h := newMonitorHarness(t)
+	m := h.monitor(t)
+	c, err := m.OpenContext(h.key.Leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.SignHelloReply(h.mint(t, nil).hello(t), agentKey(t), bytes.Repeat([]byte{5}, prelude.HandleLen)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.HostSigner().Sign(rand.Reader, make([]byte, 32))
+	wantClosed(t, "host signature before admission", err, m)
+}
+
+func TestMonitorAdmitBeforeTheHelloEndsTheConnection(t *testing.T) {
+	h := newMonitorHarness(t)
+	m := h.monitor(t)
+	c, err := m.OpenContext(h.key.Leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Admit([]byte("finish"), testSerial)
+	wantClosed(t, "admit before the hello reply", err, m)
+}
+
+// Each check of an admit refuses it with CodeAdmissionRefused; a refused
+// context takes no second admit and signs no host signature.
+func TestMonitorAdmitRefusals(t *testing.T) {
+	h := newMonitorHarness(t)
+	_, otherCAKey, _ := ed25519.GenerateKey(rand.Reader)
+	otherCA, err := ssh.NewSignerFromKey(otherCAKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle := bytes.Repeat([]byte{5}, prelude.HandleLen)
+	for _, tc := range []struct {
+		name string
+		// edit changes the certificate before it is signed; resign signs it
+		// again afterwards with another CA.
+		edit   func(*ssh.Certificate)
+		resign bool
+		// finish makes the finish from the client, the raw hello and the
+		// reply's nonce and agent key.
+		finish func(cl testClient, hello, nonce, key []byte) []byte
+		serial uint64
+	}{
+		{name: "finish by another key", finish: func(_ testClient, hello, nonce, key []byte) []byte {
+			return h.mint(t, nil).finish(t, hello, hostKey(t, h.key), nonce, key, handle)
+		}},
+		{name: "finish over another nonce", finish: func(cl testClient, hello, _, key []byte) []byte {
+			return cl.finish(t, hello, hostKey(t, h.key), make([]byte, prelude.NonceLen), key, handle)
+		}},
+		{name: "finish that does not decode", finish: func(testClient, []byte, []byte, []byte) []byte { return []byte{1, 2} }},
+		{name: "certificate of another CA", resign: true},
+		{name: "certificate for another device", edit: func(c *ssh.Certificate) {
+			c.CriticalOptions[sessioncert.OptionDevice] = `{"tunnel":"tun12345","prefix":"gw-02","spki_sha256":"x"}`
+		}},
+		{name: "serial the edge did not name", serial: testSerial + 1},
+		{name: "certificate expired at the launcher's clock", edit: func(c *ssh.Certificate) {
+			c.ValidBefore = uint64(h.clock.Now().Add(-time.Hour).Unix())
+			c.ValidAfter = c.ValidBefore - 60
+		}},
+	} {
+		m := h.monitor(t)
+		cl := h.mint(t, tc.edit)
+		if tc.resign {
+			if err := cl.cert.SignCert(rand.Reader, otherCA); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c, err := m.OpenContext(h.key.Leaf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hello, key := cl.hello(t), agentKey(t)
+		nonce, _, err := c.SignHelloReply(hello, key, handle)
+		if err != nil {
+			t.Fatalf("%s: hello reply: %v", tc.name, err)
+		}
+		finish := cl.finish(t, hello, hostKey(t, h.key), nonce, key, handle)
+		if tc.finish != nil {
+			finish = tc.finish(cl, hello, nonce, key)
+		}
+		serial := uint64(testSerial)
+		if tc.serial != 0 {
+			serial = tc.serial
+		}
+		_, err = c.Admit(finish, serial)
+		wantRefusal(t, tc.name, err, CodeAdmissionRefused)
+		_, err = c.HostSigner().Sign(rand.Reader, make([]byte, 32))
+		wantClosed(t, tc.name+": host signature after the refusal", err, m)
+	}
+	m := h.monitor(t)
+	c, _, _ := h.admitted(t, m, h.mint(t, nil))
+	_, err = c.Admit([]byte("finish"), testSerial)
+	wantClosed(t, "second admit", err, m)
+
+	// A finish that admitted one context is refused on another: the second
+	// context's reply carries a fresh nonce the replayed finish did not sign.
+	cl := h.mint(t, nil)
+	hello, key := cl.hello(t), agentKey(t)
+	first, err := h.monitor(t).OpenContext(h.key.Leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce, _, err := first.SignHelloReply(hello, key, handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish := cl.finish(t, hello, hostKey(t, h.key), nonce, key, handle)
+	if _, err := first.Admit(finish, testSerial); err != nil {
+		t.Fatalf("first admit: %v", err)
+	}
+	replayed, err := h.monitor(t).OpenContext(h.key.Leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := replayed.SignHelloReply(hello, key, handle); err != nil {
+		t.Fatal(err)
+	}
+	_, err = replayed.Admit(finish, testSerial)
+	wantRefusal(t, "replayed finish", err, CodeAdmissionRefused)
+}
+
+// The prelude timer restarts at the hello reply and stops at admission.
+func TestMonitorPreludeTimer(t *testing.T) {
+	h := newMonitorHarness(t)
+	m := h.monitor(t)
+	cl := h.mint(t, nil)
+	c, err := m.OpenContext(h.key.Leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.clock.Advance(contextIdleTimeout - time.Second)
+	hello, key, handle := cl.hello(t), agentKey(t), bytes.Repeat([]byte{5}, prelude.HandleLen)
+	nonce, _, err := c.SignHelloReply(hello, key, handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.clock.Advance(contextIdleTimeout - time.Second)
+	if n := h.openContexts(); n != 1 {
+		t.Fatalf("%d contexts open before the restarted timeout, want 1", n)
+	}
+	if _, err := c.Admit(cl.finish(t, hello, hostKey(t, h.key), nonce, key, handle), testSerial); err != nil {
+		t.Fatal(err)
+	}
+	h.clock.Advance(10 * contextIdleTimeout)
+	if n := h.openContexts(); n != 1 {
+		t.Fatalf("%d contexts open after admission and a long wait, want 1", n)
+	}
+
+	c, err = h.monitor(t).OpenContext(h.key.Leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.SignHelloReply(h.mint(t, nil).hello(t), key, handle); err != nil {
+		t.Fatal(err)
+	}
+	h.clock.Advance(contextIdleTimeout)
+	if n := h.openContexts(); n != 1 {
+		t.Fatalf("%d contexts open after an unadmitted context's timeout, want 1", n)
+	}
+	_, err = c.Admit([]byte("finish"), testSerial)
+	wantRefusal(t, "admit on an expired context", err, CodeContextEnded)
+
+	// A context that never gets a hello reply ends at the timeout from its open.
+	c, err = h.monitor(t).OpenContext(h.key.Leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.clock.Advance(contextIdleTimeout - time.Second)
+	if n := h.openContexts(); n != 2 {
+		t.Fatalf("%d contexts open before the open's timeout, want 2", n)
+	}
+	h.clock.Advance(time.Second)
+	if n := h.openContexts(); n != 1 {
+		t.Fatalf("%d contexts open after the open's timeout, want 1", n)
+	}
+	_, _, err = c.SignHelloReply(h.mint(t, nil).hello(t), key, handle)
+	wantRefusal(t, "hello reply on an expired context", err, CodeContextEnded)
+}
+
+// A helper start must name an open admission whose certificate allows it;
+// the admission ends with its context.
+func TestMonitorCheckStart(t *testing.T) {
+	h := newMonitorHarness(t)
+	dev := h.key.Ref.String()
+	m := h.monitor(t)
+	c, _, name := h.admitted(t, m, h.mint(t, nil))
+	_, _, files := h.admitted(t, h.monitor(t), h.mint(t, func(c *ssh.Certificate) { c.Extensions[sessioncert.ExtKind] = "files" }))
+	for _, tc := range []struct {
+		name string
+		req  Request
+		code string
+	}{
+		{"terminal", Request{Kind: KindTerminal, Device: dev, Login: "alice", Context: name}, ""},
+		{"command", Request{Kind: KindExec, Device: dev, Login: "alice", Context: name}, ""},
+		{"sftp within the files access", Request{Kind: KindSFTP, Device: dev, Login: "alice", Context: name, FilesDownload: true}, ""},
+		{"forward server", Request{Kind: KindForward, Device: dev, Login: "alice", Context: name}, ""},
+		{"files connection's sftp", Request{Kind: KindSFTP, Device: dev, Login: "alice", Context: files, FilesDownload: true}, ""},
+		{"another device", Request{Kind: KindSFTP, Device: "01kpq7x2abcd34/device/tun12345.gw-02", Login: "alice", Context: name, FilesDownload: true}, CodeNotAdmitted},
+		{"another login", Request{Kind: KindTerminal, Device: dev, Login: "bob", Context: name}, CodeNotAdmitted},
+		{"sftp upload beyond the files access", Request{Kind: KindSFTP, Device: dev, Login: "alice", Context: name, FilesUpload: true}, CodeNotAdmitted},
+		{"files connection's terminal", Request{Kind: KindTerminal, Device: dev, Login: "alice", Context: files}, CodeNotAdmitted},
+		{"unknown name", Request{Kind: KindTerminal, Device: dev, Login: "alice", Context: strings.Repeat("0", 32)}, CodeContextUnknown},
+	} {
+		err := startErr(t, h.svc, tc.req)
+		if tc.code == "" {
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			continue
+		}
+		wantRefusal(t, tc.name, err, tc.code)
+	}
+	noForward := h.mint(t, func(c *ssh.Certificate) { delete(c.Extensions, sessioncert.ExtForwardLocal) })
+	_, _, plain := h.admitted(t, h.monitor(t), noForward)
+	wantRefusal(t, "forward server without a forwarding extension", startErr(t, h.svc, Request{Kind: KindForward, Device: dev, Login: "alice", Context: plain}), CodeNotAdmitted)
+	if err := c.End(); err != nil {
+		t.Fatal(err)
+	}
+	wantRefusal(t, "start after the context's end", startErr(t, h.svc, Request{Kind: KindTerminal, Device: dev, Login: "alice", Context: name}), CodeContextUnknown)
+	wantRefusal(t, "start on a launcher with no monitor", startErr(t, nil, Request{Kind: KindTerminal, Device: dev, Login: "alice", Context: files}), CodeContextUnknown)
+}
+
+// startErr is s.checkStart's error for req; a start on an admission without
+// a logon must carry no token.
+func startErr(t *testing.T, s *monitorService, req Request) error {
+	t.Helper()
+	token, err := s.checkStart(req)
+	if token != 0 {
+		t.Fatalf("start for %s got token %d without a logon", req.Kind, token)
+	}
+	return err
 }
 
 func TestMonitorResumeReply(t *testing.T) {
@@ -514,10 +863,10 @@ func TestMonitorResumeReply(t *testing.T) {
 	key := agentKey(t)
 	// The client refuses it before sending; the launcher ends a connection
 	// that sends one anyway.
-	if _, err := c.SignResumeReply(resume, key, 9); !errors.Is(err, errNoSession) {
+	if _, err := c.SignResumeReply(resume, key); !errors.Is(err, errNoSession) {
 		t.Fatalf("resume reply before the session: %v, want errNoSession", err)
 	}
-	writeRaw(t, conn, mustJSON(t, MonitorRequest{V: MonitorVersion, ResumeReply: &ResumeReplySign{Context: c.id, Client: resume, AgentKey: key, Position: 9}}))
+	writeRaw(t, conn, mustJSON(t, MonitorRequest{V: MonitorVersion, ResumeReply: &ResumeReplySign{Context: c.id, Client: resume, AgentKey: key}}))
 	wantEnded(t, "resume reply before the session, sent raw", conn, done)
 
 	m = h.monitor(t)
@@ -535,15 +884,15 @@ func TestMonitorResumeReply(t *testing.T) {
 		{"client message that does not decode", []byte{162}, key},
 		{"agent key of 33 bytes", resume, append(key, 0)},
 	} {
-		_, err := c.SignResumeReply(tc.client, tc.key, 9)
+		_, err := c.SignResumeReply(tc.client, tc.key)
 		wantRefusal(t, tc.name, err, CodeBadInput)
 	}
-	raw, err := c.SignResumeReply(resume, key, 9)
+	raw, err := c.SignResumeReply(resume, key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	parsed := mustResume(t, resume)
-	reply := prelude.ResumeReply{Status: prelude.StatusOK, AgentKey: key, Position: 9}
+	reply := prelude.ResumeReply{Status: prelude.StatusOK, AgentKey: key}
 	verifyWire(t, hostKey(t, h.key), prelude.SigData(prelude.AgentSigContext, prelude.Transcript(parsed.NoSig(), reply.NoSig())), raw)
 }
 
@@ -783,7 +1132,7 @@ func TestMonitorContextIdleTimeout(t *testing.T) {
 	h := newMonitorHarness(t)
 	conn, done := h.connect(t)
 	m := newMonitor(conn)
-	used, _ := h.openContext(t, m)
+	used, _ := h.openContext(t, h.monitor(t))
 	idle, err := m.OpenContext(h.key.Leaf)
 	if err != nil {
 		t.Fatal(err)
@@ -799,17 +1148,19 @@ func TestMonitorContextIdleTimeout(t *testing.T) {
 	if _, err := used.HostSigner().Sign(rand.Reader, make([]byte, 32)); err != nil {
 		t.Fatalf("host signature on the used context: %v", err)
 	}
-	// The expiry is a refusal: the connection and its other contexts stay.
+	// The expiry is a refusal: the connection stays and takes a context
+	// after the agent's end report.
 	_, err = idle.HostSigner().Sign(rand.Reader, make([]byte, 32))
 	wantRefusal(t, "request on an expired context", err, CodeContextEnded)
-	if _, err := used.HostSigner().Sign(rand.Reader, make([]byte, 32)); err != nil {
-		t.Fatalf("rekey after the refusal: %v", err)
-	}
 	if err := idle.End(); err != nil {
 		t.Fatalf("end of the expired context: %v", err)
 	}
-	// After its end the client refuses requests on it; the launcher, which no
-	// longer knows the id, ends a connection that sends one.
+	again, _ := h.openContext(t, m)
+	if _, err := again.HostSigner().Sign(rand.Reader, make([]byte, 32)); err != nil {
+		t.Fatalf("host signature on the connection's next context: %v", err)
+	}
+	// After its end the client refuses requests on it, and the launcher ends a
+	// connection that sends one anyway.
 	_, err = idle.HostSigner().Sign(rand.Reader, make([]byte, 32))
 	wantRefusal(t, "request on an ended context", err, CodeContextEnded)
 	writeRaw(t, conn, mustJSON(t, MonitorRequest{V: MonitorVersion, Host: &HostSign{Context: idle.id, Data: make([]byte, 32)}}))

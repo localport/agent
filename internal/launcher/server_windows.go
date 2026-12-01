@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -32,7 +33,10 @@ type Server struct {
 	// neither, a KindMonitor request is refused CodeUnsupportedKind.
 	Holder *StoreHolder
 	Keys   KeyHolder
-	Log    func(format string, args ...any)
+	// Logon logs a password login on for a monitor logon request; nil
+	// refuses those requests CodeUnsupportedKind.
+	Logon LogonFunc
+	Log   func(format string, args ...any)
 
 	slots   chan struct{}
 	status  statusRelay
@@ -131,6 +135,7 @@ func (s *Server) Serve(ctx context.Context, ln *PipeListener) error {
 		s.monitor = serverMonitor(s.Keys, s.Holder, s.Log)
 	}
 	if s.monitor != nil {
+		s.monitor.logon = s.Logon
 		defer s.monitor.stop()
 	}
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
@@ -189,17 +194,6 @@ func (s *Server) handle(ctx context.Context, conn *os.File) {
 		s.refuse(conn, CodeOf(err))
 		return
 	}
-	if req.HasPassword {
-		err = readWithin(conn, requestTimeout, func() (err error) {
-			req.Password, err = readSecret(conn)
-			return err
-		})
-		if err != nil {
-			s.refuse(conn, CodeBadRequest)
-			return
-		}
-	}
-	defer clear(req.Password)
 	if err := req.Validate(); err != nil {
 		s.refuse(conn, CodeOf(err))
 		return
@@ -221,12 +215,28 @@ func (s *Server) handle(ctx context.Context, conn *os.File) {
 		s.refuse(conn, CodeBadRequest)
 		return
 	}
+	token, err := s.monitor.checkStart(req)
+	if err != nil {
+		s.Log("launcher: refused %s for device %q login %q: %v", req.Kind, req.Device, req.Login, err)
+		s.refuse(conn, CodeOf(err))
+		return
+	}
+	// The launcher's copy of the token closes once the helper started, or
+	// here on any path that starts none.
+	closeToken := func() {
+		if token != 0 {
+			_ = windows.CloseHandle(windows.Handle(token))
+			token = 0
+		}
+	}
+	defer closeToken()
 	hreq, err := authorize(s.LoadConfig, "", req, "")
 	if err != nil {
 		s.Log("launcher: refused %s for device %q login %q: %v", req.Kind, req.Device, req.Login, err)
 		s.refuse(conn, CodeOf(err))
 		return
 	}
+	hreq.Token = uint64(token)
 	select {
 	case s.slots <- struct{}{}:
 	default:
@@ -234,16 +244,22 @@ func (s *Server) handle(ctx context.Context, conn *os.File) {
 		return
 	}
 	defer func() { <-s.slots }()
-	s.run(conn, hreq)
+	s.run(conn, hreq, closeToken)
 }
 
 // run starts one helper with its control channel on standard input and
 // output, relays its start answer, then reports its exit. The helper opens
-// the session channel pipe itself.
-func (s *Server) run(conn *os.File, req HelperRequest) {
+// the session channel pipe itself. A logon token (req.Token) reaches the
+// helper through the explicit inheritance list, which Go's StartProcess
+// always uses, so no other process the launcher starts inherits it;
+// closeToken closes the launcher's copy once the helper started or failed to.
+func (s *Server) run(conn *os.File, req HelperRequest, closeToken func()) {
 	cmd := exec.Command(s.HelperPath, "helper")
 	cmd.Env = []string{}
 	cmd.Stderr = os.Stderr
+	if req.Token != 0 {
+		cmd.SysProcAttr = &syscall.SysProcAttr{AdditionalInheritedHandles: []syscall.Handle{syscall.Handle(req.Token)}}
+	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		s.refuse(conn, CodeInternal)
@@ -254,7 +270,9 @@ func (s *Server) run(conn *os.File, req HelperRequest) {
 		s.refuse(conn, CodeInternal)
 		return
 	}
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	closeToken()
+	if err != nil {
 		s.Log("launcher: start the helper: %v", err)
 		s.refuse(conn, CodeSpawnFailed)
 		return
@@ -263,7 +281,6 @@ func (s *Server) run(conn *os.File, req HelperRequest) {
 	// (messages_test.go); here it runs on the real clock.
 	watch := newStartWatch(func(d time.Duration, f func()) startTimer { return time.AfterFunc(d, f) }, func() { _ = cmd.Process.Kill() })
 	err = WriteHelperRequest(in, req)
-	clear(req.Password)
 	_ = in.Close()
 	var reply HelperReply
 	if err == nil {

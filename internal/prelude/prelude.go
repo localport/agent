@@ -1,11 +1,12 @@
-// Package prelude holds the session prelude's messages and the transcript and
-// signature input they are signed over (docs/PROTOCOL.md "Resumable
-// connections"). The session package runs the prelude; the root launcher
-// builds and signs the agent's replies from the same definitions, so both
-// sign identical bytes.
+// Package prelude defines the session prelude's messages and the bytes they are
+// signed over (docs/PROTOCOL.md "Resumable connections"). The session package
+// runs the prelude; the root launcher signs the agent's replies, issues the
+// hello reply's nonce and verifies the client's finish. Both build from these
+// definitions, so they sign and check identical bytes.
 package prelude
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"errors"
 
@@ -14,13 +15,16 @@ import (
 
 const (
 	// Version is the prelude version every client message carries.
-	Version = 3
+	Version = 1
 	// MaxMessage bounds one prelude message's payload in bytes.
 	MaxMessage = 16 << 10
 	// HandleLen is the length of a connection's resume handle.
 	HandleLen = 16
 	// KeyLen is the length of an X25519 public key in a hello or resume.
 	KeyLen = 32
+	// NonceLen is the length of the root nonce in a hello reply, which the
+	// client's finish signs.
+	NonceLen = 32
 	// Signature contexts: the agent signs with the device host key, the client
 	// with its certificate's key.
 	AgentSigContext  = "localport-resume-agent-v1"
@@ -47,23 +51,41 @@ const (
 // ErrMalformed is a malformed or unexpected prelude message.
 var ErrMalformed = errors.New("session prelude: malformed message")
 
-// Prelude messages in x/crypto ssh wire encoding, each sent after a 4-byte
-// big-endian length. The transcript leaves Sig and Proof empty.
+// Hello opens a first connect: hello, hello reply, finish, finish reply. The
+// hello is unsigned; the reply carries the root's fresh Nonce and the agent's
+// signature; the finish signs the transcript of both, so a signature from an
+// earlier connection never admits this one.
+//
+// Every prelude message uses x/crypto/ssh wire encoding and is sent after a
+// 4-byte big-endian length.
 type Hello struct {
 	Version   uint32 `sshtype:"160"`
 	ClientKey []byte
 	Cert      []byte
-	Sig       []byte
 }
 
 type HelloReply struct {
 	Status   uint32 `sshtype:"161"`
+	Nonce    []byte
 	AgentKey []byte
 	Handle   []byte
 	// HostKey is the device host key in SSH wire form, so a client whose pin
 	// differs can name the presented key.
 	HostKey []byte
 	Sig     []byte
+}
+
+// Finish is the client's signature, with its certificate's key, over the
+// first connect's transcript (FirstTranscript) under ClientSigContext.
+type Finish struct {
+	Sig []byte `sshtype:"166"`
+}
+
+// FinishReply answers a finish once the agent and the device root admitted
+// the connection (StatusOK) or refused it (StatusRefused); the client starts
+// SSH only after a StatusOK. Like a refused hello reply, it names no reason.
+type FinishReply struct {
+	Status uint32 `sshtype:"167"`
 }
 
 // Resume reconnects to the connection named by Handle.
@@ -79,10 +101,12 @@ type Resume struct {
 	Sig   []byte
 }
 
+// ResumeReply carries no position: the agent detaches the live stream only
+// after the proof verifies, and its received position then travels in the
+// proof reply under the token's MAC.
 type ResumeReply struct {
 	Status   uint32 `sshtype:"163"`
 	AgentKey []byte
-	Position uint64
 	Sig      []byte
 }
 
@@ -92,14 +116,29 @@ type Proof struct {
 	Proof []byte `sshtype:"164"`
 }
 
+// ProofReply answers a proof. Position is the agent's received position on a
+// StatusOK reply to a resume that is not a close, zero otherwise; Reason is
+// the end reason of a StatusEnded reply, empty otherwise. MAC is
+// ProofReplyMAC, which the client checks before it acts on any field.
 type ProofReply struct {
-	Status uint32 `sshtype:"165"`
-	// Reason is the end reason of a StatusEnded reply, empty otherwise.
-	Reason string
+	Status   uint32 `sshtype:"165"`
+	Position uint64
+	Reason   string
+	MAC      []byte
+}
+
+// ProofReplyMAC is a proof reply's MAC: HMAC-SHA256 under the connection's
+// resume token over the resume transcript th followed by the reply encoded
+// with MAC empty.
+func ProofReplyMAC(token, th []byte, r ProofReply) []byte {
+	r.MAC = nil
+	m := hmac.New(sha256.New, token)
+	m.Write(th)
+	m.Write(ssh.Marshal(r))
+	return m.Sum(nil)
 }
 
 // NoSig returns a copy of each message with its Sig empty, for the transcript.
-func (m Hello) NoSig() Hello             { m.Sig = nil; return m }
 func (m HelloReply) NoSig() HelloReply   { m.Sig = nil; return m }
 func (m Resume) NoSig() Resume           { m.Sig = nil; return m }
 func (m ResumeReply) NoSig() ResumeReply { m.Sig = nil; return m }
@@ -112,6 +151,13 @@ func Transcript(msgs ...any) []byte {
 		h.Write(ssh.Marshal(m))
 	}
 	return h.Sum(nil)
+}
+
+// FirstTranscript is a first connect's transcript: the hello and the reply
+// without its signature. The agent's reply signature and the client's finish
+// both sign it, each under its own context.
+func FirstTranscript(hello Hello, reply HelloReply) []byte {
+	return Transcript(hello, reply.NoSig())
 }
 
 // SigData is what a prelude signature signs: context, a zero byte, then th.

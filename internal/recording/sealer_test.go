@@ -47,10 +47,10 @@ func contractNonceAAD(index uint32, final bool, codec byte) (nonce, aad []byte) 
 	if final {
 		f = 1
 	}
-	return nonce, append(aad, f, 2, codec)
+	return nonce, append(aad, f, 1, codec)
 }
 
-// sealRaw seals padded as given, adding no padding, as a version 2 object.
+// sealRaw seals padded as given, adding no padding, as a version 1 object.
 func sealRaw(t *testing.T, dek []byte, index uint32, final bool, codec byte, padded []byte) []byte {
 	t.Helper()
 	aead, err := chacha20poly1305.New(dek)
@@ -58,7 +58,7 @@ func sealRaw(t *testing.T, dek []byte, index uint32, final bool, codec byte, pad
 		t.Fatal(err)
 	}
 	nonce, aad := contractNonceAAD(index, final, codec)
-	return aead.Seal([]byte{2, codec}, nonce, padded, aad)
+	return aead.Seal([]byte{1, codec}, nonce, padded, aad)
 }
 
 var errBadPadding = errors.New("bad padded payload")
@@ -68,7 +68,7 @@ var errBadPadding = errors.New("bad padded payload")
 // returns the inflated plaintext.
 func openSegment(t *testing.T, dek []byte, index uint32, final bool, obj []byte) ([]byte, error) {
 	t.Helper()
-	if len(obj) < 2+chacha20poly1305.Overhead || obj[0] != 2 {
+	if len(obj) < 2+chacha20poly1305.Overhead || obj[0] != 1 {
 		t.Fatalf("object header %x", obj[:2])
 	}
 	aead, err := chacha20poly1305.New(dek)
@@ -353,7 +353,7 @@ func TestDigestGoldenVectors(t *testing.T) {
 		want string
 	}{
 		// The control plane's tests pin the same vector.
-		{"open", OpenDigest(testID, testSessionID, wrapped, keySum), "1fd36cf1ee83db594888e6f756215db9f0da2d54010de28871dd26bd07aa1b80"},
+		{"open", OpenDigest(testID, testSessionID, wrapped, keySum), "35157a94d6174ca17a8a378707eddc2b9036c18b292f5a2264429259fde870e8"},
 		{"open failed", OpenFailedDigest(testID, testSessionID, keySum, ReasonSpoolFull), "a307228e2e7c2275b8773203aeafef41f8c97adf675c3ad565762de0d2c72ff9"},
 		{"complete incomplete", CompleteDigest(testID, wrapped, Completion{
 			Segments: 3, FinalHash: bytes.Repeat([]byte{0x11}, 32), EndedAt: ended,

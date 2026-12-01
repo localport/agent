@@ -1,35 +1,35 @@
 {
   "description": "Recording 0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b sealed by internal/recording; regenerate with go test ./internal/recording -run TestRecordingVectors -update",
   "id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
-  "dek": "gEy72EE-RIwQJ835qCh5WIg_dcSsW26ZMoh91PrDWEg",
+  "dek": "MGnB_kkQyv-MZQ0kTtuIw1ueiT1z0HWf84SYsFbvuWc",
   "final_sealed": true,
-  "final_hash": "jXvI5d3Y7xv99KckciDJoQyuEJZTxLY4w4I5-OaZtyU",
+  "final_hash": "FqQkCkxhxaebrdyaD8M7fKM0brvPZadH1DAGNHSAyJ0",
   "segments": [
     {
       "index": 0,
       "final": false,
       "codec": 1,
-      "object": "AgEBMWmR4gdpd6Id2i6_UaK0Y-_UfZYw5Cr14BNVDmmdBglWJIDNg3SN1hnPZg9CQVRP3MscROSNwccwLRmLxlqNAyrrjiESKnq5f5_kQzq3ooG38GS9A2Ygcr-Nthef1J91u-gc5Gw_RrJVgEPNjE2GzSdjmm6VEDotqH8rEwJ4ap1VpKPjQftWbDWsexYm2bhUP78eajVyIjawFgc4hCoC_v9aYbCdsNyMQHEdwi66-mXbemQqlNcDZ7C5xFT7IVse8jABIwW8EyMQsyjLzdiJ1nTo3bc5ul6R_UDn2emoadE6S-cv6mOnfc6TbJosE1WqBWfOvEKn5dTbwE_crmlS",
-      "sha256": "nzdhZtL94jhdxj0u5AaQGxovIRkiethNh_QXsk6oaTs",
-      "chain": "neTkyAI7lzKXt1fr_Qo_QmEfjn0uSOSF5pKVju9JHp0",
+      "object": "AQGTphCS1utpA_VPROF2QmaPviEJxW5cOxNDJAhCnqjJzCwABu3VO24UkSa-8z7Pn2PR5A_wQ3Shh4cvXkIlhIIMg_BC3atdfIgE2bJq3n8qyJ-Aq5mdPARuu-bUfy7uz_d07IAOwawfKWhOHeU9LsWaYQi6wTfCDJVQtDl3_CJTrzlvwg2bzAnwV4L9kV_C-GjbCEotJIOyBLG9fQbuJEFJM-QSxZVlNrrKso6MJwjLxLHTPf2jcKMFIAT6rl-MN-bcNj3UtRarUSJG6D1Gx4NCOL3wLDFH9o_IzFSdwBjxBxu5jtcNOelsDMcHptMpGj67dHyx-FRueaIJD8VxEFq9",
+      "sha256": "sTCywbaH3L1tXSSCxAJ6xILWw4Cmg8b27XwGDmraeDw",
+      "chain": "i-ayUI6s1MiLGh3XTyQwnF8E30DTzTg7Yxy1_409BM8",
       "plaintext_sha256": "C0DrU_N741a7nLcHyLRFeVhjbGGANM9eTDQYznoEq8o"
     },
     {
       "index": 1,
       "final": false,
       "codec": 0,
-      "object": "AgC6weuO4M9t6CzdclLpIyI6iayaYmZZop6bXQJ9JQegljVtHoNhMET49DG9umuVepNk8zfl",
-      "sha256": "XWb4f_3zQhSKqVVgarbLAMswE_DShpogQne3qJ-XRjs",
-      "chain": "wQV5ZYCLh846H1q-yFHiF3DrfX_X7jedo4axxbmwNBo",
+      "object": "AQBpDv8m6lkjz6fC3hGZBklGFHZA7sEwt17k0inYt26CUuwaeIjyH9O3PPG7RBRb7RtIvdsS",
+      "sha256": "O_JhBiJyHUSuqggHZy6T_-ur1x_h4x1d1jRYc9Gzdfc",
+      "chain": "ZS26xgE0Zd_T7fG9wW3mivm_lhqsTLBYZXLamw1Kx8Y",
       "plaintext_sha256": "6f_oc34bn1KlbodcE57aIW6Al2d_gaZYx4fuEOb6dPk"
     },
     {
       "index": 2,
       "final": true,
       "codec": 0,
-      "object": "AgBPWIJ9mN7lIYw4J-ey9dSOpvumbGW6YSDL7mStTAbV56aXqbHGbXIA",
-      "sha256": "ct3C0X_F3UeWvHBdVblVuVvUHy9PnSXMB3kjzfQn6nk",
-      "chain": "jXvI5d3Y7xv99KckciDJoQyuEJZTxLY4w4I5-OaZtyU",
+      "object": "AQA4-wfswO1yAGv3AXwH58Bpo_jAk7VjDAU4DRHYhlnBHuxBW3jpB-lV",
+      "sha256": "IpgGmfXOfztJlv223zACYMzObn_rfgjO7CyN8b7zwoI",
+      "chain": "FqQkCkxhxaebrdyaD8M7fKM0brvPZadH1DAGNHSAyJ0",
       "plaintext_sha256": "c0CLuefH8LRlDjvKWva214yFnSEo0HkE6FsaOcx6gLM"
     }
   ],

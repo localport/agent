@@ -15,6 +15,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/localport/agent/internal/recording"
+	"github.com/localport/agent/internal/sessioncert"
 )
 
 func expectFailedOpen(t *testing.T, client *captureClient) recording.FailedOpen {
@@ -46,7 +47,7 @@ func TestFailedRecordingStartSendsOneFailedOpen(t *testing.T) {
 		{name: "sealer error", sealer: func(string, []byte) (*recording.Sealer, error) { return nil, errors.New("no sealer") }},
 	}
 	for _, tc := range cases {
-		for _, policy := range []string{RecPolicyStrict, RecPolicyBestEffort} {
+		for _, policy := range []string{sessioncert.RecPolicyStrict, sessioncert.RecPolicyBestEffort} {
 			t.Run(tc.name+"/"+policy, func(t *testing.T) {
 				newRecordingSealer = savedSealer
 				if tc.sealer != nil {
@@ -56,7 +57,7 @@ func TestFailedRecordingStartSendsOneFailedOpen(t *testing.T) {
 				f, keySum, _ := recordingFixture(t, client)
 				o := f.defaults()
 				o.kind = "ssh"
-				o.rec = &certRec{Policy: policy, PubSHA256: keySum}
+				o.rec = &sessioncert.Rec{Policy: policy, PubSHA256: keySum}
 				var changed atomic.Bool
 				held := f.srv.cfg.RecordingKey
 				f.srv.cfg.RecordingKey = func() ([]byte, [sha256.Size]byte, bool) {
@@ -75,7 +76,7 @@ func TestFailedRecordingStartSendsOneFailedOpen(t *testing.T) {
 				var exitErr *ssh.ExitError
 				err = sess.Run("ls -l /tmp")
 				ran := errors.As(err, &exitErr) && exitErr.ExitStatus() == 3
-				if ran != (policy == RecPolicyBestEffort) {
+				if ran != (policy == sessioncert.RecPolicyBestEffort) {
 					t.Fatalf("run under %s = %v", policy, err)
 				}
 
@@ -115,7 +116,6 @@ func TestDecodeExit(t *testing.T) {
 	}
 }
 
-// A process killed by a signal reaches the client as exit-signal.
 func TestAKilledHelperSendsExitSignal(t *testing.T) {
 	f := newSSHFixture(t, nil)
 	o := f.defaults()
@@ -150,7 +150,7 @@ func TestStartFailureReason(t *testing.T) {
 // An abort after the open reports the failed start once; a nil recorder, as
 // an unrecorded channel holds, is a no-op.
 func TestRecorderAbortReportsTheFailedStart(t *testing.T) {
-	r, _ := newTestRecorder(t, RecPolicyBestEffort, &fakeHandoff{})
+	r, _ := newTestRecorder(t, sessioncert.RecPolicyBestEffort, &fakeHandoff{})
 	calls := 0
 	r.onAbort = func() { calls++ }
 	r.abort()
@@ -176,7 +176,7 @@ func TestFailedOpenDiscardsTheSealer(t *testing.T) {
 	f, keySum, _ := recordingFixture(t, client)
 	o := f.defaults()
 	o.kind = "ssh"
-	o.rec = &certRec{Policy: RecPolicyStrict, PubSHA256: keySum}
+	o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: keySum}
 	c := f.connect(t, o)
 	sess, err := c.NewSession()
 	if err != nil {
@@ -193,7 +193,7 @@ func TestFailedOpenDiscardsTheSealer(t *testing.T) {
 func TestResumeStreamCountsRecordedStartsFromZero(t *testing.T) {
 	client := &captureClient{opens: make(chan capturedOpen, 2)}
 	f, keySum, _ := recordingFixture(t, client)
-	rec := &certRec{Policy: RecPolicyBestEffort, PubSHA256: keySum}
+	rec := &sessioncert.Rec{Policy: sessioncert.RecPolicyBestEffort, PubSHA256: keySum}
 	o := f.defaults()
 	o.kind, o.rec = "ssh", rec
 	rc := f.connectResumableAs(t, o)
@@ -218,13 +218,12 @@ func TestResumeStreamCountsRecordedStartsFromZero(t *testing.T) {
 	}
 }
 
-// Each recorded start on a stream counts up.
 func TestRecordedStartsCountCumulatively(t *testing.T) {
 	client := &captureClient{opens: make(chan capturedOpen, 2)}
 	f, keySum, _ := recordingFixture(t, client)
 	o := f.defaults()
 	o.kind = "ssh"
-	o.rec = &certRec{Policy: RecPolicyBestEffort, PubSHA256: keySum}
+	o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyBestEffort, PubSHA256: keySum}
 	c := f.connect(t, o)
 	for want := int32(1); want <= 2; want++ {
 		sess, err := c.NewSession()
