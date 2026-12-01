@@ -320,8 +320,8 @@ uniformly random time in `[0, backoff)`, the backoff starting at 30 s and
 doubling for each consecutive refusal up to 5 min. `retry_after` is a minimum
 wait, as HTTP `Retry-After` is. An interactive tunnel prints the
 refusal and exits. A device refused for good without `retry_after` stops
-(parks) until `localport up`, a reload or a restart; `SE018` and `SE041` make
-it forget its credential (below).
+(parks) until `localport up`, a reload or a restart; `SE018` and `SE041` mark
+it removed (below).
 
 `limit_type` values:
 
@@ -357,12 +357,17 @@ key fetch is refused `SE040` until an admin reconnects the device.
 
 A Shutdown or refusal with `SE018` (the device was removed or its fleet
 deleted) or `SE041` (its certificate was revoked because the device was
-removed or enrolled again) is final: no later state makes that credential
-usable. The device stops the tunnel and ends its sessions; then, when the
-stored certificate is the refused one, it writes the tombstone
-`identity/<team>/device-<id>.removed` (the code and the time only), deletes
-the credential and drops its spooled recordings. A credential a re-enrolment
-replaced is kept. A renewal or key fetch refused the same way does the same.
+removed or enrolled again) marks the device removed. The device stops the
+tunnel, ends its sessions and its renewal and key refresh loops, and publishes
+the state `removed` with the code; it deletes nothing: the key, the
+certificates, a pending renewal and the sealed recordings stay. It retries its
+registration on a hibernation backoff, 5 minutes doubling to 1 hour, each
+delay drawn from its upper quarter, and serves again once a registration
+succeeds; a removal after a successful registration starts the backoff again
+at 5 minutes. A reload, `localport up` or a restart retries at once. A renewal
+or key fetch refused the same way does the same. Only `localport identity
+remove`, `localport service uninstall --purge` or a new enrolment of the
+device replace or delete its credential.
 
 ### Error (9)
 
@@ -639,7 +644,7 @@ second mux per control session, the session mux; `--no-mux` agents and host
 tunnels open none, and the edge then refuses sessions with the retryable end
 reason `no_session_mux`. Dial-back never carries a session. A second agent
 process on the same device identity cannot hold its `.sessions.lock` (see
-[Stored identity](#stored-identity-localport-identity)) and opens no session mux
+[Agent state](#agent-state)) and opens no session mux
 either.
 
 Bind: a new connection over the control connection's carrier, first frame
@@ -1111,8 +1116,8 @@ stream:
    pins an unpinned key. A device holds one pin per kind, naming the target it
    was pinned for; after the configured target changes, the key question is
    asked again and a true reply replaces that pin. An unreadable pin store ends
-   `desktop_key_unavailable`. The pins live in `desktop_pins.json` (see Stored
-   identity); `localport set <device> --rdp-reset-pin` or `--vnc-reset-pin`
+   `desktop_key_unavailable`. The pins live in `desktop_pins.json` (see Agent
+   state); `localport set <device> --rdp-reset-pin` or `--vnc-reset-pin`
    forgets the kind's pin, or removes the whole file when it is unreadable.
 
    The agent then relays the channel and the target until either ends; the
@@ -1492,8 +1497,8 @@ a code.
 Delivery and spool: each sealed segment is sent at once. A segment not
 acknowledged within 5 s, or sealed while no session mux is up, is written to the
 spool; an acknowledged segment never is. A session holds at most 1 MiB of
-unacknowledged segments in memory. The spool is `<state root>/recordings/` (the
-directory that holds `identity/`), directories 0700 and files 0600, each written
+unacknowledged segments in memory. The spool is `recordings/` in the agent
+state directory (see [Agent state](#agent-state)), directories 0700 and files 0600, each written
 to a unique temporary file, fsynced and renamed: `<id>/meta.json` (device
 identifier, `wrapped_dek`, key hash, policy, counters, chain, the segment
 object version as `object_version`, and the complete fields once known) and
@@ -1629,13 +1634,24 @@ session ended, at another edge, or after an edge restart.
 
 ## Launcher monitor
 
-A session launcher given a key holder (`launcher.Server.Keys`) signs with
-the device keys it holds over monitor connections
-(`internal/launcher/monitor*.go`). It produces a signature only for an
-input whose framing it checked, and no other. `localport-session launcher`
-sets no key holder, so it refuses every monitor connection
-`unsupported_kind`, and the device service opens none: the agent signs with
-its own key.
+The device keys of the system store are held by the session launcher, which
+runs as root (on Windows the LocalSystem service), never by the device
+service. `localport-session launcher` opens the system store
+(`launcher.Server.Holder`, a `launcher.StoreHolder`) and serves monitor
+connections (`internal/launcher/monitor*.go`): it signs with the
+devices' keys, producing a signature only for an input whose framing it
+checked and no other. It runs each watched device's identity lifecycle
+itself (`internal/launcher/storeholder.go`): renewal and key set
+refresh over its own HTTPS to the API URL the credential records, with the
+key fetch and renewal proofs, the next key and its request made in the
+launcher, and each answer verified before it is written. The device service
+performs every other network call (edge, sessions, recording uploads) and
+reaches the keys only through these connections (`internal/cli/run.go`
+`deviceCustody`). A run that may open its store itself (an unprivileged run,
+an Administrator's foreground run on Windows) serves the same monitor over
+its own store in process (`launcher.ServeInProcess`), and a root foreground
+run on Linux or macOS serves it to its agent-account child through a
+monitor broker (below), so the agent has one code path.
 
 A monitor connection opens on the launcher socket (Unix) or pipe (Windows)
 with a launcher request of kind `monitor`, under the same peer check as every
@@ -1643,7 +1659,9 @@ launcher request (the agent account's uid, or the device service's SID). The
 launcher answers `monitoring`, or refuses `monitor_limit` past 8 open monitor
 connections and `unsupported_kind` when it holds no keys. The connection then
 carries one request and one reply at a time, each a 4-byte big-endian length
-and a JSON object of at most 32 KiB.
+and a JSON object of at most 2 MiB, checked before the body is read. Each
+field has its own cap: a field the launcher signs over at most 4 KiB, a
+watch at most 64 devices.
 
 A request carries `v` (1) and exactly one operation. Binary fields are
 base64. A key is named by the SHA-256 of its certificate's
@@ -1657,17 +1675,64 @@ SubjectPublicKeyInfo and must be the current or the pending credential's.
 | `host` | `context`, `data` | after the context's hello reply; 32 bytes; the first is latched as the SSH session id, later ones (rekeys) are signed while the context is open, with no rate bound | SSH signature |
 | `hello_reply` | `context`, `client`, `agent_key`, `handle` | once per context; `client` a hello of prelude version 3 within 16 KiB; 32-byte key, 16-byte handle | SSH signature over the hello reply's transcript |
 | `resume_reply` | `context`, `client`, `agent_key`, `position` | after the context's first host signature; `client` a resume naming the context's handle; 32-byte key | SSH signature over the resume reply's transcript |
-| `key_fetch` | `key`, `nonce` | 32-byte nonce | signature over the key fetch digest with the key's serial |
-| `renewal_begin` | `key` | | `csr`: a request over a new key the launcher generated |
-| `renewal_proof` | `key`, `csr` | the request and key of the launcher's last `renewal_begin`: one renewal is outstanding per launcher, and a later `renewal_begin` replaces it | signature over the renewal digest at the launcher's minute |
 | `recording_open`, `recording_open_failed`, `recording_complete` | `key` and the digest's fields | canonical UUID ids, 32-byte key hash, final hash of 0 or 32 bytes, reason of at most 256 bytes | signature over the digest |
 | `recording_request` | `key`, `id`, `op` and that operation's fields only | as above, per `op` (`open`, `failed_open`, `segment`, `complete`) | signature over the request document for the key's team at the launcher's second, and `issued` |
+| `material` | `device` | a stored device credential | `material` |
+| `promote` | `device`, `serial` | serial of 1 to 64 bytes, the pending credential's (`no_pending`, `pending_changed`) | `material` |
+| `hint` | `device`, `kids` | at most 256 kids | `material`, and `added` when the held key set took a hint |
+| `renew_pending` | `device`, `serial` | the pending credential's serial (`no_pending`, `pending_changed`) | empty; the launcher renews from that pending key, at most one such renewal per device at a time |
+| `refresh_keys` | `device` | a stored device credential | `fetching` when a key set fetch runs (none within 5 minutes of the last, or while no watch serves the device's sessions) |
+| `watch` | `devices`: each `device`, `version` (at most 32 bytes, empty for none) and `sessions` | at most 64 devices; replaces the connection's earlier watch | `watched`: each changed device's `device`, `version` and `material`, empty after 25 s with no change; a watch of no device answers empty at once |
+
+The store requests name a device credential as `<team>/device/<tunnel>.<prefix>`;
+`material`, `promote` and `hint` answer with its public material after the
+request: `current` and, when a renewal is pending, `pending` (each `meta` and
+`cert_pem`), `keys`, the held key set's public parts (`version`, `ca`,
+`receipt`, `recording`, `hinted`), and the launcher's lifecycle state:
+`fetching` while a key set fetch runs, `refused` (the last definitive renewal
+refusal: `status`, `code`, `message`) until a renewal lands, and `removed`
+(a removal refusal, SE018 or SE041, with the refused `serial`). No request
+carries a control plane answer, and no store request waits on a lock: each
+takes it without blocking and answers its code at once (`store_busy` while a
+purge holds the store, `renewal_in_progress` while a renewal holds the
+credential).
+
+A device's lifecycle runs while a monitor connection's latest `watch` names
+it, so one serving agent drives one renewer and the launcher renews no device
+no agent serves. The launcher renews on the schedule the credential's
+`renew_after` sets, and, with `sessions`, refreshes the key set every
+6 hours, on `refresh_keys` and after a hint. It checks a renewal answer (the
+certificate names the same credential, carries the renewal's next key and a
+renewal time, and its `localport device-cert v1` document verifies against
+the device's pinned root and signs that certificate) and a key set answer
+(verified against the pinned root and the fetch's nonce) before it writes;
+an answer that does not verify writes nothing. A renewal refused with SE018
+or SE041 deletes nothing; the device's renewals then wait 5 minutes doubling
+to 1 hour, and its material carries `removed`. A watch's `version` is the
+SHA-256 of the device's material in its JSON encoding; the launcher answers
+at once when it differs, else at its next own write or lifecycle change, else
+empty after 25 s, so a write by another process (the root CLI) is seen at the
+next answer. The watch's end (its connection's close, or a watch that no
+longer names the device, an empty one included) stops the device's
+lifecycle. While a watch waits the agent sends nothing on its connection:
+the launcher reads it to see the agent's close at once, and a byte it sends
+before the answer ends the connection.
+
+The device service keeps its monitor connections apart by purpose. One store
+connection carries `material`, `promote`, `hint`, `renew_pending` and
+`refresh_keys`; one watch connection carries the `watch` long poll, its
+reply allowed 25 s more than the usual 5 s; one signing connection carries
+TLS and recording signatures, and up to 4 more carry the connection
+contexts, each opened when the ones before it are full. A signature never
+waits behind a store request or a watch.
 
 A prelude reply the launcher signs has status 0 and, for a hello, the
 context's host key. A refused request gets `refused` with a code
-(`bad_input`, `key_unknown`, `context_limit`, `context_ended`, `internal`) and
-the connection stays. A request that does not decode, names no operation, an
-unknown one or several, exceeds 32 KiB, or comes out of sequence (a context
+(`bad_input`, `key_unknown`, `context_limit`, `context_ended`,
+`renewal_in_progress`, `store_busy`, `no_pending`, `pending_changed`,
+`credential_replaced`, `store_refused`, `internal`) and the connection stays.
+A request that does not decode, names no operation, an unknown one or
+several, exceeds 2 MiB, or comes out of sequence (a context
 neither open nor expired, a second hello reply, a host signature before the hello reply, a
 resume reply before the first host signature) ends the connection without a
 reply; a request of another `v` ends it after a `version_mismatch` refusal.
@@ -1681,6 +1746,23 @@ expired: each request on it is refused `context_ended`, and it keeps its place
 in the per-connection limit until the agent's `end_context` for it. The agent
 ends every context it opened exactly once; a request on a context it ended is
 out of sequence.
+
+A renewal holds its device's renewal lock inside the launcher from the next
+key's generation until its answer is stored or the request fails, bounded by
+the HTTP request timeout; renewals of different devices are independent, and
+launcher shutdown releases every lock.
+
+A root foreground run on Linux or macOS (`up --foreground`, root `run`)
+needs no installed launcher: the root parent opens the system store, serves
+the monitor in process, and passes its agent-account child the child end of
+a Unix socketpair, the monitor broker, as descriptor 5 (after the control
+socket 3 and run.lock 4). The child sends a launcher request of kind
+`monitor` on it for each monitor connection; the parent answers `monitoring`
+with the child's end of a fresh socketpair attached (SCM_RIGHTS), serving the
+monitor on the other end under the same 8-connection limit, or refuses
+`monitor_limit` with no descriptor. A child whose descriptor 5 is not a Unix
+stream socket stops with AG039. The parent ends the broker, its connections
+and the devices' lifecycle when the child exits.
 
 ## Native SSH clients (`localport ssh`)
 
@@ -1903,8 +1985,8 @@ in the store of the process (directories `0700`, files `0600`):
   `%ProgramData%\localport-device`.
   `LOCALPORT_HOME` is ignored and the directory is never followed as a
   symlink. A privileged process reads no other directory, so credentials
-  under `$HOME/.localport` or `/var/lib/localport` are not used by it; `sudo
-  localport login` or `setup` stores them here.
+  under `$HOME/.localport` are not used by it; `sudo localport login` or
+  `setup` stores them here.
 
 Each process uses one root, the same one its local config uses. An
 unprivileged process with neither `LOCALPORT_HOME` nor a home directory has no
@@ -1914,8 +1996,8 @@ On Windows the machine-wide credentials are shared by the elevated
 Administrator that runs `up` and the device service, which runs as the
 virtual account `NT SERVICE\localport-device`: files under its `identity\`
 directory grant SYSTEM, Administrators and that account, and only a
-privileged process, and only for paths under `identity\`, accepts that
-account as an owner or writer. The rest of the directory belongs to
+privileged process, and only for paths under `identity\` and `state\` (see
+[Agent state](#agent-state)), accepts that account as an owner or writer. The rest of the directory belongs to
 Administrators: the service may read the directory and `agent.yaml`, read and
 write `run.lock` (to lock it and record its PID; on Linux and macOS the lock
 is held on the directory), and cannot open the config lock
@@ -1938,27 +2020,24 @@ of backups and configuration management.
                       key set and pinned team signing root;
                       the session CA keys (SSH user certificate signers) the
                       device pins
-  desktop_pins.json   device only: { <kind>: { target, key_sha256 } }, the
-                      desktop target server key a person trusted on the
-                      first browser connection, per desktop kind
 .store.lock           held shared by every holder of a lock below, exclusively
                       by `service uninstall --purge`
+.generation           one byte appended after every write (save, renewal,
+                      promotion, key set, remove, purge), under that write's
+                      lock; its identity and size tell a reader with one stat
+                      whether anything changed since it last read the store
 .locks/<sha256 hex of "<team>/<kind>-<identity>">/
   .renew.lock         serializes the credential's writers (save, renewal,
-                      promotion, forget, remove)
+                      promotion, remove)
   .keys.lock          serializes ticket_keys.json writers; taken after
                       .renew.lock, never before it
-  .pins.lock          serializes desktop_pins.json writers (the agent and
-                      `set --rdp-reset-pin`, `--vnc-reset-pin`); taken alone
-  .sessions.lock      held by the one process that serves the device's
-                      sessions
 ```
 
 The lock files live outside the credential directory, so a credential is
 deleted whole while its writers' lock is held. Only `service uninstall --purge`
 deletes lock files: it holds `.store.lock` exclusively, so no lock below it is
-held or awaited, deletes `.locks`, and on Linux and macOS deletes `.store.lock`
-when nothing else remains. On Windows `.store.lock` stays: a deleted file there
+held or awaited, deletes `.locks`, deletes `.generation` when nothing but it and
+`.store.lock` remains, and on Linux and macOS then deletes `.store.lock`. On Windows `.store.lock` stays: a deleted file there
 is delete pending while a handle is open, and opening it meanwhile fails
 instead of waiting. A process that takes a lock checks afterwards that the path
 still names the file it locked, and opens it again when a purge deleted it in
@@ -1971,9 +2050,9 @@ opened without following links and must be a directory owned by the agent's
 user. The base may be a symlink only when it comes from `LOCALPORT_HOME` or
 `$HOME`, and its target must have the same owner. The machine-wide config
 directory is never followed. A failing path is refused, never repaired.
-`meta.json`, `pending.json`, the certificate, the key, `ticket_keys.json` and
-`desktop_pins.json` are opened with `O_NOFOLLOW` (`FILE_FLAG_OPEN_REPARSE_POINT`
-on Windows) and must be owner-only.
+`meta.json`, `pending.json`, the certificate, the key and `ticket_keys.json`
+are opened with `O_NOFOLLOW` (`FILE_FLAG_OPEN_REPARSE_POINT` on Windows) and
+must be owner-only.
 
 A save writes the certificate and key under new serial-named files, then
 `meta.json`, which names them. Writing `meta.json` is the commit point, so a
@@ -2081,6 +2160,47 @@ machine that is not permanently connected should run `localport identity renew`
 from a daily timer instead. The previous certificate stays valid until its own
 expiry, so rollover overlaps.
 
+### Agent state
+
+Every file the device service writes outside the store lives in the agent
+state directory:
+
+- systemd and OpenRC: `/var/lib/localport` (the systemd unit declares
+  `StateDirectory=localport` with mode 0700);
+- OpenWrt (procd), whose `/var` is not persistent: `/etc/localport-device/state`;
+- macOS: `/Library/Application Support/localport-device/state`;
+- Windows: `%ProgramData%\localport-device\state`, whose DACL grants the device
+  service's virtual account, SYSTEM and Administrators;
+- unprivileged: `$LOCALPORT_HOME/state`, or `~/.localport/state`.
+
+On Linux and macOS the system directory belongs to the agent account with mode
+0700. `localport up` and `service install` create it and refuse one owned by
+another account, open to group or others, or a link; it is never narrowed.
+
+```
+recordings/                      the recording spool (see "Delivery and spool")
+<sha256 hex of "<team>/<kind>-<identity>">/
+  desktop_pins.json              device only: { <kind>: { target, key_sha256 } },
+                                 the desktop target server key a person trusted on
+                                 the first browser connection, per desktop kind
+  .pins.lock                     serializes desktop_pins.json writers (the agent
+                                 and `set --rdp-reset-pin`, `--vnc-reset-pin`)
+  .sessions.lock                 held by the one process that serves the device's
+                                 sessions
+```
+
+Each directory is walked from the state directory without following links and
+must be owned by the agent's user; `desktop_pins.json` is opened with
+`O_NOFOLLOW` (`FILE_FLAG_OPEN_REPARSE_POINT` on Windows) and must be
+owner-only. The agent takes no lock in the store to serve a device.
+`localport identity remove` and the removal of an unrecorded enrolment delete
+the device's state directory before its credential, so a refusal leaves both
+for a retry; a repeat enrolment of the same device deletes it once the new
+credential is saved, and only warns when that fails. `service uninstall
+--purge` empties the state
+directory and, on Linux and macOS with the identity directory removed, removes
+it.
+
 ### Team signing root
 
 Every key set, rotation and session certificate answer verifies to the team's
@@ -2097,7 +2217,9 @@ Kinds: `localport key-set v1` (subject the device ref
 field(recording_key)`, then lists of ticket keys `field(kid) field(pub)`,
 revoked kids `field(kid)` and receipt keys `field(kid) field(pub)`, each a
 4-byte count first; a ticket kid matches `^[a-z0-9-]{1,32}$` and a receipt
-kid is the receipt key's id, a canonical lowercase UUID), `localport mint v1` (subject the consumer certificate
+kid is the receipt key's id, a canonical lowercase UUID), `localport device-cert v1`
+(subject the device ref, payload `field(certificate)`, the issued leaf's DER),
+`localport mint v1` (subject the consumer certificate
 serial in lowercase hex, payload `field(certificate) field(url)
 field(host_key) field(device_host)`), `localport root-rotation v1` (empty
 subject, signed by the old root, payload `field(old_pub) field(new_pub)`).
@@ -2173,7 +2295,15 @@ also be writable by its owner only; a group- or other-writable one is refused.
 
 A device certificate renews at `POST /v1/devices/renew`, with the request and
 proof of `/v1/mtls/certs/renew`. An expired device certificate still renews
-there, so it is due at once. A `429` is retried after the longer of the
+there, so it is due at once. The answer, a replay included, adds `signed`, a
+`localport device-cert v1` document over the issued certificate, beside
+`key_set`, `signing_root` and `root_chain`. The device service relays the
+answer to the session launcher, which stores the certificate only when that
+document verifies from the device's pinned root and signs exactly the leaf
+`cert_pem` issues; the team CA is no anchor, since a CA rotation issues from
+an unrelated CA. A refused answer (AG168) stores nothing, and a device whose
+`ticket_keys.json` cannot be read, so has no pinned root, does not renew. A
+`429` is retried after the longer of the
 backoff and its `Retry-After` (at most one hour), with jitter, so devices
 behind one address do not return in step.
 
@@ -2251,9 +2381,7 @@ and one enabling neither has none. `localport run` logs and skips a device
 whose credential is missing or unreadable and runs the others. In a terminal it
 refuses to start when the config lists no device or none can start, and returns
 when the last one ends; the device service (`run --service`) instead keeps
-running with no connection until a reload or a stop. A device whose tombstone
-stands and whose credential is gone is skipped without a dial, and the service
-deletes the tombstones of devices absent from the config. `localport down` sets
+running with no connection until a reload or a stop. `localport down` sets
 `paused: true` on an entry, which the service then runs no tunnel for, until
 `localport up` clears it. A save or local config write that fails after a join
 token, setup token or sign-in was spent names the remedy: a new token or
