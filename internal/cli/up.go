@@ -24,6 +24,10 @@ import (
 // `up <join-token>` from `up <device>`. identity.TokenPin checks the rest.
 const joinTokenPrefix = identity.JoinTokenPrefix
 
+// joinTokenEnv holds the join token when up gets none as an argument; with the
+// _FILE suffix it names a file holding the token, such as a Docker secret.
+const joinTokenEnv = "LOCALPORT_JOIN_TOKEN"
+
 // runUp enrols this machine as a fleet device with a single-use join token and
 // records it in the local config. As root or an elevated Administrator it then
 // installs and starts the device service, unless --foreground; otherwise it
@@ -76,6 +80,17 @@ func runUp(version string, args []string) (retErr error) {
 			return err
 		}
 		return runConfigFile(version, *configPath, *noUI, *noMux, *noInspect, *logRequests)
+	}
+	// A token from the environment, as a container passes a secret, is spent
+	// only on a machine that holds no device yet (checked below under the
+	// config lock), so a restarted container serves the device it enrolled.
+	fromEnv := false
+	if joinToken == "" {
+		t, err := security.ResolveOptionalToken("", joinTokenEnv)
+		if err != nil {
+			return err
+		}
+		joinToken, fromEnv = t, t != ""
 	}
 	if joinToken == "" {
 		fs.Usage()
@@ -182,12 +197,50 @@ func runUp(version string, args []string) (retErr error) {
 			defer stop()
 		}
 	}
+	// serveAfterUp serves the devices once up is through, unless the service
+	// does: the relayed child serves every device of the system config, as run
+	// does; an unrelayed privileged run serves them under the lock and endpoint
+	// held above; an unprivileged run serves its own.
+	serveAfterUp := func(devices []config.LocalDevice) error {
+		if relayRun {
+			args := []string{"run", "--system"}
+			if *noUI {
+				args = append(args, "--noui")
+			}
+			return runHeldAsAgent(args, os.Stdin, os.Stdout, heldRun, heldControl, launcherPath)
+		}
+		if who.privileged {
+			return serveHeld(context.Background(), version, who, file, false, *noUI, *noMux, heldReloads)
+		}
+		home.custody = openDeviceCustody(home, false)
+		defer home.custody.close()
+		if err := home.custody.serveOwnSessions(file); err != nil {
+			return err
+		}
+		return serveEnrolled(context.Background(), version, home, devices, *noUI, *noMux, nil)
+	}
 	// The config lock, taken after run.lock as every holder of both does,
 	// covers the enrolment through recordDevice, so the free place the full
 	// check saw is still free when the entry is written.
 	unlockConfig, err := config.LockLocal(file)
 	if err != nil {
 		return err
+	}
+	if fromEnv {
+		held, err := loadLocalOrEmpty(file)
+		if err != nil {
+			unlockConfig()
+			return err
+		}
+		if len(held.Devices) > 0 {
+			unlockConfig()
+			fmt.Fprintf(os.Stderr, "  join token not used: this machine already holds device %s\n", held.Devices[0].Identity)
+			fmt.Fprintf(os.Stderr, "  settings   kept as enrolled; change them with localport set\n\n")
+			if svc != nil {
+				return nil // the installed service runs the devices
+			}
+			return serveAfterUp(held.Devices)
+		}
 	}
 	if err := refuseFullConfig(file); err != nil {
 		unlockConfig()
@@ -229,25 +282,7 @@ func runUp(version string, args []string) (retErr error) {
 		return nil
 	}
 	fmt.Fprintln(os.Stderr)
-	if relayRun {
-		// The child serves every device of the system config, as run does.
-		args := []string{"run", "--system"}
-		if *noUI {
-			args = append(args, "--noui")
-		}
-		return runHeldAsAgent(args, os.Stdin, os.Stdout, heldRun, heldControl, launcherPath)
-	}
-	if who.privileged {
-		// This process holds run.lock and serves the control endpoint (above)
-		// and serves every device of the system config, as the relayed run does.
-		return serveHeld(context.Background(), version, who, file, false, *noUI, *noMux, heldReloads)
-	}
-	home.custody = openDeviceCustody(home, false)
-	defer home.custody.close()
-	if err := home.custody.serveOwnSessions(file); err != nil {
-		return err
-	}
-	return serveEnrolled(context.Background(), version, home, []config.LocalDevice{inForce}, *noUI, *noMux, nil)
+	return serveAfterUp([]config.LocalDevice{inForce})
 }
 
 // storeEnrolledKeys writes the enrolment's verified key set and pinned team
@@ -727,8 +762,12 @@ func runConfigFile(version, path string, noUI, noMux, noInspect, logRequests boo
 
 // resumesDevices reports whether up's arguments resume enrolled devices
 // (`up [<device> | --all]`) rather than enrol with a join token or run a
-// config file: no join token and no flag other than --all.
+// config file: no join token and no flag other than --all. A bare up with
+// LOCALPORT_JOIN_TOKEN or LOCALPORT_JOIN_TOKEN_FILE set enrols instead.
 func resumesDevices(args []string) bool {
+	if len(args) == 0 && (os.Getenv(joinTokenEnv) != "" || os.Getenv(joinTokenEnv+"_FILE") != "") {
+		return false // a bare up with a token in the environment enrols
+	}
 	for _, a := range args {
 		if strings.HasPrefix(a, joinTokenPrefix) {
 			return false
@@ -763,6 +802,12 @@ func usageUp(fs *flag.FlagSet) {
   Without a join token, up resumes a device paused with localport down and
   retries one the agent stopped after a refusal, then reloads the device
   service, or starts it when it is installed and stopped.
+
+  In a container, pass the join token as LOCALPORT_JOIN_TOKEN, or as a file
+  named by LOCALPORT_JOIN_TOKEN_FILE, such as a Docker secret. up spends such
+  a token only while the machine holds no device; once it holds one, up
+  leaves the token unused and runs the enrolled devices, so a restarted
+  container keeps its device.
 
   The service runs this binary, so only root (Administrators) may be able to
   replace it. Install it with the install script under sudo or an elevated
