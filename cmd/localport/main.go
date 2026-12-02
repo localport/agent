@@ -24,6 +24,9 @@ func main() {
 	// its lifetime, and a core dump or same-user debugger would expose them.
 	security.HardenProcess()
 
+	if len(os.Args) > 1 && os.Args[1] == cli.OwnUIDCommand {
+		os.Exit(cli.RunOwnUID(os.Args[2:]))
+	}
 	app := cli.New(version, commit, date)
 	if err := app.Run(os.Args[1:]); err != nil {
 		os.Exit(report(os.Stderr, app, err))

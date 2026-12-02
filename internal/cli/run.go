@@ -226,6 +226,10 @@ type deviceCustody struct {
 	// through the broker, for the agent child of a root foreground run; nil
 	// means the installed launcher.
 	starts session.Launcher
+	// ownerOnly is set when starts runs sessions as this process's user
+	// (serveOwnSessions): the devices then admit terminal, ssh and files
+	// certificates only from their owner.
+	ownerOnly bool
 }
 
 // openDeviceCustody opens the custody of home's devices: the launcher's
@@ -270,12 +274,12 @@ func (home deviceHome) sessionLauncher() session.Launcher {
 	return home.custody.starts
 }
 
-// withCustody is the invoker's deviceHome with the custody its served
-// devices use: the launcher's for the device service, the run's own launcher
-// through the inherited broker for the Unix agent child of a root
-// foreground run (runHeldAsAgent), which also starts its helpers, in process for an unprivileged run and an
-// Administrator's foreground run on Windows, which may open the store. The
-// caller closes the custody.
+// withCustody returns the invoker's deviceHome with the custody its devices
+// use: the installed launcher's for the device service; the run's own
+// launcher, through the inherited broker, for the Unix agent child of a root
+// foreground run; in process for an unprivileged run and an Administrator's
+// foreground run on Windows. An unprivileged Unix run also starts its helpers
+// as its own user. The caller closes the custody.
 func (who invoker) withCustody(asService bool) (deviceHome, error) {
 	home, err := who.deviceHome()
 	if err != nil {
@@ -291,6 +295,16 @@ func (who invoker) withCustody(asService bool) (deviceHome, error) {
 		return home, nil
 	}
 	home.custody = openDeviceCustody(home, who.privileged && (who.goos != "windows" || asService))
+	if !who.privileged {
+		file, err := who.localConfigFile()
+		if err == nil {
+			err = home.custody.serveOwnSessions(file)
+		}
+		if err != nil {
+			home.custody.close()
+			return deviceHome{}, err
+		}
+	}
 	return home, nil
 }
 
@@ -595,6 +609,7 @@ func deviceSessions(home deviceHome, device *identity.HeldDevice, spec *config.D
 		Identifier:     ref.Identity,
 		Device:         ref.String(),
 		Launcher:       home.sessionLauncher(),
+		OwnerOnly:      home.custody != nil && home.custody.ownerOnly,
 		// nil-safe: a device without logins has no state.
 		OnFullDiskAccess: spec.FullDiskAccess.Set,
 	})

@@ -10,7 +10,6 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"math/big"
 	"net"
@@ -27,7 +26,6 @@ import (
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/session"
-	"github.com/localport/agent/internal/sessioncert"
 )
 
 // A renewed certificate acknowledged while its promotion is refused (the
@@ -39,15 +37,7 @@ func TestDeviceSessionsUseTheRegisteredCertificate(t *testing.T) {
 	sessionLauncher = probingLauncher{}
 	t.Cleanup(func() { sessionLauncher = nil })
 	store := sessionsStore(t)
-	enc := base64.RawURLEncoding
-	ticketKey := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
-	keys, err := store.TicketKeys(sessionsRef)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := keys.Replace(context.Background(), keys.HintMark(), identity.DeviceKeys{SigningRoot: "1N81LwA_YLKU5bnQ6BkB4tG7InMEtw3c1PTMXFBCZmw", TicketKeys: []identity.TicketKey{{KID: "k1", PublicKey: enc.EncodeToString(ticketKey.Public().(ed25519.PublicKey))}}}); err != nil {
-		t.Fatal(err)
-	}
+	ticketKey := storeTicketKey(t, store)
 
 	lock, err := security.OpenLockFile(filepath.Join(storeLockDir(t, store), ".renew.lock"))
 	if err != nil {
@@ -86,32 +76,8 @@ func TestDeviceSessionsUseTheRegisteredCertificate(t *testing.T) {
 		t.Fatalf("RecordingAnswers = %+v, want the device team's receipt keys", a)
 	}
 
-	const serial = 77
-	mint := func(spki []byte) ssh.Signer {
-		_, clientKey, _ := ed25519.GenerateKey(rand.Reader)
-		client, err := ssh.NewSignerFromKey(clientKey)
-		if err != nil {
-			t.Fatal(err)
-		}
-		dev, _ := json.Marshal(map[string]string{"tunnel": "tun12345", "prefix": "gw-01", "spki_sha256": sessioncert.SPKIHash(spki)})
-		cert := &ssh.Certificate{
-			Key: client.PublicKey(), Serial: serial, CertType: ssh.UserCert, ValidPrincipals: []string{me.Username},
-			ValidAfter: uint64(time.Now().Add(-time.Minute).Unix()), ValidBefore: uint64(time.Now().Add(time.Minute).Unix()),
-			Permissions: ssh.Permissions{
-				CriticalOptions: map[string]string{"device@localport.io": string(dev), "idle@localport.io": "1800"},
-				Extensions:      map[string]string{"kind@localport.io": "terminal", "subject@localport.io": `{"subject":"user:alice"}`},
-			},
-		}
-		ca, _ := ssh.NewSignerFromKey(ticketKey)
-		if err := cert.SignCert(rand.Reader, ca); err != nil {
-			t.Fatal(err)
-		}
-		signer, err := ssh.NewCertSigner(cert, client)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return signer
-	}
+	const serial = 78 // terminalSigner's
+	mint := func(spki []byte) ssh.Signer { return terminalSigner(t, ticketKey, spki, me.Username) }
 	renewedHost, err := ssh.NewPublicKey(renewed.Leaf.PublicKey)
 	if err != nil {
 		t.Fatal(err)
@@ -124,6 +90,22 @@ func TestDeviceSessionsUseTheRegisteredCertificate(t *testing.T) {
 	if err := sshHandshake(t, spec.SessionHandler, serial, mint(other.Leaf.RawSubjectPublicKeyInfo), me.Username, renewedHost); err == nil {
 		t.Error("a certificate bound to another device key passed userauth")
 	}
+}
+
+// storeTicketKey stores a key set for sessionsRef in store whose one ticket
+// key it returns.
+func storeTicketKey(t *testing.T, store *identity.Store) ed25519.PrivateKey {
+	t.Helper()
+	ticketKey := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+	keys, err := store.TicketKeys(sessionsRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := base64.RawURLEncoding.EncodeToString(ticketKey.Public().(ed25519.PublicKey))
+	if err := keys.Replace(context.Background(), keys.HintMark(), identity.DeviceKeys{SigningRoot: "1N81LwA_YLKU5bnQ6BkB4tG7InMEtw3c1PTMXFBCZmw", TicketKeys: []identity.TicketKey{{KID: "k1", PublicKey: pub}}}); err != nil {
+		t.Fatal(err)
+	}
+	return ticketKey
 }
 
 // sshHandshake serves one stream and runs an SSH client's handshake and

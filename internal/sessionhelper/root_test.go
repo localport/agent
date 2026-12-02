@@ -38,6 +38,9 @@ func TestMain(m *testing.M) {
 	if len(os.Args) == 2 && os.Args[1] == "helper" {
 		os.Exit(Run(log.New(os.Stderr, "", 0).Printf))
 	}
+	if len(os.Args) > 2 && os.Args[1] == ownUIDTestCommand {
+		os.Exit(runOwnUIDTestMode(os.Args[2:]))
+	}
 	if len(os.Args) == 2 && os.Args[1] == ForwardServerMode {
 		if err := RunForwardServer(log.New(os.Stderr, "", 0).Printf); err != nil {
 			log.Print(err)

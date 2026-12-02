@@ -688,9 +688,11 @@ stream's connection starts (PAM `PAM_RHOST`, `SSH_CLIENT`, `SSH_CONNECTION`,
 utmp host); a resume's notice replaces it for the helpers started after the
 resume. Root checks only the address's form: the agent and the edge supply it,
 so PAM rules on `PAM_RHOST` (`pam_access` origins) are advisory against a
-compromised agent or edge. A helper start's file directions are not: root
-refuses an SFTP start whose directions exceed the admitted certificate's
-`files@localport.io` (`not_admitted`).
+compromised agent or edge. The rest of a helper start is bound to its
+admission: root refuses `not_admitted` a start that names another device
+than the one whose key admitted the connection, another login, a kind the
+certificate's kind does not serve, a forward server without a forwarding
+extension, or SFTP directions beyond the certificate's `files@localport.io`.
 
 Session stream: for every notice the agent opens `POST /v1/session` with header
 `Localport-Session-Id: <32 lowercase hex chars>` (the id from the notice), so
@@ -1671,6 +1673,22 @@ an Administrator's foreground run on Windows) serves the same monitor over
 its own store in process (`launcher.ServeInProcess`), and a root foreground
 run on Linux or macOS starts its own launcher, which serves it to the
 agent-account child through a broker (below), so the agent has one code path.
+An unprivileged run on Linux or macOS also starts its helpers in process
+(`InProcess.ServeStarts`): each start takes the launcher request path,
+checked against the contexts this monitor admitted and the user's device
+config, and its helper is the CLI itself, `localport __session helper`, with
+the session channel on descriptor 3 and the control socket on descriptor 4.
+That helper runs terminal, exec and sftp sessions as the running user only
+(`sessionhelper.RunOwnUID`): another login answers `account_refused`, another
+kind `unsupported_kind`; it opens no PAM session, writes no utmp and changes
+no identity. Such a run admits terminal, ssh and files certificates only of
+the device's owner: the subject extension's `user_id` must equal the single
+RFC 4519 `uid` attribute (0.9.2342.19200300.100.1.1) in the current device
+certificate's Subject, which the server sets to the user whose join token
+enrolled the device and drops at a renewal after that user left the team. A
+certificate of another user is refused (`not_owner` in the log), and every
+certificate when the device certificate names no single owner (`no_owner`),
+as any certificate refusal: the client sees the userauth failure.
 
 A monitor connection opens on the launcher socket (Unix) or pipe (Windows)
 with a launcher request of kind `monitor`, under the same peer check as every
@@ -1808,8 +1826,9 @@ broker the child sends launcher requests of two kinds, one answer each:
 
 Any other request, or one with a descriptor attached, is refused
 `bad_request` and ends the broker. The child bounds each exchange at 5 s and
-closes the broker when one fails or times out, so every later request fails
-at once. A child whose descriptor 5 is not a Unix
+closes the broker when one fails or times out: the launcher then ends as at
+the child's exit (below), and the CLI parent ends the run with AG172. A child
+whose descriptor 5 is not a Unix
 stream socket stops with AG039. The child's exit closes the broker, which
 ends the launcher's monitor (every context ends `monitor_closed`) and the
 launcher; started helpers run on. The CLI waits 5 s for it, then kills it. A

@@ -75,8 +75,11 @@ type Admission struct {
 	Kind    string
 	Login   string
 	Subject string
-	Rec     *Rec
-	Cert    []byte
+	// UserID is the subject extension's user_id: the Localport user the
+	// certificate was issued to; empty when the extension names none.
+	UserID string
+	Rec    *Rec
+	Cert   []byte
 	// ForwardLocal and ForwardRemote are the certificate's forwarding
 	// extensions, honoured on an ssh connection only.
 	ForwardLocal  bool
@@ -279,7 +282,7 @@ func check(cert *ssh.Certificate, user string, cas []ed25519.PublicKey, device D
 	if err := strictJSON(cert.Extensions[ExtSubject], &s); err != nil || s.Subject == "" {
 		return nil, Refuse("subject extension malformed")
 	}
-	a.Subject = s.Subject
+	a.Subject, a.UserID = s.Subject, s.UserID
 	if raw, ok := cert.Extensions[ExtRec]; ok {
 		var r Rec
 		if err := strictJSON(raw, &r); err != nil || (r.Policy != RecPolicyBestEffort && r.Policy != RecPolicyStrict) || r.PubSHA256 == "" {

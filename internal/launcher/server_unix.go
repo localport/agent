@@ -32,8 +32,11 @@ type Server struct {
 	SessionAccount string
 	// LoadConfig reads the root-owned device config; called per request.
 	LoadConfig func() (*config.LocalConfig, error)
-	// HelperPath is the absolute path of localport-session.
+	// HelperPath is the absolute path of the helper's executable:
+	// localport-session, or the CLI for an unprivileged run's own-uid helper.
 	HelperPath string
+	// HelperArgs is the helper's argv; nil is `localport-session helper`.
+	HelperArgs []string
 	// Probe reports what this host offers sessions.
 	Probe func() Probe
 	// FullDiskAccess reads the launcher's Full Disk Access for each terminal,
@@ -362,9 +365,13 @@ func (s *Server) run(ctx context.Context, conn *net.UnixConn, req HelperRequest,
 		return
 	}
 	defer ours.Close()
+	args := s.HelperArgs
+	if args == nil {
+		args = []string{"localport-session", "helper"}
+	}
 	cmd := &exec.Cmd{
 		Path:       s.HelperPath,
-		Args:       []string{"localport-session", "helper"},
+		Args:       args,
 		Env:        []string{},
 		Dir:        "/",
 		Stderr:     os.Stderr,

@@ -37,6 +37,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/prelude"
 	"github.com/localport/agent/internal/recording"
@@ -131,6 +132,11 @@ type ServerConfig struct {
 	// Capabilities are the enabled config.Capability values.
 	Capabilities []string
 	Logins       []string
+	// OwnerOnly admits terminal, ssh and files certificates only when they
+	// were issued to the device's owner, the user id the device certificate
+	// names (identity.DeviceOwner): an unprivileged agent's sessions run as
+	// its own account.
+	OwnerOnly bool
 	// PasswordLogins are the Logins that log on with the login's password
 	// (Windows): userauth asks it by keyboard-interactive after the
 	// certificate, and every channel's launcher request carries it.
@@ -1485,6 +1491,34 @@ func (s *Server) configRefusal(adm *sessioncert.Admission) error {
 		return sessioncert.Refuse("this build serves no session")
 	case !slices.Contains(s.cfg.Logins, adm.Login):
 		return sessioncert.Refuse("login %q is not enabled on this device", adm.Login)
+	case s.cfg.OwnerOnly:
+		return s.ownerRefusal(adm)
+	}
+	return nil
+}
+
+// errNoOwner and errNotOwner refuse a certificate on an OwnerOnly device:
+// the device certificate names no single owner, or the certificate was
+// issued to another user.
+var (
+	errNoOwner  = fmt.Errorf("%w: no_owner: the device certificate names no single owner; sessions on an unprivileged device go only to its owner", sessioncert.ErrRefused)
+	errNotOwner = fmt.Errorf("%w: not_owner: the certificate's user is not the device's owner", sessioncert.ErrRefused)
+)
+
+// ownerRefusal refuses adm unless its user is the owner the current device
+// certificate names. A resumed connection is checked against the current
+// certificate too, so a renewal that drops the owner ends its resumes.
+func (s *Server) ownerRefusal(adm *sessioncert.Admission) error {
+	leaf, _, err := s.hostIdentity()
+	if err != nil {
+		return sessioncert.Refuse("%v", err)
+	}
+	owner, ok := identity.DeviceOwner(leaf)
+	switch {
+	case !ok:
+		return errNoOwner
+	case adm.UserID != owner:
+		return errNotOwner
 	}
 	return nil
 }

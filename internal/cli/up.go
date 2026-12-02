@@ -244,6 +244,9 @@ func runUp(version string, args []string) (retErr error) {
 	}
 	home.custody = openDeviceCustody(home, false)
 	defer home.custody.close()
+	if err := home.custody.serveOwnSessions(file); err != nil {
+		return err
+	}
 	return serveEnrolled(context.Background(), version, home, []config.LocalDevice{inForce}, *noUI, *noMux, nil)
 }
 

@@ -1,0 +1,57 @@
+//go:build !windows
+
+package cli
+
+import (
+	"log"
+	"os"
+
+	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/launcher"
+	"github.com/localport/agent/internal/sessionhelper"
+)
+
+// OwnUIDCommand is the hidden command an unprivileged run starts its
+// session helpers with, as its own user; main runs it (RunOwnUID) before
+// any other command:
+//
+//	localport __session helper                    one session; fd 3 channel, fd 4 control
+//	localport __session files-server <access> <privacy>    one file session, started by that helper
+const (
+	OwnUIDCommand    = "__session"
+	ownUIDHelperMode = "helper"
+)
+
+// RunOwnUID runs one mode of OwnUIDCommand, args being the words after it,
+// and returns its exit status.
+func RunOwnUID(args []string) int {
+	logger := log.New(os.Stderr, "", 0)
+	logf := func(format string, args ...any) { logger.Printf("localport "+OwnUIDCommand+": "+format, args...) }
+	switch {
+	case len(args) == 1 && args[0] == ownUIDHelperMode:
+		return sessionhelper.RunOwnUID([]string{"localport", OwnUIDCommand}, logf)
+	case len(args) > 0 && args[0] == sessionhelper.FilesServerMode:
+		return sessionhelper.FilesServerMain(args[1:], logf)
+	}
+	return 2
+}
+
+// serveOwnSessions makes the in-process custody c start sessions as this
+// process's user, through an in-process launcher whose helper is this
+// binary's OwnUIDCommand. Its devices then admit terminal, ssh and files
+// certificates only from their owner.
+func (c *deviceCustody) serveOwnSessions(file config.LocalConfigFile) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	c.starts = c.served.ServeStarts(&launcher.Server{
+		LoadConfig: func() (*config.LocalConfig, error) { return config.LoadLocal(file) },
+		HelperPath: exe,
+		HelperArgs: []string{"localport", OwnUIDCommand, ownUIDHelperMode},
+		Probe:      func() launcher.Probe { return launcher.Probe{} },
+		Log:        logEventf,
+	})
+	c.ownerOnly = true
+	return nil
+}

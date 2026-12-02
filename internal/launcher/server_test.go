@@ -31,6 +31,10 @@ func TestMain(m *testing.M) {
 	if len(os.Args) == 2 && os.Args[1] == "helper" {
 		os.Exit(fakeHelper())
 	}
+	// The argv an unprivileged run's in-process launcher gives its helper.
+	if len(os.Args) == 3 && os.Args[1] == "__session" && os.Args[2] == "helper" {
+		os.Exit(fakeHelper())
+	}
 	os.Exit(m.Run())
 }
 
