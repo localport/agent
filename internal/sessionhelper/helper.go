@@ -18,12 +18,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"os/user"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -44,11 +42,6 @@ func pamServiceFor(goos string, sessionAccount bool) string {
 	}
 	return launcher.PAMService
 }
-
-const (
-	channelFD = 3
-	controlFD = 4
-)
 
 // Run serves one session and returns the helper's exit status: 0 after a
 // session ran, 1 when it did not start.
@@ -82,8 +75,8 @@ func Run(log func(string, ...any)) int {
 		log("sessionhelper: channel descriptor: %v", err)
 		return 1
 	}
-	// msgs is what PAM modules say; both the refusal and the started reply
-	// carry it to the client.
+	// msgs collects the PAM modules' text; the refusal and the started reply
+	// both carry it to the client.
 	msgs := &pamMessages{}
 	refuse := func(code string, err error) int {
 		log("sessionhelper: %s for %q: %v", code, req.Login, err)
@@ -185,10 +178,11 @@ func Run(log func(string, ...any)) int {
 		cred: &syscall.Credential{Uid: a.UID, Gid: a.GID, Groups: a.Groups, NoSetGroups: pam != nil && pamAvailable},
 	}
 	if req.Kind == launcher.KindSFTP {
-		// The file server is this binary run as the login, as sshd runs
-		// sftp-server. It sees files_root, else the whole file system with
-		// relative paths from the login's home (/ for the session account).
-		// Without Full Disk Access it is confined to files_root, else the home.
+		// The file server is this binary run as the login, as sshd runs sftp-server:
+		// confined to files_root, else the whole file system with relative paths
+		// starting at the login's home, which must be a directory (/ for the
+		// session account). Without Full Disk
+		// Access filesSession confines it.
 		if plan.path, err = os.Executable(); err != nil {
 			pam.close()
 			return refuse(launcher.CodeSpawnFailed, err)
@@ -205,8 +199,8 @@ func Run(log func(string, ...any)) int {
 		plan.events = true
 		reply.Confined, reply.Home, reply.WholeDisk = v.Confined, v.Home, v.WholeDisk
 	}
-	// startLogDone closes at the start log's EOF: the exec or the mode's exit.
-	// Nil unless shell-exec.
+	// startLogDone, set for shell-exec only, closes at the start log's EOF:
+	// the exec or the mode's exit.
 	var startLogDone chan struct{}
 	joinStartLog := func() {
 		if startLogDone != nil {
@@ -259,144 +253,15 @@ func Run(log func(string, ...any)) int {
 		pam.close()
 		return 0
 	}
-	out := &frameWriter{w: channel}
-	var k helperSession
 	var ut *utmpEntry // nil without a PTY; logout is then a no-op
-	if usePTY {
-		t, err := startTerminal(out, master, slave, plan, log)
-		if err != nil {
-			joinStartLog()
-			pam.close()
-			closePTY()
-			return refuse(launcher.CodeSpawnFailed, err)
-		}
-		ut = utmpLogin(slave.Name(), a.Name, utmpHost(req.ClientAddr), t.cmd.Process.Pid)
-		k = t
-	} else {
-		p, err := startPipeSession(out, plan, log)
-		if err != nil {
-			joinStartLog()
-			pam.close()
-			return refuse(launcher.CodeSpawnFailed, err)
-		}
-		k = p
-	}
 	reply.Messages = msgs.messages()
-	if err := launcher.WriteHelperReply(control, reply); err != nil {
-		log("sessionhelper: reply started: %v", err)
-		k.finish()
-	}
-	// A session started with Full Disk Access granted runs on Localport.app's
-	// grant and ends when it is denied. Other sessions need no control.
-	var revoked <-chan string
-	if req.FullDiskAccess == launcher.FullDiskAccessGranted {
-		w := watchRevocation(control, launcher.ReadFullDiskAccess, realTicker, log)
-		defer w.stop()
-		revoked = w.C()
-	} else {
-		_ = control.Close()
-	}
-
-	inputDone := make(chan struct{})
-	go func() {
-		defer close(inputDone)
-		fr := launcher.NewFrameReader(channel)
-		for {
-			f, err := fr.ReadFrame()
-			if err != nil {
-				return
-			}
-			if err := k.handle(f); err != nil {
-				log("sessionhelper: input: %v", err)
-				return
-			}
-		}
-	}()
-	release := func() {
-		joinStartLog()
-		ut.logout()
-		pam.close()
-	}
-	endSession(k, out, inputDone, revoked, release, func(reason string) {
-		log("sessionhelper: %s for %q ended: %s", req.Kind, req.Login, reason)
-	}, log)
-	_ = channel.Close()
-	return 0
-}
-
-// sessionDrainBound bounds delivery of the remaining output and the last
-// frame after a session ended. An SSH client that stops reading stalls the
-// agent's relay, and with it this channel.
-var sessionDrainBound = 30 * time.Second
-
-// endExitWait bounds the wait for the session's process to exit after the
-// end path: its SIGKILL step, then the reap.
-const endExitWait = terminalKillDelay + terminalReapTimeout
-
-// endSession waits for the session to end (process exit, output end, channel
-// close or a revoked reason) and shuts it down. release closes the login
-// record and PAM session once the process is gone, before the remaining
-// output is delivered, so a client that stopped reading cannot hold them
-// open. Delivery is bounded by sessionDrainBound; past it the channel ends
-// without the last frame.
-func endSession(k helperSession, out *frameWriter, inputDone <-chan struct{}, revoked <-chan string, release func(), ended func(reason string), log func(string, ...any)) {
-	var endReason string
-	select {
-	case <-k.endedC():
-	case <-inputDone:
-	case <-k.exitedC():
-	case reason := <-revoked:
-		ended(reason)
-		// Stopped before the end path, so neither output nor an exit frame
-		// follows the end frame; false when the exit frame was sent first.
-		if k.stop() {
-			endReason = reason
-		}
-	}
-	select {
-	case <-k.exitedC():
-		// Exited by itself: the waiter delivers the exit frame.
-	default:
-		k.finish()
-	}
-	exitWait := time.NewTimer(endExitWait)
-	select {
-	case <-k.exitedC():
-	case <-exitWait.C:
-		log("sessionhelper: the session's process did not exit %v after the end", endExitWait)
-	}
-	exitWait.Stop()
-	release()
-	if err := out.bound(sessionDrainBound); err != nil {
-		log("sessionhelper: bound the session's output: %v", err)
-	}
-	if endReason != "" {
-		// The agent ends the channel with the reason.
-		k.writeEnd(endReason)
-	}
-	select {
-	case <-k.endedC():
-	case <-inputDone:
-	}
-	k.finish()
-	k.Wait()
-}
-
-// helperSession is a running session: a terminal on a PTY or an exec
-// session on pipes.
-type helperSession interface {
-	handle(f launcher.Frame) error
-	// endedC is closed once the exit frame was sent or the output stopped.
-	endedC() <-chan struct{}
-	// exitedC is closed once the session's process has exited.
-	exitedC() <-chan struct{}
-	// stop stops the output and reports whether it was still running, so
-	// that an end frame written after it is the session's last frame.
-	stop() bool
-	// writeEnd sends an end frame carrying reason, after stop returned true.
-	writeEnd(reason string)
-	finish()
-	Wait()
+	return relaySession(channel, control, req, plan, master, slave, reply,
+		func(slave *os.File, pid int) { ut = utmpLogin(slave.Name(), a.Name, utmpHost(req.ClientAddr), pid) },
+		func() {
+			joinStartLog()
+			ut.logout()
+			pam.close()
+		}, refuse, log)
 }
 
 // startForwardServer starts the forward server as plan's user with channel on
@@ -430,6 +295,28 @@ func startForwardServer(channel *os.File, plan spawnPlan, login string, log func
 		relayChildLog(stderr, prefix, log)
 	}()
 	return cmd, done, nil
+}
+
+// setPTYOwner gives the slave to the login, group tty (the login's group on
+// a host without one), mode 0620, as sshd's pty_setowner: other accounts
+// cannot open it, and write(1) reaches it through the tty group.
+func setPTYOwner(slave *os.File, uid, loginGID uint32) error {
+	gid := loginGID
+	g, err := user.LookupGroup("tty")
+	switch {
+	case err == nil:
+		n, err := strconv.ParseUint(g.Gid, 10, 32)
+		if err != nil {
+			return fmt.Errorf("tty group id %q: %w", g.Gid, err)
+		}
+		gid = uint32(n)
+	case !errors.As(err, new(user.UnknownGroupError)):
+		return fmt.Errorf("look up the tty group: %w", err)
+	}
+	if err := slave.Chown(int(uid), int(gid)); err != nil {
+		return err
+	}
+	return slave.Chmod(0o620)
 }
 
 const (
@@ -471,16 +358,6 @@ func relayChildLog(r io.Reader, prefix string, log func(string, ...any)) {
 	}
 }
 
-// shellArgs is the shell's argv: a login shell ("-sh") for a terminal and
-// for an exec session without a command, else `sh -c command`, as sshd
-// runs a command.
-func shellArgs(shell string, req launcher.HelperRequest) []string {
-	if req.Kind == launcher.KindExec && req.Command != "" {
-		return []string{filepath.Base(shell), "-c", req.Command}
-	}
-	return []string{"-" + filepath.Base(shell)}
-}
-
 // maxPAMMessageBytes bounds the PAM message text one session keeps; the
 // reply then fits what is kept under launcher.MaxMessage.
 const maxPAMMessageBytes = 8 << 10
@@ -516,11 +393,6 @@ func (m *pamMessages) messages() []string {
 	}
 	return launcher.FitMessages(m.list)
 }
-
-// errPAMAccount is an account refusal: by the PAM account stack (expired,
-// locked, password change required, denied by policy), or by the checks a
-// no-PAM build and every build apply (checkShadow, shellUsable).
-var errPAMAccount = errors.New("account refused")
 
 // checkShadow refuses a locked password field and an account on or past its
 // expiry day (days since 1970-01-01, so 0 is expired; -1, an empty field, is
@@ -594,144 +466,4 @@ func checkNologin(uid uint32, path string) error {
 		return errcode.New(errcode.LoginsDisabled).With(errPAMAccount, "")
 	}
 	return nil
-}
-
-// shellUsable refuses a login shell that is missing, not a regular file or
-// has no execute bit, as sshd's allowed_user does.
-func shellUsable(shell string) error {
-	if !filepath.IsAbs(shell) {
-		return fmt.Errorf("%w: login shell %q is not an absolute path", errPAMAccount, shell)
-	}
-	fi, err := os.Stat(shell)
-	if err != nil {
-		return fmt.Errorf("%w: login shell %s: %w", errPAMAccount, shell, err)
-	}
-	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
-		return fmt.Errorf("%w: login shell %s is not an executable file", errPAMAccount, shell)
-	}
-	return nil
-}
-
-// workDir is home when it is a directory, else /.
-func workDir(home string) string {
-	if home != "" {
-		if fi, err := os.Stat(home); err == nil && fi.IsDir() {
-			return home
-		}
-	}
-	return "/"
-}
-
-// defaultPath is PATH when /etc/login.defs sets none.
-const defaultPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-
-// loginDefsPath is the PATH /etc/login.defs gives uid (ENV_SUPATH for root,
-// ENV_PATH otherwise, as "PATH=..." or a bare value), or defaultPath.
-func loginDefsPath(uid uint32) string {
-	raw, err := os.ReadFile("/etc/login.defs")
-	if err != nil {
-		return defaultPath
-	}
-	return parseLoginDefsPath(string(raw), uid)
-}
-
-func parseLoginDefsPath(defs string, uid uint32) string {
-	key := "ENV_PATH"
-	if uid == 0 {
-		key = "ENV_SUPATH"
-	}
-	for _, line := range strings.Split(defs, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) != 2 || fields[0] != key {
-			continue
-		}
-		if v := strings.TrimPrefix(fields[1], "PATH="); v != "" {
-			return v
-		}
-	}
-	return defaultPath
-}
-
-// sessionEnv is the shell's environment: the login's identity, TERM, PATH and
-// the client's origin (originEnv), then PAM's variables, which override those,
-// then the client's LANG and LC_* (launcher.ValidEnv, checked by
-// Request.Validate), which override a PAM locale. Nothing comes from the
-// launcher's or agent's environment.
-func sessionEnv(a account, shell, term, path, clientAddr string, pamEnv []string, clientEnv map[string]string) []string {
-	env := map[string]string{
-		"HOME": a.Home, "USER": a.Name, "LOGNAME": a.Name, "SHELL": shell,
-		"TERM": term, "PATH": path,
-	}
-	order := []string{"HOME", "USER", "LOGNAME", "SHELL", "TERM", "PATH"}
-	if term == "" {
-		// A session without a terminal has no TERM, as under sshd.
-		delete(env, "TERM")
-		order = slices.Delete(order, 4, 5)
-	}
-	for _, kv := range launcher.OriginEnv(clientAddr) {
-		k, v, _ := strings.Cut(kv, "=")
-		env[k] = v
-		order = append(order, k)
-	}
-	for _, kv := range pamEnv {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok || k == "" {
-			continue
-		}
-		if _, seen := env[k]; !seen {
-			order = append(order, k)
-		}
-		env[k] = v
-	}
-	for _, k := range slices.Sorted(maps.Keys(clientEnv)) {
-		if _, seen := env[k]; !seen {
-			order = append(order, k)
-		}
-		env[k] = clientEnv[k]
-	}
-	out := make([]string, 0, len(order))
-	for _, k := range order {
-		out = append(out, k+"="+env[k])
-	}
-	return out
-}
-
-// startChild starts every process the helper runs. PAM modules and NSS open
-// descriptors without O_CLOEXEC, so each start first marks every descriptor
-// close-on-exec; the child gets only its standard descriptors and the
-// ExtraFiles exec.Cmd duplicates into place.
-func startChild(cmd *exec.Cmd) error {
-	closeExtraFDs()
-	return cmd.Start()
-}
-
-// pollableFile returns descriptor fd as a file in non-blocking mode, which
-// os.NewFile registers with the runtime poller: Close then ends a pending
-// read and SetWriteDeadline applies.
-func pollableFile(fd int, name string) (*os.File, error) {
-	if err := unix.SetNonblock(fd, true); err != nil {
-		return nil, fmt.Errorf("set %s non-blocking: %w", name, err)
-	}
-	f := os.NewFile(uintptr(fd), name)
-	if f == nil {
-		return nil, fmt.Errorf("%s: invalid descriptor %d", name, fd)
-	}
-	return f, nil
-}
-
-// closeExtraFDs makes every descriptor from 3 up close-on-exec.
-func closeExtraFDs() {
-	if closeRangeCloexec(3) == nil {
-		return
-	}
-	entries, err := os.ReadDir("/dev/fd")
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		fd, err := strconv.Atoi(e.Name())
-		if err == nil && fd >= 3 {
-			unix.CloseOnExec(fd)
-		}
-	}
 }

@@ -47,22 +47,9 @@ func main() {
 	// The file server runs as the login, not as root: the helper starts it
 	// with the event pipe on descriptor 3.
 	if os.Args[1] == sessionhelper.FilesServerMode {
-		if len(os.Args) != 6 {
-			os.Exit(2)
-		}
-		access, ok := sessionhelper.ParseFilesAccess(os.Args[2])
-		if !ok {
-			os.Exit(2)
-		}
-		privacy, ok := sessionhelper.ParsePrivacyArg(os.Args[5])
-		if !ok {
-			os.Exit(2)
-		}
-		if err := sessionhelper.ServeFiles(stdio{}, os.Args[3], os.Args[4], privacy, access, os.NewFile(3, "file-events")); err != nil {
-			logger.Printf("localport-session: files: %v", err)
-			os.Exit(1)
-		}
-		os.Exit(0)
+		os.Exit(sessionhelper.FilesServerMain(os.Args[2:], func(format string, args ...any) {
+			logger.Printf("localport-session: "+format, args...)
+		}))
 	}
 	// The shell-exec mode runs as the login: the helper starts it in place of
 	// the shell, and it replaces itself with the shell (macOS).
@@ -136,13 +123,6 @@ func catchHangupAndPipe() {
 		}
 	}()
 }
-
-// stdio is the file server's connection: standard input and output.
-type stdio struct{}
-
-func (stdio) Read(p []byte) (int, error)  { return os.Stdin.Read(p) }
-func (stdio) Write(p []byte) (int, error) { return os.Stdout.Write(p) }
-func (stdio) Close() error                { return os.Stdout.Close() }
 
 // brokerFD is the descriptor a per-run launcher serves: the parent end of
 // the broker a root foreground run's CLI parent passes (launcher.NewBrokerPair).

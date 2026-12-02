@@ -1,15 +1,12 @@
-//go:build cgo && (linux || darwin)
+//go:build linux || darwin
 
 package sessionhelper
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
-	"os/user"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -36,9 +33,8 @@ const (
 	maxTerminalOutput = 16 << 10
 )
 
-// spawnPlan is how a terminal session starts the login's shell: argv0 is
-// "-<basename>", env is complete (TERM included), dir is the working
-// directory and cred the identity the child takes before exec.
+// spawnPlan is the process a session starts: env is complete, dir is the
+// working directory and cred the identity the child takes before exec.
 type spawnPlan struct {
 	path string
 	args []string
@@ -151,7 +147,6 @@ func startWatched(cmd *exec.Cmd) (childproc.Watcher, error) {
 	return childproc.StartWatched(cmd, newExitWatch, startChild, killGroup)
 }
 
-// openPTY opens a PTY pair of the given size.
 func openPTY(cols, rows uint16) (master, slave *os.File, err error) {
 	master, slave, err = pty.Open()
 	if err != nil {
@@ -163,28 +158,6 @@ func openPTY(cols, rows uint16) (master, slave *os.File, err error) {
 		return nil, nil, err
 	}
 	return master, slave, nil
-}
-
-// setPTYOwner gives the slave to the login, group tty (the login's group on
-// a host without one), mode 0620, as sshd's pty_setowner: other accounts
-// cannot open it, and write(1) reaches it through the tty group.
-func setPTYOwner(slave *os.File, uid, loginGID uint32) error {
-	gid := loginGID
-	g, err := user.LookupGroup("tty")
-	switch {
-	case err == nil:
-		n, err := strconv.ParseUint(g.Gid, 10, 32)
-		if err != nil {
-			return fmt.Errorf("tty group id %q: %w", g.Gid, err)
-		}
-		gid = uint32(n)
-	case !errors.As(err, new(user.UnknownGroupError)):
-		return fmt.Errorf("look up the tty group: %w", err)
-	}
-	if err := slave.Chown(int(uid), int(gid)); err != nil {
-		return err
-	}
-	return slave.Chmod(0o620)
 }
 
 // startTerminal starts plan on slave. On error nothing was started and the

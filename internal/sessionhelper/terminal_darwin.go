@@ -1,5 +1,3 @@
-//go:build cgo && darwin
-
 package sessionhelper
 
 import "golang.org/x/sys/unix"

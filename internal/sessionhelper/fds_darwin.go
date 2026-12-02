@@ -1,5 +1,3 @@
-//go:build cgo && darwin
-
 package sessionhelper
 
 import "errors"

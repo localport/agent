@@ -29,16 +29,6 @@ import (
 	"unsafe"
 )
 
-// account is a login as NSS resolves it.
-type account struct {
-	Name   string
-	UID    uint32
-	GID    uint32
-	Home   string
-	Shell  string
-	Groups []uint32
-}
-
 // errNoAccount means NSS has no account under the name.
 var errNoAccount = errors.New("no such account")
 
