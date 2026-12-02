@@ -50,8 +50,7 @@ func TestMain(m *testing.M) {
 		fmt.Println(" END")
 		os.Exit(0)
 	case "hold":
-		// Report READY, outlive the terminal's loss, then record whether a
-		// SIGHUP arrived.
+		// Report READY, outlive the terminal's loss, then record any SIGHUP.
 		hup := make(chan os.Signal, 1)
 		signal.Notify(hup, syscall.SIGHUP)
 		fmt.Println("READY")
@@ -135,7 +134,7 @@ func stageCmd(t *testing.T, stage string, env ...string) *exec.Cmd {
 
 func runRelayedAsync(cmd *exec.Cmd, stdin io.Reader, stdout, stderr io.Writer, hangupIgnored bool) <-chan error {
 	done := make(chan error, 1)
-	go func() { done <- runRelayed(cmd, stdin, stdout, stderr, hangupIgnored) }()
+	go func() { done <- runRelayed(cmd, stdin, stdout, stderr, hangupIgnored, nil) }()
 	return done
 }
 
@@ -183,8 +182,7 @@ func TestRunRelayedGivesTheChildItsOwnPTY(t *testing.T) {
 	}
 }
 
-// A stdin that is not a terminal stays a pipe; the terminal ones move to the
-// PTY.
+// A stdin that is not a terminal stays a pipe; the terminal ones move to the PTY.
 func TestRunRelayedKeepsANonTerminalStdin(t *testing.T) {
 	tt := newTestTerminal(t)
 	r, w, err := os.Pipe()
@@ -200,8 +198,7 @@ func TestRunRelayedKeepsANonTerminalStdin(t *testing.T) {
 	}
 }
 
-// Without any terminal the child keeps its pipes and still leads its own
-// session.
+// Without a terminal the child keeps its pipes and still leads its own session.
 func TestRunRelayedWithoutATerminal(t *testing.T) {
 	var out bytes.Buffer
 	waitRelay(t, runRelayedAsync(stageCmd(t, "report"), bytes.NewReader(nil), &out, io.Discard, false))

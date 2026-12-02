@@ -222,6 +222,10 @@ type deviceCustody struct {
 	watch    *deviceWatch
 	// served is the in-process monitor; nil under the launcher.
 	served *launcher.InProcess
+	// starts starts helpers and answers the probe: the run's own launcher,
+	// through the broker, for the agent child of a root foreground run; nil
+	// means the installed launcher.
+	starts session.Launcher
 }
 
 // openDeviceCustody opens the custody of home's devices: the launcher's
@@ -256,10 +260,20 @@ func (c *deviceCustody) close() {
 	}
 }
 
+// sessionLauncher is the launcher that starts home's helpers: a test's
+// (sessionLauncher), else the custody's (deviceCustody.starts); nil is the
+// installed launcher's socket.
+func (home deviceHome) sessionLauncher() session.Launcher {
+	if sessionLauncher != nil || home.custody == nil {
+		return sessionLauncher
+	}
+	return home.custody.starts
+}
+
 // withCustody is the invoker's deviceHome with the custody its served
-// devices use: the launcher's for the device service, the root parent's
-// through the inherited monitor broker for the Unix agent child of a root
-// foreground run (runHeldAsAgent), in process for an unprivileged run and an
+// devices use: the launcher's for the device service, the run's own launcher
+// through the inherited broker for the Unix agent child of a root
+// foreground run (runHeldAsAgent), which also starts its helpers, in process for an unprivileged run and an
 // Administrator's foreground run on Windows, which may open the store. The
 // caller closes the custody.
 func (who invoker) withCustody(asService bool) (deviceHome, error) {
@@ -268,11 +282,12 @@ func (who invoker) withCustody(asService bool) (deviceHome, error) {
 		return deviceHome{}, err
 	}
 	if asAgentChild && !asService {
-		open, err := inheritedMonitorBroker()
+		open, starts, err := inheritedBroker()
 		if err != nil {
 			return deviceHome{}, err
 		}
 		home.custody = newDeviceCustody(open, nil)
+		home.custody.starts = starts
 		return home, nil
 	}
 	home.custody = openDeviceCustody(home, who.privileged && (who.goos != "windows" || asService))
@@ -579,7 +594,7 @@ func deviceSessions(home deviceHome, device *identity.HeldDevice, spec *config.D
 		Uploader:       uploads,
 		Identifier:     ref.Identity,
 		Device:         ref.String(),
-		Launcher:       sessionLauncher,
+		Launcher:       home.sessionLauncher(),
 		// nil-safe: a device without logins has no state.
 		OnFullDiskAccess: spec.FullDiskAccess.Set,
 	})

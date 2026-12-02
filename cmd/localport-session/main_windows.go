@@ -147,6 +147,7 @@ func runLauncher(ctx context.Context, running func(), logger *log.Logger) error 
 			return launcher.Probe{PAM: false, FullDiskAccess: launcher.FullDiskAccessUnknown, S4U: s4u.Load().(string)}
 		},
 		Holder: launcher.NewStoreHolder(store, logger.Printf),
+		Logon:  sessionhelper.PasswordLogon,
 		Log:    logger.Printf,
 	}
 	// The status endpoint never stops the launcher: a failure is logged and

@@ -57,7 +57,7 @@ func countGroupSignals(t *testing.T) *atomic.Int32 {
 func TestRunRelayedRefusedWithoutAnExitWatch(t *testing.T) {
 	setExitWatch(t, func() (childproc.Watcher, error) { return nil, unix.EMFILE })
 	marker := filepath.Join(t.TempDir(), "ran")
-	err := runRelayed(exec.Command("/bin/sh", "-c", "touch "+marker), bytes.NewReader(nil), io.Discard, io.Discard, false)
+	err := runRelayed(exec.Command("/bin/sh", "-c", "touch "+marker), bytes.NewReader(nil), io.Discard, io.Discard, false, nil)
 	if err == nil {
 		t.Fatal("the child started")
 	}
@@ -67,11 +67,31 @@ func TestRunRelayedRefusedWithoutAnExitWatch(t *testing.T) {
 	}
 }
 
+// Closing stop sends the child's group SIGTERM, which ends it.
+func TestRunRelayedStopEndsTheChild(t *testing.T) {
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- runRelayed(exec.Command("/bin/sh", "-c", "sleep 30"), bytes.NewReader(nil), io.Discard, io.Discard, false, stop)
+	}()
+	time.Sleep(200 * time.Millisecond)
+	close(stop)
+	select {
+	case err := <-done:
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.Sys().(syscall.WaitStatus).Signal() != syscall.SIGTERM {
+			t.Fatalf("runRelayed after stop = %v, want the child ended by SIGTERM", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the child kept running after stop")
+	}
+}
+
 // A child whose exit cannot be registered is killed and reaped; the run fails.
 func TestRunRelayedRefusedWhenTheWatchFails(t *testing.T) {
 	w := &fakeWatch{watchErr: unix.ENOMEM}
 	setExitWatch(t, func() (childproc.Watcher, error) { return w, nil })
-	if err := runRelayed(exec.Command("/bin/sh", "-c", "sleep 30"), bytes.NewReader(nil), io.Discard, io.Discard, false); err == nil {
+	if err := runRelayed(exec.Command("/bin/sh", "-c", "sleep 30"), bytes.NewReader(nil), io.Discard, io.Discard, false, nil); err == nil {
 		t.Fatal("the child started")
 	}
 	if w.pid == 0 {

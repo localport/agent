@@ -134,7 +134,7 @@ func (r *deviceRunner) build(d config.LocalDevice) (spec config.DeviceSpec, ok b
 		return config.DeviceSpec{}, false
 	}
 	if !r.probed && d.UsesLogins() {
-		r.probe, r.probed = probeLauncher(r.parent, r.logEvent), true
+		r.probe, r.probed = probeLauncher(r.parent, r.home.custody.starts, r.logEvent), true
 		r.fda.Set(r.probe.fullDiskAccess)
 	}
 	device := identity.NewHeldDevice(r.home.custody.link, d.Identity)

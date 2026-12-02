@@ -28,7 +28,8 @@ import (
 
 // A resume the agent answered with a detached end reports the reason as an
 // attached end does, final; an unknown reason shows the generic text; a busy
-// resume is retried.
+// resume is retried, as is a proof reply that does not verify with the token
+// (a relay's forgery must not end a connection the agent still holds).
 func TestFinalResumeRefusal(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -39,6 +40,7 @@ func TestFinalResumeRefusal(t *testing.T) {
 		{"ended unknown", &session.ResumeError{Code: session.CloseResumeEnded}, "the session ended [AG109]"},
 		{"lost", &session.ResumeError{Code: session.CloseResumeLost}, "the session ended: resume_lost [AG109]"},
 		{"busy", &session.ResumeError{Code: session.CloseResumeBusy}, ""},
+		{"unverified proof reply", session.ErrProofReplyUnverified, ""},
 		{"transport", io.EOF, ""},
 	} {
 		final := finalResumeRefusal(tc.err)

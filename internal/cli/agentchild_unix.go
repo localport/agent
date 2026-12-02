@@ -11,11 +11,11 @@ import (
 	"os/exec"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/localport/agent/internal/errcode"
-	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/service"
 )
@@ -25,13 +25,12 @@ import (
 // failed child has printed its own error; the result is a *service.ExitError
 // with its status.
 func runAsAgentAccount(args []string, stdin io.Reader, stdout io.Writer) error {
-	return runAsAgentAccountWith(args, stdin, stdout, nil)
+	return runAsAgentAccountWith(args, stdin, stdout, nil, nil)
 }
 
 // runAsAgentAccountWith is runAsAgentAccount with extra as the child's
-// descriptors 3 and on; this process closes its copies once the child starts,
-// or on any failure before that.
-func runAsAgentAccountWith(args []string, stdin io.Reader, stdout io.Writer, extra []*os.File) error {
+// descriptors 3 and up, closed here in every case. Closing stop sends SIGTERM.
+func runAsAgentAccountWith(args []string, stdin io.Reader, stdout io.Writer, extra []*os.File, stop <-chan struct{}) error {
 	defer func() {
 		for _, f := range extra {
 			_ = f.Close()
@@ -47,7 +46,7 @@ func runAsAgentAccountWith(args []string, stdin io.Reader, stdout io.Writer, ext
 	}
 	cmd := agentChildCmd(exe, acct, args)
 	cmd.ExtraFiles = extra
-	err = runRelayed(cmd, stdin, stdout, os.Stderr, signal.Ignored(syscall.SIGHUP))
+	err = runRelayed(cmd, stdin, stdout, os.Stderr, signal.Ignored(syscall.SIGHUP), stop)
 	var exitErr *exec.ExitError
 	switch {
 	case errors.As(err, &exitErr):
@@ -89,6 +88,10 @@ func runRunAsAgent(args []string, stdin io.Reader, stdout io.Writer) (retErr err
 	if !runServesInForeground(args[1:]) {
 		return runAsAgentAccount(args, stdin, stdout)
 	}
+	launcherPath, err := runLauncherExecutable()
+	if err != nil {
+		return err
+	}
 	file, err := systemLocalConfig()
 	if err != nil {
 		return err
@@ -103,15 +106,82 @@ func runRunAsAgent(args []string, stdin io.Reader, stdout io.Writer) (retErr err
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, ctl.Close()) }()
-	store, err := identity.SystemStore(file.Base)
-	if err != nil {
-		return err
-	}
-	return runHeldAsAgent(args, stdin, stdout, lock, ctl, store)
+	return runHeldAsAgent(args, stdin, stdout, lock, ctl, launcherPath)
 }
 
 // runAgentWith is runAsAgentAccountWith; tests replace it.
 var runAgentWith = runAsAgentAccountWith
+
+// runLauncherExecutable returns the checked session launcher beside this
+// executable; tests replace it.
+var runLauncherExecutable = func() (string, error) {
+	exe, err := service.Executable()
+	if err != nil {
+		return "", err
+	}
+	return service.CheckedRunLauncher(context.Background(), exe)
+}
+
+// runLauncherGrace bounds the wait for a run's launcher after its agent
+// child exits; the child's exit closes the broker, which ends the launcher.
+const runLauncherGrace = 5 * time.Second
+
+// runLauncher is a root foreground run's own session launcher process.
+type runLauncher struct {
+	// kill ends the process at once.
+	kill func()
+	// ended is closed once the process is reaped; err is its wait result.
+	ended chan struct{}
+	err   error
+}
+
+// startRunLauncher is execRunLauncher; tests serve the broker in process.
+var startRunLauncher = execRunLauncher
+
+// execRunLauncher starts path as the run's launcher (`localport-session
+// launcher --broker`) as root with sock, the parent end of the broker, as its
+// descriptor 3, and closes this process's sock. It runs in its own session,
+// so a terminal's signals reach this process, which ends it through the
+// child, and no environment reaches it.
+func execRunLauncher(path string, sock *os.File) (*runLauncher, error) {
+	defer sock.Close()
+	cmd := &exec.Cmd{
+		Path:        path,
+		Args:        []string{"localport-session", "launcher", "--broker"},
+		Env:         []string{},
+		Dir:         "/",
+		Stderr:      os.Stderr,
+		ExtraFiles:  []*os.File{sock},
+		SysProcAttr: &syscall.SysProcAttr{Setsid: true},
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, errcode.New(errcode.RunLauncherStopped).With(err, "start "+path)
+	}
+	l := &runLauncher{kill: func() { _ = cmd.Process.Kill() }, ended: make(chan struct{})}
+	go func() {
+		l.err = cmd.Wait()
+		close(l.ended)
+	}()
+	return l, nil
+}
+
+// wait waits for the launcher once the agent child has exited, killing it
+// past runLauncherGrace. A launcher that failed on its own is
+// RunLauncherStopped; one killed here is only logged.
+func (l *runLauncher) wait() error {
+	select {
+	case <-l.ended:
+	case <-time.After(runLauncherGrace):
+		l.kill()
+		<-l.ended
+		logEventf("the run's session launcher did not exit %v after the run; killed", runLauncherGrace)
+		return nil
+	}
+	if l.err != nil {
+		return errcode.New(errcode.RunLauncherStopped).With(l.err, "")
+	}
+	return nil
+}
 
 // controlEndpoint is the listening control socket root opens and passes to
 // the child (launcher.ControlSocket).
@@ -168,13 +238,15 @@ var openControl = func() (controlEndpoint, error) {
 // ctl after the child exits, which removes the socket, and then releases
 // run.lock, so the path is never removed under another run.
 //
-// This process holds store, the system store, for the child's devices: it
-// serves the monitor in process (launcher.ServeInProcess) and passes the
-// child end of a monitor broker as its descriptor monitorBrokerFD, so the
-// child reaches the keys through this process and no installed launcher is
-// needed. The holder runs the watched devices' lifecycle and ends when the
-// child exits.
-func runHeldAsAgent(args []string, stdin io.Reader, stdout io.Writer, lock *os.File, ctl *startingControl, store *identity.Store) error {
+// The run's root side is launcherPath, the checked session launcher
+// (runLauncherExecutable), started first as the run's own launcher: it opens
+// the system store, holds the keys, admits the connections and starts the
+// helpers, and serves the child through a broker whose child end this
+// process passes as the child's descriptor monitorBrokerFD, so no installed
+// launcher is needed. The child's exit closes the broker, which ends the
+// launcher; a launcher that exits first stops the child and the run
+// (RunLauncherStopped).
+func runHeldAsAgent(args []string, stdin io.Reader, stdout io.Writer, lock *os.File, ctl *startingControl, launcherPath string) error {
 	fd, err := unix.FcntlInt(lock.Fd(), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return errcode.New(errcode.AgentChildStart).With(err, "pass run.lock")
@@ -185,15 +257,13 @@ func runHeldAsAgent(args []string, stdin io.Reader, stdout io.Writer, lock *os.F
 		_ = lockFile.Close()
 		return errcode.New(errcode.AgentChildStart).With(err, "open the monitor broker")
 	}
-	served := launcher.ServeInProcess(launcher.NewStoreHolder(store, logEventf), logEventf)
-	brokered := make(chan error, 1)
-	go func() { brokered <- served.ServeBroker(parent) }()
-	ctl.stop()
-	err = runAgentWith(args, stdin, stdout, []*os.File{ctl.sock.File(), lockFile, child})
-	// Closing the service ends the broker and every connection it opened.
-	served.Close()
-	if brokerErr := <-brokered; brokerErr != nil {
-		logEventf("monitor broker: %v", brokerErr)
+	l, err := startRunLauncher(launcherPath, parent)
+	if err != nil {
+		_ = lockFile.Close()
+		_ = child.Close()
+		return err
 	}
-	return err
+	ctl.stop()
+	err = runAgentWith(args, stdin, stdout, []*os.File{ctl.sock.File(), lockFile, child}, l.ended)
+	return errors.Join(err, l.wait())
 }

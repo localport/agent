@@ -96,7 +96,7 @@ func printStatusDevices(ctx context.Context, w io.Writer) error {
 		fmt.Fprintln(w, "launcher   session logon state: see the device in the dashboard")
 		return nil
 	}
-	probe := probeLauncher(ctx, func(line string) { fmt.Fprintf(w, "launcher   %s\n", line) })
+	probe := probeLauncher(ctx, nil, func(line string) { fmt.Fprintf(w, "launcher   %s\n", line) })
 	fmt.Fprintf(w, "launcher   session auth %s\n", valueOrUnknown(probe.sessionAuth))
 	if probe.fullDiskAccess != "" {
 		fmt.Fprintf(w, "launcher   full disk access %s\n", probe.fullDiskAccess)

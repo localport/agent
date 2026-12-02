@@ -17,20 +17,24 @@ type sessionProbe struct {
 	fullDiskAccess string
 }
 
-// sessionLauncher starts the devices' terminal sessions; nil is the launcher
-// socket. Tests replace it.
+// sessionLauncher, when set, starts the devices' sessions in place of the
+// custody's launcher (deviceHome.sessionLauncher). Tests set it.
 var sessionLauncher session.Launcher
 
 // launcherProbeTimeout bounds the start-time probe.
 const launcherProbeTimeout = 5 * time.Second
 
-// probeLauncher asks the session launcher what it offers. A launcher that
-// does not answer is logged and reported as unknown: the registration
-// carries no session_auth.
-func probeLauncher(ctx context.Context, logEvent func(string)) sessionProbe {
+// probeLauncher asks l, or the installed launcher when l is nil, what it
+// offers. A launcher that does not answer is logged and reported as unknown,
+// so the registration carries no session_auth.
+func probeLauncher(ctx context.Context, l session.Launcher, logEvent func(string)) sessionProbe {
 	ctx, cancel := context.WithTimeout(ctx, launcherProbeTimeout)
 	defer cancel()
-	p, err := probe(ctx)
+	ask := probe
+	if l != nil {
+		ask = l.Probe
+	}
+	p, err := ask(ctx)
 	if err != nil {
 		logEvent(fmt.Sprintf("session: the session launcher did not answer its probe: %v", err))
 		return sessionProbe{}

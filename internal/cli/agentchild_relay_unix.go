@@ -38,8 +38,9 @@ var killGroup = func(pid int, s syscall.Signal) error { return syscall.Kill(-pid
 // group gets SIGHUP, unless hangupIgnored (root ignores SIGHUP): then root
 // stops writing output, keeps draining the master and waits. Once the
 // child's exit watch fails, signals go to the child alone, since its group
-// number may be reused. It returns cmd.Wait's error.
-func runRelayed(cmd *exec.Cmd, stdin io.Reader, stdout, stderr io.Writer, hangupIgnored bool) error {
+// number may be reused. A receive on stop (nil: never) sends the group
+// SIGTERM as root's own SIGTERM would. It returns cmd.Wait's error.
+func runRelayed(cmd *exec.Cmd, stdin io.Reader, stdout, stderr io.Writer, hangupIgnored bool, stop <-chan struct{}) error {
 	std := [3]any{stdin, stdout, stderr}
 	var term *os.File
 	ctty := -1
@@ -54,11 +55,11 @@ func runRelayed(cmd *exec.Cmd, stdin io.Reader, stdout, stderr io.Writer, hangup
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.Setsid = true
-	// The child holds its own copies of cmd.ExtraFiles once it starts.
+	// Closed in root once the child has its own copies.
 	extra := cmd.ExtraFiles
 	if term == nil {
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
-		return runWithSignals(cmd, nil, hangupIgnored, extra...)
+		return runWithSignals(cmd, nil, hangupIgnored, stop, extra...)
 	}
 	master, slave, err := pty.Open()
 	if err != nil {
@@ -81,8 +82,7 @@ func runRelayed(cmd *exec.Cmd, stdin io.Reader, stdout, stderr io.Writer, hangup
 	cmd.SysProcAttr.Setctty, cmd.SysProcAttr.Ctty = true, ctty
 	r := &ptyRelay{master: master, slavePath: slave.Name(), term: term, hangupIgnored: hangupIgnored}
 	if child[0] == slave {
-		// The input copier's cancel pipe exists before the start, so a
-		// started child always has its input relayed.
+		// Made before the start, so a started child never lacks an input relay.
 		cr, cw, err := os.Pipe()
 		if err != nil {
 			_ = master.Close()
@@ -91,13 +91,13 @@ func runRelayed(cmd *exec.Cmd, stdin io.Reader, stdout, stderr io.Writer, hangup
 		}
 		r.input, r.cancelR, r.cancelW = term, cr, cw
 	}
-	return runWithSignals(cmd, r, hangupIgnored, append([]*os.File{slave}, extra...)...)
+	return runWithSignals(cmd, r, hangupIgnored, stop, append([]*os.File{slave}, extra...)...)
 }
 
 // runWithSignals starts cmd, forwards root's signals to its process group,
-// runs the relay when there is one, and waits. closeAfterStart is closed in
-// root once the child holds it.
-func runWithSignals(cmd *exec.Cmd, r *ptyRelay, hangupIgnored bool, closeAfterStart ...*os.File) error {
+// sends it SIGTERM once stop is closed, runs the relay when there is one, and
+// waits. closeAfterStart is closed after the start attempt.
+func runWithSignals(cmd *exec.Cmd, r *ptyRelay, hangupIgnored bool, stop <-chan struct{}, closeAfterStart ...*os.File) error {
 	sigs := []os.Signal{syscall.SIGINT, syscall.SIGTERM}
 	if !hangupIgnored {
 		sigs = append(sigs, syscall.SIGHUP)
@@ -119,12 +119,9 @@ func runWithSignals(cmd *exec.Cmd, r *ptyRelay, hangupIgnored bool, closeAfterSt
 		return err
 	}
 	if r != nil && r.input != nil {
-		// Raw only once the child runs, so a failed start leaves the terminal
-		// as it was; restored on every return after this.
 		restore, err := makeRaw(r.input)
 		if err != nil {
-			// The child leads its own group and is unreaped, so the group's
-			// number is still its own.
+			// The child is unreaped, so its group number is still its own.
 			_ = killGroup(cmd.Process.Pid, syscall.SIGKILL)
 			_ = cmd.Wait()
 			_ = watch.Close()
@@ -135,8 +132,8 @@ func runWithSignals(cmd *exec.Cmd, r *ptyRelay, hangupIgnored bool, closeAfterSt
 	}
 	pid := cmd.Process.Pid
 	var exitMu sync.Mutex
-	// exited is set once the exit is observed or the child reaped;
-	// unobserved before the reap when the watch failed.
+	// exited: the exit was observed or the child reaped. unobserved: the
+	// watch failed, so the group number may be reused before the reap.
 	exited, unobserved := false, false
 	// group signals the child's process group while it is unreaped and its
 	// exit observable, so a reused group number is never signalled; with the
@@ -189,6 +186,10 @@ func runWithSignals(cmd *exec.Cmd, r *ptyRelay, hangupIgnored bool, closeAfterSt
 			default:
 				group(s.(syscall.Signal))
 			}
+		case <-stop:
+			group(syscall.SIGTERM)
+			// Once: a nil channel never fires again.
+			stop = nil
 		case err := <-done:
 			if r != nil {
 				r.finish()
@@ -204,7 +205,7 @@ type ptyRelay struct {
 	slavePath string
 	term      *os.File
 	// input is the terminal root reads input from, nil when stdin is not
-	// one; it is in raw mode while the relay runs.
+	// one; it is in raw mode while root relays its input.
 	input         *os.File
 	hangupIgnored bool
 	hangup        func()

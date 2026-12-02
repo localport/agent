@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -93,8 +94,16 @@ func main() {
 	case "launcher":
 		fs := flag.NewFlagSet("launcher", flag.ContinueOnError)
 		logFile := fs.String("log-file", "", "write the log to this file and rotate it (launchd, OpenRC)")
-		if err := fs.Parse(os.Args[2:]); err != nil || fs.NArg() != 0 {
+		broker := fs.Bool("broker", false, "serve the broker on descriptor 3 for one root foreground run, logging to stderr")
+		if err := fs.Parse(os.Args[2:]); err != nil || fs.NArg() != 0 || (*broker && *logFile != "") {
 			os.Exit(2)
+		}
+		if *broker {
+			if err := runBrokerLauncher(logger); err != nil {
+				logger.Printf("localport-session: %v", err)
+				os.Exit(1)
+			}
+			os.Exit(0)
 		}
 		if *logFile != "" {
 			l, err := logfile.Open(*logFile)
@@ -135,6 +144,61 @@ func (stdio) Read(p []byte) (int, error)  { return os.Stdin.Read(p) }
 func (stdio) Write(p []byte) (int, error) { return os.Stdout.Write(p) }
 func (stdio) Close() error                { return os.Stdout.Close() }
 
+// brokerFD is the descriptor a per-run launcher serves: the parent end of
+// the broker a root foreground run's CLI parent passes (launcher.NewBrokerPair).
+const brokerFD = 3
+
+// newServer is the launcher over the system store and the system device
+// config, for both modes; runLauncher adds the socket peers it serves.
+func newServer(logger *log.Logger) (*launcher.Server, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	file, err := config.SystemLocalConfig()
+	if err != nil {
+		return nil, err
+	}
+	store, err := identity.SystemStore(file.Base)
+	if err != nil {
+		return nil, err
+	}
+	return &launcher.Server{
+		SessionAccount: launcher.SessionAccount,
+		LoadConfig:     func() (*config.LocalConfig, error) { return config.LoadLocal(file) },
+		HelperPath:     exe,
+		Probe: func() launcher.Probe {
+			return launcher.Probe{PAM: sessionhelper.PAMAvailable(), FullDiskAccess: launcher.ReadFullDiskAccess()}
+		},
+		FullDiskAccess: sessionFullDiskAccess,
+		Holder:         launcher.NewStoreHolder(store, logger.Printf),
+		Log:            logger.Printf,
+	}, nil
+}
+
+// runBrokerLauncher is a per-run launcher: it serves the broker on brokerFD
+// until the agent child closes the other end or SIGTERM arrives.
+func runBrokerLauncher(logger *log.Logger) error {
+	syscall.CloseOnExec(brokerFD)
+	sock := os.NewFile(brokerFD, "broker")
+	s, err := newServer(logger)
+	if err != nil {
+		_ = sock.Close()
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	if err := s.ServeBroker(ctx, sock); err != nil {
+		return err
+	}
+	// Only the broker's close is the run's end; the CLI parent reports any
+	// other exit as the run's failure.
+	if ctx.Err() != nil {
+		return errors.New("stopped by a signal while the run was serving")
+	}
+	return nil
+}
+
 func runLauncher(logger *log.Logger) error {
 	uid, gid, err := sessionhelper.LookupIDs(agentAccount)
 	if err != nil {
@@ -144,38 +208,17 @@ func runLauncher(logger *log.Logger) error {
 	if err != nil {
 		return fmt.Errorf("the status group %s: %w", security.StatusGroup, err)
 	}
-	exe, err := os.Executable()
+	s, err := newServer(logger)
 	if err != nil {
 		return err
 	}
-	file, err := config.SystemLocalConfig()
-	if err != nil {
-		return err
-	}
-	store, err := identity.SystemStore(file.Base)
-	if err != nil {
-		return err
-	}
+	s.AgentUID, s.StatusGID, s.GroupMember = uid, uint32(statusGID), groupMember
 	ln, statusLn, statusErr, err := listeners(gid, uint32(statusGID))
 	if err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	s := &launcher.Server{
-		AgentUID:       uid,
-		StatusGID:      uint32(statusGID),
-		SessionAccount: launcher.SessionAccount,
-		LoadConfig:     func() (*config.LocalConfig, error) { return config.LoadLocal(file) },
-		HelperPath:     exe,
-		Probe: func() launcher.Probe {
-			return launcher.Probe{PAM: sessionhelper.PAMAvailable(), FullDiskAccess: launcher.ReadFullDiskAccess()}
-		},
-		FullDiskAccess: sessionFullDiskAccess,
-		GroupMember:    groupMember,
-		Holder:         launcher.NewStoreHolder(store, logger.Printf),
-		Log:            logger.Printf,
-	}
 	// The status endpoint never stops the launcher: a missing endpoint or a
 	// failed accept loop is logged and session requests keep being served.
 	if statusErr != nil {

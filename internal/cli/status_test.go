@@ -82,6 +82,9 @@ func TestStatusForAReaderWithoutTheConfig(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads a mode 0000 file")
 	}
+	if runtime.GOOS == "windows" {
+		t.Skip("os.Chmod cannot deny a read on Windows; the config directory's DACL keeps readers out there")
+	}
 	file := asRoot(t, &fakeManager{})
 	if err := config.WriteLocal(file, &config.LocalConfig{Devices: []config.LocalDevice{{Identity: deviceRef("factory.gw-01"), Enable: []config.Capability{config.CapabilityTerminal}, Logins: []string{"pi"}}}}, deviceRef("factory.gw-01")); err != nil {
 		t.Fatal(err)

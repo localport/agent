@@ -686,7 +686,11 @@ that disagrees with it, an address that is not `ip:port`), or the accept
 stream ending, ends the mux. The agent gives the address to every helper the
 stream's connection starts (PAM `PAM_RHOST`, `SSH_CLIENT`, `SSH_CONNECTION`,
 utmp host); a resume's notice replaces it for the helpers started after the
-resume.
+resume. Root checks only the address's form: the agent and the edge supply it,
+so PAM rules on `PAM_RHOST` (`pam_access` origins) are advisory against a
+compromised agent or edge. A helper start's file directions are not: root
+refuses an SFTP start whose directions exceed the admitted certificate's
+`files@localport.io` (`not_admitted`).
 
 Session stream: for every notice the agent opens `POST /v1/session` with header
 `Localport-Session-Id: <32 lowercase hex chars>` (the id from the notice), so
@@ -737,9 +741,13 @@ stream:
    `keyboard-interactive` with one prompt, `Windows password: `, without echo:
    the certificate step answers partial success and names only that method, so a
    keyboard-interactive attempt never stands alone. An empty answer, or one over
-   256 bytes, fails userauth. The agent holds the answer for the connection's
-   life, passes it to each channel's launcher request, which logs the login on
-   with it, and clears it when the connection ends.
+   256 bytes, fails userauth. The agent hands the answer to the launcher on the
+   connection's context (monitor `logon`) and clears its copy; the launcher
+   logs the certificate's login on with it (`LogonUser`, network cleartext) and
+   holds the token until the context ends. A refused logon fails the method,
+   and the client may answer again within the connection's 3 authentication
+   attempts. Launcher requests carry no password; each helper start on the
+   connection gets its own copy of the token.
 
    At most 8 connections run at once, detached ones included; a first connect
    past that, or one arriving while the agent shuts down, is refused in the
@@ -1189,26 +1197,31 @@ implements the same layer, and both pin one wire vector
 (`TestResumeWireVector`). A connection does not survive an agent restart.
 
 Prelude messages are a 4-byte big-endian length (at most 16 KiB) and the
-x/crypto SSH wire encoding of one message (`sshtype` 160 to 165, version 3; the
+x/crypto SSH wire encoding of one message (`sshtype` 160 to 167, version 1; the
 agent refuses any other version). The edge relays them like any bytes.
 
 | Step | Sender | Message |
 | --- | --- | --- |
-| first connect | client | hello: version, fresh X25519 key, the certificate the edge admitted, the client's signature (its certificate key) |
-| | agent | hello reply: status, fresh X25519 key, a random 16-byte handle, its host key, its host-key signature |
+| first connect | client | hello: version, fresh X25519 key, the certificate the edge admitted; unsigned |
+| | agent | hello reply: status, the device root's fresh nonce, fresh X25519 key, a random 16-byte handle, its host key, its host-key signature |
+| | client | finish: the client's signature with its certificate key over the transcript of the hello and the hello reply, so over the nonce, sent only after it verified the reply under the pinned host key |
+| | agent | finish reply: status 0 once the agent and the device root admitted the connection, else 1, with no reason; the client starts SSH only after status 0 |
 | resume | client | resume: version, handle, fresh X25519 key, bytes received, close (boolean), the resume certificate, the client's signature |
-| | agent | resume reply: status, fresh X25519 key, bytes received, its host-key signature |
+| | agent | resume reply: status, fresh X25519 key, its host-key signature |
 | | client | proof: `HMAC-SHA256(token, transcript)`, sent only after it verified the reply under the pinned host key |
-| | agent | proof reply: status, end reason (empty unless status 4) |
+| | agent | proof reply: status, bytes received (status 0 to a resume that is not a close, else 0), end reason (empty unless status 4), MAC: `HMAC-SHA256(token, transcript of resume and resume reply ‖ the proof reply encoded with an empty MAC)` |
 
 - Signatures cover SHA-256 of the messages so far with their signature fields
   empty, prefixed by `localport-resume-client-v1` or `localport-resume-agent-v1`
   and a zero byte. The token is HKDF-SHA256 over the first connect's X25519
   shared secret, salted with its transcript, info `localport-resume-v1`; it
   never crosses the wire, so a relay cannot resume.
-- The agent verifies a hello's or resume's signature with its certificate's
-  key before anything else about it: no CA key refresh, admission or claim of
-  the handle happens for one that does not verify.
+- The agent verifies a resume's signature with its certificate's key before
+  anything else about it: no CA key refresh, admission or claim of the handle
+  happens for one that does not verify. A resume certificate that no held CA
+  key signs, after one CA key refresh for the unknown key, is refused before
+  the handle is claimed. A hello carries no signature; a certificate of an
+  unknown CA key is refreshed for only after the finish proves its key.
 - The agent admits a hello as userauth admits a certificate (table above,
   serial the notice's), and binds the connection to the certificate's key. It
   admits a resume only for a live handle or an end record (below), with a
@@ -1232,12 +1245,18 @@ agent refuses any other version). The edge relays them like any bytes.
   handle runs; retry), 3 `resume_lost` (no such connection or end record, or
   a position outside the send buffer), 4 ended (proof reply only: the
   connection ended while detached; the reply's end reason says why, and the
-  resume is final). Three failed proofs end the connection
-  `resume_refused`. A resume of a handle whose stream is still attached
-  detaches that stream first.
+  resume is final). A failed proof is answered 1 and changes nothing: an
+  attached stream stays attached, the connection runs on, and any number of
+  attempts may follow, one at a time per handle (status 2) and each within
+  the handshake timeout. Only a verified proof detaches a still attached
+  stream; the agent then sends its received position in the proof reply. The
+  client verifies the proof reply's MAC before it acts on any field, and a
+  position outside its own send buffer then loses the connection: the client
+  closes the stream, and the agent ends the connection at its detach
+  deadline.
 - End record: a connection that ends while detached, for a reason the agent
   decides and did not tell the client (any end but a client's close or close
-  resume, `resume_refused`, `resume_lost` and `recording_required`), leaves a
+  resume, `resume_lost` and `recording_required`), leaves a
   record of its certificate binding, received position, token and reason.
   Before SSH userauth completes, only a Shutdown or config change ending the
   handshake leaves one, attached or detached, since the abort closes the
@@ -1246,8 +1265,8 @@ agent refuses any other version). The edge relays them like any bytes.
   is not followed by a detach timeout record. A resume of the handle passes
   the same checks, with the same replies, as on a live handle; once its proof
   verifies it is answered 4 with the reason (a close resume: 0), and the
-  record is deleted. Failed proofs count as on a live handle and the third
-  deletes the record. A record lives 5 minutes from
+  record is deleted. A failed proof leaves the record, as it leaves a live
+  handle. A record lives 5 minutes from
   the end, at most 8 are kept (the oldest goes first), and none survives an
   agent restart; a resume that finds none is `resume_lost`. Clients accept a
   reason of at most 64 bytes of `[a-z_]` and treat any other as unknown.
@@ -1339,7 +1358,7 @@ segment object is:
 
 | Bytes | Meaning |
 | ----- | ------- |
-| 1 | version, `2` |
+| 1 | version, `1` |
 | 1 | codec: `0` the payload is the plaintext as is, `1` raw deflate of it (level 6, used only when smaller) |
 | rest | ChaCha20-Poly1305 ciphertext and tag under the DEK of the padded payload |
 
@@ -1368,7 +1387,7 @@ SHA-256 of these messages with the key of the device certificate the carrying
 session mux presented, as ASN.1 DER in unpadded base64url:
 
 - open:
-  `lp("localport-recording-open-v2") || lp(id) || lp(session_id) || lp(SHA-256(wrapped_dek)) || lp(key_sha256)`
+  `lp("localport-recording-open-v1") || lp(id) || lp(session_id) || lp(SHA-256(wrapped_dek)) || lp(key_sha256)`
 - failed open:
   `lp("localport-recording-open-failed-v1") || lp(id) || lp(session_id) || lp(key_sha256) || lp(reason)`,
   `key_sha256` being the hash the admitting certificate names
@@ -1383,7 +1402,7 @@ key_sha256 32 bytes `0xaa`, ended_at 1767225600.
 
 | Message | Fields | SHA-256 (hex) |
 |---|---|---|
-| open | as above | `1fd36cf1ee83db594888e6f756215db9f0da2d54010de28871dd26bd07aa1b80` |
+| open | as above | `35157a94d6174ca17a8a378707eddc2b9036c18b292f5a2264429259fde870e8` |
 | failed open | reason `spool_full` | `a307228e2e7c2275b8773203aeafef41f8c97adf675c3ad565762de0d2c72ff9` |
 | complete | segments 3, final_hash 32 bytes `0x11`, incomplete 1, final 0, reason `spool_full` | `92888520be1ffa46e439c6bd69fe2f649229a2fd30069502ca2d3a620dce86a9` |
 | complete | segments 0, empty final_hash, incomplete 0, final 0, empty reason | `13f8d36b55dfc5860e976202b9cc377f9be382876974a2bbd5621c2db827109f` |
@@ -1650,14 +1669,15 @@ reaches the keys only through these connections (`internal/cli/run.go`
 `deviceCustody`). A run that may open its store itself (an unprivileged run,
 an Administrator's foreground run on Windows) serves the same monitor over
 its own store in process (`launcher.ServeInProcess`), and a root foreground
-run on Linux or macOS serves it to its agent-account child through a
-monitor broker (below), so the agent has one code path.
+run on Linux or macOS starts its own launcher, which serves it to the
+agent-account child through a broker (below), so the agent has one code path.
 
 A monitor connection opens on the launcher socket (Unix) or pipe (Windows)
 with a launcher request of kind `monitor`, under the same peer check as every
 launcher request (the agent account's uid, or the device service's SID). The
-launcher answers `monitoring`, or refuses `monitor_limit` past 8 open monitor
-connections and `unsupported_kind` when it holds no keys. The connection then
+launcher answers `monitoring`, or refuses `monitor_limit` past 259 open
+monitor connections (one per connection context and the device service's
+3 purpose connections) and `unsupported_kind` when it holds no keys. The connection then
 carries one request and one reply at a time, each a 4-byte big-endian length
 and a JSON object of at most 2 MiB, checked before the body is read. Each
 field has its own cap: a field the launcher signs over at most 4 KiB, a
@@ -1669,12 +1689,14 @@ SubjectPublicKeyInfo and must be the current or the pending credential's.
 
 | Operation | Fields | Launcher check | Reply |
 |---|---|---|---|
-| `open_context` | `key` | at most 64 open or expired per connection and 256 open per launcher (`context_limit`) | `context` |
+| `open_context` | `key` | at most 1 open or expired per connection and 256 open per launcher (`context_limit`) | `context` |
+| `logon` | `context`, then the password as a raw trailer (4-byte big-endian length, 1 to 256 bytes) | Windows; an admitted context without a token; logs on the certificate's login (`account_refused` when Windows refuses it; `unsupported_kind` on Unix) | empty |
 | `end_context` | `context` | open or expired | empty |
 | `tls` | `key`, `content`, `hash` | 64 spaces, `TLS 1.3, client CertificateVerify`, a zero byte, then 32 or 48 bytes; `hash` SHA-256 | ECDSA signature over SHA-256(`content`) |
-| `host` | `context`, `data` | after the context's hello reply; 32 bytes; the first is latched as the SSH session id, later ones (rekeys) are signed while the context is open, with no rate bound | SSH signature |
-| `hello_reply` | `context`, `client`, `agent_key`, `handle` | once per context; `client` a hello of prelude version 3 within 16 KiB; 32-byte key, 16-byte handle | SSH signature over the hello reply's transcript |
-| `resume_reply` | `context`, `client`, `agent_key`, `position` | after the context's first host signature; `client` a resume naming the context's handle; 32-byte key | SSH signature over the resume reply's transcript |
+| `host` | `context`, `data` | after the context's admission; 32 bytes; the first is latched as the SSH session id, later ones (rekeys) are signed while the context is open, with no rate bound | SSH signature |
+| `hello_reply` | `context`, `client`, `agent_key`, `handle` | once per context; `client` a hello of prelude version 1 within 16 KiB; 32-byte key, 16-byte handle | SSH signature over the hello reply's transcript, and `nonce`, the reply's nonce the launcher draws |
+| `admit` | `context`, `finish`, `serial` | once per context, after its hello reply; `finish` at most 4 KiB, the client's finish signature over the transcript of the reply this context signed, verified with the hello certificate's key; the certificate signed by a held CA key, naming this device's prefix and key, with the edge's `serial`, valid at the launcher's clock, and its options checked as userauth checks them (`admission_refused`, its detail logged) | `admitted`, the admission name helper starts carry as `context` |
+| `resume_reply` | `context`, `client`, `agent_key` | after the context's first host signature; `client` a resume naming the context's handle; 32-byte key | SSH signature over the resume reply's transcript |
 | `recording_open`, `recording_open_failed`, `recording_complete` | `key` and the digest's fields | canonical UUID ids, 32-byte key hash, final hash of 0 or 32 bytes, reason of at most 256 bytes | signature over the digest |
 | `recording_request` | `key`, `id`, `op` and that operation's fields only | as above, per `op` (`open`, `failed_open`, `segment`, `complete`) | signature over the request document for the key's team at the launcher's second, and `issued` |
 | `material` | `device` | a stored device credential | `material` |
@@ -1722,28 +1744,34 @@ The device service keeps its monitor connections apart by purpose. One store
 connection carries `material`, `promote`, `hint`, `renew_pending` and
 `refresh_keys`; one watch connection carries the `watch` long poll, its
 reply allowed 25 s more than the usual 5 s; one signing connection carries
-TLS and recording signatures, and up to 4 more carry the connection
-contexts, each opened when the ones before it are full. A signature never
-waits behind a store request or a watch.
+TLS and recording signatures. Each connection context has a monitor
+connection of its own, opened with the context and closed after its
+`end_context`, as OpenSSH runs one monitor per connection. A signature
+never waits behind a store request, a watch or another connection's
+request (a `logon`, whose reply is allowed 30 s).
 
 A prelude reply the launcher signs has status 0 and, for a hello, the
 context's host key. A refused request gets `refused` with a code
-(`bad_input`, `key_unknown`, `context_limit`, `context_ended`,
+(`bad_input`, `key_unknown`, `context_limit`, `context_ended`, `admission_refused`, `account_refused`,
 `renewal_in_progress`, `store_busy`, `no_pending`, `pending_changed`,
 `credential_replaced`, `store_refused`, `internal`) and the connection stays.
 A request that does not decode, names no operation, an unknown one or
 several, exceeds 2 MiB, or comes out of sequence (a context
-neither open nor expired, a second hello reply, a host signature before the hello reply, a
-resume reply before the first host signature) ends the connection without a
+neither open nor expired, a second hello reply, an `admit` before the hello
+reply or a second one, a host signature before admission, a
+resume reply before the first host signature, a `logon` before admission or
+after a token, a `logon` whose trailer is missing or out of range) ends the connection without a
 reply; a request of another `v` ends it after a `version_mismatch` refusal.
 
-A context ends at the agent's `end_context`, 10 s after it opened without a
-signature request, when its connection closes, or at launcher shutdown,
+A context ends at the agent's `end_context`, when it is not admitted within
+10 s of its open or of its hello reply's nonce (the prelude timeout), when its
+connection closes, or at launcher shutdown,
 which closes new monitor connections without a reply, closes the open ones
 and returns once each has finished its request in flight, waiting at most
 5 s. A context the 10 s timeout ended is
 expired: each request on it is refused `context_ended`, and it keeps its place
-in the per-connection limit until the agent's `end_context` for it. The agent
+in the per-connection limit until the agent's `end_context` for it. A
+context's end closes its logon token. The agent
 ends every context it opened exactly once; a request on a context it ended is
 out of sequence.
 
@@ -1753,16 +1781,40 @@ the HTTP request timeout; renewals of different devices are independent, and
 launcher shutdown releases every lock.
 
 A root foreground run on Linux or macOS (`up --foreground`, root `run`)
-needs no installed launcher: the root parent opens the system store, serves
-the monitor in process, and passes its agent-account child the child end of
-a Unix socketpair, the monitor broker, as descriptor 5 (after the control
-socket 3 and run.lock 4). The child sends a launcher request of kind
-`monitor` on it for each monitor connection; the parent answers `monitoring`
-with the child's end of a fresh socketpair attached (SCM_RIGHTS), serving the
-monitor on the other end under the same 8-connection limit, or refuses
-`monitor_limit` with no descriptor. A child whose descriptor 5 is not a Unix
-stream socket stops with AG039. The parent ends the broker, its connections
-and the devices' lifecycle when the child exits.
+needs no installed launcher. The root CLI checks the session launcher beside
+its executable (`localport-session` on Linux, the `Localport.app` executable
+after its code signature check on macOS; missing is AG167 or AG014, before
+`up` spends a token) and starts it as the run's own launcher,
+`localport-session launcher --broker`: as root, in its own session, with no
+environment and the parent end of a Unix socketpair, the broker, as
+descriptor 3. That launcher opens the system store, holds the keys, admits
+the run's connections and starts their helpers, as the installed launcher
+does for the service; the CLI passes the child end to its agent-account
+child as descriptor 5 (after the control socket 3 and run.lock 4). The
+inherited socket is the trust: broker requests have no peer check. On the
+broker the child sends launcher requests of two kinds, one answer each:
+
+- `monitor`: answered `monitoring` with the child's end of a fresh
+  socketpair attached (SCM_RIGHTS), the launcher serving the monitor on the
+  other end under the same limit of 259 monitor connections (one per
+  connection context and 3 for the device service), or refused `monitor_limit`
+  with no descriptor.
+- `connect`: answered `connected` with the child's end of a fresh socketpair
+  attached, on which the child sends one launcher request as on the
+  launcher socket: a helper start (terminal, exec, sftp, forward), checked
+  against this launcher's own connection contexts, or `probe`. `status` and
+  `monitor` on it are refused `unsupported_kind`; no launcher socket accepts
+  `connect` (`bad_request`).
+
+Any other request, or one with a descriptor attached, is refused
+`bad_request` and ends the broker. The child bounds each exchange at 5 s and
+closes the broker when one fails or times out, so every later request fails
+at once. A child whose descriptor 5 is not a Unix
+stream socket stops with AG039. The child's exit closes the broker, which
+ends the launcher's monitor (every context ends `monitor_closed`) and the
+launcher; started helpers run on. The CLI waits 5 s for it, then kills it. A
+launcher that exits on its own (an error, a signal) while the child serves
+stops the child, and the run fails with AG172.
 
 ## Native SSH clients (`localport ssh`)
 

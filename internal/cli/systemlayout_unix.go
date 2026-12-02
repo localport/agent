@@ -37,8 +37,8 @@ func needsSystemLayout(file config.LocalConfigFile) bool { return needsAgentChil
 // cannot open, and the agent state directory (systemStateDir) owned by the
 // account with mode 0700. agent.yaml gets root:AgentGroup 0640 from
 // config.WriteLocal. An unsafe account is refused before any file is written.
-// It is idempotent.
-func prepareSystemLayout(ctx context.Context, file config.LocalConfigFile) error {
+// It is idempotent. Tests that must not create host accounts replace it.
+var prepareSystemLayout = func(ctx context.Context, file config.LocalConfigFile) error {
 	deviceDir := filepath.Dir(file.Path)
 	stateDir := systemStateDir(deviceDir)
 	acct, err := service.EnsureAccount(ctx, stateDir)

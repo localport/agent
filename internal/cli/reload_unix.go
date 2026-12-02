@@ -10,6 +10,7 @@ import (
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/launcher"
+	"github.com/localport/agent/internal/session"
 )
 
 // reloadSignals delivers SIGHUP, which the service managers send on reload.
@@ -28,15 +29,14 @@ var (
 	monitorBrokerFD uintptr = 5
 )
 
-// inheritedMonitorBroker is the monitor opener over the broker root passed
-// (launcher.BrokerOpenerOn). A descriptor that is not that socket means this
-// process was not started by localport's root parent: AgentChildOnly.
-func inheritedMonitorBroker() (launcher.MonitorOpener, error) {
-	open, err := launcher.BrokerOpenerOn(inheritedDescriptor(monitorBrokerFD, "monitor broker"))
+// inheritedBroker opens the broker to the run's own launcher that root
+// passed; any other descriptor is AgentChildOnly.
+func inheritedBroker() (launcher.MonitorOpener, session.Launcher, error) {
+	b, err := launcher.BrokerOn(inheritedDescriptor(monitorBrokerFD, "monitor broker"))
 	if err != nil {
-		return nil, errcode.New(errcode.AgentChildOnly).With(err, "monitor broker")
+		return nil, nil, errcode.New(errcode.AgentChildOnly).With(err, "monitor broker")
 	}
-	return open, nil
+	return b.Open, b.Client(), nil
 }
 
 // inheritedDescriptor is descriptor fd as root passed it, marked

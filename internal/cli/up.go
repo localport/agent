@@ -128,6 +128,14 @@ func runUp(version string, args []string) (retErr error) {
 			return err
 		}
 	}
+	// The relayed foreground run's root side is the session launcher beside
+	// this executable (runHeldAsAgent): checked here, before the spend.
+	var launcherPath string
+	if relayRun && *foreground {
+		if launcherPath, err = runLauncherExecutable(); err != nil {
+			return err
+		}
+	}
 	var svc *deviceService
 	if who.privileged && !*foreground {
 		if svc, err = prepareService(file, ""); err != nil {
@@ -227,7 +235,7 @@ func runUp(version string, args []string) (retErr error) {
 		if *noUI {
 			args = append(args, "--noui")
 		}
-		return runHeldAsAgent(args, os.Stdin, os.Stdout, heldRun, heldControl, home.store)
+		return runHeldAsAgent(args, os.Stdin, os.Stdout, heldRun, heldControl, launcherPath)
 	}
 	if who.privileged {
 		// This process holds run.lock and serves the control endpoint (above)

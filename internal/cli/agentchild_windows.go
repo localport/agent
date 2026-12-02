@@ -4,7 +4,6 @@ import (
 	"io"
 	"os"
 
-	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/service"
 )
 
@@ -20,6 +19,8 @@ func (*startingControl) Close() error { return nil }
 
 func openStartingControl() (*startingControl, error) { return nil, service.ErrUnsupported }
 
-func runHeldAsAgent([]string, io.Reader, io.Writer, *os.File, *startingControl, *identity.Store) error {
+func runHeldAsAgent([]string, io.Reader, io.Writer, *os.File, *startingControl, string) error {
 	return service.ErrUnsupported
 }
+
+func runLauncherExecutable() (string, error) { return "", service.ErrUnsupported }
