@@ -40,6 +40,8 @@ contents:
 
 # nfpm does not expand variables in key_name. packages.sh fills it in.
 apk:
+  scripts:
+    postupgrade: packaging/nfpm/postupgrade-pam.sh
   signature:
     key_file: ${APK_KEY_FILE}
     key_name: "@APK_KEY_NAME@"

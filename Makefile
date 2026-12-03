@@ -73,7 +73,7 @@ endif
 
 DIST = dist
 
-.PHONY: winres check-packaging check-build-context build build-all build-session-linux build-session-armv6 build-session-darwin build-darwin sign-darwin dist release-sign release-dryrun packages repo repo-apk clean test test-root test-host-mode vet-all smoke lint errwrapcheck fmt vet notices notices-check cargo-deny
+.PHONY: winres check-packaging check-build-context build build-all build-session-linux build-session-armv6 build-session-darwin build-darwin sign-darwin dist release-sign release-dryrun packages repo repo-apk clean test test-root test-host-mode test-package-hooks test-upgrade test-upgrade-darwin test-openwrt-upgrade test-openwrt-upgrade-clean test-container-upgrade vet-all smoke lint errwrapcheck fmt vet notices notices-check cargo-deny
 
 build:
 	$(GO_BUILD) -o bin/localport ./cmd/localport
@@ -235,16 +235,50 @@ test-root:
 # (hostmode.PAMService: login on both).
 GO_GLIBC_IMAGE = golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea
 GO_MUSL_IMAGE = golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf
+# The Docker host's own platform. Without --platform, `docker run` of a
+# multi-platform image runs whichever variant is stored locally, emulated when
+# only another architecture's was pulled; root and syscall tests then fail.
+DOCKER_HOST_PLATFORM := linux/$(shell uname -m | sed 's/^x86_64$$/amd64/; s/^aarch64$$/arm64/')
 HOST_MODE_TEST = sh packaging/nfpm/postinstall.sh; \
 	LOCALPORT_TEST_LOGIN=lptest LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -v -tags pam \
 		-run "^(TestRootHostModeSession|TestHostSession|TestHostBuildSelection|TestLoadableOnTheRealRoot)$$" ./internal/sessionhelper/
 test-host-mode:
-	docker run --rm --privileged -v "$(CURDIR):/src" -w /src -e DEBIAN_FRONTEND=noninteractive $(GO_GLIBC_IMAGE) sh -euc '\
+	docker run --rm --platform $(DOCKER_HOST_PLATFORM) --privileged -v "$(CURDIR):/src" -w /src -e DEBIAN_FRONTEND=noninteractive $(GO_GLIBC_IMAGE) sh -euc '\
 		apt-get update -qq; apt-get install -qq -y --no-install-recommends libpam0g-dev >/dev/null; \
 		useradd --create-home --shell /bin/sh lptest; $(HOST_MODE_TEST)'
-	docker run --rm --privileged -v "$(CURDIR):/src" -w /src $(GO_MUSL_IMAGE) sh -euc '\
+	docker run --rm --platform $(DOCKER_HOST_PLATFORM) --privileged -v "$(CURDIR):/src" -w /src $(GO_MUSL_IMAGE) sh -euc '\
 		apk add -q --no-cache build-base linux-pam-dev util-linux-misc; \
 		adduser -D -s /bin/sh lptest; $(HOST_MODE_TEST)'
+
+# BusyBox ash is the shell of Alpine and OpenWrt.
+test-package-hooks:
+	sh scripts/test-package-hooks.sh sh
+	docker run --rm --platform $(DOCKER_HOST_PLATFORM) -v "$(CURDIR):/src:ro" -w /src $(ALPINE_IMAGE) busybox ash scripts/test-package-hooks.sh "busybox ash"
+
+# test-upgrade runs privileged containers; UPGRADE_TARGETS picks a subset.
+FEDORA_IMAGE = fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
+test-upgrade:
+	GO_GLIBC_IMAGE=$(GO_GLIBC_IMAGE) GO_MUSL_IMAGE=$(GO_MUSL_IMAGE) DEBIAN_IMAGE=$(DEBIAN_IMAGE) \
+		FEDORA_IMAGE=$(FEDORA_IMAGE) ALPINE_IMAGE=$(ALPINE_IMAGE) ./scripts/test-upgrade.sh
+
+# Interactive: asks for sudo and one Full Disk Access grant.
+test-upgrade-darwin:
+	./scripts/test-upgrade-darwin.sh
+
+# Needs Docker; slow without KVM.
+test-openwrt-upgrade:
+	DEBIAN_IMAGE=$(DEBIAN_IMAGE) ./scripts/test-openwrt-upgrade.sh
+
+test-openwrt-upgrade-clean:
+	for v in $$(docker volume ls -q --filter name='^localport-openwrt-sdk-'); do docker volume rm "$$v" || exit 1; done
+	for i in $$(docker images -q --filter reference='localport-openwrt-*' | sort -u); do docker rmi -f "$$i" || exit 1; done
+
+# test-container-upgrade needs a running control plane and edge,
+# UPGRADE_JOIN_TOKEN and UPGRADE_CA; CONTAINER_UPGRADE_SAVE=<dir> only writes
+# the image tarballs.
+DIND_IMAGE = docker:29.10.1-dind@sha256:fbbc96e0af32cdc190aff92ba97a1281a115351a723afe21af78879cc55126b0
+test-container-upgrade:
+	GO_GLIBC_IMAGE=$(GO_GLIBC_IMAGE) GO_MUSL_IMAGE=$(GO_MUSL_IMAGE) DIND_IMAGE=$(DIND_IMAGE) ./scripts/test-container-upgrade.sh
 
 # `go vet` compiles test files for each platform, which a cross build skips.
 vet-all:

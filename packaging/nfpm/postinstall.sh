@@ -5,10 +5,33 @@
 # (the agent) and "localport-session" (sessions of session_account devices),
 # and the group "localport-status" (status readers). Idempotent. Package
 # removal and `localport service uninstall --purge` both keep them.
+#
+# On an upgrade (deb `configure <old-version>`, rpm `$1` of 2 or more) it then
+# runs `localport service upgrade`, which rewrites the device service for the
+# new binary and restarts only what was running; its failure fails the
+# script. apk runs post-upgrade (postupgrade.sh) instead of this on upgrades.
 set -e
+
+localport=/usr/bin/localport
+
+upgrading() {
+	case "$1" in
+	configure) [ -n "${2:-}" ] ;;
+	'' | *[!0-9]*) return 1 ;;
+	*) [ "$1" -ge 2 ] ;;
+	esac
+}
+
+upgrade_service() {
+	[ -x "$localport" ] || return 0
+	"$localport" service upgrade
+}
 
 if command -v systemd-sysusers >/dev/null 2>&1; then
 	systemd-sysusers localport.conf
+	if upgrading "$@"; then
+		upgrade_service
+	fi
 	exit 0
 fi
 
@@ -51,3 +74,7 @@ fi
 account localport "Localport agent"
 account localport-session "Localport sessions"
 group localport-status
+
+if upgrading "$@"; then
+	upgrade_service
+fi

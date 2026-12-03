@@ -62,4 +62,27 @@ define Package/localport/install
 	$(INSTALL_BIN) $(GO_PKG_BUILD_BIN_DIR)/localport-session $(1)/usr/bin/
 endef
 
+# default_postinst runs this after the accounts exist. On an apk upgrade
+# (PKG_UPGRADE=1) on a running system, not in an image build (IPKG_INSTROOT
+# set), it rewrites the device service for the new binaries and restarts only
+# what was running; its failure fails the install.
+define Package/localport/postinst
+#!/bin/sh
+[ -z "$${IPKG_INSTROOT}" ] || exit 0
+[ "$${PKG_UPGRADE}" = 1 ] || exit 0
+[ -x /usr/bin/localport ] || exit 0
+/usr/bin/localport service upgrade
+endef
+
+# Before removal on a running system the device service is stopped and
+# removed, so no procd script runs a deleted binary; the device identity
+# stays. An upgrade does nothing here.
+define Package/localport/prerm
+#!/bin/sh
+[ -z "$${IPKG_INSTROOT}" ] || exit 0
+[ "$${PKG_UPGRADE}" = 1 ] && exit 0
+[ -x /usr/bin/localport ] || exit 0
+/usr/bin/localport service uninstall
+endef
+
 $(eval $(call BuildPackage,localport))

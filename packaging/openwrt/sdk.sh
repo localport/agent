@@ -14,7 +14,14 @@
 #
 # <version> is X.Y.Z (the tag without "v"). Each SDK is pinned by the SHA-256
 # in the release's sha256sums. SDK_DIR names a directory for downloads and
-# unpacked SDKs (default: a temporary directory, removed on exit).
+# unpacked SDKs (default: a temporary directory, removed on exit); a kept
+# SDK_DIR keeps the SDK's host Go between builds.
+#
+# GO_BOOTSTRAP_ROOT names an installed Go toolchain the SDK builds its host Go
+# with (the golang feed's GOLANG_EXTERNAL_BOOTSTRAP_ROOT, with
+# GOLANG_BUILD_BOOTSTRAP off), instead of building the go1.4 to go1.22
+# bootstrap chain. GO_BUILD_CACHE names the Go build cache directory
+# (GOLANG_BUILD_CACHE_DIR). Both are unset by default.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -92,6 +99,13 @@ build() {
 		./scripts/feeds install -p packages golang1.27
 		./scripts/feeds install -p localport localport
 		echo "CONFIG_PACKAGE_localport=m" >>.config
+		if [ -n "${GO_BOOTSTRAP_ROOT:-}" ]; then
+			[ -x "$GO_BOOTSTRAP_ROOT/bin/go" ] || die "GO_BOOTSTRAP_ROOT $GO_BOOTSTRAP_ROOT has no bin/go"
+			printf '# CONFIG_GOLANG_BUILD_BOOTSTRAP is not set\nCONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="%s"\n' "$GO_BOOTSTRAP_ROOT" >>.config
+		fi
+		if [ -n "${GO_BUILD_CACHE:-}" ]; then
+			printf 'CONFIG_GOLANG_BUILD_CACHE_DIR="%s"\n' "$GO_BUILD_CACHE" >>.config
+		fi
 		make defconfig >/dev/null
 		make package/localport/compile -j"$(nproc)" V=s
 	)
