@@ -1,0 +1,20 @@
+# localport service uninstall stops and disables this socket.
+
+[Unit]
+X-Managed-By=localport
+X-Localport-Unit-Dir=/usr/lib/systemd/system
+Description=Localport session launcher socket
+Documentation=https://localport.io/docs
+
+[Socket]
+ListenStream=/run/localport/session.sock
+FileDescriptorName=session
+SocketUser=root
+SocketGroup=localport
+SocketMode=0660
+# The directory systemd creates is root:root; the socket's mode and group
+# are the access control.
+DirectoryMode=0755
+
+[Install]
+WantedBy=sockets.target

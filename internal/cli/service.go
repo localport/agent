@@ -209,6 +209,17 @@ var errNoDevice = errcode.New(errcode.NoDevice)
 // service to release run.lock.
 const purgeRunLockWait = 30 * time.Second
 
+// keptOverrides lists the administrator's files that uninstall leaves under
+// the service's names (systemd `edit --full` copies and drop-ins), nil for a
+// manager that has none.
+func keptOverrides(m service.Manager) ([]string, error) {
+	k, ok := m.(interface{ KeptOverrides() ([]string, error) })
+	if !ok {
+		return nil, nil
+	}
+	return k.KeptOverrides()
+}
+
 func uninstallService(who invoker, purge bool) error {
 	m, err := newServiceManager()
 	runLockWait := time.Duration(0)
@@ -222,16 +233,31 @@ func uninstallService(who invoker, purge bool) error {
 		if lockErr != nil {
 			return lockErr
 		}
-		err := m.Uninstall(context.Background())
+		kept, err := keptOverrides(m)
+		if err != nil {
+			unlock()
+			return err
+		}
+		err = m.Uninstall(context.Background())
 		unlock()
 		switch {
 		case errors.Is(err, service.ErrNotInstalled):
 			fmt.Fprintf(os.Stderr, "  %s\n", userText(err))
 		case err != nil:
 			return err
-		default:
-			fmt.Fprintf(os.Stderr, "  stopped and removed %s\n", m.Name())
+		case len(kept) > 0:
+			fmt.Fprintf(os.Stderr, "  stopped and disabled %s\n", m.Name())
 			runLockWait = purgeRunLockWait
+		default:
+			fmt.Fprintf(os.Stderr, "  stopped and uninstalled %s\n", m.Name())
+			runLockWait = purgeRunLockWait
+		}
+		if len(kept) > 0 {
+			fmt.Fprintf(os.Stderr, "  systemd still loads these administrator files, which stay:\n")
+			for _, path := range kept {
+				fmt.Fprintf(os.Stderr, "    %s\n", path)
+			}
+			fmt.Fprintf(os.Stderr, "  delete them and run systemctl daemon-reload to remove the service completely\n")
 		}
 	}
 	if !purge {

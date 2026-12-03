@@ -27,7 +27,7 @@ func Default() (Manager, error) {
 		if !ok {
 			return nil, ErrUnsupported.With(nil, "systemd runs, but neither /usr/bin/systemctl nor /bin/systemctl exists")
 		}
-		return systemd{unitPath: SystemdUnitPath, systemctl: systemctl, run: managerRun}, nil
+		return detectSystemd(systemdDirs{etc: systemdEtcDir, local: systemdLocalDir, vendor: systemdVendorDir}, systemctl, managerRun, Executable)
 	}
 	// openrc-run tests this file to decide that OpenRC booted the system.
 	if ok, err := exists("/run/openrc/softlevel"); err != nil {

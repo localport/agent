@@ -288,9 +288,9 @@ jobs:
           if [ -n "$denied" ]; then echo "localport_t can reach the identity directory:"; echo "$denied"; exit 1; fi
           want="allow localport_session_t localport_state_t:file { append create getattr lock map open read rename setattr unlink write };" expect -A -s localport_session_t -t localport_state_t -c file
 
-  # systemd's exposure score of the generated device unit (the golden file
-  # TestSystemdAgentUnitMatchesGolden pins) and of the documented example
-  # unit. Each threshold is the unit's score, 0 to 100, measured with
+  # systemd's exposure score of the packaged device unit (packaging/systemd,
+  # pinned by TestPackagedSystemdUnitsMatchTheGenerator) and of the documented
+  # example unit. Each threshold is the unit's score, 0 to 100, measured with
   # systemd 259, so a weaker unit fails.
   unit-hardening:
     name: systemd unit hardening
@@ -300,7 +300,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: systemd-analyze security --offline=true --threshold=13 internal/service/testdata/localport-device.service
+      - run: systemd-analyze security --offline=true --threshold=13 packaging/systemd/localport-device.service
       - run: systemd-analyze security --offline=true --threshold=12 deploy/localport.service
 
   # RustSec advisories for the Rust golden generators of the RDP tests.

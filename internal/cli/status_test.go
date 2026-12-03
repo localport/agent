@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -10,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/service"
 	"github.com/localport/agent/internal/status"
 )
 
@@ -61,6 +64,26 @@ func TestStatusShowsAStandingByService(t *testing.T) {
 	}
 	if got := out.String(); strings.Contains(got, "waiting") || !strings.Contains(got, "running, pid 42") {
 		t.Fatalf("status after the holder released, with a stale PID left:\n%s", got)
+	}
+}
+
+// A device service owned by another install is the service line, with its
+// remedy; up, down and set (installedDeviceService) stop on it instead of
+// reading it as no service.
+func TestStatusNamesAnotherInstallsService(t *testing.T) {
+	refusal := errcode.WithRemedy(service.ErrOtherInstall.With(nil, "/usr/local/lib/systemd/system/localport-device.service runs /usr/local/bin/localport"), "run sudo /usr/local/bin/localport service uninstall")
+	asRoot(t, &fakeManager{installedErr: refusal})
+	var out bytes.Buffer
+	if err := printServiceState(context.Background(), &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"service    localport-device.service, ", "/usr/local/bin/localport service uninstall", string(errcode.OtherInstall)} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("status lacks %q:\n%s", want, out.String())
+		}
+	}
+	if _, _, err := installedDeviceService(); !errors.Is(err, service.ErrOtherInstall) {
+		t.Fatalf("installedDeviceService = %v, want ErrOtherInstall", err)
 	}
 }
 

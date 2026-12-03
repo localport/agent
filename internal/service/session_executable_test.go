@@ -14,6 +14,12 @@ import (
 	"github.com/localport/agent/internal/security"
 )
 
+// The manager tests name binaries that do not exist; CheckedSessionExecutable
+// has its own tests below.
+func init() {
+	sessionExecutable = func(exe string) (string, error) { return SessionExecutable(exe), nil }
+}
+
 // The launcher runs as root, so CheckedSessionExecutable resolves every link
 // and refuses a missing launcher and one security.CheckServiceBinary refuses;
 // it returns the real path the definitions run.
@@ -55,7 +61,7 @@ func TestInstallChecksTheSessionLauncher(t *testing.T) {
 	for name, install := range map[string]func(*recorder) (string, error){
 		"systemd": func(r *recorder) (string, error) {
 			s := newSystemd(t, r)
-			return s.unitPath, s.Install(context.Background(), exe)
+			return s.agentUnit(), s.Install(context.Background(), exe)
 		},
 		"openrc": func(r *recorder) (string, error) {
 			o := newOpenRC(t, r)

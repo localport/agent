@@ -71,7 +71,9 @@ func TestSystemdUpgradeRestartsOnlyWhatRan(t *testing.T) {
 		{"masked agent", systemdShow("active", "active", "active", "active", SystemdUnit),
 			[]string{allLauncher}},
 	} {
-		t.Run(c.name, func(t *testing.T) {
+		// Tarball mode rewrites its units; package mode runs the same commands
+		// and leaves the package's units as they are.
+		t.Run("tarball/"+c.name, func(t *testing.T) {
 			r := &recorder{out: map[string]string{show: c.state}}
 			s := newSystemd(t, r)
 			if err := s.Upgrade(context.Background(), "/usr/bin/localport"); err != nil {
@@ -81,8 +83,23 @@ func TestSystemdUpgradeRestartsOnlyWhatRan(t *testing.T) {
 			if !slices.Equal(r.calls, want) {
 				t.Fatalf("commands = %q, want %q", r.calls, want)
 			}
-			if !strings.Contains(readFile(t, s.unitPath), "ExecStart=/usr/bin/localport run") {
+			if !strings.Contains(readFile(t, s.agentUnit()), "ExecStart=/usr/bin/localport run") {
 				t.Fatal("the agent unit was not rewritten for the new binary")
+			}
+		})
+		t.Run("package/"+c.name, func(t *testing.T) {
+			r := &recorder{out: map[string]string{show: c.state}}
+			s := newPackageSystemd(t, r)
+			before := readFile(t, filepath.Join(s.dirs.vendor, SystemdUnit))
+			if err := s.Upgrade(context.Background(), PackageExecutable); err != nil {
+				t.Fatal(err)
+			}
+			want := append([]string{show, "systemctl daemon-reload"}, c.want...)
+			if !slices.Equal(r.calls, want) {
+				t.Fatalf("commands = %q, want %q", r.calls, want)
+			}
+			if readFile(t, filepath.Join(s.dirs.vendor, SystemdUnit)) != before {
+				t.Fatal("package-mode upgrade changed the package's agent unit")
 			}
 		})
 	}

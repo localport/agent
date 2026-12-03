@@ -93,7 +93,7 @@ func TestAccountIDs(t *testing.T) {
 		hasOwner bool
 		uid, gid int
 	}{
-		"no identity directory":           {groups: "wheel 0\n", uid: 450, gid: 450},
+		"no state directory":              {groups: "wheel 0\n", uid: 450, gid: 450},
 		"unassigned in-range owner":       {groups: "wheel 0\n", owner: ownerIDs{480, 481}, hasOwner: true, uid: 480, gid: 481},
 		"owner gid is the agent group":    {groups: AgentAccount + " 490\n", owner: ownerIDs{480, 490}, hasOwner: true, uid: 480, gid: 490},
 		"owner gid free, group exists":    {groups: AgentAccount + " 490\n", owner: ownerIDs{480, 485}, hasOwner: true, uid: 480, gid: 490},

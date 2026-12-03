@@ -503,7 +503,7 @@ func holdServiceRunLock(ctx context.Context, file config.LocalConfigFile) (lock 
 }
 
 // unsafeBinaryRemedy follows a security.ErrUnsafeExecutable refusal.
-const unsafeBinaryRemedy = `install localport into a directory only root or Administrators can write, then call it by its absolute path: run the install script under sudo (it installs to /usr/local/bin, or /opt/localport/bin when /usr/local/bin is not root-owned) and use sudo /usr/local/bin/localport up ..., or on Windows run the Localport installer (or install.ps1 elevated, which runs it) and use & "$env:ProgramFiles\Localport\localport.exe" up ...; a Homebrew, Scoop, winget portable or user-profile install cannot run the device service`
+const unsafeBinaryRemedy = `install localport where only root or Administrators can write and run it by its absolute path: on Linux and macOS run the install script with sudo and use sudo /usr/local/bin/localport up ... (or /opt/localport/bin when /usr/local/bin is not root-owned or is read-only); on Windows run the Localport installer and use & "$env:ProgramFiles\Localport\localport.exe" up .... A Homebrew, Scoop, winget portable or user-profile install cannot run the device service`
 
 // packageManagerRemedy follows a security.ErrPackageManagerExecutable refusal.
 const packageManagerRemedy = `install the device with the Localport installer (localport-setup-<version>-windows-amd64.exe, the winget installer package, or install.ps1 run elevated), then use & "$env:ProgramFiles\Localport\localport.exe" up ...`

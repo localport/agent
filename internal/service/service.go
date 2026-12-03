@@ -103,6 +103,11 @@ var (
 	// units are masked (systemd loads them from /dev/null). Upgrade leaves a
 	// masked unit stopped, so `service upgrade` accepts it; install refuses it.
 	ErrMaskedUnit = errors.New("the unit is masked")
+	// ErrStaleOverride is the cause of an ErrForeignUnit for an
+	// administrator's `systemctl edit --full` copy of a systemd unit that runs
+	// another binary than the one installed: systemd would keep running it, so
+	// install and upgrade refuse it.
+	ErrStaleOverride = errors.New("an edit --full copy of the unit runs another binary")
 	// ErrNotInstalled means no device service is installed.
 	ErrNotInstalled = errcode.New(errcode.NotInstalled)
 	// ErrUnsupported means the agent supports no service manager on this platform.

@@ -227,6 +227,7 @@ const (
 	HostModeUnreadable      Code = "AG178"
 	HostModePAMService      Code = "AG179"
 	BinaryReplaced          Code = "AG180"
+	OtherInstall            Code = "AG181"
 )
 
 // NewJoinCommand is the remedy for every lost or unusable device credential.
@@ -369,6 +370,7 @@ var registry = []Entry{
 	{HostModeUnreadable, "Host view unreadable", "the agent-host image cannot read the host's process, namespace or account files it checks"},
 	{HostModePAMService, "Host PAM service missing", "the host has a PAM configuration but none of the PAM services localport, sshd or login; name an existing one with LOCALPORT_HOST_PAM_SERVICE"},
 	{BinaryReplaced, "Binary replaced by an upgrade", "an upgrade replaced the localport binary this process runs"},
+	{OtherInstall, "Device service owned by another install", "the device service belongs to another localport install on this machine (the deb or rpm package, or a binary install)"},
 	{AccountMissing, "System account missing", "a localport system account does not exist; run sudo localport service install"},
 	{AccountNotChanged, "System account not changed", "a localport system account or group could not be created, looked up or inspected"},
 	{SystemNeedsRoot, "Needs root", "only root or an elevated Administrator changes the device config directory"},

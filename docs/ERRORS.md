@@ -68,7 +68,7 @@ for it to finish, then run it again); exit 1633, the machine is not running
 | AG037 | Agent account step failed | Part of this command runs as the agent account (`localport`, `_localport` on macOS) and failed. Its own error, printed above, says why. |
 | AG038 | Agent account step not started | Root could not start localport as the agent account (`localport`, `_localport` on macOS). Check that the account exists (`id localport`, on macOS `id _localport`) and that the localport executable is intact; reinstall localport if either is missing. |
 | AG039 | Internal command | `__agent` is the command localport runs itself, as the agent account. Run the command you meant without it. |
-| AG041 | Foreign service definition | A service definition under the device service's name, or on macOS `/etc/pam.d/localport` or `/etc/pam.d/localport-session-account`, was not written by localport. Remove it as the message says, then retry. |
+| AG041 | Foreign service definition | A service definition under the device service's name, or on macOS `/etc/pam.d/localport` or `/etc/pam.d/localport-session-account`, was not written by localport. Remove it as the message says, then retry. On systemd, unmask a masked unit first, and revert an `edit --full` copy that runs another binary with `systemctl revert <unit>`. |
 | AG042 | Device service not installed | Nothing to remove. Install the service with `sudo localport service install`. |
 | AG043 | No supported service manager | This machine has no systemd, OpenRC, OpenWrt procd, launchd or Windows service manager. Run the devices with `localport run` under your own supervisor. |
 | AG044 | Windows service marked for deletion | Windows keeps a deleted service until every handle to it closes. Close the Services console, Event Viewer and any tool showing the service, or restart Windows, then retry. |
@@ -180,3 +180,4 @@ for it to finish, then run it again); exit 1633, the machine is not running
 | AG178 | Host view unreadable | The image could not read a host file its start check needs; the message names it. Run it with the flags in AG174 and AG175. |
 | AG179 | Host PAM service missing | Set `LOCALPORT_HOST_PAM_SERVICE` to a PAM service the host defines. Without it the image tries `localport`, `sshd` and `login`. |
 | AG180 | Binary replaced by an upgrade | A foreground run restarts after an upgrade, but the installed file was missing or not executable. Reinstall localport and start the run again. On macOS a session started during the upgrade is refused; retry once the run or the device service restarts. |
+| AG181 | Device service owned by another install | On systemd, the deb or rpm package and a binary install cannot both own the device service. Remove the other install as the message says, then retry. |

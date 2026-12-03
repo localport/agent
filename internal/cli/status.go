@@ -128,6 +128,10 @@ func printServiceState(ctx context.Context, w io.Writer) error {
 		return err
 	}
 	installed, err := m.Installed()
+	if errors.Is(err, service.ErrOtherInstall) {
+		fmt.Fprintf(w, "service    %s, %s\n", m.Name(), userText(err))
+		return nil
+	}
 	if err != nil {
 		return err
 	}

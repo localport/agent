@@ -375,6 +375,40 @@ func TestServiceUninstallWithNothingToRemoveExitsZero(t *testing.T) {
 	}
 }
 
+// keptManager is a fakeManager whose uninstall leaves administrator files.
+type keptManager struct {
+	*fakeManager
+	kept    []string
+	keptErr error
+}
+
+func (k keptManager) KeptOverrides() ([]string, error) { return k.kept, k.keptErr }
+
+// Uninstall lists the administrator files systemd still loads and does not
+// claim the service is gone; failing to list them, it changes nothing.
+func TestServiceUninstallListsKeptAdministratorFiles(t *testing.T) {
+	copyPath := "/etc/systemd/system/localport-device.service"
+	m := &fakeManager{}
+	asRoot(t, m)
+	newServiceManager = func() (service.Manager, error) { return keptManager{fakeManager: m, kept: []string{copyPath}}, nil }
+	var err error
+	out := captureStderr(t, func() { err = runService([]string{"uninstall"}) })
+	if err != nil || m.uninstalls != 1 {
+		t.Fatalf("uninstall = %v (uninstalls %d)", err, m.uninstalls)
+	}
+	if !strings.Contains(out, copyPath) || !strings.Contains(out, "systemctl daemon-reload") || strings.Contains(out, "stopped and uninstalled") {
+		t.Fatalf("uninstall output = %q, want the kept file and its remedy without a removal claim", out)
+	}
+
+	failing := &fakeManager{}
+	asRoot(t, failing)
+	readErr := errors.New("read failed")
+	newServiceManager = func() (service.Manager, error) { return keptManager{fakeManager: failing, keptErr: readErr}, nil }
+	if err := runService([]string{"uninstall"}); !errors.Is(err, readErr) || failing.uninstalls != 0 {
+		t.Fatalf("uninstall with an unreadable /etc = %v (uninstalls %d), want the error before Uninstall", err, failing.uninstalls)
+	}
+}
+
 // writeDevices fills the config directory with a config, a credential and
 // the lock file.
 func writeDevices(t *testing.T, file config.LocalConfigFile) {

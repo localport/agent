@@ -44,6 +44,9 @@ const exe = "/usr/local/bin/localport"
 
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -72,13 +75,21 @@ func unixInitOnly(t *testing.T) {
 
 func TestSystemdUnits(t *testing.T) {
 	unixInitOnly(t)
-	units, err := systemdUnits(exe, SessionExecutable(exe))
+	const dir = "/usr/local/lib/systemd/system"
+	units, err := systemdUnits(dir, exe, SessionExecutable(exe))
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Every unit carries the marker and the directory it is written for.
+	for _, name := range systemdUnitNames {
+		for _, line := range []string{systemdMarker, unitDirLine(dir)} {
+			if !slices.Contains(lines(units[name]), line) {
+				t.Errorf("%s lacks the line %q", name, line)
+			}
+		}
+	}
 	for name, want := range map[string][]string{
 		SystemdUnit: {
-			systemdMarker,
 			"User=localport",
 			"Group=localport",
 			"ExecStart=" + exe + " run --service",
@@ -108,7 +119,6 @@ func TestSystemdUnits(t *testing.T) {
 			"WantedBy=multi-user.target",
 		},
 		SystemdLauncherSocket: {
-			systemdMarker,
 			"ListenStream=" + launcher.LinuxSocketPath,
 			"FileDescriptorName=session",
 			"SocketUser=root",
@@ -117,7 +127,6 @@ func TestSystemdUnits(t *testing.T) {
 			"WantedBy=sockets.target",
 		},
 		SystemdStatusSocket: {
-			systemdMarker,
 			"ListenStream=" + launcher.LinuxStatusSocketPath,
 			"FileDescriptorName=status",
 			"SocketUser=root",
@@ -127,7 +136,6 @@ func TestSystemdUnits(t *testing.T) {
 			"WantedBy=sockets.target",
 		},
 		SystemdLauncherService: {
-			systemdMarker,
 			"ExecStart=/usr/local/bin/localport-session launcher",
 			"KillMode=process",
 			"Requires=" + SystemdLauncherSocket + " " + SystemdStatusSocket,
@@ -157,28 +165,38 @@ func TestSystemdUnits(t *testing.T) {
 	}
 }
 
-var updateGolden = flag.Bool("update", false, "rewrite testdata/localport-device.service")
+var updateGolden = flag.Bool("update", false, "rewrite packaging/systemd from the generator")
 
-// testdata/localport-device.service is the generated agent unit, which CI
-// scores with systemd-analyze security.
-func TestSystemdAgentUnitMatchesGolden(t *testing.T) {
+// packaging/systemd holds the generator's output for the package binaries, the
+// four units the deb and rpm ship. CI scores the agent unit with systemd-analyze security.
+func TestPackagedSystemdUnitsMatchTheGenerator(t *testing.T) {
 	unixInitOnly(t)
-	units, err := systemdUnits(exe, SessionExecutable(exe))
+	units, err := systemdUnits(systemdVendorDir, PackageExecutable, SessionExecutable(PackageExecutable))
 	if err != nil {
 		t.Fatal(err)
 	}
-	golden := filepath.Join("testdata", "localport-device.service")
-	if *updateGolden {
-		if err := os.WriteFile(golden, units[SystemdUnit], 0o644); err != nil {
+	dir := filepath.Join("..", "..", "packaging", "systemd")
+	for _, name := range systemdUnitNames {
+		golden := filepath.Join(dir, name)
+		if *updateGolden {
+			if err := os.WriteFile(golden, units[name], 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want, err := os.ReadFile(golden)
+		if err != nil {
 			t.Fatal(err)
 		}
+		if !bytes.Equal(units[name], want) {
+			t.Errorf("generated %s differs from %s; rerun with -update and review the diff", name, golden)
+		}
 	}
-	want, err := os.ReadFile(golden)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(units[SystemdUnit], want) {
-		t.Fatalf("generated agent unit differs from %s; rerun with -update and review the diff", golden)
+	if len(entries) != len(systemdUnitNames) {
+		t.Errorf("%s holds %d files, want the %d units", dir, len(entries), len(systemdUnitNames))
 	}
 }
 
@@ -195,7 +213,7 @@ func TestStopBudgetCoversTheAgentStop(t *testing.T) {
 
 func TestSystemdUnitsRefuseUnsafeExecutable(t *testing.T) {
 	for _, bad := range []string{"localport", "/opt/my tools/localport", "/opt/%h/localport", "/opt/$HOME/localport", "/opt/\"x\"/localport", "/opt/x\n/localport"} {
-		if _, err := systemdUnits(bad, "/usr/bin/localport-session"); !errors.Is(err, ErrUnsafeExecutable) {
+		if _, err := systemdUnits("/usr/local/lib/systemd/system", bad, "/usr/bin/localport-session"); !errors.Is(err, ErrUnsafeExecutable) {
 			t.Errorf("systemdUnits(%q) = %v, want ErrUnsafeExecutable", bad, err)
 		}
 	}
@@ -204,7 +222,10 @@ func TestSystemdUnitsRefuseUnsafeExecutable(t *testing.T) {
 // The refusal shows the path and the characters each manager allows.
 func TestUnsafeExecutableRefusalsNameThePath(t *testing.T) {
 	const bad = "/opt/my tools/localport"
-	for name, generate := range map[string]func(string, string) (map[string][]byte, error){"systemd": systemdUnits, "openrc": openrcScripts, "procd": procdScripts} {
+	systemdAt := func(exe, session string) (map[string][]byte, error) {
+		return systemdUnits("/usr/local/lib/systemd/system", exe, session)
+	}
+	for name, generate := range map[string]func(string, string) (map[string][]byte, error){"systemd": systemdAt, "openrc": openrcScripts, "procd": procdScripts} {
 		for _, paths := range [][2]string{{bad, "/usr/bin/localport-session"}, {"/usr/bin/localport", bad}} {
 			_, err := generate(paths[0], paths[1])
 			if text, _ := errcode.Render(err); !errors.Is(err, ErrUnsafeExecutable) || !strings.Contains(text, bad) || !strings.Contains(text, "._+@/-") {
@@ -214,9 +235,23 @@ func TestUnsafeExecutableRefusalsNameThePath(t *testing.T) {
 	}
 }
 
-func newSystemd(t *testing.T, r *recorder) systemd {
-	return systemd{unitPath: filepath.Join(t.TempDir(), SystemdUnit), systemctl: "systemctl", run: r.run}
+// testSystemdDirs are empty unit directories in a temporary root.
+func testSystemdDirs(t *testing.T) systemdDirs {
+	root := t.TempDir()
+	return systemdDirs{
+		etc:    filepath.Join(root, "etc", "systemd", "system"),
+		local:  filepath.Join(root, "usr", "local", "lib", "systemd", "system"),
+		vendor: filepath.Join(root, "usr", "lib", "systemd", "system"),
+	}
 }
+
+// newSystemd is a tarball-mode manager running exe over empty unit directories.
+func newSystemd(t *testing.T, r *recorder) systemd {
+	return systemd{dirs: testSystemdDirs(t), executable: func() (string, error) { return exe, nil }, systemctl: "systemctl", run: r.run}
+}
+
+// agentUnit is the agent unit a tarball install writes to dirs.local.
+func (s systemd) agentUnit() string { return filepath.Join(s.dirs.local, SystemdUnit) }
 
 func TestSystemdInstallSequence(t *testing.T) {
 	unixInitOnly(t)
@@ -235,10 +270,13 @@ func TestSystemdInstallSequence(t *testing.T) {
 	if !slices.Equal(r.calls, want) {
 		t.Fatalf("commands = %q, want %q", r.calls, want)
 	}
-	for _, u := range s.units() {
-		if fi, err := os.Stat(u.path); err != nil || fi.Mode().Perm() != 0o644 {
-			t.Fatalf("%s mode = %v, %v, want 0644", u.name, fi, err)
+	for _, path := range unitPaths(s.dirs.local) {
+		if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o644 {
+			t.Fatalf("%s mode = %v, %v, want 0644", path, fi, err)
 		}
+	}
+	if fi, err := os.Stat(s.dirs.local); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("created unit directory mode = %v, %v, want 0755", fi, err)
 	}
 	if installed, err := s.Installed(); err != nil || !installed {
 		t.Fatalf("Installed = %v, %v after Install", installed, err)
@@ -249,7 +287,7 @@ func TestSystemdInstallSequence(t *testing.T) {
 	if err := s.Install(context.Background(), "/usr/bin/localport"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(readFile(t, s.unitPath), "ExecStart=/usr/bin/localport run") {
+	if !strings.Contains(readFile(t, s.agentUnit()), "ExecStart=/usr/bin/localport run") {
 		t.Fatal("a repeat install did not rewrite the unit")
 	}
 	if !slices.Equal(r.calls, want) {
@@ -298,12 +336,12 @@ func TestOwnedMatchesTheWholeMarkerLine(t *testing.T) {
 func TestSystemdInstallRefusesAForeignLauncherUnitFirst(t *testing.T) {
 	r := &recorder{}
 	s := newSystemd(t, r)
-	foreign := filepath.Join(filepath.Dir(s.unitPath), SystemdLauncherService)
+	foreign := filepath.Join(s.dirs.local, SystemdLauncherService)
 	writeFile(t, foreign, "[Service]\nExecStart=/usr/bin/someone-else\n")
 	if err := s.Install(context.Background(), exe); !errors.Is(err, ErrForeignUnit) {
 		t.Fatalf("Install = %v, want ErrForeignUnit", err)
 	}
-	if _, err := os.Stat(s.unitPath); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(s.agentUnit()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the agent unit was written before the refusal: %v", err)
 	}
 	if len(r.calls) > 0 {
@@ -331,7 +369,7 @@ func TestForeignDefinitionIsRefused(t *testing.T) {
 	for name, build := range map[string]func(*testing.T, *recorder, int) (Manager, string){
 		"systemd": func(t *testing.T, r *recorder, i int) (Manager, string) {
 			s := newSystemd(t, r)
-			return s, s.paths()[i%len(s.paths())]
+			return s, unitPaths(s.dirs.local)[i]
 		},
 		"launchd": func(t *testing.T, r *recorder, i int) (Manager, string) {
 			l := newLaunchd(t, r)
@@ -396,9 +434,9 @@ func TestSystemdUninstall(t *testing.T) {
 	if !slices.Equal(r.calls, want) {
 		t.Fatalf("commands = %q, want %q", r.calls, want)
 	}
-	for _, u := range s.units() {
-		if _, err := os.Stat(u.path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("%s still there: %v", u.name, err)
+	for _, path := range unitPaths(s.dirs.local) {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s still there: %v", path, err)
 		}
 	}
 }
@@ -690,10 +728,17 @@ func TestExecRunReturnsTypedErrors(t *testing.T) {
 // accepts and returns drop-ins: a type-level service.d/ file and a
 // systemctl edit override in the unit's own .d/ directory.
 func TestSystemdCheckRefusesAForeignFragmentAndListsDropIns(t *testing.T) {
-	unitPath := filepath.Join(t.TempDir(), SystemdUnit)
-	show := "systemctl show -p FragmentPath,DropInPaths " + SystemdUnit
+	installed := newSystemd(t, &recorder{})
+	writeMarkedUnits(t, installed.dirs.local, exe)
+	unitPath := installed.agentUnit()
+	show := "systemctl show -p LoadState,FragmentPath,DropInPaths " + SystemdUnit
 	typeLevel := "/usr/lib/systemd/system/service.d/10-timeout-abort.conf"
 	own := "/etc/systemd/system/" + SystemdUnit + ".d/override.conf"
+	// systemctl show of a masked unit, as systemd 257 prints it: LoadState
+	// marks the mask and FragmentPath is the /etc link to /dev/null.
+	masked := func(name string) string {
+		return "LoadState=masked\nFragmentPath=" + filepath.Join(installed.dirs.etc, name) + "\n"
+	}
 	for _, c := range []struct {
 		name, out       string
 		foreign, masked bool
@@ -702,12 +747,13 @@ func TestSystemdCheckRefusesAForeignFragmentAndListsDropIns(t *testing.T) {
 		{name: "unknown unit", out: "FragmentPath=\nDropInPaths=\n"},
 		{name: "our unit", out: "FragmentPath=" + unitPath + "\nDropInPaths=\n"},
 		{name: "another fragment", out: "FragmentPath=/lib/systemd/system/" + SystemdUnit + "\nDropInPaths=\n", foreign: true},
-		{name: "masked", out: "FragmentPath=/dev/null\nDropInPaths=" + own + "\n", foreign: true, masked: true, dropIns: []string{own}},
+		{name: "masked", out: masked(SystemdUnit) + "DropInPaths=" + own + "\n", foreign: true, masked: true, dropIns: []string{own}},
 		{name: "a type-level drop-in", out: "FragmentPath=" + unitPath + "\nDropInPaths=" + typeLevel + "\n", dropIns: []string{typeLevel}},
 		{name: "an own-directory drop-in", out: "FragmentPath=\nDropInPaths=" + typeLevel + " " + own + "\n", dropIns: []string{typeLevel, own}},
 	} {
 		r := &recorder{out: map[string]string{show: c.out}}
-		s := systemd{unitPath: unitPath, systemctl: "systemctl", run: r.run}
+		s := installed
+		s.run = r.run
 		dropIns, err := s.Check()
 		if c.foreign != errors.Is(err, ErrForeignUnit) || (!c.foreign && err != nil) || c.masked != errors.Is(err, ErrMaskedUnit) {
 			t.Errorf("%s: Check = %v, want foreign %v, masked %v", c.name, err, c.foreign, c.masked)
@@ -717,16 +763,18 @@ func TestSystemdCheckRefusesAForeignFragmentAndListsDropIns(t *testing.T) {
 		}
 	}
 	// The launcher units are checked the same way.
-	r := &recorder{out: map[string]string{"systemctl show -p FragmentPath,DropInPaths " + SystemdLauncherSocket: "FragmentPath=/dev/null\n"}}
-	if _, err := (systemd{unitPath: unitPath, systemctl: "systemctl", run: r.run}).Check(); !errors.Is(err, ErrForeignUnit) || !errors.Is(err, ErrMaskedUnit) {
+	r := &recorder{out: map[string]string{"systemctl show -p LoadState,FragmentPath,DropInPaths " + SystemdLauncherSocket: masked(SystemdLauncherSocket)}}
+	installed.run = r.run
+	if _, err := installed.Check(); !errors.Is(err, ErrForeignUnit) || !errors.Is(err, ErrMaskedUnit) {
 		t.Errorf("masked launcher socket: Check = %v, want ErrForeignUnit caused by ErrMaskedUnit", err)
 	}
 	// A foreign fragment is refused as foreign, not as masked, even after a masked unit.
 	r = &recorder{out: map[string]string{
-		"systemctl show -p FragmentPath,DropInPaths " + SystemdUnit:           "FragmentPath=/dev/null\n",
-		"systemctl show -p FragmentPath,DropInPaths " + SystemdLauncherSocket: "FragmentPath=/lib/systemd/system/" + SystemdLauncherSocket + "\n",
+		"systemctl show -p LoadState,FragmentPath,DropInPaths " + SystemdUnit:           masked(SystemdUnit),
+		"systemctl show -p LoadState,FragmentPath,DropInPaths " + SystemdLauncherSocket: "FragmentPath=/lib/systemd/system/" + SystemdLauncherSocket + "\n",
 	}}
-	if _, err := (systemd{unitPath: unitPath, systemctl: "systemctl", run: r.run}).Check(); !errors.Is(err, ErrForeignUnit) || errors.Is(err, ErrMaskedUnit) {
+	installed.run = r.run
+	if _, err := installed.Check(); !errors.Is(err, ErrForeignUnit) || errors.Is(err, ErrMaskedUnit) {
 		t.Errorf("masked agent and foreign socket: Check = %v, want ErrForeignUnit without ErrMaskedUnit", err)
 	}
 }
@@ -767,7 +815,7 @@ func TestSystemdMainPID(t *testing.T) {
 		{"MainPID=0\nActiveState=inactive\n", 0},
 	} {
 		r := &recorder{out: map[string]string{show: c.out}}
-		s := systemd{unitPath: filepath.Join(t.TempDir(), SystemdUnit), systemctl: "/bin/systemctl", run: r.run}
+		s := systemd{systemctl: "/bin/systemctl", run: r.run}
 		if pid, err := s.MainPID(context.Background()); err != nil || pid != c.want {
 			t.Fatalf("MainPID for %q = %d, %v, want %d", c.out, pid, err, c.want)
 		}

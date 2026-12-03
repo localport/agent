@@ -1,10 +1,11 @@
-# localport service uninstall removes this service.
+# localport service uninstall stops and disables this service.
 # Configure the devices with localport set; /etc/localport-device/agent.yaml
 # holds their settings and /etc/localport-device/identity their private keys,
 # so keep that directory out of backups and configuration management.
 
 [Unit]
 X-Managed-By=localport
+X-Localport-Unit-Dir=/usr/lib/systemd/system
 Description=Localport fleet device agent
 Documentation=https://localport.io/docs
 After=network-online.target localport-session.socket
@@ -13,7 +14,7 @@ Wants=network-online.target localport-session.socket
 [Service]
 User=localport
 Group=localport
-ExecStart=/usr/local/bin/localport run --service
+ExecStart=/usr/bin/localport run --service
 # localport set changes the config and reloads; the agent applies the
 # changed devices only.
 ExecReload=/bin/kill -HUP $MAINPID
@@ -22,7 +23,7 @@ RestartSec=5
 TimeoutStopSec=30
 UMask=0077
 
-# A core dump would contain the device's private keys.
+# A core dump would hold TLS session keys and session traffic.
 LimitCORE=0
 # Each forwarded port and session holds descriptors; the system call filter
 # below keeps Go from raising its own soft limit.

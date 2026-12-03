@@ -1,25 +1,27 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/localport/agent/internal/agentaccount"
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/security"
 )
 
 // SystemdUnit is the device service's systemd unit name.
 const SystemdUnit = "localport-device.service"
-
-// SystemdUnitPath is where the unit is installed.
-const SystemdUnitPath = "/etc/systemd/system/" + SystemdUnit
 
 // The session launcher's units, installed beside SystemdUnit: the sockets
 // systemd binds (the launcher socket and the status endpoint) and the root
@@ -30,70 +32,315 @@ const (
 	SystemdLauncherService = "localport-session.service"
 )
 
+// systemdUnitNames are the four units, the agent first.
+var systemdUnitNames = []string{SystemdUnit, SystemdLauncherSocket, SystemdStatusSocket, SystemdLauncherService}
+
+// PackageExecutable is the agent binary the deb and rpm packages install and
+// their units run.
+const PackageExecutable = "/usr/bin/localport"
+
+// Unit directories in systemd's search order: administrator overrides, local
+// installs, distribution packages.
+const (
+	systemdEtcDir    = "/etc/systemd/system"
+	systemdLocalDir  = "/usr/local/lib/systemd/system"
+	systemdVendorDir = "/usr/lib/systemd/system"
+)
+
+// systemdDirs are the unit directories; tests point them at temporary ones.
+type systemdDirs struct{ etc, local, vendor string }
+
 // systemdDeviceDir is the device directory the agent unit names.
 var systemdDeviceDir = filepath.Join("/etc", security.DeviceDirName)
 
 // systemd manages the device service and the session launcher as systemd
-// units. unitPath is the agent unit; the launcher units sit beside it.
+// units. In package mode the deb or rpm package owns the units in dirs.vendor
+// and the manager only enables, starts and stops them. In tarball mode the
+// manager writes and removes the units itself (tarballDir). In dirs.etc it
+// touches only its own fallback units and enablement links; masks, drop-ins
+// and `systemctl edit --full` copies are the administrator's.
 type systemd struct {
-	unitPath string
+	dirs systemdDirs
+	pkg  bool
+	// executable is the resolved running binary (Executable).
+	executable func() (string, error)
 	// systemctl is the absolute path of systemctl.
 	systemctl string
 	run       runner
+}
+
+// detectSystemd builds the manager: package mode when dirs.vendor holds an
+// agent unit of ours (unitOurs), tarball mode otherwise.
+func detectSystemd(dirs systemdDirs, systemctl string, run runner, executable func() (string, error)) (systemd, error) {
+	_, pkg, err := unitOurs(filepath.Join(dirs.vendor, SystemdUnit))
+	if err != nil {
+		return systemd{}, err
+	}
+	return systemd{dirs: dirs, pkg: pkg, executable: executable, systemctl: systemctl, run: run}, nil
 }
 
 func (s systemd) Name() string { return SystemdUnit }
 
 func (s systemd) StopCommand() string { return "systemctl stop " + SystemdUnit }
 
-// units are the unit names this manager writes and the path of each.
-func (s systemd) units() []struct{ name, path string } {
-	dir := filepath.Dir(s.unitPath)
-	return []struct{ name, path string }{
-		{SystemdUnit, s.unitPath},
-		{SystemdLauncherSocket, filepath.Join(dir, SystemdLauncherSocket)},
-		{SystemdStatusSocket, filepath.Join(dir, SystemdStatusSocket)},
-		{SystemdLauncherService, filepath.Join(dir, SystemdLauncherService)},
-	}
-}
-
-func (s systemd) paths() []string {
-	var paths []string
-	for _, u := range s.units() {
-		paths = append(paths, u.path)
+// unitPaths are the paths of the four units in dir, in systemdUnitNames order.
+func unitPaths(dir string) []string {
+	paths := make([]string, len(systemdUnitNames))
+	for i, name := range systemdUnitNames {
+		paths[i] = filepath.Join(dir, name)
 	}
 	return paths
 }
 
-// systemdMask is the FragmentPath of a masked unit.
-const systemdMask = "/dev/null"
+// tarballDir is the directory holding the tarball install's units: dirs.local
+// when any unit of ours is there, else dirs.etc (the fallback when /usr/local
+// is read-only), else "". A foreign agent unit in dirs.local is
+// ErrForeignUnit, since systemd would load it instead of ours.
+func (s systemd) tarballDir() (string, error) {
+	exists, err := unitOwned(filepath.Join(s.dirs.local, SystemdUnit))
+	if err != nil {
+		return "", err
+	}
+	if exists {
+		return s.dirs.local, nil
+	}
+	for _, dir := range []string{s.dirs.local, s.dirs.etc} {
+		path, err := installUnit(dir)
+		if err != nil {
+			return "", err
+		}
+		if path != "" {
+			return dir, nil
+		}
+	}
+	return "", nil
+}
 
-// Check refuses a unit file without the ManagedBy marker, and a unit systemd
-// loads from another fragment. When the only foreign units are masked
-// (loaded from /dev/null), it returns the drop-ins with an ErrForeignUnit
-// whose cause is ErrMaskedUnit, which upgrade accepts. Drop-ins (systemctl
-// edit overrides, type-level service.d/ files) are accepted and returned:
-// install never writes one, and only root can.
+// installUnit is the first of the four units in dir that is ours, or "".
+func installUnit(dir string) (string, error) {
+	for _, path := range unitPaths(dir) {
+		_, ours, err := unitOurs(path)
+		if err != nil {
+			return "", err
+		}
+		if ours {
+			return path, nil
+		}
+	}
+	return "", nil
+}
+
+// installBinary is the agent binary the units of ours in dir run: the agent
+// unit's program, or, when that unit is masked, the one beside the launcher
+// service's program; "" when neither names one.
+func installBinary(dir string) (string, error) {
+	for _, name := range []string{SystemdUnit, SystemdLauncherService} {
+		path := filepath.Join(dir, name)
+		_, ours, err := unitOurs(path)
+		if err != nil {
+			return "", err
+		}
+		if !ours {
+			continue
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return "", errDefinition.With(err, "read "+path)
+		}
+		program := unitExecStart(content)
+		if program == "" {
+			continue
+		}
+		if name == SystemdLauncherService {
+			program = filepath.Join(filepath.Dir(program), "localport")
+		}
+		return program, nil
+	}
+	return "", nil
+}
+
+// unitOurs reports whether the unit file at path exists and is ours: it
+// carries the marker and the unitDirLine of its own directory. A mask counts
+// as no file.
+func unitOurs(path string) (exists, ours bool, err error) {
+	if isMask(path) {
+		return false, false, nil
+	}
+	content, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, errDefinition.With(err, "read "+path)
+	}
+	return true, hasLine(content, systemdMarker) && hasLine(content, unitDirLine(filepath.Dir(path))), nil
+}
+
+// unitOwned reports whether the unit file at path exists, refusing one that
+// is not ours with ErrForeignUnit.
+func unitOwned(path string) (bool, error) {
+	exists, ours, err := unitOurs(path)
+	if err == nil && exists && !ours {
+		err = ErrForeignUnit.With(nil, fmt.Sprintf("%s; move it aside or remove it, then run the command again", path))
+	}
+	return exists, err
+}
+
+// isMask reports whether path is a mask as systemd defines one: a link to
+// /dev/null or an empty file.
+func isMask(path string) bool {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	if fi.Mode().IsRegular() {
+		return fi.Size() == 0
+	}
+	null, err := os.Stat(os.DevNull)
+	return err == nil && os.SameFile(fi, null)
+}
+
+// unitDir is the directory of the mode's units: dirs.vendor in package mode,
+// tarballDir in tarball mode ("" before an install).
+func (s systemd) unitDir() (string, error) {
+	if s.pkg {
+		return s.dirs.vendor, nil
+	}
+	return s.tarballDir()
+}
+
+// checkFiles refuses a foreign unit file in the mode's directory, or in
+// dirs.local before a tarball install, where Install writes.
+func (s systemd) checkFiles() error {
+	dir, err := s.unitDir()
+	if err != nil {
+		return err
+	}
+	if dir == "" {
+		dir = s.dirs.local
+	}
+	return checkUnitFiles(dir)
+}
+
+// checkUnitFiles refuses, before anything is written, when any of the four
+// unit files in dir exists and is not ours, so no write leaves a partial set.
+func checkUnitFiles(dir string) error {
+	for _, path := range unitPaths(dir) {
+		if _, err := unitOwned(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ErrOtherInstall refuses to act on a device service another install owns.
+var ErrOtherInstall = errcode.New(errcode.OtherInstall)
+
+// tarballService returns the first unit of ours in dirs.local or dirs.etc and
+// the agent binary it runs. Checking all four units keeps a masked agent unit
+// from hiding a binary install beside the package.
+func (s systemd) tarballService() (path, binary string, err error) {
+	for _, dir := range []string{s.dirs.local, s.dirs.etc} {
+		path, err := installUnit(dir)
+		if err != nil {
+			return "", "", err
+		}
+		if path == "" {
+			continue
+		}
+		binary, err := installBinary(dir)
+		if err != nil {
+			return "", "", err
+		}
+		if binary == "" {
+			binary = "the binary of that install"
+		}
+		return path, binary, nil
+	}
+	return "", "", nil
+}
+
+// checkOwner returns ErrOtherInstall in package mode when a binary install's
+// device service exists, or the running binary is not PackageExecutable.
+func (s systemd) checkOwner() error {
+	if !s.pkg {
+		return nil
+	}
+	path, binary, err := s.tarballService()
+	if err != nil {
+		return err
+	}
+	if path != "" {
+		return errcode.WithRemedy(ErrOtherInstall.With(nil, fmt.Sprintf("the deb or rpm package is installed, and %s runs %s", path, binary)),
+			fmt.Sprintf("remove one install: run sudo %s service uninstall, or remove the localport package", binary))
+	}
+	exe, err := s.executable()
+	if err != nil {
+		return err
+	}
+	if exe != PackageExecutable {
+		return errcode.WithRemedy(ErrOtherInstall.With(nil, fmt.Sprintf("the deb or rpm package installed the device service, which runs %s, not %s", PackageExecutable, exe)),
+			"use "+PackageExecutable+", or remove the localport package before installing the service from another binary")
+	}
+	return nil
+}
+
+// unitExecStart is the program of content's first ExecStart= line, "" when
+// it has none.
+func unitExecStart(content []byte) string {
+	for line := range bytes.Lines(content) {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(string(line)), "ExecStart="); ok {
+			if fields := strings.Fields(rest); len(fields) > 0 {
+				return fields[0]
+			}
+		}
+	}
+	return ""
+}
+
+// Check refuses a foreign unit file and a unit systemd loads from a file other
+// than ours, and returns the drop-ins and `edit --full` copies to list. A copy
+// that runs another binary is refused as stale (ErrStaleOverride). Masked units
+// alone give ErrForeignUnit caused by ErrMaskedUnit, which Upgrade accepts. In
+// package mode it checks ownership first (ErrOtherInstall).
 func (s systemd) Check() (dropIns []string, err error) {
-	if err := checkOwned(systemdMarker, s.paths()...); err != nil {
+	if err := s.checkOwner(); err != nil {
+		return nil, err
+	}
+	if err := s.checkFiles(); err != nil {
+		return nil, err
+	}
+	dir, err := s.unitDir()
+	if err != nil {
 		return nil, err
 	}
 	var masked []string
-	for _, u := range s.units() {
-		out, err := s.run(context.Background(), s.systemctl, "show", "-p", "FragmentPath,DropInPaths", u.name)
+	for _, name := range systemdUnitNames {
+		out, err := s.run(context.Background(), s.systemctl, "show", "-p", "LoadState,FragmentPath,DropInPaths", name)
 		if err != nil {
 			return nil, err
 		}
+		// systemctl prints the properties in its own order: read all, then decide.
+		props := map[string]string{}
 		for _, line := range strings.Split(out, "\n") {
 			key, value, _ := strings.Cut(strings.TrimSpace(line), "=")
-			switch {
-			case key == "FragmentPath" && value == systemdMask:
-				masked = append(masked, u.name)
-			case key == "FragmentPath" && value != "" && value != u.path:
-				return nil, ErrForeignUnit.With(nil, fmt.Sprintf("systemd loads %s from %s; remove or unmask that unit and run systemctl daemon-reload, then run the command again", u.name, value))
-			case key == "DropInPaths":
-				dropIns = append(dropIns, strings.Fields(value)...)
+			props[key] = value
+		}
+		dropIns = append(dropIns, strings.Fields(props["DropInPaths"])...)
+		// A masked unit's FragmentPath is its /etc link to /dev/null.
+		if props["LoadState"] == "masked" {
+			masked = append(masked, name)
+			continue
+		}
+		if fragment := props["FragmentPath"]; fragment != "" && !sameFile(fragment, dir, name) {
+			override, err := s.fullCopy(dir, name, fragment)
+			if err != nil {
+				return nil, err
 			}
+			if override == "" {
+				return nil, ErrForeignUnit.With(nil, fmt.Sprintf("systemd loads %s from %s; remove or unmask that unit and run systemctl daemon-reload, then run the command again", name, fragment))
+			}
+			dropIns = append(dropIns, override)
 		}
 	}
 	if len(masked) > 0 {
@@ -102,7 +349,138 @@ func (s systemd) Check() (dropIns []string, err error) {
 	return dropIns, nil
 }
 
-func (s systemd) Installed() (bool, error) { return owned(s.unitPath, systemdMarker) }
+// sameFile reports whether fragment is the unit name in dir, by file
+// identity; false when dir is "" or either file cannot be read.
+func sameFile(fragment, dir, name string) bool {
+	if dir == "" {
+		return false
+	}
+	a, err := os.Stat(fragment)
+	if err != nil {
+		return false
+	}
+	b, err := os.Stat(filepath.Join(dir, name))
+	return err == nil && os.SameFile(a, b)
+}
+
+// fullCopy recognises fragment as an `edit --full` copy in dirs.etc: it
+// carries our marker but names another directory. It returns the line Check
+// lists for it, or "" when it is not one, and refuses a copy that runs another
+// binary than the running one, since systemd would keep running that binary.
+func (s systemd) fullCopy(dir, name, fragment string) (string, error) {
+	if filepath.Dir(fragment) != s.dirs.etc {
+		return "", nil
+	}
+	content, err := os.ReadFile(fragment)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", errDefinition.With(err, "read "+fragment)
+	}
+	if !hasLine(content, systemdMarker) || hasLine(content, unitDirLine(s.dirs.etc)) {
+		return "", nil
+	}
+	// systemctl revert removes the copy only while a vendor unit exists.
+	remove := "systemctl revert " + name
+	if dir == "" {
+		remove = "delete it and run systemctl daemon-reload"
+	}
+	binary := unitExecStart(content)
+	if binary != "" {
+		exe, err := s.executable()
+		if err != nil {
+			return "", err
+		}
+		if name == SystemdLauncherService {
+			exe = SessionExecutable(exe)
+		}
+		if binary != exe {
+			return "", ErrForeignUnit.With(ErrStaleOverride, fmt.Sprintf("%s is a systemctl edit --full copy of %s that runs %s, not %s; %s, or set its ExecStart with systemctl edit --full %s, then run the command again", fragment, name, binary, exe, remove, name))
+		}
+	}
+	return fragment + " (a systemctl edit --full copy that replaces the unit; " + remove + " to remove it)", nil
+}
+
+// Installed reports whether the device service is set up: our units in
+// tarball mode; in package mode, where the units are always on disk, an
+// enablement link or a running unit.
+func (s systemd) Installed() (bool, error) {
+	if !s.pkg {
+		dir, err := s.tarballDir()
+		return dir != "", err
+	}
+	if err := s.checkOwner(); err != nil {
+		return false, err
+	}
+	return s.enabledOrRunning(context.Background())
+}
+
+// enabledOrRunning reports whether any of the four units has an enablement
+// link or runs.
+func (s systemd) enabledOrRunning(ctx context.Context) (bool, error) {
+	links, err := s.enablementLinks()
+	if err != nil || len(links) > 0 {
+		return len(links) > 0, err
+	}
+	running, _, err := s.unitStates(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, name := range systemdUnitNames {
+		if running[name] {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// enablementLinks are the symlinks named after one of the four units in a
+// *.wants or *.requires directory of dirs.etc. They are found on disk because
+// a mask hides them from is-enabled and `disable` leaves them.
+func (s systemd) enablementLinks() ([]string, error) {
+	entries, err := os.ReadDir(s.dirs.etc)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errDefinition.With(err, "read "+s.dirs.etc)
+	}
+	var links []string
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasSuffix(e.Name(), ".wants") && !strings.HasSuffix(e.Name(), ".requires") {
+			continue
+		}
+		for _, name := range systemdUnitNames {
+			link := filepath.Join(s.dirs.etc, e.Name(), name)
+			fi, err := os.Lstat(link)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, errDefinition.With(err, "read "+link)
+			}
+			if fi.Mode()&fs.ModeSymlink != 0 {
+				links = append(links, link)
+			}
+		}
+	}
+	return links, nil
+}
+
+// removeEnablementLinks removes the enablement links `disable` leaves for a masked unit.
+func (s systemd) removeEnablementLinks() error {
+	links, err := s.enablementLinks()
+	if err != nil {
+		return err
+	}
+	for _, link := range links {
+		if err := os.Remove(link); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return errDefinition.With(err, "remove "+link)
+		}
+	}
+	return nil
+}
 
 // MainPID returns the agent's process id, or 0 unless the unit is active.
 func (s systemd) MainPID(ctx context.Context) (int, error) {
@@ -128,24 +506,20 @@ func (s systemd) MainPID(ctx context.Context) (int, error) {
 	return pid, nil
 }
 
-// Install writes the three units, enables the launcher socket and the agent,
-// and (re)starts them. The launcher is restarted only when it is running
-// (try-restart), so an upgraded binary takes effect; its sessions survive
-// (KillMode=process).
+// Install writes the four units in tarball mode, enables the launcher
+// sockets and the agent, and (re)starts them. The launcher is restarted only
+// when it is running (try-restart), so an upgraded binary takes effect; its
+// sessions survive (KillMode=process). In package mode it writes nothing,
+// and refuses ErrOtherInstall first.
 func (s systemd) Install(ctx context.Context, exe string) error {
-	session, err := sessionExecutable(exe)
-	if err != nil {
+	if err := s.checkOwner(); err != nil {
 		return err
 	}
-	files, err := systemdUnits(exe, session)
-	if err != nil {
+	if err := s.checkFiles(); err != nil {
 		return err
 	}
-	if err := checkOwned(systemdMarker, s.paths()...); err != nil {
-		return err
-	}
-	for _, u := range s.units() {
-		if err := writeOwned(u.path, systemdMarker, files[u.name]); err != nil {
+	if !s.pkg {
+		if err := s.writeUnits(exe); err != nil {
 			return err
 		}
 	}
@@ -160,7 +534,80 @@ func (s systemd) Install(ctx context.Context, exe string) error {
 	)
 }
 
-// Upgrade writes the four units for exe, reloads systemd and restarts the
+// writeUnit writes one unit file; tests replace it to fail a write.
+var writeUnit = writeOwned
+
+// writeUnits writes the units for exe into tarballDir, else dirs.local, or
+// dirs.etc when /usr/local is read-only.
+func (s systemd) writeUnits(exe string) error {
+	session, err := sessionExecutable(exe)
+	if err != nil {
+		return err
+	}
+	dir, err := s.tarballDir()
+	if err != nil {
+		return err
+	}
+	if dir == "" {
+		err := writeUnitFiles(s.dirs.local, exe, session)
+		if !errors.Is(err, syscall.EROFS) {
+			return err
+		}
+		dir = s.dirs.etc
+	}
+	return writeUnitFiles(dir, exe, session)
+}
+
+// writeUnitFiles writes the four units into dir, creating it when missing. It
+// refuses before the first write when any unit there is foreign, and leaves
+// masks in place.
+func writeUnitFiles(dir, exe, session string) error {
+	files, err := systemdUnits(dir, exe, session)
+	if err != nil {
+		return err
+	}
+	if err := checkUnitFiles(dir); err != nil {
+		return err
+	}
+	if err := mkdirAllMode(dir, 0o755); err != nil {
+		return errDefinition.With(err, "create "+dir)
+	}
+	for i, path := range unitPaths(dir) {
+		if isMask(path) {
+			continue
+		}
+		if err := writeUnit(path, unitDirLine(dir), files[systemdUnitNames[i]]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// mkdirAllMode creates dir and its missing parents with mode, whatever the
+// umask; an existing directory is left as it is.
+func mkdirAllMode(dir string, mode os.FileMode) error {
+	fi, err := os.Stat(dir)
+	if err == nil {
+		if !fi.IsDir() {
+			return &fs.PathError{Op: "mkdir", Path: dir, Err: syscall.ENOTDIR}
+		}
+		return nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := mkdirAllMode(filepath.Dir(dir), mode); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, mode); err != nil {
+		return err
+	}
+	return os.Chmod(dir, mode)
+}
+
+// Upgrade writes the four units for exe in tarball mode (package mode writes
+// none: the package replaced them, and refuses ErrOtherInstall first),
+// reloads systemd and restarts the
 // units that were running before it, in the order Manager.Upgrade states: the
 // agent stops, the active sockets and the launcher restart, then the agent
 // starts. The launcher units restart in one systemctl call, one transaction:
@@ -171,23 +618,18 @@ func (s systemd) Install(ctx context.Context, exe string) error {
 // is: the launcher Requires both sockets, so its restart would stop a running
 // launcher and fail to start it again.
 func (s systemd) Upgrade(ctx context.Context, exe string) error {
-	session, err := sessionExecutable(exe)
-	if err != nil {
+	if err := s.checkOwner(); err != nil {
 		return err
 	}
-	files, err := systemdUnits(exe, session)
-	if err != nil {
-		return err
-	}
-	if err := checkOwned(systemdMarker, s.paths()...); err != nil {
+	if err := s.checkFiles(); err != nil {
 		return err
 	}
 	running, masked, err := s.unitStates(ctx)
 	if err != nil {
 		return err
 	}
-	for _, u := range s.units() {
-		if err := writeOwned(u.path, systemdMarker, files[u.name]); err != nil {
+	if !s.pkg {
+		if err := s.writeUnits(exe); err != nil {
 			return err
 		}
 	}
@@ -266,18 +708,60 @@ func (s systemd) Reload(ctx context.Context) error {
 	return err
 }
 
-// Uninstall stops and disables the agent and the launcher, and removes the
-// four units. Running sessions end with the agent: their helpers read the
-// end of the channel.
+// KeptOverrides lists the administrator's files in dirs.etc that Uninstall
+// leaves and systemd keeps loading: foreign units under the four names, such
+// as `edit --full` copies, and their drop-ins. Masks are left out.
+func (s systemd) KeptOverrides() ([]string, error) {
+	var kept []string
+	for _, name := range systemdUnitNames {
+		path := filepath.Join(s.dirs.etc, name)
+		exists, ours, err := unitOurs(path)
+		if err != nil {
+			return nil, err
+		}
+		if exists && !ours {
+			kept = append(kept, path)
+		}
+		dropIns, err := filepath.Glob(filepath.Join(s.dirs.etc, name+".d", "*.conf"))
+		if err != nil {
+			return nil, errDefinition.With(err, "list "+path+".d")
+		}
+		kept = append(kept, dropIns...)
+	}
+	return kept, nil
+}
+
+// Uninstall stops and disables the agent and the launcher, removes the
+// enablement links a mask leaves, and in tarball mode removes the units; the
+// package's units stay for the package manager, and administrator overrides
+// stay (KeptOverrides). Running sessions end with the agent. In package mode,
+// while a binary install's service exists, it changes nothing and returns
+// ErrNotInstalled naming it, since systemctl would stop that service by name.
 func (s systemd) Uninstall(ctx context.Context) error {
-	if err := checkOwned(systemdMarker, s.paths()...); err != nil {
+	if s.pkg {
+		path, binary, err := s.tarballService()
+		if err != nil {
+			return err
+		}
+		if path != "" {
+			return ErrNotInstalled.With(nil, fmt.Sprintf("the device service at %s belongs to the install of %s and was left as it is; remove it with sudo %s service uninstall", path, binary, binary))
+		}
+	}
+	if err := s.checkFiles(); err != nil {
 		return err
 	}
-	exists, err := owned(s.unitPath, systemdMarker)
+	dir, err := s.unitDir()
 	if err != nil {
 		return err
 	}
-	if !exists {
+	installed := dir != ""
+	if s.pkg {
+		installed, err = s.enabledOrRunning(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if !installed {
 		return ErrNotInstalled
 	}
 	if err := s.sequence(ctx,
@@ -287,9 +771,17 @@ func (s systemd) Uninstall(ctx context.Context) error {
 	); err != nil {
 		return err
 	}
-	for _, u := range s.units() {
-		if err := removeOwned(u.path, systemdMarker); err != nil && !errors.Is(err, ErrNotInstalled) {
-			return err
+	if err := s.removeEnablementLinks(); err != nil {
+		return err
+	}
+	if !s.pkg {
+		for _, path := range unitPaths(dir) {
+			if isMask(path) {
+				continue
+			}
+			if err := removeOwned(path, unitDirLine(dir)); err != nil && !errors.Is(err, ErrNotInstalled) {
+				return err
+			}
 		}
 	}
 	_, err = s.run(ctx, s.systemctl, "daemon-reload")
@@ -309,18 +801,23 @@ func (s systemd) sequence(ctx context.Context, steps ...[]string) error {
 // backslashes, or the % and $ systemd expands.
 var systemdSafePath = regexp.MustCompile(`^/[A-Za-z0-9._+@/-]+$`)
 
-// systemdUnits are the three unit files for the agent at exe and the
-// launcher at session (CheckedSessionExecutable), by unit name.
-func systemdUnits(exe, session string) (map[string][]byte, error) {
+// unitDirLine marks a unit file written for dir as ours. An `edit --full`
+// copy keeps the line of the directory it was copied from.
+func unitDirLine(dir string) string { return "X-Localport-Unit-Dir=" + dir }
+
+// systemdUnits are the four unit files, written for dir, for the agent at exe
+// and the launcher at session (CheckedSessionExecutable), by unit name.
+func systemdUnits(dir, exe, session string) (map[string][]byte, error) {
 	for _, p := range []string{exe, session} {
 		if !systemdSafePath.MatchString(p) {
 			return nil, ErrUnsafeExecutable.With(nil, fmt.Sprintf("%q (systemd needs an absolute path of letters, digits and ._+@/-)", p))
 		}
 	}
+	header := systemdMarker + "\n" + unitDirLine(dir)
 	identityDir := filepath.Join(systemdDeviceDir, "identity")
 	runLock := filepath.Join(systemdDeviceDir, "run.lock")
 	return map[string][]byte{
-		SystemdUnit: fmt.Appendf(nil, `# localport service uninstall removes this service.
+		SystemdUnit: fmt.Appendf(nil, `# localport service uninstall stops and disables this service.
 # Configure the devices with localport set; %[2]s/agent.yaml
 # holds their settings and %[3]s their private keys,
 # so keep that directory out of backups and configuration management.
@@ -388,10 +885,10 @@ SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target
-`, systemdMarker, systemdDeviceDir, identityDir, exe, runLock, SystemdLauncherSocket, agentaccount.Linux, stopBudgetSeconds, agentOpenFiles,
+`, header, systemdDeviceDir, identityDir, exe, runLock, SystemdLauncherSocket, agentaccount.Linux, stopBudgetSeconds, agentOpenFiles,
 			varLibStateDir, filepath.Base(varLibStateDir)),
 
-		SystemdLauncherSocket: fmt.Appendf(nil, `# localport service uninstall removes this service.
+		SystemdLauncherSocket: fmt.Appendf(nil, `# localport service uninstall stops and disables this service.
 
 [Unit]
 %[1]s
@@ -410,9 +907,9 @@ DirectoryMode=0755
 
 [Install]
 WantedBy=sockets.target
-`, systemdMarker, launcher.LinuxSocketPath, agentaccount.Linux),
+`, header, launcher.LinuxSocketPath, agentaccount.Linux),
 
-		SystemdStatusSocket: fmt.Appendf(nil, `# localport service uninstall removes this service.
+		SystemdStatusSocket: fmt.Appendf(nil, `# localport service uninstall stops and disables this service.
 
 [Unit]
 %[1]s
@@ -430,9 +927,9 @@ Service=%[4]s
 
 [Install]
 WantedBy=sockets.target
-`, systemdMarker, launcher.LinuxStatusSocketPath, agentaccount.StatusLinux, SystemdLauncherService),
+`, header, launcher.LinuxStatusSocketPath, agentaccount.StatusLinux, SystemdLauncherService),
 
-		SystemdLauncherService: fmt.Appendf(nil, `# localport service uninstall removes this service.
+		SystemdLauncherService: fmt.Appendf(nil, `# localport service uninstall stops and disables this service.
 
 [Unit]
 %[1]s
@@ -452,6 +949,6 @@ Restart=on-failure
 KillMode=process
 # No sandboxing: every session inherits the launcher's, and a session must
 # reach the network, devices and setuid programs as a login does.
-`, systemdMarker, session, SystemdLauncherSocket, SystemdStatusSocket),
+`, header, session, SystemdLauncherSocket, SystemdStatusSocket),
 	}, nil
 }
