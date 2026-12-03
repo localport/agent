@@ -226,6 +226,7 @@ const (
 	SessionAccountHostMode  Code = "AG177"
 	HostModeUnreadable      Code = "AG178"
 	HostModePAMService      Code = "AG179"
+	BinaryReplaced          Code = "AG180"
 )
 
 // NewJoinCommand is the remedy for every lost or unusable device credential.
@@ -278,7 +279,7 @@ var registry = []Entry{
 
 	{SessionsLocked, "Device sessions locked", "another process serves this device's sessions"},
 	{LoginsDisabled, "Logins disabled", "/etc/nologin exists, so only root can log in"},
-	{LauncherVersion, "Session launcher from another release", "the session launcher service runs another localport release; restart it"},
+	{LauncherVersion, "Session launcher from another release", "the session launcher service runs another localport release; run sudo localport service upgrade"},
 
 	{SpoolFull, "Recording spool full", "recording: spool is full"},
 	{DiskLow, "Disk space low for recordings", "recording: too little free disk space for the spool"},
@@ -367,6 +368,7 @@ var registry = []Entry{
 	{SessionAccountHostMode, "session_account in the agent-host image", "session_account is not available in the agent-host image, whose session account exists only in the container; name host logins with --logins"},
 	{HostModeUnreadable, "Host view unreadable", "the agent-host image cannot read the host's process, namespace or account files it checks"},
 	{HostModePAMService, "Host PAM service missing", "the host has a PAM configuration but none of the PAM services localport, sshd or login; name an existing one with LOCALPORT_HOST_PAM_SERVICE"},
+	{BinaryReplaced, "Binary replaced by an upgrade", "an upgrade replaced the localport binary this process runs"},
 	{AccountMissing, "System account missing", "a localport system account does not exist; run sudo localport service install"},
 	{AccountNotChanged, "System account not changed", "a localport system account or group could not be created, looked up or inspected"},
 	{SystemNeedsRoot, "Needs root", "only root or an elevated Administrator changes the device config directory"},

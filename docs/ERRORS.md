@@ -75,7 +75,7 @@ for it to finish, then run it again); exit 1633, the machine is not running
 | AG045 | Device credentials not purged | The service was removed, but deleting the device credentials or agent state failed at the path the message names. Fix its owner or mode, then run `sudo localport service uninstall --purge` again. |
 | AG053 | Device sessions locked | Another localport process serves this device's sessions. Stop the other process. |
 | AG054 | Logins disabled | The device has `/etc/nologin`, so sessions run only as root. Remove the file once maintenance is over. Hosts with PAM apply this through `pam_nologin` instead. |
-| AG055 | Session launcher from another release | The agent and the session launcher service (`localport-session`) come from different localport releases, usually right after an upgrade. Restart the launcher service: `sudo systemctl restart localport-session` (Linux), `sudo launchctl kickstart -k system/io.localport.session` (macOS), or restart the `localport-session` service (Windows). |
+| AG055 | Session launcher from another release | The agent and `localport-session` come from different releases. Run `sudo localport service upgrade`; on Windows, run the Localport installer of the release you want. |
 | AG061 | Recording spool full | The recording spool reached its size limit, so recordings stop until uploads catch up. Check the device's connection to the edge on TCP 443. |
 | AG062 | Disk space low for recordings | The disk holding the recording spool is nearly full. Free disk space. |
 | AG063 | Recording unavailable | A recording could not start; the message names the cause. A strict session is refused and a best-effort session runs unrecorded. Retry the session; when it persists, contact support with the code and the message. |
@@ -179,3 +179,4 @@ for it to finish, then run it again); exit 1633, the machine is not running
 | AG177 | session_account in the agent-host image | Name host logins with `--logins`, or remove `session_account` from the device in `/etc/localport-device/agent.yaml`. |
 | AG178 | Host view unreadable | The image could not read a host file its start check needs; the message names it. Run it with the flags in AG174 and AG175. |
 | AG179 | Host PAM service missing | Set `LOCALPORT_HOST_PAM_SERVICE` to a PAM service the host defines. Without it the image tries `localport`, `sshd` and `login`. |
+| AG180 | Binary replaced by an upgrade | A foreground run restarts after an upgrade, but the installed file was missing or not executable. Reinstall localport and start the run again. On macOS a session started during the upgrade is refused; retry once the run or the device service restarts. |

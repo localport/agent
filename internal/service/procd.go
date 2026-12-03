@@ -50,10 +50,18 @@ type procdList map[string]struct {
 	} `json:"instances"`
 }
 
-// MainPID is the pid of the agent's instance while procd reports it
-// running, and 0 otherwise.
-func (p procd) MainPID(ctx context.Context) (int, error) {
-	out, err := p.run(ctx, p.ubus, "call", "service", "list", `{"name":"`+ProcdService+`"}`)
+// MainPID returns the pid of the agent's running instance, 0 without one.
+func (p procd) MainPID(ctx context.Context) (int, error) { return p.runningPID(ctx, ProcdService) }
+
+// running reports whether procd has a running instance of name.
+func (p procd) running(ctx context.Context, name string) (bool, error) {
+	pid, err := p.runningPID(ctx, name)
+	return pid != 0, err
+}
+
+// runningPID is the pid of a running instance of name, or 0 without one.
+func (p procd) runningPID(ctx context.Context, name string) (int, error) {
+	out, err := p.run(ctx, p.ubus, "call", "service", "list", `{"name":"`+name+`"}`)
 	if err != nil {
 		return 0, err
 	}
@@ -61,12 +69,59 @@ func (p procd) MainPID(ctx context.Context) (int, error) {
 	if err := json.Unmarshal([]byte(out), &list); err != nil {
 		return 0, errManager.With(err, "ubus call service list")
 	}
-	for _, in := range list[ProcdService].Instances {
+	for _, in := range list[name].Instances {
 		if in.Running {
 			return in.PID, nil
 		}
 	}
 	return 0, nil
+}
+
+// Upgrade writes both scripts for exe and restarts the services that had a
+// running instance before it: the agent stops, the launcher restarts (which
+// ends its sessions, as every launcher restart under procd does), the agent
+// starts. Enablement is left as it is.
+func (p procd) Upgrade(ctx context.Context, exe string) error {
+	if err := checkOwned(scriptMarker, p.paths()...); err != nil {
+		return err
+	}
+	session, err := sessionExecutable(exe)
+	if err != nil {
+		return err
+	}
+	scripts, err := procdScripts(exe, session)
+	if err != nil {
+		return err
+	}
+	agentRunning, err := p.running(ctx, ProcdService)
+	if err != nil {
+		return err
+	}
+	launcherRunning, err := p.running(ctx, ProcdLauncherService)
+	if err != nil {
+		return err
+	}
+	for _, name := range []string{ProcdLauncherService, ProcdService} {
+		if err := writeOwnedMode(p.script(name), scriptMarker, scripts[name], 0o755); err != nil {
+			return err
+		}
+	}
+	var steps [][]string
+	if agentRunning {
+		steps = append(steps, []string{p.script(ProcdService), "stop"})
+	}
+	if launcherRunning {
+		steps = append(steps, []string{p.script(ProcdLauncherService), "restart"})
+	}
+	if agentRunning {
+		steps = append(steps, []string{p.script(ProcdService), "start"})
+	}
+	for _, args := range steps {
+		if _, err := p.run(ctx, args[0], args[1:]...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Install writes both scripts, enables and starts them. procd restarts an

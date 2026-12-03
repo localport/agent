@@ -74,6 +74,9 @@ type Server struct {
 	revoke *revocation
 	// peerGroups is peerCredGroups; tests replace it.
 	peerGroups func(*net.UnixConn) (uid uint32, gids []uint32, err error)
+	// helper is HelperPath's file as begin found it; a start after an upgrade
+	// replaced it is refused CodeBinaryReplaced (macOS).
+	helper helperFile
 }
 
 // ServeStatus serves the status document on ln until ctx ends: to root, the
@@ -221,12 +224,20 @@ func (s *Server) Serve(ctx context.Context, ln *net.UnixListener) error {
 	}
 }
 
+// readyStarts sets up what every helper start needs, for Serve (begin) and
+// the in-process ServeStarts alike: the helper slots and the identity of the
+// helper's executable, which run checks before each start.
+func (s *Server) readyStarts() {
+	s.slots = make(chan struct{}, maxHelpers)
+	s.helper = recordHelperFile(s.HelperPath)
+}
+
 // begin readies s to serve until ctx ends: the helper slots, the monitor
 // over Keys or Holder unless a test set one, and the revocation watcher when
 // FullDiskAccess is set. The returned end closes the watcher, then stops the
 // monitor, which closes its connections and waits for requests in flight.
 func (s *Server) begin(ctx context.Context) (end func()) {
-	s.slots = make(chan struct{}, maxHelpers)
+	s.readyStarts()
 	if s.monitor == nil {
 		s.monitor = serverMonitor(s.Keys, s.Holder, s.Log)
 	}
@@ -401,6 +412,12 @@ func (s *Server) authorize(req Request, fullDiskAccess string) (HelperRequest, e
 // Full Disk Access granted is enrolled for revocation until its helper exits.
 func (s *Server) run(ctx context.Context, conn *net.UnixConn, req HelperRequest, channel *os.File) {
 	fda := req.FullDiskAccess
+	if s.helper.replaced(s.HelperPath) {
+		s.Log("launcher: %s was replaced since this launcher started; refusing the helper start until it restarts", s.HelperPath)
+		_ = channel.Close()
+		s.refuseWith(conn, CodeBinaryReplaced, fda)
+		return
+	}
 	ours, theirs, err := SocketPair()
 	if err != nil {
 		s.Log("launcher: control socketpair: %v", err)

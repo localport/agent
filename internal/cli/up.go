@@ -178,6 +178,10 @@ func runUp(version string, args []string) (retErr error) {
 	var heldRun *os.File
 	var heldControl *startingControl
 	var heldReloads reloadSource
+	// A run this process serves stops and re-executes as `run` on an upgrade
+	// trigger, never with up's argv, which may hold a spent join token.
+	run := newRunStop(context.Background(), selfArgv(upRunArgs(who.privileged, *noUI, *noMux)))
+	defer run.close()
 	if relayRun {
 		if *foreground {
 			lock, release, err := holdRunLock(context.Background(), file, "up --foreground", false)
@@ -199,7 +203,7 @@ func runUp(version string, args []string) (retErr error) {
 			}
 			defer func() { retErr = errors.Join(retErr, release()) }()
 			var stop func()
-			if heldReloads, stop, err = openRunControl(); err != nil {
+			if heldReloads, stop, err = openRunControl(run); err != nil {
 				return err
 			}
 			defer stop()
@@ -211,21 +215,22 @@ func runUp(version string, args []string) (retErr error) {
 	// held above; an unprivileged run serves its own.
 	serveAfterUp := func(devices []config.LocalDevice) error {
 		if relayRun {
-			args := []string{"run", "--system"}
-			if *noUI {
-				args = append(args, "--noui")
-			}
-			return runHeldAsAgent(args, os.Stdin, os.Stdout, heldRun, heldControl, launcherPath)
+			return runHeldAsAgent(upRunArgs(true, *noUI, false), os.Stdin, os.Stdout, heldRun, heldControl, launcherPath)
 		}
 		if who.privileged {
-			return serveHeld(context.Background(), version, who, file, false, *noUI, *noMux, heldReloads)
+			return run.serve(func(ctx context.Context) error {
+				return serveHeld(ctx, version, who, file, false, *noUI, *noMux, heldReloads)
+			})
 		}
 		home.custody = openDeviceCustody(home, false)
 		defer home.custody.close()
 		if err := home.custody.serveOwnSessions(file); err != nil {
 			return err
 		}
-		return serveEnrolled(context.Background(), version, home, devices, *noUI, *noMux, nil)
+		defer watchOwnExecutable(run)()
+		return run.serve(func(ctx context.Context) error {
+			return serveEnrolled(ctx, version, home, devices, *noUI, *noMux, nil)
+		})
 	}
 	// The config lock, taken after run.lock as every holder of both does,
 	// covers the enrolment through recordDevice, so the free place the full
@@ -339,18 +344,35 @@ var (
 // devices without a join token.
 var serviceInstallCommand = elevatedLocalport() + " service install" + elevatedNote()
 
-// prepareService refuses, before the spend, what would stop the install after
-// it or what the service must not run: no supported service manager, a foreign
-// service definition under its name, an executable someone other than root
-// could replace, on macOS a missing or unsigned Localport.app beside it, or a
-// manual run holding run.lock, which would block the service. It also lists
-// the service's systemd drop-ins.
+// prepareService refuses, before the token is spent, what would fail the
+// install: no supported service manager, a checkService refusal, or a manual
+// run holding run.lock, which would block the service.
 func prepareService(file config.LocalConfigFile, exe string) (*deviceService, error) {
 	m, err := newServiceManager()
 	if err != nil {
 		return nil, errcode.WithRemedy(err, "run the device in the foreground with --foreground")
 	}
+	svc, err := checkService(m, exe, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := refuseManualRun(file, m); err != nil {
+		return nil, err
+	}
+	return svc, nil
+}
+
+// checkService refuses a foreign service definition under the service's name,
+// an executable someone other than root could replace (exe, or the running
+// binary when exe is ""), and on macOS a missing or unsigned Localport.app
+// beside it. It prints the service's systemd drop-ins. With allowMasked
+// (upgrade), masked foreign systemd units pass and stay stopped.
+func checkService(m service.Manager, exe string, allowMasked bool) (*deviceService, error) {
 	dropIns, err := m.Check()
+	if allowMasked && errors.Is(err, service.ErrMaskedUnit) {
+		fmt.Fprintf(os.Stderr, "  masked device service units stay masked and stopped (systemctl list-unit-files 'localport*' lists them)\n")
+		err = nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -367,21 +389,17 @@ func prepareService(file config.LocalConfigFile, exe string) (*deviceService, er
 			return nil, err
 		}
 	}
-	if err := refuseManualRun(file, m); err != nil {
-		return nil, err
-	}
 	if len(dropIns) > 0 {
 		fmt.Fprintf(os.Stderr, "  drop-ins extend %s: %s\n", m.Name(), strings.Join(dropIns, ", "))
 	}
 	return &deviceService{manager: m, exe: exe}, nil
 }
 
-// refuseManualRun refuses while run.lock is held by any process other than
-// the running device service carrying the marker, as its manager reports the
-// service's main process: a manual run or up --foreground, or a service
-// the manager is starting, stopping or restarting. The installed service
-// would otherwise wait on that holder. It only tries run.lock and releases it
-// at once; the holder's PID is read only while the try fails.
+// refuseManualRun refuses while run.lock is held by anything other than the
+// running device service's main process: a manual run or up --foreground, or
+// a service its manager is starting, stopping or restarting. The installed
+// service would otherwise wait on that holder. It only tries run.lock,
+// releases it at once, and reads the holder's PID only while the try fails.
 func refuseManualRun(file config.LocalConfigFile, m service.Manager) error {
 	release, err := config.LockRun(file, 0)
 	if err == nil {

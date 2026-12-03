@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,6 +20,7 @@ type App struct {
 	stderr  io.Writer
 }
 
+// New returns the CLI of this build.
 func New(version, commit, date string) *App {
 	return &App{version: version, commit: commit, date: date, stderr: os.Stderr}
 }
@@ -49,9 +51,20 @@ func (a *App) ErrorText(err error) string {
 	return text
 }
 
-// Run parses the global flags (--verbose), which come before the command,
-// then runs the command.
+// Run parses the global flags, then runs the command. A foreground run that
+// stopped for an upgrade returns here with every lock released and re-executes.
 func (a *App) Run(args []string) error {
+	err := a.dispatch(args)
+	var restart *upgradeRestart
+	if errors.As(err, &restart) {
+		return restart.finish()
+	}
+	return err
+}
+
+// dispatch is Run without the upgrade restart; the agent child's command
+// runs through it, so only the outermost Run finishes a restart.
+func (a *App) dispatch(args []string) error {
 	for len(args) > 0 && (args[0] == "--verbose" || args[0] == "-verbose") {
 		verbose, args = true, args[1:]
 	}

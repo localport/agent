@@ -8,23 +8,25 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"time"
 
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/service"
 )
 
-// runService runs `localport service install` and `localport service uninstall
-// [--purge]`. Both run to the end through a hangup of the terminal they run in,
-// which restarting or stopping the service may cause, and as root record their
-// outcome in the system log.
+// runService runs service install, upgrade and uninstall. It survives a
+// terminal hangup, since restarting the service can close its terminal, and as
+// root logs the outcome to the system log.
 func runService(args []string) (err error) {
 	ignoreHangup()
-	if len(args) == 0 || (args[0] != "install" && args[0] != "uninstall") {
+	if len(args) == 0 || !slices.Contains([]string{"install", "upgrade", "uninstall"}, args[0]) {
 		usageService()
-		return errcode.InvalidArgf("unknown service command; use install or uninstall")
+		return errcode.InvalidArgf("unknown service command; use install, upgrade or uninstall")
 	}
 	sub := args[0]
 	var who invoker
@@ -37,7 +39,7 @@ func runService(args []string) (err error) {
 	fs.SetOutput(os.Stderr)
 	var purge *bool
 	if sub == "uninstall" {
-		purge = fs.Bool("purge", false, "also delete the machine-wide local config, the device credentials and the recording spool")
+		purge = fs.Bool("purge", false, "also delete the machine-wide local config, the device credentials and the agent state, recordings included")
 	}
 	fs.Usage = usageService
 	if err := fs.Parse(args[1:]); err != nil {
@@ -47,14 +49,112 @@ func runService(args []string) (err error) {
 		usageService()
 		return errExtraArgument.With(nil, fmt.Sprintf("%q", security.SanitizeDisplay(fs.Arg(0))))
 	}
+	if sub == "upgrade" && runtime.GOOS == "windows" {
+		return errcode.WithRemedy(service.ErrUnsupported.With(nil, "service upgrade"), "run the Localport installer of the new release; it upgrades and restarts the services")
+	}
 	who = currentInvoker(false)
 	if !who.privileged {
 		return errcode.WithRemedy(config.ErrSystemNotRoot.With(nil, "service "+sub), "run it "+elevatedCommand("service "+sub))
 	}
-	if sub == "install" {
+	switch sub {
+	case "install":
 		return installService(who)
+	case "upgrade":
+		return upgradeService(who)
 	}
 	return uninstallService(who, *purge)
+}
+
+// upgradeService rewrites the installed device service for the running binary,
+// restarts the services that were running, then asks a root foreground run to
+// restart on it. With no service installed it succeeds, so a package upgrade
+// works before any device is enrolled. It skips the install check on run.lock,
+// which a restarting service would fail.
+func upgradeService(who invoker) error {
+	if err := upgradeServiceDefinitions(who); err != nil {
+		return err
+	}
+	return upgradeForegroundRun()
+}
+
+// requestUpgrade is launcher.RequestUpgrade; tests replace it.
+var requestUpgrade = launcher.RequestUpgrade
+
+// upgradeForegroundRun asks the root foreground run, if any, to re-execute the
+// binary this command runs as; the run restarts only when it runs from that
+// file. No run, a starting run or a run of another copy is not an error.
+func upgradeForegroundRun() error {
+	exe, err := runningExecutable()
+	if err != nil {
+		return errcode.New(errcode.ExecutableUnknown).With(err, "")
+	}
+	err = requestUpgrade(context.Background(), exe)
+	switch {
+	case err == nil:
+		fmt.Fprintf(os.Stderr, "  asked the foreground run to restart on the upgraded binary\n")
+	case errors.Is(err, launcher.ErrNoForegroundRun):
+	case errors.Is(err, launcher.ErrRunStarting):
+		fmt.Fprintf(os.Stderr, "  the foreground run is starting; it runs the release it started from until it is restarted\n")
+	case errors.Is(err, launcher.ErrOtherBinary):
+		fmt.Fprintf(os.Stderr, "  the foreground run runs another copy; not restarted\n")
+	default:
+		return errcode.WithRemedy(errcode.New(errcode.ControlEndpointFailed).With(err, "ask the foreground run to restart"),
+			"stop the foreground run and start it again")
+	}
+	return nil
+}
+
+func upgradeServiceDefinitions(who invoker) error {
+	m, err := newServiceManager()
+	if errors.Is(err, service.ErrUnsupported) {
+		fmt.Fprintf(os.Stderr, "  no device service is installed; nothing to upgrade\n")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	unlock, err := lockServiceDefinitions(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	installed, err := m.Installed()
+	if err != nil {
+		return err
+	}
+	if !installed {
+		fmt.Fprintf(os.Stderr, "  no device service is installed; nothing to upgrade\n")
+		return nil
+	}
+	file, err := who.localConfigFile()
+	if err != nil {
+		return err
+	}
+	if needsSystemLayout(file) {
+		if err := prepareSystemLayout(context.Background(), file); err != nil {
+			return err
+		}
+	}
+	svc, err := checkService(m, "", true)
+	if err != nil {
+		return err
+	}
+	if err := m.Upgrade(context.Background(), svc.exe); err != nil {
+		return upgradeFailed(err)
+	}
+	fmt.Fprintf(os.Stderr, "  upgraded %s to %s\n", m.Name(), svc.exe)
+	return nil
+}
+
+// upgradeFailed adds the service install remedy and keeps the exit status of
+// the failed service manager command, when there is one.
+func upgradeFailed(err error) error {
+	err = errcode.WithRemedy(err, "fix the cause, then run "+elevatedCommand("service install"))
+	var cmdErr *service.CommandError
+	if errors.As(err, &cmdErr) && cmdErr.ExitCode > 0 {
+		return &service.ExitError{Code: cmdErr.ExitCode, Err: err}
+	}
+	return err
 }
 
 // installService installs or rewrites the device service for the devices in
@@ -217,9 +317,10 @@ func purgeSystemDevices(who invoker, m service.Manager, runLockWait time.Duratio
 func usageService() { fmt.Fprint(os.Stderr, serviceUsage) }
 
 const serviceUsage = `Usage: localport service install
+       localport service upgrade
        localport service uninstall [--purge]
 
-  Both need root: run them with sudo (from an elevated prompt on Windows).
+  Each needs root: run it with sudo, or from an elevated prompt on Windows.
 
   install installs or rewrites the device service (systemd
   localport-device.service, OpenRC and OpenWrt procd
@@ -229,6 +330,13 @@ const serviceUsage = `Usage: localport service install
   no device, when someone other than root (Administrators) could replace the
   localport binary, on macOS when Localport.app beside it is missing or not
   signed by Localport, or while a manual localport run holds the devices.
+
+  upgrade rewrites the installed device service for this binary after an
+  upgrade replaced it, and restarts only the services that were running.
+  Package scripts and the install script run it. With no service installed it
+  says so and exits 0. It refuses what install refuses, except a manual run
+  serving the devices. On Windows the Localport installer upgrades the
+  services instead.
 
   uninstall stops and removes the device service. A service definition
   localport did not write is refused. With no service installed it says so

@@ -154,9 +154,8 @@ func TestInheritedDescriptorIsCloseOnExec(t *testing.T) {
 	}
 }
 
-// A run root relays as the agent account adopts the run.lock root passed
-// instead of taking it, and serves the control socket root passed instead of
-// opening its own.
+// The agent child of a root run adopts the run.lock and serves the control
+// socket root passed, instead of taking or opening its own.
 func TestRelayedChildUsesTheInheritedLockAndSocket(t *testing.T) {
 	file := asRoot(t, &fakeManager{})
 	prevChild, prevLockFD, prevCtlFD, prevListen := asAgentChild, runLockFD, controlSocketFD, listenControl
@@ -194,7 +193,7 @@ func TestRelayedChildUsesTheInheritedLockAndSocket(t *testing.T) {
 	}
 	controlSocketFD = uintptr(ctlDup)
 
-	err = runEnrolledDevices(context.Background(), "test", currentInvoker(true), false, true, func() {})
+	err = runEnrolledDevices(context.Background(), "test", currentInvoker(true), false, true, false, func() {})
 	if errors.Is(err, config.ErrRunLocked) {
 		t.Fatalf("child run = %v: it took run.lock instead of adopting root's", err)
 	}

@@ -190,7 +190,10 @@ func (c *ControlSocket) ServeStarting(logf func(format string, args ...any)) (st
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		l.Serve(ctx, func() bool { return false }, logf)
+		l.Serve(ctx, ControlRequests{
+			Reload:  func() bool { return false },
+			Upgrade: func(FileID) UpgradeAnswer { return UpgradeStarting },
+		}, logf)
 	}()
 	return func() {
 		cancel()
@@ -199,10 +202,10 @@ func (c *ControlSocket) ServeStarting(logf func(format string, args ...any)) (st
 }
 
 // Serve answers control requests until ctx ends or the listener is closed,
-// calling reload for each one (answerControl). Only the owner (root) is
-// served; any other peer is closed without a byte. Requests are served one at
-// a time, each bounded by controlTimeout.
-func (l *ControlListener) Serve(ctx context.Context, reload func() bool, logf func(format string, args ...any)) {
+// calling the handler in reqs for each one (answerControl). Only the owner
+// (root) is served; any other peer is closed without a byte. Requests are
+// served one at a time, each bounded by controlTimeout.
+func (l *ControlListener) Serve(ctx context.Context, reqs ControlRequests, logf func(format string, args ...any)) {
 	stop := context.AfterFunc(ctx, func() { _ = l.ln.Close() })
 	defer stop()
 	var delay time.Duration
@@ -223,11 +226,11 @@ func (l *ControlListener) Serve(ctx context.Context, reload func() bool, logf fu
 			continue
 		}
 		delay = 0
-		l.serveConn(conn, reload, logf)
+		l.serveConn(conn, reqs, logf)
 	}
 }
 
-func (l *ControlListener) serveConn(conn *net.UnixConn, reload func() bool, logf func(format string, args ...any)) {
+func (l *ControlListener) serveConn(conn *net.UnixConn, reqs ControlRequests, logf func(format string, args ...any)) {
 	defer conn.Close()
 	uid, pid, err := controlPeerCred(conn)
 	if err != nil {
@@ -243,7 +246,7 @@ func (l *ControlListener) serveConn(conn *net.UnixConn, reload func() bool, logf
 		logf("control endpoint: refused uid %d (pid %d): not root", uid, pid)
 		return
 	}
-	if err := answerControl(conn, reload); err != nil {
+	if err := answerControl(conn, reqs); err != nil {
 		logf("control endpoint: %v", err)
 	}
 }
@@ -262,13 +265,29 @@ func (l *ControlListener) Close() error {
 }
 
 // RequestReload asks the foreground run serving the control endpoint to
-// reload its config, after checking that root owns the endpoint
-// (checkControlSocket). It returns ErrRunStarting while the run has not yet
-// read the config; a connect during root's hand-off to the child waits until
-// the child accepts. It returns ErrNoForegroundRun when no run serves the endpoint: the
-// socket is missing, a run that exited left it (the connect is refused), or
-// the run exited before it answered (the connection is reset or closed).
+// reload its config, after checkControlSocket. It returns ErrRunStarting while
+// the run has not read the config; a connect during root's hand-off to the
+// child waits for the child's accept. It returns ErrNoForegroundRun when no
+// run serves the endpoint: the socket is missing, an exited run left it (the
+// connect is refused), or the run exited before it answered (the connection
+// is reset or closed).
 func RequestReload(ctx context.Context) error {
+	return requestControl(ctx, controlReload)
+}
+
+// RequestUpgrade asks the foreground run serving the control endpoint to stop
+// and re-execute the installed binary at installed, with RequestReload's
+// checks and errors. A run whose executable is another file keeps running,
+// and this returns ErrOtherBinary.
+func RequestUpgrade(ctx context.Context, installed string) error {
+	id, err := StatFileID(installed)
+	if err != nil {
+		return err
+	}
+	return requestControl(ctx, upgradeRequest(id))
+}
+
+func requestControl(ctx context.Context, req string) error {
 	path := controlSocket
 	if err := checkControlSocket(path); err != nil {
 		return err
@@ -284,14 +303,14 @@ func RequestReload(ctx context.Context) error {
 		return err
 	}
 	defer c.Close()
-	return reloadOn(c.(*net.UnixConn))
+	return requestOn(c.(*net.UnixConn), req)
 }
 
-// reloadOn asks for a reload on c, a connection to the control endpoint. A
+// requestOn sends req on c, a connection to the control endpoint. A
 // connection reset or closed before the answer means the run exited before it
 // accepted or answered: ErrNoForegroundRun.
-func reloadOn(c *net.UnixConn) error {
-	err := askReload(c, controlAnswerWait)
+func requestOn(c *net.UnixConn, req string) error {
+	err := askControl(c, req, controlAnswerWait)
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
 		return ErrNoForegroundRun
 	}
@@ -328,7 +347,7 @@ func refuseControl(conn deadlineConn) error {
 	if err := conn.SetDeadline(time.Now().Add(controlTimeout)); err != nil {
 		return err
 	}
-	if _, err := io.ReadFull(conn, make([]byte, len(controlReload))); err != nil {
+	if _, err := readLine(conn, controlRequestMax); err != nil {
 		return err
 	}
 	_, err := io.WriteString(conn, controlRefused)

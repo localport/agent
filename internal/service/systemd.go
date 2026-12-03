@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -64,14 +65,20 @@ func (s systemd) paths() []string {
 	return paths
 }
 
-// Check refuses a unit file without the ManagedBy marker, and a unit systemd loads from
-// another fragment, a /dev/null mask included. Drop-ins (systemctl edit
-// overrides, type-level service.d/ files) are accepted and returned: install
-// never writes one, and only root can.
+// systemdMask is the FragmentPath of a masked unit.
+const systemdMask = "/dev/null"
+
+// Check refuses a unit file without the ManagedBy marker, and a unit systemd
+// loads from another fragment. When the only foreign units are masked
+// (loaded from /dev/null), it returns the drop-ins with an ErrForeignUnit
+// whose cause is ErrMaskedUnit, which upgrade accepts. Drop-ins (systemctl
+// edit overrides, type-level service.d/ files) are accepted and returned:
+// install never writes one, and only root can.
 func (s systemd) Check() (dropIns []string, err error) {
 	if err := checkOwned(systemdMarker, s.paths()...); err != nil {
 		return nil, err
 	}
+	var masked []string
 	for _, u := range s.units() {
 		out, err := s.run(context.Background(), s.systemctl, "show", "-p", "FragmentPath,DropInPaths", u.name)
 		if err != nil {
@@ -80,12 +87,17 @@ func (s systemd) Check() (dropIns []string, err error) {
 		for _, line := range strings.Split(out, "\n") {
 			key, value, _ := strings.Cut(strings.TrimSpace(line), "=")
 			switch {
+			case key == "FragmentPath" && value == systemdMask:
+				masked = append(masked, u.name)
 			case key == "FragmentPath" && value != "" && value != u.path:
 				return nil, ErrForeignUnit.With(nil, fmt.Sprintf("systemd loads %s from %s; remove or unmask that unit and run systemctl daemon-reload, then run the command again", u.name, value))
 			case key == "DropInPaths":
 				dropIns = append(dropIns, strings.Fields(value)...)
 			}
 		}
+	}
+	if len(masked) > 0 {
+		return dropIns, ErrForeignUnit.With(ErrMaskedUnit, fmt.Sprintf("%s masked; unmask with systemctl unmask and run systemctl daemon-reload, then run the command again", strings.Join(masked, ", ")))
 	}
 	return dropIns, nil
 }
@@ -146,6 +158,101 @@ func (s systemd) Install(ctx context.Context, exe string) error {
 		// reinstall or an upgrade runs the new definition and binary.
 		[]string{"restart", SystemdUnit},
 	)
+}
+
+// Upgrade writes the four units for exe, reloads systemd and restarts the
+// units that were running before it, in the order Manager.Upgrade states: the
+// agent stops, the active sockets and the launcher restart, then the agent
+// starts. The launcher units restart in one systemctl call, one transaction:
+// a socket's restart also restarts the launcher, which Requires it, so
+// separate calls would start it once per unit and reach systemd's start rate
+// limit (start-limit-hit) on back-to-back upgrades. A masked unit is never
+// started or restarted, and while any launcher unit is masked none of them
+// is: the launcher Requires both sockets, so its restart would stop a running
+// launcher and fail to start it again.
+func (s systemd) Upgrade(ctx context.Context, exe string) error {
+	session, err := sessionExecutable(exe)
+	if err != nil {
+		return err
+	}
+	files, err := systemdUnits(exe, session)
+	if err != nil {
+		return err
+	}
+	if err := checkOwned(systemdMarker, s.paths()...); err != nil {
+		return err
+	}
+	running, masked, err := s.unitStates(ctx)
+	if err != nil {
+		return err
+	}
+	for _, u := range s.units() {
+		if err := writeOwned(u.path, systemdMarker, files[u.name]); err != nil {
+			return err
+		}
+	}
+	steps := [][]string{{"daemon-reload"}}
+	if running[SystemdUnit] {
+		steps = append(steps, []string{"stop", SystemdUnit})
+	}
+	launcherUnits := []string{SystemdLauncherSocket, SystemdStatusSocket, SystemdLauncherService}
+	launcher := []string{"restart"}
+	if !slices.ContainsFunc(launcherUnits, func(u string) bool { return masked[u] }) {
+		for _, u := range launcherUnits {
+			if running[u] {
+				launcher = append(launcher, u)
+			}
+		}
+	}
+	if len(launcher) > 1 {
+		steps = append(steps, launcher)
+	}
+	if running[SystemdUnit] {
+		steps = append(steps, []string{"start", SystemdUnit})
+	}
+	return s.sequence(ctx, steps...)
+}
+
+// systemdRunning are the ActiveState values of a unit Upgrade restarts:
+// activating covers a start in progress and a unit waiting to restart after
+// a crash (SubState auto-restart). deactivating is a stop someone asked for.
+var systemdRunning = []string{"active", "activating", "reloading"}
+
+// unitStates reads the active and load state of the four units in one
+// systemctl show. A masked unit is never reported running, since systemctl
+// refuses to start or restart it.
+func (s systemd) unitStates(ctx context.Context) (running, masked map[string]bool, err error) {
+	names := []string{SystemdUnit, SystemdLauncherSocket, SystemdStatusSocket, SystemdLauncherService}
+	out, err := s.run(ctx, s.systemctl, append([]string{"show", "-p", "Id,ActiveState,LoadState"}, names...)...)
+	if err != nil {
+		return nil, nil, err
+	}
+	running, masked = map[string]bool{}, map[string]bool{}
+	seen := 0
+	for block := range strings.SplitSeq(strings.TrimSpace(out), "\n\n") {
+		id, state, load := "", "", ""
+		for line := range strings.SplitSeq(block, "\n") {
+			key, value, _ := strings.Cut(strings.TrimSpace(line), "=")
+			switch key {
+			case "Id":
+				id = value
+			case "ActiveState":
+				state = value
+			case "LoadState":
+				load = value
+			}
+		}
+		if !slices.Contains(names, id) || state == "" || load == "" {
+			return nil, nil, errManager.With(nil, fmt.Sprintf("systemctl show: unexpected block %q", block))
+		}
+		masked[id] = load == "masked"
+		running[id] = !masked[id] && slices.Contains(systemdRunning, state)
+		seen++
+	}
+	if seen != len(names) {
+		return nil, nil, errManager.With(nil, fmt.Sprintf("systemctl show: %d unit blocks, want %d", seen, len(names)))
+	}
+	return running, masked, nil
 }
 
 func (s systemd) Restart(ctx context.Context) error {

@@ -86,8 +86,7 @@ func parametersKey(name string) string {
 	return `SYSTEM\CurrentControlSet\Services\` + name + `\Parameters`
 }
 
-// managedBy returns the ManagedBy value of service name, "" when it has
-// none.
+// managedBy returns the ManagedBy value of service name, "" when it has none.
 func managedBy(name string) (string, error) {
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, parametersKey(name), registry.QUERY_VALUE)
 	if errors.Is(err, registry.ErrNotExist) {
@@ -263,8 +262,7 @@ func (c scm) MainPID(context.Context) (int, error) {
 	return pid, err
 }
 
-// registerEventSource registers name as an Event Log source unless it is
-// registered already.
+// registerEventSource registers name as an Event Log source unless it already is.
 func registerEventSource(name string) error {
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\EventLog\Application\`+name, registry.QUERY_VALUE)
 	if err == nil {
@@ -336,9 +334,8 @@ type serviceDef struct {
 	exe                                 string
 	args                                []string
 	privileges                          []string
-	// preshutdown, when non-zero, is the preshutdown timeout. Only the agent
-	// has one: it ends its sessions during preshutdown, before the launcher
-	// gets SERVICE_CONTROL_SHUTDOWN.
+	// preshutdown, when non-zero, is the preshutdown timeout. Only the agent has
+	// one: it ends its sessions before the launcher gets SERVICE_CONTROL_SHUTDOWN.
 	preshutdown time.Duration
 }
 
@@ -486,6 +483,10 @@ func (c scm) Restart(ctx context.Context) error {
 		return restart(ctx, WindowsName, scmService{s})
 	})
 }
+
+// Upgrade is the installer's: its transaction re-registers and restarts the
+// services (localport system apply).
+func (c scm) Upgrade(context.Context, string) error { return ErrUnsupported }
 
 // Uninstall stops and deletes the device service and then the launcher service,
 // and removes their Event Log sources, also when a service is already gone. It
@@ -744,8 +745,7 @@ func runUnderSCM(name, version string, serve func(ctx context.Context, running f
 		return false, nil
 	}
 	h := &scmHandler{name: name, serve: serve, paramChange: paramChange, preshutdown: name == WindowsName}
-	// Without the Event Log the service still runs; the manager records its
-	// exit code.
+	// Without the Event Log the service still runs; the manager records its exit code.
 	warn, report := func(string) {}, func(string) {}
 	if elog, err := eventlog.Open(name); err == nil {
 		defer elog.Close()
@@ -782,8 +782,7 @@ func notifyParamChange() {
 	}
 }
 
-// exitCode is the service-specific exit code for err: an ExitError's Code,
-// else 1.
+// exitCode is the service-specific exit code for err: an ExitError's Code, else 1.
 func exitCode(err error) uint32 {
 	var exitErr *ExitError
 	if errors.As(err, &exitErr) && exitErr.Code > 0 {

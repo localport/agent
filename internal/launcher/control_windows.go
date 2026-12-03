@@ -47,10 +47,10 @@ func ListenControl() (*ControlListener, error) {
 }
 
 // Serve answers control requests until ctx ends or the listener is closed,
-// calling reload for each one (answerControl). The pipe's DACL admits only
-// SYSTEM and elevated Administrators. Requests are served one at a time, each
-// bounded by controlTimeout.
-func (l *ControlListener) Serve(ctx context.Context, reload func() bool, logf func(format string, args ...any)) {
+// calling the handler in reqs for each one (answerControl). The pipe's DACL
+// admits only SYSTEM and elevated Administrators. Requests are served one at
+// a time, each bounded by controlTimeout.
+func (l *ControlListener) Serve(ctx context.Context, reqs ControlRequests, logf func(format string, args ...any)) {
 	stop := context.AfterFunc(ctx, func() { _ = l.pl.Close() })
 	defer stop()
 	var delay time.Duration
@@ -70,7 +70,7 @@ func (l *ControlListener) Serve(ctx context.Context, reload func() bool, logf fu
 			continue
 		}
 		delay = 0
-		if err := answerControl(conn, reload); err != nil {
+		if err := answerControl(conn, reqs); err != nil {
 			logf("control endpoint: %v", err)
 		}
 		_ = conn.Close()
@@ -83,8 +83,25 @@ func (l *ControlListener) Close() error { return l.pl.Close() }
 // RequestReload asks the foreground run serving the control pipe to reload
 // its config, after checking the pipe's owner and DACL (checkAdminPipe). It
 // returns ErrRunStarting while the run has not yet read the config, and
-// ErrNoForegroundRun when no run serves it.
+// ErrNoForegroundRun when no run serves it or the run closes the pipe before
+// it answers (it exited, or it does not know the request).
 func RequestReload(ctx context.Context) error {
+	return requestControl(ctx, controlReload)
+}
+
+// RequestUpgrade sends the upgrade request naming installed with
+// RequestReload's checks and errors. A Windows run answers ErrOtherBinary to
+// any upgrade request: a running localport.exe cannot be replaced, and its
+// installer stops and restarts it.
+func RequestUpgrade(ctx context.Context, installed string) error {
+	id, err := StatFileID(installed)
+	if err != nil {
+		return err
+	}
+	return requestControl(ctx, upgradeRequest(id))
+}
+
+func requestControl(ctx context.Context, req string) error {
 	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
 	defer cancel()
 	conn, err := openControlPipe(ctx)
@@ -94,7 +111,7 @@ func RequestReload(ctx context.Context) error {
 	defer conn.Close()
 	// The run creates the pipe right after it takes run.lock and answers while
 	// it starts, so no wait covers a start.
-	return askReload(conn, controlTimeout)
+	return askControl(conn, req, controlTimeout)
 }
 
 // openControlPipe opens the control pipe at identification level, retrying

@@ -413,7 +413,7 @@ func TestPrivilegedForegroundUpServesTheWholeConfig(t *testing.T) {
 	t.Cleanup(func() { openRunControl = prevOpen })
 	opened, heldAtOpen, stopped := 0, false, false
 	reloads := reloadSource(func() (<-chan os.Signal, func()) { return nil, func() {} })
-	openRunControl = func() (reloadSource, func(), error) {
+	openRunControl = func(*runStop) (reloadSource, func(), error) {
 		opened++
 		_, err := config.LockRun(file, 0)
 		heldAtOpen = errors.Is(err, config.ErrRunLocked)

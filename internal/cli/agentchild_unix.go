@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/localport/agent/internal/childproc"
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/launcher"
@@ -41,11 +42,10 @@ func runAsAgentAccountWith(args []string, stdin io.Reader, stdout io.Writer, ext
 	if err != nil {
 		return err
 	}
-	exe, err := service.Executable()
+	cmd, err := selfAgentChildCmd(acct, args)
 	if err != nil {
 		return err
 	}
-	cmd := agentChildCmd(exe, acct, args)
 	cmd.ExtraFiles = extra
 	err = runRelayed(cmd, stdin, stdout, os.Stderr, signal.Ignored(syscall.SIGHUP), stop)
 	var exitErr *exec.ExitError
@@ -60,6 +60,16 @@ func runAsAgentAccountWith(args []string, stdin io.Reader, stdout io.Writer, ext
 		return errcode.New(errcode.AgentChildStart).With(err, "")
 	}
 	return err
+}
+
+// selfAgentChildCmd builds the child from this process's own image, so it runs
+// root's release even after an upgrade replaced the binary on disk.
+func selfAgentChildCmd(acct service.Account, args []string) (*exec.Cmd, error) {
+	exe, err := childproc.Self()
+	if err != nil {
+		return nil, errcode.New(errcode.ExecutableUnknown).With(err, "")
+	}
+	return agentChildCmd(exe, acct, args), nil
 }
 
 // agentChildCmd runs exe as the agent account (its uid, gid and only group)
@@ -228,25 +238,20 @@ var openControl = func() (controlEndpoint, error) {
 	return sock, nil
 }
 
-// runHeldAsAgent runs the foreground run args as the agent account under
-// lock, the run lock descriptor this process holds (config.LockRunFile: the
-// device config directory), with socket activation of the
-// control endpoint ctl: it stops answering on ctl and passes the listening
-// socket and a duplicate of lock as the child's descriptors controlSocketFD
-// and runLockFD, closing its own copies once the child starts. A client that
-// connects before the child accepts waits in the backlog. The caller closes
-// ctl after the child exits, which removes the socket, and then releases
-// run.lock, so the path is never removed under another run.
+// runHeldAsAgent runs the foreground run args as the agent account while this
+// process holds run.lock (lock). It first starts launcherPath as the run's
+// own session launcher, so no installed launcher is needed. The child gets the
+// listening control socket, a duplicate of lock and the launcher broker's
+// child end as controlSocketFD, runLockFD and monitorBrokerFD; clients that
+// connect before it accepts wait in the backlog.
 //
-// The run's root side is launcherPath, the checked session launcher
-// (runLauncherExecutable), started first as the run's own launcher: it opens
-// the system store, holds the keys, admits the connections and starts the
-// helpers, and serves the child through a broker whose child end this
-// process passes as the child's descriptor monitorBrokerFD, so no installed
-// launcher is needed. The child's exit closes the broker, which ends the
-// launcher; a launcher that exits first stops the child and the run
-// (RunLauncherStopped).
+// The child's exit ends the launcher; a launcher that exits first stops the
+// child (RunLauncherStopped). The caller closes ctl and then releases
+// run.lock, so the socket is never removed under another run. A child that
+// stopped for an upgrade yields an *upgradeRestart once the launcher exited
+// cleanly; App.Run re-executes it after the release.
 func runHeldAsAgent(args []string, stdin io.Reader, stdout io.Writer, lock *os.File, ctl *startingControl, launcherPath string) error {
+	exe, exeErr := runExecutable()
 	fd, err := unix.FcntlInt(lock.Fd(), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return errcode.New(errcode.AgentChildStart).With(err, "pass run.lock")
@@ -265,5 +270,13 @@ func runHeldAsAgent(args []string, stdin io.Reader, stdout io.Writer, lock *os.F
 	}
 	ctl.stop()
 	err = runAgentWith(args, stdin, stdout, []*os.File{ctl.sock.File(), lockFile, child}, l.ended)
-	return errors.Join(err, l.wait())
+	launcherErr := l.wait()
+	var exit *service.ExitError
+	if launcherErr != nil || !errors.As(err, &exit) || exit.Code != upgradeExitStatus {
+		return errors.Join(err, launcherErr)
+	}
+	if exeErr != nil {
+		return errBinaryReplaced(exeErr, "")
+	}
+	return &upgradeRestart{exe: exe, argv: selfArgv(args)}
 }

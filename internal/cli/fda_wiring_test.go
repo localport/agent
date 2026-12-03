@@ -65,7 +65,7 @@ func TestDeviceFullDiskAccessFollowsTheLauncher(t *testing.T) {
 
 	r := &deviceRunner{parent: context.Background(), home: custodyHome(t, testHome(t, store)), logEvent: func(s string) { t.Log(s) }, fda: tunnel.NewFullDiskAccessState(), served: map[identity.Ref]*servedDevice{}}
 	d := config.LocalDevice{Identity: sessionsRef, Enable: []config.Capability{config.CapabilityTerminal}, Logins: []string{me.Username}}
-	spec, ok := r.build(d)
+	spec, ok := r.build(d, 0)
 	if !ok {
 		t.Fatal("build skipped the device")
 	}
@@ -100,7 +100,7 @@ func TestDeviceFullDiskAccessFollowsTheLauncher(t *testing.T) {
 
 	plainRef := identity.Ref{Team: sessionsRef.Team, Kind: identity.KindDevice, Identity: "tun12345.gw-02"}
 	storeDeviceCredential(t, store, plainRef, "eu")
-	plain, ok := r.build(config.LocalDevice{Identity: plainRef})
+	plain, ok := r.build(config.LocalDevice{Identity: plainRef}, 0)
 	if !ok {
 		t.Fatal("build skipped the device without logins")
 	}

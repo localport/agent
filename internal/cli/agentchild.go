@@ -87,7 +87,7 @@ func runAgentChild(app *App, args []string) error {
 	if args[0] == "set-pins" {
 		return runSetPinsChild(args[1:])
 	}
-	return app.Run(args)
+	return app.dispatch(args)
 }
 
 // runSetPinsChild forgets the desktop server keys of a device in the system

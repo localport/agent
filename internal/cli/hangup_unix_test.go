@@ -20,8 +20,7 @@ import (
 	"github.com/localport/agent/internal/service"
 )
 
-// The roles of the test binary re-executed by
-// TestHangupSafeCommandsRunToTheEnd.
+// Roles of the test binary TestHangupSafeCommandsRunToTheEnd re-executes.
 const (
 	hangupRoleEnv    = "LOCALPORT_TEST_HANGUP_ROLE"
 	hangupOutcomeEnv = "LOCALPORT_TEST_HANGUP_OUTCOME"
@@ -30,9 +29,8 @@ const (
 	hangupHelperRun  = "-test.run=^TestHangupSafeHelper$"
 )
 
-// hangupManagerProcess is a service.Manager whose Install, Restart and
-// Uninstall run the test binary as the service manager command, as execRun
-// runs systemctl.
+// hangupManagerProcess is a service.Manager whose changes run the test binary
+// as the service manager command, as execRun runs systemctl.
 type hangupManagerProcess struct{ fakeManager }
 
 func (hangupManagerProcess) run(ctx context.Context) error {
@@ -45,16 +43,16 @@ func (hangupManagerProcess) run(ctx context.Context) error {
 }
 
 func (m *hangupManagerProcess) Install(ctx context.Context, _ string) error { return m.run(ctx) }
+func (m *hangupManagerProcess) Upgrade(ctx context.Context, _ string) error { return m.run(ctx) }
 func (m *hangupManagerProcess) Restart(ctx context.Context) error           { return m.run(ctx) }
 func (m *hangupManagerProcess) Reload(ctx context.Context) error            { return m.run(ctx) }
 func (m *hangupManagerProcess) Uninstall(ctx context.Context) error         { return m.run(ctx) }
 
 // TestHangupSafeHelper is the re-executed test binary. As the command it runs
 // set, service install, service uninstall or up as root against
-// hangupManagerProcess with the production dispositions, and writes the
+// hangupManagerProcess with the production dispositions and writes the
 // outcome line to a file. As the service manager it hangs up its process
-// group, command included, as the end of a terminal session does, and
-// succeeds.
+// group, command included, as a closing terminal does, then succeeds.
 func TestHangupSafeHelper(t *testing.T) {
 	switch os.Getenv(hangupRoleEnv) {
 	case hangupCommand:
@@ -112,12 +110,11 @@ func hungUpTerminal(t *testing.T) *os.File {
 	return slave
 }
 
-// service install, service uninstall and a privileged up, run from
-// a terminal session whose hangup reaches them and their service manager
-// command while it runs, and with their stdout and stderr gone, run to the
-// end and log that they completed. The up record names no argument. A
-// closed stdout at exec needs no case: the Go runtime opens /dev/null on a
-// closed fd 0, 1 or 2 at startup (runtime.checkfds).
+// service install, service uninstall and a privileged up run to the end and
+// log that they completed despite a terminal hangup that reaches them and
+// their service manager command, with their stdout and stderr gone. The up
+// record names no argument. A stdout closed at exec needs no case: the Go runtime
+// opens /dev/null on a closed fd 0, 1 or 2 at startup (runtime.checkfds).
 func TestHangupSafeCommandsRunToTheEnd(t *testing.T) {
 	for args, want := range map[string]string{
 		"service install":           "localport service install: completed",

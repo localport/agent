@@ -57,8 +57,8 @@ func (o openrc) paths() []string {
 	return []string{o.script(OpenRCLauncherService), o.script(OpenRCService)}
 }
 
-// Check refuses an init script without the ManagedBy marker. OpenRC loads a service only
-// from its script in /etc/init.d, so the file is the whole definition.
+// Check refuses an init script without the ManagedBy marker. The script is
+// the whole service definition, so nothing else needs checking.
 func (o openrc) Check() ([]string, error) { return nil, checkOwned(scriptMarker, o.paths()...) }
 
 func (o openrc) Installed() (bool, error) { return owned(o.script(OpenRCService), scriptMarker) }
@@ -126,6 +126,74 @@ func (o openrc) Install(ctx context.Context, exe string) error {
 		}
 	}
 	return nil
+}
+
+// Upgrade writes both scripts for exe and restarts the services that were
+// started before it: the agent stops, the launcher restarts, the agent starts.
+// The runlevels are left as they are.
+func (o openrc) Upgrade(ctx context.Context, exe string) error {
+	if err := checkOwned(scriptMarker, o.paths()...); err != nil {
+		return err
+	}
+	session, err := sessionExecutable(exe)
+	if err != nil {
+		return err
+	}
+	scripts, err := openrcScripts(exe, session)
+	if err != nil {
+		return err
+	}
+	acct, err := o.account()
+	if err != nil {
+		return err
+	}
+	agentRunning, err := o.started(ctx, OpenRCService)
+	if err != nil {
+		return err
+	}
+	launcherRunning, err := o.started(ctx, OpenRCLauncherService)
+	if err != nil {
+		return err
+	}
+	if err := prepareLogDir(o.logDir, acct); err != nil {
+		return err
+	}
+	for _, name := range []string{OpenRCLauncherService, OpenRCService} {
+		if err := writeOwnedMode(o.script(name), scriptMarker, scripts[name], 0o755); err != nil {
+			return err
+		}
+	}
+	var steps [][]string
+	if agentRunning {
+		steps = append(steps, []string{OpenRCService, "stop"})
+	}
+	if launcherRunning {
+		steps = append(steps, []string{OpenRCLauncherService, "restart"})
+	}
+	if agentRunning {
+		steps = append(steps, []string{OpenRCService, "start"})
+	}
+	for _, args := range steps {
+		if _, err := o.run(ctx, o.rcService, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// started reports whether name is started, counting a crashed service that
+// supervise-daemon respawns. A failed status outside openrcNotRunning is an error.
+func (o openrc) started(ctx context.Context, name string) (bool, error) {
+	_, err := o.run(ctx, o.rcService, name, "status")
+	var cmdErr *CommandError
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.As(err, &cmdErr) && slices.Contains(openrcNotRunning, cmdErr.ExitCode):
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 func (o openrc) Restart(ctx context.Context) error {

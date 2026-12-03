@@ -15,7 +15,7 @@ import (
 // holds its connection until it exits. After p's Close, a start naming one of
 // its contexts is refused CodeContextUnknown.
 func (p *InProcess) ServeStarts(s *Server) Client {
-	s.slots = make(chan struct{}, maxHelpers)
+	s.readyStarts()
 	s.monitor = p.svc
 	return Client{connect: func(context.Context) (*net.UnixConn, error) {
 		served, agent, err := s.brokerPair()

@@ -1868,6 +1868,14 @@ or a closed build descriptor, an invalid host PAM service name, or a failed
 exec of the loader refuses the start `host_login_unavailable`. The probe answers `pam` or
 `no_pam` for the host, so `session_auth` describes the host.
 
+Every Linux launcher starts its helper from its own image (`/proc/self/exe`),
+so an upgrade that replaces the files leaves running launchers consistent.
+macOS has no equivalent: a launcher records its helper file's device and
+inode when it begins serving and refuses a helper start `binary_replaced`
+(agent side AG180; the client reads `kind_unavailable`) once another file is
+at that path, until the upgrade step or the foreground run's re-exec restarts
+it on the new release.
+
 ## Native SSH clients (`localport ssh`)
 
 The CLI reaches a device's SSH server with the system OpenSSH client and a

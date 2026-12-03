@@ -25,6 +25,8 @@ const (
 	LaunchdAppPath = "/Library/Application Support/Localport/" + AppName
 	// AppBundleID is the bundle's CFBundleIdentifier and code signing identifier.
 	AppBundleID = "io.localport.session"
+	// CLIIdentifier is the CLI's code signing identifier (scripts/release/macos-sign.sh).
+	CLIIdentifier = "io.localport.localport"
 	// appExecutable is the launcher inside a bundle.
 	appExecutable = "Contents/MacOS/localport-session"
 	codesignPath  = "/usr/bin/codesign"
@@ -58,10 +60,12 @@ func (l launchd) CheckApp(ctx context.Context, exe string) error { return l.app.
 // executable is the launcher inside the installed bundle.
 func (a sessionApp) executable() string { return filepath.Join(a.path, appExecutable) }
 
-// appRequirement is the code requirement a bundle must meet: the bundle
-// identifier and, for a release build, the release certificate as leaf.
-func appRequirement(certSHA1 string) (string, error) {
-	req := `identifier "` + AppBundleID + `"`
+// codeRequirement is the code requirement a Localport file signed as
+// identifier must meet: that code signing identifier and, for a release
+// build, the release certificate as leaf. The session app is signed as
+// AppBundleID, the CLI as CLIIdentifier.
+func codeRequirement(identifier, certSHA1 string) (string, error) {
+	req := `identifier "` + identifier + `"`
 	if certSHA1 == "" {
 		return req, nil
 	}
@@ -193,8 +197,8 @@ var openInstallLock = security.OpenLockFile
 
 // lockInstall takes the install lock in dir without waiting; a held lock is
 // errInstallBusy. uninstall unlinks the lock file while holding it, so a lock
-// taken on a file no longer at path is dropped and taken again, and a missing
-// dir means an uninstall removed it: busy.
+// taken on an unlinked file is dropped and taken again, and a missing dir means
+// an uninstall removed it: busy.
 func lockInstall(dir string) (unlock func(), err error) {
 	path := filepath.Join(dir, installLockName)
 	busy := errInstallBusy.With(nil, "run it again once the other one finishes")

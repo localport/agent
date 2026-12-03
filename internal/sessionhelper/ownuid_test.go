@@ -46,15 +46,22 @@ type ownUIDSession struct {
 // and waits for the helper.
 func startOwnUID(t *testing.T, req launcher.HelperRequest) ownUIDSession {
 	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return startOwnUIDFrom(t, exe, req, func() {})
+}
+
+// startOwnUIDFrom is startOwnUID for the binary at exe; started runs once the
+// helper process is started, before it reads req.
+func startOwnUIDFrom(t *testing.T, exe string, req launcher.HelperRequest, started func()) ownUIDSession {
+	t.Helper()
 	agentEnd, helperEnd, err := launcher.SocketPair()
 	if err != nil {
 		t.Fatal(err)
 	}
 	ours, theirs, err := launcher.SocketPair()
-	if err != nil {
-		t.Fatal(err)
-	}
-	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,6 +79,7 @@ func startOwnUID(t *testing.T, req launcher.HelperRequest) ownUIDSession {
 		_ = cmd.Wait()
 		kill.Stop()
 	})
+	started()
 	if err := launcher.WriteHelperRequest(ours, req); err != nil {
 		t.Fatal(err)
 	}

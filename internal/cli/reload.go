@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"sync"
@@ -30,6 +31,13 @@ const reloadSessionWait = 5 * time.Second
 // tests replace it.
 var endSessionsForReload = (*session.Server).ShutdownConfigChanged
 
+// buildDeviceSpec is deviceSpec; tests replace it.
+var buildDeviceSpec = deviceSpec
+
+// retryAfter schedules a device retry (deviceRunner.after) and returns its
+// stop; tests replace it.
+var retryAfter = func(d time.Duration, f func()) (stop func() bool) { return time.AfterFunc(d, f).Stop }
+
 // servedDevice is the run's state for one configured device.
 type servedDevice struct {
 	local config.LocalDevice
@@ -42,12 +50,16 @@ type servedDevice struct {
 	removed bool
 	parked  bool
 	code    string
+	// launcherWait marks an entry whose credential read found no session
+	// launcher, which starts after the agent or restarts; retry builds it again.
+	launcherWait  bool
+	launcherWaits int
 	// removals counts the consecutive removal refusals of this entry with no
 	// registration between them; it sets the next retry's delay. registered
 	// is set once this run of the device registered with its edge.
 	removals   int
 	registered atomic.Bool
-	// retry stops the pending registration retry of a removed device.
+	// retry stops the pending retry of a removed or launcher-waiting device.
 	retry    func() bool
 	sessions *session.Server
 	lock     *session.SessionsLock
@@ -115,8 +127,8 @@ type deviceRunner struct {
 }
 
 // deviceEnd is a device tunnel's end, a removal refusal from its renewal or
-// key refresh loop (tunnel nil), or the registration retry of retry, a
-// removed device.
+// key refresh loop (tunnel nil), or the retry of retry, a removed or
+// launcher-waiting device.
 type deviceEnd struct {
 	identifier string
 	tunnel     *tunnel.Tunnel
@@ -124,9 +136,10 @@ type deviceEnd struct {
 	retry      *servedDevice
 }
 
-// build makes the runtime spec of d and its served state. A device that
-// cannot start is logged and skipped (ok false).
-func (r *deviceRunner) build(d config.LocalDevice) (spec config.DeviceSpec, ok bool) {
+// build returns the runtime spec of d and records its served state. A device
+// that cannot start is logged and skipped (ok false); one whose credential read
+// found no launcher waits for it. waits counts the earlier launcher waits.
+func (r *deviceRunner) build(d config.LocalDevice, waits int) (spec config.DeviceSpec, ok bool) {
 	if d.Paused {
 		r.served[d.Identity] = &servedDevice{local: d, paused: true}
 		r.publish(d.Identity, status.StatePaused, "")
@@ -138,7 +151,11 @@ func (r *deviceRunner) build(d config.LocalDevice) (spec config.DeviceSpec, ok b
 		r.fda.Set(r.probe.fullDiskAccess)
 	}
 	device := identity.NewHeldDevice(r.home.custody.link, d.Identity)
-	spec, err := deviceSpec(device, d, r.probe, r.logEvent)
+	spec, err := buildDeviceSpec(device, d, r.probe, r.logEvent)
+	if errors.Is(err, launcher.ErrUnavailable) {
+		r.waitForLauncher(d, waits, err)
+		return config.DeviceSpec{}, false
+	}
 	if err != nil {
 		// err names the device.
 		fmt.Fprintf(os.Stderr, "  skipped: %v\n", err)
@@ -191,8 +208,8 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 	waitCtx, cancelWait := context.WithTimeout(ctx, reloadSessionWait)
 	var draining sync.WaitGroup
 	for ref, s := range r.served {
-		// A parked or removed device is retried at once.
-		if d, ok := next[ref]; ok && d.Equal(s.local) && !s.parked && !s.removed {
+		// A parked, removed or launcher-waiting device is retried at once.
+		if d, ok := next[ref]; ok && d.Equal(s.local) && !s.parked && !s.removed && !s.launcherWait {
 			continue
 		}
 		if s.sessions != nil {
@@ -230,7 +247,7 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 		}
 		specs := make([]config.DeviceSpec, 0, len(added))
 		for _, d := range added {
-			spec, ok := r.build(d)
+			spec, ok := r.build(d, 0)
 			if !ok {
 				continue
 			}
@@ -320,12 +337,12 @@ func (r *deviceRunner) handleEnds(a *agent.Agent) {
 func (r *deviceRunner) handleEnd(a *agent.Agent, ev deviceEnd) {
 	ref, s := r.servedByIdentifier(ev.identifier)
 	if ev.retry != nil {
-		if s == ev.retry && s.removed {
-			r.retryRemoved(a, ref, s)
+		if s == ev.retry && (s.removed || s.launcherWait) {
+			r.retryEntry(a, ref, s)
 		}
 		return
 	}
-	if s == nil || s.paused || s.removed || s.parked {
+	if s == nil || s.paused || s.removed || s.parked || s.launcherWait {
 		return
 	}
 	current := deviceTunnel(a.Tunnels(), ev.identifier)
@@ -359,14 +376,17 @@ func (r *deviceRunner) handleEnd(a *agent.Agent, ev deviceEnd) {
 	}
 }
 
-// retryRemoved builds removed device s again and starts it, carrying its
-// removal count into the new run.
-func (r *deviceRunner) retryRemoved(a *agent.Agent, ref identity.Ref, s *servedDevice) {
+// retryEntry builds removed or launcher-waiting device s again and starts it,
+// carrying its removal count into the new run. A build that waits for the
+// launcher again counts one more wait.
+func (r *deviceRunner) retryEntry(a *agent.Agent, ref identity.Ref, s *servedDevice) {
 	s.end()
 	delete(r.served, ref)
-	r.logEvent(fmt.Sprintf("device %s: retrying its registration after %s", ref, s.code))
+	if s.removed {
+		r.logEvent(fmt.Sprintf("device %s: retrying its registration after %s", ref, s.code))
+	}
 	_, err := a.Apply(nil, func() []config.DeviceSpec {
-		spec, ok := r.build(s.local)
+		spec, ok := r.build(s.local, s.launcherWaits)
 		if !ok {
 			return nil
 		}
@@ -377,6 +397,40 @@ func (r *deviceRunner) retryRemoved(a *agent.Agent, ref identity.Ref, s *servedD
 	})
 	if err != nil {
 		r.logEvent(fmt.Sprintf("device %s: %v", ref, err))
+	}
+}
+
+// launcherRetryFirst and launcherRetryMax bound the delay before a device
+// whose credential read found no launcher is built again: 1 s doubling to
+// 30 s, each delay in its upper quarter.
+const (
+	launcherRetryFirst = time.Second
+	launcherRetryMax   = 30 * time.Second
+)
+
+// launcherRetryDelay is the delay before launcher wait attempt (0-based).
+func launcherRetryDelay(attempt int) time.Duration {
+	d := launcherRetryMax
+	if attempt < 5 {
+		d = min(launcherRetryFirst<<attempt, launcherRetryMax)
+	}
+	return d - rand.N(d/4)
+}
+
+// waitForLauncher records d as waiting for the launcher, publishes it and
+// schedules its retry, which a reload or the run's end cancels. err is the
+// failed credential read and names the device; waits counts earlier waits.
+func (r *deviceRunner) waitForLauncher(d config.LocalDevice, waits int, err error) {
+	delay := launcherRetryDelay(waits)
+	s := &servedDevice{local: d, launcherWait: true, launcherWaits: waits + 1}
+	s.retry = r.after(delay, func() { r.queueEnd(deviceEnd{identifier: d.Identity.Identity, retry: s}) })
+	r.served[d.Identity] = s
+	if waits == 0 {
+		r.logEvent(fmt.Sprintf("%v; waiting for the session launcher, retrying in %v", err, delay.Round(time.Second)))
+	}
+	if r.board != nil {
+		retry := time.Now().Add(delay).UTC()
+		r.board.Set(status.Device{Identity: d.Identity.Identity, State: status.StateWaiting, Since: time.Now().UTC(), NextRetry: &retry})
 	}
 }
 
@@ -469,20 +523,43 @@ func (c *controlReloads) subscribe() (<-chan os.Signal, func()) {
 	return c.sig, func() {}
 }
 
-// serveControl serves ctl until stop, which then closes it, with the requests
-// delivered on the returned source (controlReloads).
-func serveControl(ctl *launcher.ControlListener) (reloads reloadSource, stop func()) {
+// serveControl serves ctl until stop, which then closes it, with the reload
+// requests delivered on the returned source (controlReloads). An upgrade
+// request naming the file at run's executable path triggers run's restart
+// (runStop.upgrade) once the run has subscribed; before that it is answered
+// that the run is starting, like a reload. One naming another file, or any
+// one where runs do not restart on upgrades (Windows), is answered that the
+// run runs another binary, and the run keeps serving.
+func serveControl(ctl *launcher.ControlListener, run *runStop) (reloads reloadSource, stop func()) {
 	r := newControlReloads()
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		ctl.Serve(ctx, r.request, logEventf)
+		ctl.Serve(ctx, controlRequests(r, run), logEventf)
 	}()
 	return r.subscribe, func() {
 		cancel()
 		<-served
 		_ = ctl.Close()
+	}
+}
+
+// controlRequests are serveControl's handlers: reloads queued on r, and
+// upgrades of run's own file that trigger run once r is subscribed.
+func controlRequests(r *controlReloads, run *runStop) launcher.ControlRequests {
+	return launcher.ControlRequests{
+		Reload: r.request,
+		Upgrade: func(installed launcher.FileID) launcher.UpgradeAnswer {
+			if !upgradeRestarts || !run.runsFrom(installed) {
+				return launcher.UpgradeOtherBinary
+			}
+			if !r.subscribed.Load() {
+				return launcher.UpgradeStarting
+			}
+			run.upgrade()
+			return launcher.UpgradeQueued
+		},
 	}
 }
 

@@ -686,7 +686,7 @@ func TestExecRunReturnsTypedErrors(t *testing.T) {
 	}
 }
 
-// Check refuses a fragment other than ours, a /dev/null mask included, and
+// Check refuses a fragment other than ours, a mask included, and
 // accepts and returns drop-ins: a type-level service.d/ file and a
 // systemctl edit override in the unit's own .d/ directory.
 func TestSystemdCheckRefusesAForeignFragmentAndListsDropIns(t *testing.T) {
@@ -695,22 +695,22 @@ func TestSystemdCheckRefusesAForeignFragmentAndListsDropIns(t *testing.T) {
 	typeLevel := "/usr/lib/systemd/system/service.d/10-timeout-abort.conf"
 	own := "/etc/systemd/system/" + SystemdUnit + ".d/override.conf"
 	for _, c := range []struct {
-		name, out string
-		foreign   bool
-		dropIns   []string
+		name, out       string
+		foreign, masked bool
+		dropIns         []string
 	}{
 		{name: "unknown unit", out: "FragmentPath=\nDropInPaths=\n"},
 		{name: "our unit", out: "FragmentPath=" + unitPath + "\nDropInPaths=\n"},
 		{name: "another fragment", out: "FragmentPath=/lib/systemd/system/" + SystemdUnit + "\nDropInPaths=\n", foreign: true},
-		{name: "masked", out: "FragmentPath=/dev/null\nDropInPaths=\n", foreign: true},
+		{name: "masked", out: "FragmentPath=/dev/null\nDropInPaths=" + own + "\n", foreign: true, masked: true, dropIns: []string{own}},
 		{name: "a type-level drop-in", out: "FragmentPath=" + unitPath + "\nDropInPaths=" + typeLevel + "\n", dropIns: []string{typeLevel}},
 		{name: "an own-directory drop-in", out: "FragmentPath=\nDropInPaths=" + typeLevel + " " + own + "\n", dropIns: []string{typeLevel, own}},
 	} {
 		r := &recorder{out: map[string]string{show: c.out}}
 		s := systemd{unitPath: unitPath, systemctl: "systemctl", run: r.run}
 		dropIns, err := s.Check()
-		if c.foreign != errors.Is(err, ErrForeignUnit) || (!c.foreign && err != nil) {
-			t.Errorf("%s: Check = %v, foreign %v", c.name, err, c.foreign)
+		if c.foreign != errors.Is(err, ErrForeignUnit) || (!c.foreign && err != nil) || c.masked != errors.Is(err, ErrMaskedUnit) {
+			t.Errorf("%s: Check = %v, want foreign %v, masked %v", c.name, err, c.foreign, c.masked)
 		}
 		if !slices.Equal(dropIns, c.dropIns) {
 			t.Errorf("%s: drop-ins = %q, want %q", c.name, dropIns, c.dropIns)
@@ -718,8 +718,16 @@ func TestSystemdCheckRefusesAForeignFragmentAndListsDropIns(t *testing.T) {
 	}
 	// The launcher units are checked the same way.
 	r := &recorder{out: map[string]string{"systemctl show -p FragmentPath,DropInPaths " + SystemdLauncherSocket: "FragmentPath=/dev/null\n"}}
-	if _, err := (systemd{unitPath: unitPath, systemctl: "systemctl", run: r.run}).Check(); !errors.Is(err, ErrForeignUnit) {
-		t.Errorf("masked launcher socket: Check = %v, want ErrForeignUnit", err)
+	if _, err := (systemd{unitPath: unitPath, systemctl: "systemctl", run: r.run}).Check(); !errors.Is(err, ErrForeignUnit) || !errors.Is(err, ErrMaskedUnit) {
+		t.Errorf("masked launcher socket: Check = %v, want ErrForeignUnit caused by ErrMaskedUnit", err)
+	}
+	// A foreign fragment is refused as foreign, not as masked, even after a masked unit.
+	r = &recorder{out: map[string]string{
+		"systemctl show -p FragmentPath,DropInPaths " + SystemdUnit:           "FragmentPath=/dev/null\n",
+		"systemctl show -p FragmentPath,DropInPaths " + SystemdLauncherSocket: "FragmentPath=/lib/systemd/system/" + SystemdLauncherSocket + "\n",
+	}}
+	if _, err := (systemd{unitPath: unitPath, systemctl: "systemctl", run: r.run}).Check(); !errors.Is(err, ErrForeignUnit) || errors.Is(err, ErrMaskedUnit) {
+		t.Errorf("masked agent and foreign socket: Check = %v, want ErrForeignUnit without ErrMaskedUnit", err)
 	}
 }
 

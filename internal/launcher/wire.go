@@ -97,6 +97,11 @@ const (
 	// CodeNotAdmitted refuses a helper start whose kind, login or file access
 	// the connection's admitted certificate does not allow.
 	CodeNotAdmitted = "not_admitted"
+	// CodeBinaryReplaced refuses, on macOS, a helper start after an upgrade
+	// replaced the helper's file since the launcher started: the launcher
+	// restarts on the new release (the device service's upgrade step, or a
+	// foreground run's re-exec), and a retry then succeeds.
+	CodeBinaryReplaced = "binary_replaced"
 )
 
 // contextNameLen is the length of an admission's name (AdmitRequest): 16
@@ -483,11 +488,18 @@ func Refusal(code string) error { return &RefusalError{Code: code} }
 // release; errors.As still finds the RefusalError beside it.
 var ErrLauncherVersion = errcode.New(errcode.LauncherVersion)
 
+// ErrBinaryReplaced is the agent's error for a CodeBinaryReplaced refusal;
+// errors.As still finds the RefusalError beside it.
+var ErrBinaryReplaced = errcode.New(errcode.BinaryReplaced)
+
 // clientRefusal is the error a client returns for a refusal it read.
 func clientRefusal(code string, messages []string, fullDiskAccess string) error {
 	r := &RefusalError{Code: code, Messages: messages, FullDiskAccess: fullDiskAccess}
-	if code == CodeVersionMismatch {
+	switch code {
+	case CodeVersionMismatch:
 		return ErrLauncherVersion.With(r, "")
+	case CodeBinaryReplaced:
+		return ErrBinaryReplaced.With(r, "")
 	}
 	return r
 }

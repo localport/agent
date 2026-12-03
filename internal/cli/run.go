@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/localport/agent/internal/agent"
 	"github.com/localport/agent/internal/config"
@@ -30,8 +29,8 @@ import (
 )
 
 type runFlags struct {
-	noUI, system, asService *bool
-	logFile                 *string
+	noUI, noMux, system, asService *bool
+	logFile                        *string
 }
 
 // newRunFlags is run's flag set, shared by runRun and by root's check that a
@@ -40,6 +39,7 @@ func newRunFlags() (*flag.FlagSet, runFlags) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	return fs, runFlags{
 		noUI:      fs.Bool("noui", false, "disable the live view and emit plain logs (auto-enabled when stderr is not a TTY)"),
+		noMux:     fs.Bool("no-mux", false, "send each inbound connection over its own connection instead of multiplexing them; a device then serves no browser or CLI sessions; not for the device service or as root on Linux and macOS"),
 		system:    fs.Bool("system", false, "serve the machine-wide config and credentials (root or an elevated Administrator)"),
 		asService: fs.Bool("service", false, "run as the installed device service (implies --system)"),
 		logFile:   fs.String("log-file", "", "write stdout and stderr to this file and rotate it (launchd, OpenRC)"),
@@ -76,6 +76,11 @@ func runRun(version string, args []string) error {
 	if *system && !*asService && !asAgentChild && !privilegedProcess() {
 		return errcode.New(errcode.SystemRunNotPrivileged)
 	}
+	// As with up: the device service keeps the mux, and a root run serves
+	// devices enrolled as root, which --no-mux is not for.
+	if *f.noMux && (*asService || asAgentChild) {
+		return errcode.New(errcode.NoMuxAsRoot)
+	}
 	// The agent-host image refuses a container that cannot keep sessions
 	// apart from the agent; the agent child's root parent checked already.
 	if hostmode.Enabled() && !asAgentChild {
@@ -94,20 +99,19 @@ func runRun(version string, args []string) error {
 	// Under the Windows service control manager everything, config loading
 	// included, runs inside the manager's control loop.
 	if underSCM, err := service.RunUnderSCM(version, func(ctx context.Context, running func()) error {
-		return runEnrolledDevices(ctx, version, who, *asService, true, running)
+		return runEnrolledDevices(ctx, version, who, *asService, true, false, running)
 	}); underSCM || err != nil {
 		return err
 	}
-	return runEnrolledDevices(context.Background(), version, who, *asService, *noUI, func() {})
+	return runEnrolledDevices(context.Background(), version, who, *asService, *noUI, *f.noMux, func() {})
 }
 
-// runEnrolledDevices loads the local config and serves its devices. A
-// privileged process first re-checks that only root or Administrators can
-// replace its binary, then holds run.lock until it returns (see
-// holdRunLock) and serves the devices with serveHeldDevices; the config is
-// loaded only once the lock is held. running is called after the binary
-// check, before the run.lock wait.
-func runEnrolledDevices(ctx context.Context, version string, who invoker, asService, noUI bool, running func()) (retErr error) {
+// runEnrolledDevices serves the local config's devices while holding its
+// run.lock, loading the config only once the lock is held. A privileged
+// process first checks that only root or Administrators can replace its
+// binary. running is called before the run.lock wait. A foreground run stops
+// and re-executes on an upgrade trigger (runStop).
+func runEnrolledDevices(ctx context.Context, version string, who invoker, asService, noUI, noMux bool, running func()) (retErr error) {
 	file, err := who.localConfigFile()
 	if err != nil {
 		return err
@@ -130,7 +134,11 @@ func runEnrolledDevices(ctx context.Context, version string, who invoker, asServ
 			return err
 		}
 		defer home.custody.close()
-		return serveDevicesOn(ctx, version, home, cfg.Devices, noUI, false, nil, nil, nil)
+		run := newRunStop(ctx, nil)
+		defer watchOwnExecutable(run)()
+		return run.serve(func(ctx context.Context) error {
+			return serveDevicesOn(ctx, version, home, cfg.Devices, noUI, noMux, nil, nil, nil)
+		})
 	}
 	var release func() error
 	if asAgentChild && !asService {
@@ -143,23 +151,28 @@ func runEnrolledDevices(ctx context.Context, version string, who invoker, asServ
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, release()) }()
-	var reloads reloadSource
-	if !asService {
-		var stop func()
-		if reloads, stop, err = openRunControl(); err != nil {
-			return err
-		}
-		defer stop()
+	if asService {
+		return serveHeldDevices(ctx, version, who, file, true, noUI, noMux, nil)
 	}
-	return serveHeldDevices(ctx, version, who, file, asService, noUI, false, reloads)
+	// The decision to re-execute is made before the control endpoint closes
+	// and run.lock is released; the exec runs after both (App.Run).
+	run := newRunStop(ctx, nil)
+	reloads, stopControl, err := openRunControl(run)
+	if err != nil {
+		run.close()
+		return err
+	}
+	defer stopControl()
+	return run.serve(func(ctx context.Context) error {
+		return serveHeldDevices(ctx, version, who, file, false, noUI, noMux, reloads)
+	})
 }
 
-// openRunControl serves the control endpoint of a foreground run that holds
-// run.lock (serveControl), right after it takes the lock: a run root relays as
-// the agent account accepts on the socket root passed (runHeldAsAgent, socket
-// activation), any other opens the endpoint itself. stop closes it; the caller
-// calls stop before releasing run.lock. A variable so tests can replace it.
-var openRunControl = func() (reloads reloadSource, stop func(), err error) {
+// openRunControl serves the control endpoint of a foreground run right after
+// it takes run.lock: on the socket root passed for the agent child, otherwise
+// on one it opens. Upgrade requests go to run. The caller calls stop before
+// releasing run.lock. Tests replace it.
+var openRunControl = func(run *runStop) (reloads reloadSource, stop func(), err error) {
 	var ctl *launcher.ControlListener
 	if asAgentChild {
 		ctl, err = inheritedControl()
@@ -169,7 +182,7 @@ var openRunControl = func() (reloads reloadSource, stop func(), err error) {
 	if err != nil {
 		return nil, nil, controlEndpointFailed(err)
 	}
-	reloads, stop = serveControl(ctl)
+	reloads, stop = serveControl(ctl, run)
 	return reloads, stop, nil
 }
 
@@ -367,7 +380,7 @@ func serveDevicesOn(parent context.Context, version string, home deviceHome, dev
 	cfg := &config.Config{AgentVersion: version, NoMux: noMux}
 	var a *agent.Agent
 	runner := &deviceRunner{parent: parent, home: home, logEvent: logEvent, served: map[identity.Ref]*servedDevice{},
-		after:   func(d time.Duration, f func()) func() bool { return time.AfterFunc(d, f).Stop },
+		after:   retryAfter,
 		endWake: make(chan struct{}, 1), board: board, reloads: reloads, fda: tunnel.NewFullDiskAccessState()}
 	runner.configured.Store(&devices)
 	// The uploader runs only after a is set.
@@ -386,7 +399,7 @@ func serveDevicesOn(parent context.Context, version string, home deviceHome, dev
 		}
 	}()
 	for _, d := range devices {
-		if spec, ok := runner.build(d); ok {
+		if spec, ok := runner.build(d, 0); ok {
 			cfg.Devices = append(cfg.Devices, spec)
 		}
 	}
@@ -705,7 +718,7 @@ func deviceTunnel(tunnels []*tunnel.Tunnel, identifier string) *tunnel.Tunnel {
 }
 
 func usageRun() {
-	fmt.Fprint(os.Stderr, `Usage: localport run [--noui] [--system | --service] [--log-file PATH]
+	fmt.Fprint(os.Stderr, `Usage: localport run [--noui] [--no-mux] [--system | --service] [--log-file PATH]
 
   Run every device enrolled on this machine, as listed in the local config:
   /etc/localport-device/agent.yaml (Linux), /Library/Application Support/
@@ -722,6 +735,9 @@ func usageRun() {
 
 Flags:
   --noui      disable the live view and emit plain logs
+  --no-mux    send each inbound connection over its own connection; the
+              devices then serve no browser or CLI sessions. Refused with
+              --service and as root on Linux and macOS (AG157)
   --system    serve the machine-wide config and credentials; needs root or an
               elevated Administrator (AG159 otherwise)
   --service   run as the installed device service: implies --system, and

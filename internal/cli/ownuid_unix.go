@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 
+	"github.com/localport/agent/internal/childproc"
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/sessionhelper"
@@ -41,17 +42,28 @@ func RunOwnUID(args []string) int {
 // binary's OwnUIDCommand. Its devices then admit terminal, ssh and files
 // certificates only from their owner.
 func (c *deviceCustody) serveOwnSessions(file config.LocalConfigFile) error {
-	exe, err := os.Executable()
+	s, err := ownSessionServer(file)
 	if err != nil {
 		return err
 	}
-	c.starts = c.served.ServeStarts(&launcher.Server{
+	c.starts = c.served.ServeStarts(s)
+	c.ownerOnly = true
+	return nil
+}
+
+// ownSessionServer is the in-process launcher of serveOwnSessions. Its
+// helper is this process's image (childproc.Self), never the file now at
+// its path, which an upgrade may have replaced.
+func ownSessionServer(file config.LocalConfigFile) (*launcher.Server, error) {
+	exe, err := childproc.Self()
+	if err != nil {
+		return nil, err
+	}
+	return &launcher.Server{
 		LoadConfig: func() (*config.LocalConfig, error) { return config.LoadLocal(file) },
 		HelperPath: exe,
 		HelperArgs: []string{"localport", OwnUIDCommand, ownUIDHelperMode},
 		Probe:      func() launcher.Probe { return launcher.Probe{} },
 		Log:        logEventf,
-	})
-	c.ownerOnly = true
-	return nil
+	}, nil
 }

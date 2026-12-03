@@ -1,16 +1,14 @@
 // Package service installs, restarts and removes the fleet device service and
 // the session launcher beside it: systemd units, OpenRC or OpenWrt procd init
 // scripts on Linux, launchd daemons on macOS and Windows services. It is the
-// single source of their definitions and of the Windows Event Log source. The
-// device service definitions run `<binary> run --service` and the launcher
-// definitions run `<session binary> launcher`. Service managers run by
-// absolute path, never through PATH.
+// single source of their definitions and of the Windows Event Log source.
+// Device service definitions run `<binary> run --service` and launcher
+// definitions `<session binary> launcher`, by absolute path, never via PATH.
 //
-// A definition this package writes records ManagedBy: an exact marker line
-// in a unit file, plist or init script, and the ManagedBy value of the
-// service's Parameters registry key on Windows. An existing definition under
-// the same name without it belongs to someone else and is never overwritten
-// or removed (ErrForeignUnit).
+// A definition this package writes records ManagedBy: an exact marker line in
+// a unit file, plist or init script, or the ManagedBy value of the service's
+// Parameters registry key on Windows. A definition under the same name without
+// it is someone else's and is never overwritten or removed (ErrForeignUnit).
 package service
 
 import (
@@ -77,6 +75,16 @@ type Manager interface {
 	// Install writes the definition running exe, enables the service and
 	// starts it, or restarts it when it already runs.
 	Install(ctx context.Context, exe string) error
+	// Upgrade writes the definitions running exe and restarts only what ran
+	// before: the agent stops before the launcher restarts and starts again
+	// after it, so no session start is admitted across releases. Enablement
+	// and a stopped service are left as they were; each job's state is read
+	// before anything is written. Once stopped, the agent is started again
+	// whatever the later steps returned (it waits for a ready launcher), and
+	// the error joins every failure. After a failure the definitions for exe
+	// may be written and a launcher job stopped; the old binary is never
+	// restored. Windows returns ErrUnsupported: its installer owns upgrades.
+	Upgrade(ctx context.Context, exe string) error
 	// Restart restarts the installed service.
 	Restart(ctx context.Context) error
 	// Reload makes the running service re-read its config: SIGHUP on Linux
@@ -91,6 +99,10 @@ var (
 	// ErrForeignUnit refuses a definition under the device service's name
 	// that this package did not write.
 	ErrForeignUnit = errcode.New(errcode.ForeignUnit)
+	// ErrMaskedUnit is the cause of an ErrForeignUnit whose only foreign
+	// units are masked (systemd loads them from /dev/null). Upgrade leaves a
+	// masked unit stopped, so `service upgrade` accepts it; install refuses it.
+	ErrMaskedUnit = errors.New("the unit is masked")
 	// ErrNotInstalled means no device service is installed.
 	ErrNotInstalled = errcode.New(errcode.NotInstalled)
 	// ErrUnsupported means the agent supports no service manager on this platform.

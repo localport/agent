@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"syscall"
 
+	"github.com/localport/agent/internal/childproc"
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/identity"
@@ -141,7 +142,7 @@ const brokerFD = 3
 // newServer is the launcher over the system store and the system device
 // config, for both modes; runLauncher adds the socket peers it serves.
 func newServer(logger *log.Logger) (*launcher.Server, error) {
-	exe, err := os.Executable()
+	exe, err := childproc.Self()
 	if err != nil {
 		return nil, err
 	}

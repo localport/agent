@@ -67,7 +67,18 @@ func TestMain(m *testing.M) {
 	// Commands run in-process whatever the euid; the tests of the root
 	// dispatch set agentChildRoot themselves.
 	agentChildRoot = func() bool { return false }
-	os.Exit(m.Run())
+	// The service-definition lock lives in a private directory, so no test
+	// opens the machine's device directory or needs root to create the lock.
+	lockDir, err := os.MkdirTemp("", "localport-service-lock-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "create the test lock directory:", err)
+		os.Exit(1)
+	}
+	serviceLockDir = func() (string, error) { return lockDir, nil }
+	openServiceLock = func(path string) (*os.File, error) { return os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600) }
+	code := m.Run()
+	os.RemoveAll(lockDir)
+	os.Exit(code)
 }
 
 // testTerminal is a PTY standing in for root's terminal: the relay gets the

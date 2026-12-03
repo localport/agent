@@ -3,14 +3,17 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/localport/agent/internal/agent"
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/identity"
+	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/session"
 	"github.com/localport/agent/internal/tunnel"
 )
@@ -26,6 +29,8 @@ type endHarness struct {
 	agent  *agent.Agent
 	cancel context.CancelFunc
 	done   chan error
+	// reloaded is what a reload reads as the configured devices.
+	reloaded atomic.Pointer[[]config.LocalDevice]
 }
 
 func serveOneDevice(t *testing.T, d config.LocalDevice, storeIt bool) *endHarness {
@@ -50,7 +55,8 @@ func serveOneDevice(t *testing.T, d config.LocalDevice, storeIt bool) *endHarnes
 
 	var ctx context.Context
 	ctx, h.cancel = context.WithCancel(context.Background())
-	reload := func() ([]config.LocalDevice, error) { return []config.LocalDevice{d}, nil }
+	h.reloaded.Store(&[]config.LocalDevice{d})
+	reload := func() ([]config.LocalDevice, error) { return *h.reloaded.Load(), nil }
 	go func() { h.done <- serveDevices(ctx, "test", h.home, []config.LocalDevice{d}, true, false, reload) }()
 	select {
 	case <-serving:
@@ -267,4 +273,141 @@ func TestCodelessParkedDeviceIsRetriedAtReload(t *testing.T) {
 		t.Fatal("reload kept the ended tunnel")
 	}
 	h.alive(t)
+}
+
+// failSpecReads makes the first n credential reads of build fail with err and
+// counts every read.
+func failSpecReads(t *testing.T, n int32, err error) *atomic.Int32 {
+	t.Helper()
+	var reads atomic.Int32
+	prev := buildDeviceSpec
+	buildDeviceSpec = func(device *identity.HeldDevice, d config.LocalDevice, probe sessionProbe, logEvent func(string)) (config.DeviceSpec, error) {
+		if reads.Add(1) <= n {
+			return config.DeviceSpec{}, fmt.Errorf("device %s: %w", d.Identity, err)
+		}
+		return prev(device, d, probe, logEvent)
+	}
+	t.Cleanup(func() { buildDeviceSpec = prev })
+	return &reads
+}
+
+// A device whose credential read finds no launcher (it starts after the
+// agent, or restarts) waits and starts once the launcher answers, no reload.
+func TestDeviceWaitsForALauncherThatIsNotReady(t *testing.T) {
+	reads := failSpecReads(t, 2, fmt.Errorf("%w: connection refused", launcher.ErrUnavailable))
+	h := serveOneDevice(t, config.LocalDevice{Identity: testDeviceRef()}, true)
+	h.tunnel(t)
+	if n := reads.Load(); n != 3 {
+		t.Fatalf("%d credential reads, want 3: two waits, then the start", n)
+	}
+	h.alive(t)
+}
+
+// Any other credential read failure still skips the device: no retry.
+func TestUnreadableCredentialIsNotRetried(t *testing.T) {
+	reads := failSpecReads(t, 1, errors.New("the stored credential cannot be read"))
+	h := serveOneDevice(t, config.LocalDevice{Identity: testDeviceRef()}, true)
+	time.Sleep(2 * launcherRetryFirst)
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("%d credential reads, want 1", n)
+	}
+	if deviceTunnel(h.agent.Tunnels(), h.ref.Identity) != nil {
+		t.Fatal("a device whose credential cannot be read runs")
+	}
+	h.alive(t)
+}
+
+// A reload retries a launcher-waiting device at once.
+func TestLauncherWaitingDeviceIsRetriedAtReload(t *testing.T) {
+	sig := make(chan os.Signal, 1)
+	prev := notifyReload
+	notifyReload = func() (<-chan os.Signal, func()) { return sig, func() {} }
+	t.Cleanup(func() { notifyReload = prev })
+	reads := failSpecReads(t, 1<<20, fmt.Errorf("%w: connection refused", launcher.ErrUnavailable))
+	serveOneDevice(t, config.LocalDevice{Identity: testDeviceRef()}, true)
+	before := reads.Load()
+	sig <- os.Interrupt // any value: the channel is the reload signal
+	for deadline := time.Now().Add(launcherRetryFirst / 2); reads.Load() == before; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the reload did not read the waiting device's credential again before its retry")
+		}
+	}
+}
+
+// heldRetry is one retry scheduled through retryAfter that never fires;
+// stopped records its stop.
+type heldRetry struct{ stopped atomic.Bool }
+
+// holdRetries makes every retry the runner schedules a heldRetry sent on the
+// returned channel. Set before serveOneDevice, so the first build uses it.
+func holdRetries(t *testing.T) <-chan *heldRetry {
+	t.Helper()
+	held := make(chan *heldRetry, 16)
+	prev := retryAfter
+	retryAfter = func(time.Duration, func()) func() bool {
+		r := &heldRetry{}
+		held <- r
+		return func() bool { return !r.stopped.Swap(true) }
+	}
+	t.Cleanup(func() { retryAfter = prev })
+	return held
+}
+
+// launcherWaitingDevice serves one device whose credential reads find no
+// launcher and returns its harness and the retry its first wait scheduled.
+func launcherWaitingDevice(t *testing.T) (*endHarness, *heldRetry) {
+	t.Helper()
+	held := holdRetries(t)
+	failSpecReads(t, 1<<20, fmt.Errorf("%w: connection refused", launcher.ErrUnavailable))
+	h := serveOneDevice(t, config.LocalDevice{Identity: testDeviceRef()}, true)
+	select {
+	case r := <-held:
+		return h, r
+	case <-time.After(10 * time.Second):
+		t.Fatal("the launcher wait scheduled no retry")
+		return nil, nil
+	}
+}
+
+// A reload that removes a launcher-waiting device stops its retry.
+func TestReloadRemovingALauncherWaitingDeviceStopsItsRetry(t *testing.T) {
+	sig := make(chan os.Signal, 1)
+	prev := notifyReload
+	notifyReload = func() (<-chan os.Signal, func()) { return sig, func() {} }
+	t.Cleanup(func() { notifyReload = prev })
+	h, retry := launcherWaitingDevice(t)
+	h.reloaded.Store(&[]config.LocalDevice{})
+	sig <- os.Interrupt // any value: the channel is the reload signal
+	for deadline := time.Now().Add(10 * time.Second); !retry.stopped.Load(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the reload removing the waiting device left its retry scheduled")
+		}
+	}
+	h.alive(t)
+}
+
+// The run's end stops a launcher-waiting device's retry.
+func TestRunEndStopsALauncherWaitingDevicesRetry(t *testing.T) {
+	h, retry := launcherWaitingDevice(t)
+	h.cancel()
+	select {
+	case <-h.done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("serveDevices did not return within 15 s of its parent ending")
+	}
+	h.done <- nil // the harness cleanup waits for one return
+	if !retry.stopped.Load() {
+		t.Fatal("the run ended with the waiting device's retry scheduled")
+	}
+}
+
+// The launcher wait backs off from 1 s to 30 s, each delay in its upper quarter.
+func TestLauncherRetryDelay(t *testing.T) {
+	for attempt, base := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second, 30 * time.Second, 30 * time.Second} {
+		for range 50 {
+			if d := launcherRetryDelay(attempt); d > base || d <= base-base/4 {
+				t.Fatalf("attempt %d: %v, want within (%v, %v]", attempt, d, base-base/4, base)
+			}
+		}
+	}
 }

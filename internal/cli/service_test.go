@@ -26,11 +26,13 @@ import (
 // fakeManager is a service.Manager that records what it was asked.
 type fakeManager struct {
 	checkErr, installErr, uninstallErr error
-	installedErr                       error
+	installedErr, upgradeErr           error
 	installed                          bool
 	mainPID                            int
 	installs, uninstalls, reloads      int
 	restarts                           int
+	// upgrades records the executable of each Upgrade.
+	upgrades []string
 }
 
 func (f *fakeManager) Name() string                  { return "localport-device.service" }
@@ -45,6 +47,10 @@ func (f *fakeManager) MainPID(context.Context) (int, error) {
 func (f *fakeManager) Install(context.Context, string) error {
 	f.installs++
 	return f.installErr
+}
+func (f *fakeManager) Upgrade(_ context.Context, exe string) error {
+	f.upgrades = append(f.upgrades, exe)
+	return f.upgradeErr
 }
 func (f *fakeManager) Uninstall(context.Context) error {
 	f.uninstalls++
@@ -71,6 +77,7 @@ func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 		func(p func()) func() { return func() { ignoreHangup = p } }(ignoreHangup),
 		func(p func(bool, string)) func() { return func() { systemLog = p } }(systemLog),
 		func(p func(context.Context) error) func() { return func() { requestReload = p } }(requestReload),
+		func(p func(context.Context, string) error) func() { return func() { requestUpgrade = p } }(requestUpgrade),
 		func(p func(string) string) func() { return func() { systemStateDir = p } }(systemStateDir),
 	}
 	t.Cleanup(func() {
@@ -88,6 +95,7 @@ func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 	// No foreground run serves the devices unless a test says so; the real
 	// endpoint of the machine running the tests is never reached.
 	requestReload = func(context.Context) error { return launcher.ErrNoForegroundRun }
+	requestUpgrade = func(context.Context, string) error { return launcher.ErrNoForegroundRun }
 	// The machine's own state directory (/var/lib/localport) is never used.
 	systemStateDir = func(deviceDir string) string { return filepath.Join(deviceDir, "state") }
 	return file
@@ -147,6 +155,7 @@ func TestPrivilegedUpRefusesBeforeTheSpend(t *testing.T) {
 		want    error
 	}{
 		{name: "foreign definition", m: fakeManager{checkErr: service.ErrForeignUnit}, want: service.ErrForeignUnit},
+		{name: "masked unit", m: fakeManager{checkErr: service.ErrForeignUnit.With(service.ErrMaskedUnit, "masked")}, want: service.ErrForeignUnit},
 		{name: "unsafe binary", bin: security.ErrUnsafeExecutable, want: security.ErrUnsafeExecutable},
 		{name: "manual run holds run.lock", holdRun: true, want: config.ErrRunLocked},
 		{name: "run.lock held beside a service with another main process", m: fakeManager{installed: true, mainPID: os.Getpid() + 1}, holdRun: true, want: config.ErrRunLocked},
@@ -315,12 +324,12 @@ func TestServiceCommandsNeedRoot(t *testing.T) {
 	m := &fakeManager{}
 	asRoot(t, m)
 	privilegedProcess = func() bool { return false }
-	for _, sub := range []string{"install", "uninstall"} {
+	for _, sub := range []string{"install", "upgrade", "uninstall"} {
 		if err := runService([]string{sub}); err == nil || !strings.Contains(err.Error(), "sudo") {
 			t.Errorf("non-root service %s = %v, want a refusal naming sudo", sub, err)
 		}
 	}
-	if m.installs+m.uninstalls != 0 {
+	if m.installs+m.uninstalls+len(m.upgrades) != 0 {
 		t.Fatal("a non-root service command reached the service manager")
 	}
 }
@@ -523,7 +532,7 @@ func TestPrivilegedRunHoldsRunLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	notRunning := func() { t.Error("a run refused by the binary check reported running") }
-	err = runEnrolledDevices(context.Background(), "test", currentInvoker(false), false, true, func() {})
+	err = runEnrolledDevices(context.Background(), "test", currentInvoker(false), false, true, false, func() {})
 	if !errors.Is(err, config.ErrRunLocked) || !strings.Contains(err.Error(), m.Name()) {
 		t.Fatalf("run beside the holder = %v, want ErrRunLocked naming %s", err, m.Name())
 	}
@@ -533,7 +542,7 @@ func TestPrivilegedRunHoldsRunLock(t *testing.T) {
 	}
 	// A service standing by beside a foreground run is not blamed.
 	m.mainPID = os.Getpid() + 1
-	err = runEnrolledDevices(context.Background(), "test", currentInvoker(false), false, true, func() {})
+	err = runEnrolledDevices(context.Background(), "test", currentInvoker(false), false, true, false, func() {})
 	if !errors.As(err, &remedy) || remedy.Text != runLockedRemedy {
 		t.Fatalf("run beside a foreground holder with the service standing by = %v, want the remedy %q", err, runLockedRemedy)
 	}
@@ -541,7 +550,7 @@ func TestPrivilegedRunHoldsRunLock(t *testing.T) {
 
 	time.AfterFunc(300*time.Millisecond, func() { _ = release() })
 	started := false
-	err = runEnrolledDevices(context.Background(), "test", currentInvoker(true), true, true, func() { started = true })
+	err = runEnrolledDevices(context.Background(), "test", currentInvoker(true), true, true, false, func() { started = true })
 	if errors.Is(err, config.ErrRunLocked) || !started {
 		t.Fatalf("run --service after the holder released = %v (started %v), want it past the lock", err, started)
 	}
@@ -555,7 +564,7 @@ func TestPrivilegedRunHoldsRunLock(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(200*time.Millisecond, cancel)
 	started = false
-	err = runEnrolledDevices(ctx, "test", currentInvoker(true), true, true, func() { started = true })
+	err = runEnrolledDevices(ctx, "test", currentInvoker(true), true, true, false, func() { started = true })
 	if !errors.Is(err, context.Canceled) || !started {
 		t.Fatalf("run --service stopped during the wait = %v (started %v), want context.Canceled after running", err, started)
 	}
@@ -566,14 +575,14 @@ func TestPrivilegedRunHoldsRunLock(t *testing.T) {
 	t.Cleanup(func() { serviceRunLockWait = 30 * time.Second })
 	time.AfterFunc(700*time.Millisecond, func() { _ = held() })
 	start := time.Now()
-	err = runEnrolledDevices(context.Background(), "test", currentInvoker(true), true, true, func() {})
+	err = runEnrolledDevices(context.Background(), "test", currentInvoker(true), true, true, false, func() {})
 	if errors.Is(err, config.ErrRunLocked) || time.Since(start) < 700*time.Millisecond {
 		t.Fatalf("run --service beside a foreground run = %v after %v, want it past the lock once the run released it", err, time.Since(start))
 	}
 
 	checkServiceBinary = func(string) error { return security.ErrUnsafeExecutable }
 	for _, asService := range []bool{false, true} {
-		if err := runEnrolledDevices(context.Background(), "test", currentInvoker(false), asService, true, notRunning); !errors.Is(err, security.ErrUnsafeExecutable) {
+		if err := runEnrolledDevices(context.Background(), "test", currentInvoker(false), asService, true, false, notRunning); !errors.Is(err, security.ErrUnsafeExecutable) {
 			t.Fatalf("run (service %v) with an unsafe binary = %v, want ErrUnsafeExecutable", asService, err)
 		}
 	}
@@ -599,13 +608,13 @@ func TestForegroundRunListensOnlyWithTheRunLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := runEnrolledDevices(context.Background(), "test", currentInvoker(false), false, true, func() {}); !errors.Is(err, config.ErrRunLocked) || listened != 0 {
+	if err := runEnrolledDevices(context.Background(), "test", currentInvoker(false), false, true, false, func() {}); !errors.Is(err, config.ErrRunLocked) || listened != 0 {
 		t.Fatalf("run refused run.lock = %v, binds %d; want ErrRunLocked and no bind", err, listened)
 	}
 	if err := release(); err != nil {
 		t.Fatal(err)
 	}
-	if err := runEnrolledDevices(context.Background(), "test", currentInvoker(false), false, true, func() {}); !errors.Is(err, refused) || listened != 1 || !heldWhileListening {
+	if err := runEnrolledDevices(context.Background(), "test", currentInvoker(false), false, true, false, func() {}); !errors.Is(err, refused) || listened != 1 || !heldWhileListening {
 		t.Fatalf("run past run.lock = %v, binds %d, lock held while binding %v; want the bind with the lock held", err, listened, heldWhileListening)
 	}
 }
@@ -662,7 +671,7 @@ func TestPrivilegedRunChecksTheSessionLauncher(t *testing.T) {
 	// A run past the check would serve the devices until ctx ends.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := runEnrolledDevices(ctx, "test", currentInvoker(true), true, true, running); !errors.Is(err, refusal) {
+	if err := runEnrolledDevices(ctx, "test", currentInvoker(true), true, true, false, running); !errors.Is(err, refusal) {
 		t.Fatalf("run --service with launcher refusal = %v, want %v", err, refusal)
 	}
 }

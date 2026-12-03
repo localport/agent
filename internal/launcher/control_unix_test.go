@@ -53,7 +53,7 @@ func serveOn(t *testing.T, ctl *ControlListener) *atomic.Int32 {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ctl.Serve(ctx, func() bool { reloads.Add(1); return true }, t.Logf)
+		ctl.Serve(ctx, ControlRequests{Reload: func() bool { reloads.Add(1); return true }}, t.Logf)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -77,6 +77,124 @@ func TestControlReloadRoundTrip(t *testing.T) {
 	}
 	if reloads.Load() != 1 {
 		t.Fatalf("reloads = %d, want 1", reloads.Load())
+	}
+}
+
+// An upgrade request reaches the Upgrade handler alone with the identity of
+// the named file and is answered by its result: ok once queued, starting
+// before the run reads the config, other for another binary. A run without
+// an Upgrade handler closes without an answer.
+func TestControlUpgradeRoundTrip(t *testing.T) {
+	controlAt(t)
+	ctl, err := ListenControl()
+	if err != nil {
+		t.Fatal(err)
+	}
+	installed := filepath.Join(t.TempDir(), "localport")
+	if err := os.WriteFile(installed, []byte("binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want, err := StatFileID(installed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reloads, upgrades atomic.Int32
+	var answer atomic.Int32
+	answer.Store(int32(UpgradeStarting))
+	reqs := ControlRequests{
+		Reload: func() bool { reloads.Add(1); return true },
+		Upgrade: func(got FileID) UpgradeAnswer {
+			if got != want {
+				t.Errorf("upgrade named %+v, want %+v", got, want)
+			}
+			upgrades.Add(1)
+			return UpgradeAnswer(answer.Load())
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctl.Serve(ctx, reqs, t.Logf)
+	}()
+	defer func() {
+		cancel()
+		<-done
+		_ = ctl.Close()
+	}()
+	if err := RequestUpgrade(context.Background(), installed); !errors.Is(err, ErrRunStarting) {
+		t.Fatalf("upgrade while starting: %v, want ErrRunStarting", err)
+	}
+	answer.Store(int32(UpgradeQueued))
+	if err := RequestUpgrade(context.Background(), installed); err != nil {
+		t.Fatal(err)
+	}
+	answer.Store(int32(UpgradeOtherBinary))
+	if err := RequestUpgrade(context.Background(), installed); !errors.Is(err, ErrOtherBinary) {
+		t.Fatalf("upgrade of another binary: %v, want ErrOtherBinary", err)
+	}
+	if upgrades.Load() != 3 || reloads.Load() != 0 {
+		t.Fatalf("upgrades = %d, reloads = %d; want 3 and 0", upgrades.Load(), reloads.Load())
+	}
+}
+
+// A malformed upgrade request is closed without an answer and reaches no handler.
+func TestControlMalformedUpgradeIsRefused(t *testing.T) {
+	controlAt(t)
+	ctl, err := ListenControl()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	reqs := ControlRequests{
+		Reload:  func() bool { calls.Add(1); return true },
+		Upgrade: func(FileID) UpgradeAnswer { calls.Add(1); return UpgradeQueued },
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctl.Serve(ctx, reqs, t.Logf)
+	}()
+	defer func() {
+		cancel()
+		<-done
+		_ = ctl.Close()
+	}()
+	for _, req := range []string{
+		"upgrade\n", "upgrade 1\n", "upgrade 1:\n", "upgrade :2\n", "upgrade -1:2\n",
+		"upgrade +1:2\n", "upgrade 1:2:3\n", "upgrade 0x1:2\n", "upgrade 18446744073709551616:1\n",
+	} {
+		if err := requestControl(context.Background(), req); !errors.Is(err, ErrNoForegroundRun) {
+			t.Errorf("request %q: %v, want closed without an answer (ErrNoForegroundRun)", req, err)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("malformed requests reached a handler %d times", calls.Load())
+	}
+}
+
+func TestParseUpgradeRequest(t *testing.T) {
+	id := FileID{Dev: 18446744073709551615, Ino: 42}
+	got, ok := parseUpgradeRequest(upgradeRequest(id))
+	if !ok || got != id {
+		t.Fatalf("round trip of %+v = %+v, %v", id, got, ok)
+	}
+	if len(upgradeRequest(FileID{Dev: ^uint64(0), Ino: ^uint64(0)})) != controlRequestMax {
+		t.Fatalf("the longest request is not controlRequestMax bytes")
+	}
+}
+
+// A run that serves no Upgrade handler (the reload-only listener) closes an
+// upgrade request without an answer, which the client reads as no run.
+func TestControlUpgradeWithoutHandler(t *testing.T) {
+	controlAt(t)
+	_, reloads := serveControl(t)
+	if err := requestControl(context.Background(), upgradeRequest(FileID{Dev: 1, Ino: 2})); !errors.Is(err, ErrNoForegroundRun) {
+		t.Fatalf("upgrade without a handler: %v, want ErrNoForegroundRun", err)
+	}
+	if reloads.Load() != 0 {
+		t.Fatalf("an upgrade request queued %d reloads", reloads.Load())
 	}
 }
 
@@ -142,7 +260,7 @@ func TestControlRefusalWaitsForTheRequest(t *testing.T) {
 	if _, err := io.WriteString(c, controlReload); err != nil {
 		t.Fatal(err)
 	}
-	if ans, err := readAnswer(c); err != nil || ans != controlRefused {
+	if ans, err := readLine(c, len(controlStarting)); err != nil || ans != controlRefused {
 		t.Fatalf("answer %q, %v; want %q", ans, err, controlRefused)
 	}
 }
@@ -221,8 +339,7 @@ func TestRequestReloadRefusesAnUntrustedEndpoint(t *testing.T) {
 	}
 }
 
-// ListenControl refuses a directory others may write and a non-socket at the
-// socket's path.
+// ListenControl refuses a directory others may write and a non-socket at its path.
 func TestListenControlRefusesAnUnsafePath(t *testing.T) {
 	path := controlAt(t)
 	dir := filepath.Dir(path)
@@ -304,7 +421,7 @@ func TestControlQueuesUntilTheRunAccepts(t *testing.T) {
 	// Root closes its copy once the child has started.
 	_ = sock.File().Close()
 	reloads := serveOn(t, ctl)
-	if err := reloadOn(c); err != nil || reloads.Load() != 1 {
+	if err := requestOn(c, controlReload); err != nil || reloads.Load() != 1 {
 		t.Fatalf("queued request: %v, reloads %d; want nil and 1", err, reloads.Load())
 	}
 	_ = ctl.Close()
@@ -345,7 +462,7 @@ func TestControlAnswersStartingUntilTheHandOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	reloads := serveOn(t, ctl)
-	if err := reloadOn(c); err != nil || reloads.Load() != 1 {
+	if err := requestOn(c, controlReload); err != nil || reloads.Load() != 1 {
 		t.Fatalf("request queued during the hand-off: %v, reloads %d; want nil and 1", err, reloads.Load())
 	}
 }
@@ -366,7 +483,7 @@ func TestControlRequestToARunThatExitsIsNoRun(t *testing.T) {
 	defer c.Close()
 	// The run exits without accepting: its only descriptor closes.
 	_ = sock.File().Close()
-	if err := reloadOn(c); !errors.Is(err, ErrNoForegroundRun) {
+	if err := requestOn(c, controlReload); !errors.Is(err, ErrNoForegroundRun) {
 		t.Fatalf("request to a run that exited: %v, want ErrNoForegroundRun", err)
 	}
 }

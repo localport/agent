@@ -1,0 +1,59 @@
+//go:build !windows
+
+package cli
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// Two writers of the service definitions never hold the lock together: a
+// second one waits, refuses with AG091 past its wait, and takes the lock once
+// the first releases it. Without a device directory no lock is taken.
+func TestServiceDefinitionLockSerializesWriters(t *testing.T) {
+	dir := t.TempDir()
+	prevDir, prevWait := serviceLockDir, serviceConfigLockWait
+	t.Cleanup(func() { serviceLockDir, serviceConfigLockWait = prevDir, prevWait })
+	serviceLockDir = func() (string, error) { return dir, nil }
+
+	unlock, err := lockServiceDefinitions(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	serviceConfigLockWait = 0
+	if second, err := lockServiceDefinitions(context.Background()); !errors.Is(err, errServiceConfigBusy) {
+		if second != nil {
+			second()
+		}
+		t.Fatalf("second writer while the first holds the lock = %v, want AG091", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	serviceConfigLockWait = time.Minute
+	if _, err := lockServiceDefinitions(ctx); !errors.Is(err, errServiceConfigBusy) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second writer whose context ends while waiting = %v, want AG091 with the deadline", err)
+	}
+	unlock()
+	again, err := lockServiceDefinitions(context.Background())
+	if err != nil {
+		t.Fatalf("writer after the release = %v, want the lock", err)
+	}
+	again()
+	if fi, err := os.Stat(filepath.Join(dir, serviceLockName)); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("lock file %v, %v; want mode 0600", fi, err)
+	}
+
+	serviceLockDir = func() (string, error) { return filepath.Join(dir, "missing"), nil }
+	none, err := lockServiceDefinitions(context.Background())
+	if err != nil {
+		t.Fatalf("lock without a device directory = %v, want no lock and no error", err)
+	}
+	none()
+	if _, err := os.Lstat(filepath.Join(dir, "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the lock created the missing device directory")
+	}
+}

@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/localport/agent/internal/childproc"
 	"github.com/localport/agent/internal/launcher"
 )
 
@@ -69,7 +70,7 @@ func RunOwnUID(self []string, log func(string, ...any)) int {
 		dir:  workDir(a.Home),
 	}
 	if req.Kind == launcher.KindSFTP {
-		if plan.path, err = os.Executable(); err != nil {
+		if plan.path, err = childproc.Self(); err != nil {
 			return refuse(launcher.CodeSpawnFailed, err)
 		}
 		access := FilesAccess{Download: req.FilesDownload, Upload: req.FilesUpload}

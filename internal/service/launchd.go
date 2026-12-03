@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -136,37 +137,12 @@ func (l launchd) Installed() (bool, error) { return owned(l.plistPath, plistMark
 // boots each daemon out and in again, the launcher first so the agent's first
 // session finds its socket.
 func (l launchd) Install(ctx context.Context, exe string) error {
-	if err := l.checkOwnedFiles(); err != nil {
-		return err
-	}
-	acct, err := l.account()
+	defs, err := l.render(exe)
 	if err != nil {
 		return err
 	}
-	statusGID, err := l.statusGroup()
-	if err != nil {
+	if err := l.write(ctx, exe, defs); err != nil {
 		return err
-	}
-	plists := map[string][]byte{}
-	if plists[LaunchdLabel], err = launchdAgentPlist(exe); err != nil {
-		return err
-	}
-	if plists[LaunchdLauncherLabel], err = launchdLauncherPlist(l.app.executable(), acct.GID, statusGID); err != nil {
-		return err
-	}
-	if err := prepareLogDir(l.logDir, acct); err != nil {
-		return err
-	}
-	if err := l.app.install(ctx, exe); err != nil {
-		return err
-	}
-	if err := writePAMServices(l.pamDir); err != nil {
-		return err
-	}
-	for _, j := range l.jobs() {
-		if err := writeOwned(j.plist, plistMarker, plists[j.label]); err != nil {
-			return err
-		}
 	}
 	for _, j := range l.jobs() {
 		// A loaded daemon keeps its old definition until it is booted out
@@ -180,6 +156,95 @@ func (l launchd) Install(ctx context.Context, exe string) error {
 		}
 		if _, err := l.run(ctx, launchctlPath, "bootstrap", "system", j.plist); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// launchdDefinitions are what Install and Upgrade write, rendered and
+// checked before anything changes.
+type launchdDefinitions struct {
+	acct   Account
+	plists map[string][]byte
+}
+
+// render refuses a plist or PAM service file without its marker, resolves the
+// accounts and renders both plists for exe.
+func (l launchd) render(exe string) (launchdDefinitions, error) {
+	if err := l.checkOwnedFiles(); err != nil {
+		return launchdDefinitions{}, err
+	}
+	acct, err := l.account()
+	if err != nil {
+		return launchdDefinitions{}, err
+	}
+	statusGID, err := l.statusGroup()
+	if err != nil {
+		return launchdDefinitions{}, err
+	}
+	plists := map[string][]byte{}
+	if plists[LaunchdLabel], err = launchdAgentPlist(exe); err != nil {
+		return launchdDefinitions{}, err
+	}
+	if plists[LaunchdLauncherLabel], err = launchdLauncherPlist(l.app.executable(), acct.GID, statusGID); err != nil {
+		return launchdDefinitions{}, err
+	}
+	return launchdDefinitions{acct: acct, plists: plists}, nil
+}
+
+// write prepares the log directory, installs the launcher bundle beside exe
+// and writes the PAM services and both plists.
+func (l launchd) write(ctx context.Context, exe string, defs launchdDefinitions) error {
+	if err := prepareLogDir(l.logDir, defs.acct); err != nil {
+		return err
+	}
+	if err := l.app.install(ctx, exe); err != nil {
+		return err
+	}
+	if err := writePAMServices(l.pamDir); err != nil {
+		return err
+	}
+	for _, j := range l.jobs() {
+		if err := writeOwned(j.plist, plistMarker, defs.plists[j.label]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Upgrade stops, swaps and starts: it reads which daemons launchd has
+// loaded, boots them out (the agent first), installs the bundle, PAM services
+// and plists for exe, then bootstraps only the daemons that were loaded (the
+// launcher first). Nothing runs while the files change, so no launcher
+// starts a helper from a bundle being replaced. A daemon that was not loaded
+// stays unloaded.
+func (l launchd) Upgrade(ctx context.Context, exe string) error {
+	defs, err := l.render(exe)
+	if err != nil {
+		return err
+	}
+	loaded := map[string]bool{}
+	for _, j := range l.jobs() {
+		if loaded[j.label], err = l.loaded(ctx, j.label); err != nil {
+			return err
+		}
+	}
+	jobs := l.jobs()
+	for _, j := range slices.Backward(jobs) {
+		if loaded[j.label] {
+			if err := l.bootoutIfLoaded(ctx, j.label); err != nil {
+				return err
+			}
+		}
+	}
+	if err := l.write(ctx, exe, defs); err != nil {
+		return err
+	}
+	for _, j := range jobs {
+		if loaded[j.label] {
+			if _, err := l.run(ctx, launchctlPath, "bootstrap", "system", j.plist); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

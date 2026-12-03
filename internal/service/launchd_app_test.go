@@ -416,17 +416,20 @@ func TestLaunchdInstallStopsOnARefusedApp(t *testing.T) {
 	}
 }
 
-func TestAppRequirement(t *testing.T) {
-	if req, err := appRequirement(""); err != nil || req != `identifier "io.localport.session"` {
+func TestCodeRequirement(t *testing.T) {
+	if req, err := codeRequirement(AppBundleID, ""); err != nil || req != `identifier "io.localport.session"` {
 		t.Errorf("ad-hoc requirement = %q, %v", req, err)
 	}
 	const sha = "fe8dd57e9c2c72b26bee46df1a0769ab217516ea"
-	if req, err := appRequirement(sha); err != nil || req != `identifier "io.localport.session" and certificate leaf = H"`+sha+`"` {
+	if req, err := codeRequirement(AppBundleID, sha); err != nil || req != `identifier "io.localport.session" and certificate leaf = H"`+sha+`"` {
 		t.Errorf("release requirement = %q, %v", req, err)
 	}
+	if req, err := codeRequirement(CLIIdentifier, sha); err != nil || req != `identifier "io.localport.localport" and certificate leaf = H"`+sha+`"` {
+		t.Errorf("CLI release requirement = %q, %v", req, err)
+	}
 	for _, bad := range []string{"FE8DD57E9C2C72B26BEE46DF1A0769AB217516EA", sha[:39], sha + `" or anchor trusted`} {
-		if _, err := appRequirement(bad); !errors.Is(err, errAppInvalid) {
-			t.Errorf("appRequirement(%q) = %v, want errAppInvalid", bad, err)
+		if _, err := codeRequirement(AppBundleID, bad); !errors.Is(err, errAppInvalid) {
+			t.Errorf("codeRequirement(%q) = %v, want errAppInvalid", bad, err)
 		}
 	}
 }
