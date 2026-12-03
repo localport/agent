@@ -6,13 +6,22 @@
 # and the group "localport-status" (status readers). Idempotent. Package
 # removal and `localport service uninstall --purge` both keep them.
 #
+# deb `configure` first reloads systemd when it runs, so it reads the units the
+# package ships in /usr/lib/systemd/system; a failed reload does not fail the
+# script. rpm needs no reload: systemd's file triggers on the unit directory do it.
+#
 # On an upgrade (deb `configure <old-version>`, rpm `$1` of 2 or more) it then
-# runs `localport service upgrade`, which rewrites the device service for the
-# new binary and restarts only what was running; its failure fails the
-# script. apk runs post-upgrade (postupgrade.sh) instead of this on upgrades.
+# runs `localport service upgrade`, which restarts only what was running on
+# the new binary (on a binary install it also rewrites the units); its
+# failure fails the script. apk runs post-upgrade (postupgrade.sh) instead of
+# this on upgrades.
 set -e
 
 localport=/usr/bin/localport
+
+if [ "${1:-}" = configure ] && [ -d /run/systemd/system ]; then
+	systemctl daemon-reload || true
+fi
 
 upgrading() {
 	case "$1" in

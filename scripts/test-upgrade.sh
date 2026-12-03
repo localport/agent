@@ -197,7 +197,7 @@ for t in $targets; do
 			'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends systemd systemd-sysv libpam0g ca-certificates >/dev/null' \
 			'["/sbin/init"]' || failed=1 ;;
 	fedora)
-		target fedora "$FEDORA_IMAGE" rpm 'dnf -q -y install systemd pam shadow-utils ca-certificates' '["/usr/sbin/init"]' || failed=1 ;;
+		target fedora "$FEDORA_IMAGE" rpm 'dnf -q -y install systemd pam shadow-utils ca-certificates util-linux-script' '["/usr/sbin/init"]' || failed=1 ;;
 	alpine)
 		# OpenRC runs as a service manager without being PID 1: the softlevel
 		# file marks the system booted. --init puts a reaping PID 1 under it,

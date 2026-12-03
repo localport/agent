@@ -1,19 +1,32 @@
 #!/bin/sh
-# deb `postrm purge`: deletes what `localport service uninstall --purge`
-# deletes on Linux, as Debian policy has purge remove local configuration and
-# state: the machine-wide device directory (the local config, the device
-# credentials with their private keys, and its locks), the agent state
-# directory and the agent log directory. The binary is gone by then, so this
-# names the fixed root-owned paths itself (a Go test keeps them equal to the
-# agent's), and refuses a symlink in place of any of them. The system
-# accounts stay, as with --purge; the commands that remove them are printed.
-# The devices stay listed on the control plane until they are removed there.
-# Every other call (rpm, apk, deb remove) does nothing.
+# deb `postrm remove` and `purge` reload systemd when it runs, so it drops the
+# units the package removed; a failed reload does not fail the script. rpm
+# needs no reload: systemd's file triggers on the unit directory do it.
+#
+# deb `postrm purge` then deletes the whole device directory (local config,
+# every credential and its private key, the locks), the agent state directory
+# and the log directory, as Debian policy has purge remove all local state.
+# That is more than `service uninstall --purge`, which keeps setup and sign-in
+# credentials. The binary is gone by then, so the paths are named here (a Go
+# test keeps them equal to the agent's) and a symlink at any of them refuses
+# the purge. The system accounts stay and their removal commands are printed.
+# When a binary install's device service uses the same directories (the
+# preinstall.sh rule, copied below since this script cannot source it; a Go
+# test keeps the copies equal), purge deletes nothing.
+# Calls from rpm and apk do nothing.
 set -e
 
 device_dir=/etc/localport-device
 state_dir=/var/lib/localport
 log_dir=/var/log/localport
+
+case "${1:-}" in
+remove | purge)
+	if [ -d /run/systemd/system ]; then
+		systemctl daemon-reload || true
+	fi
+	;;
+esac
 
 [ "${1:-}" = purge ] || exit 0
 for dir in "$device_dir" "$state_dir" "$log_dir"; do

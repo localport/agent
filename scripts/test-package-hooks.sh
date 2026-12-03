@@ -5,8 +5,10 @@
 # (default sh; `make test-package-hooks` also runs BusyBox ash). Each script
 # runs a copy whose fixed paths point at a stub localport that records its
 # arguments and at a temporary device directory; a stub systemd-sysusers on
-# PATH keeps postinstall.sh from creating accounts. Prints one line per
-# failure and exits 1 if any case failed.
+# PATH keeps postinstall.sh from creating accounts, and a stub systemctl
+# records its calls as "systemctl ARGS". /run/systemd/system and the unit
+# directories preinstall.sh reads point into the temporary directory. Prints
+# one line per failure and exits 1 if any case failed.
 set -u
 
 shell=${1:-sh}
@@ -26,10 +28,19 @@ write_stub() {
 printf '#!/bin/sh\nexit 0\n' >"$work/bin/systemd-sysusers"
 chmod 755 "$work/bin/systemd-sysusers"
 
+# write_systemctl STATUS: the stub systemctl records its arguments and exits STATUS.
+write_systemctl() {
+	printf '#!/bin/sh\necho "systemctl $*" >>"%s"\nexit %s\n' "$log" "$1" >"$work/bin/systemctl"
+	chmod 755 "$work/bin/systemctl"
+}
+write_systemctl 0
+
 # prepare NAME SOURCE: a copy of the script SOURCE with its fixed paths
 # replaced, at $work/NAME.
 prepare() {
 	sed -e "s|^localport=/usr/bin/localport\$|localport=$stub|" \
+		-e "s|/run/systemd/system|$work/run-systemd|g" \
+		-e "s|^unit_dirs=\"/usr/local/lib/systemd/system /etc/systemd/system\"\$|unit_dirs=\"$work/local-units $work/etc-units\"|" \
 		-e "s|^device_dir=/etc/localport-device\$|device_dir=$work/device|" \
 		-e "s|^state_dir=/var/lib/localport\$|state_dir=$work/state|" \
 		-e "s|^log_dir=/var/log/localport\$|log_dir=$work/log|" \
@@ -68,6 +79,7 @@ check() {
 	fi
 }
 
+prepare preinstall "$root/packaging/nfpm/preinstall.sh"
 prepare postinstall "$root/packaging/nfpm/postinstall.sh"
 prepare postupgrade "$root/packaging/nfpm/postupgrade.sh"
 prepare postupgrade-pam "$root/packaging/nfpm/postupgrade-pam.sh"
@@ -162,6 +174,62 @@ for link in device state log; do
 	done
 	rm -f "$work/$link"
 done
+
+# With systemd running, deb configure reloads it before the upgrade step and
+# deb remove and purge reload it after the units are gone; a failed reload
+# fails nothing. rpm relies on systemd's file triggers.
+write_stub 0
+mkdir "$work/run-systemd"
+check "deb first install under systemd" 0 "systemctl daemon-reload" postinstall configure ""
+check "deb upgrade under systemd" 0 "systemctl daemon-reload;service upgrade" postinstall configure 1.0.0
+check "rpm upgrade under systemd" 0 "service upgrade" postinstall 2
+check "deb remove postrm under systemd" 0 "systemctl daemon-reload" postremove remove
+check "deb purge under systemd" 0 "systemctl daemon-reload" postremove purge
+check "rpm postun under systemd" 0 "" postremove 0
+write_systemctl 1
+check "deb upgrade, reload fails" 0 "systemctl daemon-reload;service upgrade" postinstall configure 1.0.0
+check "deb remove postrm, reload fails" 0 "systemctl daemon-reload" postremove remove
+write_systemctl 0
+rmdir "$work/run-systemd"
+
+# The pre-install refuses while a binary install's device service exists: an
+# agent unit in /usr/local/lib or /etc carrying the marker and the directory
+# line naming its own directory. It runs no command.
+# unit_file DIR BINARY HEADER [WRITTEN-FOR]: an agent unit in DIR written for
+# WRITTEN-FOR (default DIR) with HEADER as its first [Unit] line.
+unit_file() {
+	mkdir -p "$1"
+	printf '[Unit]\n%s\nX-Localport-Unit-Dir=%s\n\n[Service]\nExecStart=%s run --service\n' "$3" "${4:-$1}" "$2" >"$1/localport-device.service"
+}
+marker=X-Managed-By=localport
+check "deb preinst install, no unit" 0 "" preinstall install
+check "rpm pre, no unit" 0 "" preinstall 1
+unit_file "$work/local-units" /usr/local/bin/localport "$marker"
+check "deb preinst install over a binary install" nonzero "" preinstall install
+check "deb preinst upgrade over a binary install" nonzero "" preinstall upgrade 1.0.0
+check "rpm pre install over a binary install" nonzero "" preinstall 1
+check "rpm pre upgrade over a binary install" nonzero "" preinstall 2
+check "deb preinst abort-upgrade" 0 "" preinstall abort-upgrade 1.0.0
+check "apk pre-install" 0 "" preinstall 1.2.0-r1
+rm -rf "$work/local-units"
+unit_file "$work/etc-units" /opt/localport/bin/localport "$marker"
+check "deb preinst over a binary install in /etc" nonzero "" preinstall install
+unit_file "$work/etc-units" "$stub" "$marker" /usr/lib/systemd/system
+check "deb preinst with an edit --full copy of the package unit" 0 "" preinstall install
+unit_file "$work/etc-units" /usr/local/bin/localport "$marker" "$work/local-units"
+check "deb preinst with a copy a binary uninstall left" 0 "" preinstall install
+: >"$work/etc-units/localport-device.service"
+check "deb preinst with the unit masked by an empty file" 0 "" preinstall install
+unit_file "$work/etc-units" /opt/localport/bin/localport "Description=someone else"
+check "deb preinst with an unmarked unit" 0 "" preinstall install
+rm -f "$work/etc-units/localport-device.service"
+ln -s /dev/null "$work/etc-units/localport-device.service"
+check "deb preinst with the unit masked" 0 "" preinstall install
+# An /etc fallback install whose agent unit the administrator masked is
+# still a binary install: its launcher service is ours.
+printf '[Unit]\n%s\nX-Localport-Unit-Dir=%s\n\n[Service]\nExecStart=/opt/localport/bin/localport-session launcher\n' "$marker" "$work/etc-units" >"$work/etc-units/localport-session.service"
+check "deb preinst over a binary install in /etc with its agent masked" nonzero "" preinstall install
+rm -rf "$work/etc-units"
 
 if [ "$failures" -ne 0 ]; then
 	echo "package hooks: $failures failure(s) under $shell"
