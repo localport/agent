@@ -19,6 +19,7 @@ import (
 	"github.com/localport/agent/internal/agentaccount"
 
 	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/ports"
 	"github.com/localport/agent/internal/security"
@@ -48,6 +49,10 @@ var ErrSessionAccountLogins = errcode.New(errcode.SessionAccountLogins)
 // ErrSessionAccountUnsupported refuses session_account on Windows, where
 // sessions log on as the login itself.
 var ErrSessionAccountUnsupported = errcode.New(errcode.SessionAccountUnsupported)
+
+// ErrSessionAccountHostMode refuses session_account in the agent-host image,
+// whose session account exists only in the container (hostmode).
+var ErrSessionAccountHostMode = errcode.New(errcode.SessionAccountHostMode)
 
 // ErrDesktopWithoutTarget refuses desktop on a device without an rdp or vnc target.
 var ErrDesktopWithoutTarget = errcode.New(errcode.DesktopWithoutTarget)
@@ -530,6 +535,9 @@ func (d LocalDevice) validateSettings(name, goos string) error {
 	}
 	if d.SessionAccount && goos == "windows" {
 		return ErrSessionAccountUnsupported.With(nil, device)
+	}
+	if d.SessionAccount && hostmode.Enabled() {
+		return ErrSessionAccountHostMode.With(nil, device)
 	}
 	if len(d.Logins) == 0 && d.UsesLogins() && !d.SessionAccount {
 		return ErrSessionWithoutLogins.With(nil, device)

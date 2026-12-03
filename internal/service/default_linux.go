@@ -8,7 +8,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/localport/agent/internal/hostmode"
 )
+
+// procOneComm names PID 1's command; tests point it at a fixture.
+var procOneComm = "/proc/1/comm"
 
 // Default is the manager of the init system that booted the host: systemd,
 // OpenRC or OpenWrt procd; ErrUnsupported for any other.
@@ -45,9 +50,13 @@ func Default() (Manager, error) {
 	return nil, ErrUnsupported
 }
 
-// procdBooted reports whether OpenWrt procd is PID 1.
+// procdBooted reports whether OpenWrt procd is PID 1. In the agent-host image
+// that is the host's init (--pid=host); the container has none of its own.
 func procdBooted() bool {
-	comm, err := os.ReadFile("/proc/1/comm")
+	if hostmode.Enabled() {
+		return false
+	}
+	comm, err := os.ReadFile(procOneComm)
 	return err == nil && string(bytes.TrimSpace(comm)) == "procd"
 }
 

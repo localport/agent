@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/hostmode"
 )
 
 // Server is the launcher daemon's configuration.
@@ -37,6 +38,15 @@ type Server struct {
 	HelperPath string
 	// HelperArgs is the helper's argv; nil is `localport-session helper`.
 	HelperArgs []string
+	// HelperEnv is the helper's whole environment; nil is empty. Never
+	// derived from a request.
+	HelperEnv []string
+	// HostBuilds are the agent-host image's host-install helper builds, which
+	// the helper runs from the host's mount namespace (sessionhelper host
+	// mode). Each helper gets them open on descriptors 5 onwards, in order,
+	// absent ones skipped. A non-nil HostBuilds sets hostmode.HostBuildsEnvVar
+	// to their count.
+	HostBuilds []string
 	// Probe reports what this host offers sessions.
 	Probe func() Probe
 	// FullDiskAccess reads the launcher's Full Disk Access for each terminal,
@@ -348,6 +358,39 @@ func (s *Server) readFullDiskAccess(kind string) string {
 	return s.FullDiskAccess()
 }
 
+// helperEnviron is one helper's whole environment: base, and with host
+// builds (host mode) the count of build descriptors it gets
+// (hostmode.HostBuildsEnvVar) and the agent account's uid
+// (hostmode.AgentUIDEnvVar). It never aliases base.
+func helperEnviron(base []string, hostBuilds bool, builds int, agentUID uint32) []string {
+	env := slices.Clone(base)
+	if env == nil {
+		env = []string{}
+	}
+	if hostBuilds {
+		env = append(env,
+			fmt.Sprintf("%s=%d", hostmode.HostBuildsEnvVar, builds),
+			fmt.Sprintf("%s=%d", hostmode.AgentUIDEnvVar, agentUID))
+	}
+	return env
+}
+
+// openHostBuilds opens each path for one helper to inherit. A path that
+// cannot be opened is left out and logged; the helper then has fewer builds
+// to choose from and refuses when none fits the host.
+func openHostBuilds(paths []string, log func(string, ...any)) []*os.File {
+	var files []*os.File
+	for _, p := range paths {
+		f, err := os.Open(p)
+		if err != nil {
+			log("launcher: host helper build %s: %v", p, err)
+			continue
+		}
+		files = append(files, f)
+	}
+	return files
+}
+
 // authorize checks req against the device config it re-reads now.
 func (s *Server) authorize(req Request, fullDiskAccess string) (HelperRequest, error) {
 	return authorize(s.LoadConfig, s.SessionAccount, req, fullDiskAccess)
@@ -369,17 +412,21 @@ func (s *Server) run(ctx context.Context, conn *net.UnixConn, req HelperRequest,
 	if args == nil {
 		args = []string{"localport-session", "helper"}
 	}
+	builds := openHostBuilds(s.HostBuilds, s.Log)
 	cmd := &exec.Cmd{
 		Path:       s.HelperPath,
 		Args:       args,
-		Env:        []string{},
+		Env:        helperEnviron(s.HelperEnv, s.HostBuilds != nil, len(builds), s.AgentUID),
 		Dir:        "/",
 		Stderr:     os.Stderr,
-		ExtraFiles: []*os.File{channel, theirs},
+		ExtraFiles: append([]*os.File{channel, theirs}, builds...),
 	}
 	err = cmd.Start()
 	_ = theirs.Close()
 	_ = channel.Close()
+	for _, f := range builds {
+		_ = f.Close()
+	}
 	if err != nil {
 		s.Log("launcher: start the helper: %v", err)
 		s.refuseWith(conn, CodeSpawnFailed, fda)

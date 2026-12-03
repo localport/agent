@@ -14,6 +14,7 @@ import (
 	"github.com/localport/agent/internal/agentaccount"
 
 	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/ports"
 	"github.com/localport/agent/internal/security"
@@ -318,6 +319,28 @@ func TestLocalConfigValidation(t *testing.T) {
 		if _, err := parseLocal([]byte(ok.body), ok.goos); err != nil {
 			t.Errorf("%s: %v", ok.name, err)
 		}
+	}
+}
+
+// The session account exists only inside the agent-host container, so host
+// mode refuses session_account at every config load and before up spends a
+// token; logins pass as elsewhere.
+func TestSessionAccountRefusedInHostMode(t *testing.T) {
+	sessionAccount := "version: 1\ndevices:\n  - identity: " + testIdentity + "\n    enable: [terminal]\n    session_account: true\n"
+	logins := "version: 1\ndevices:\n  - identity: " + testIdentity + "\n    enable: [terminal]\n    logins: [admin]\n"
+	if _, err := parseLocal([]byte(sessionAccount), "linux"); err != nil {
+		t.Fatalf("outside host mode: %v", err)
+	}
+	t.Setenv(hostmode.EnvVar, "1")
+	_, err := parseLocal([]byte(sessionAccount), "linux")
+	if !errors.Is(err, ErrSessionAccountHostMode) || !errors.Is(err, ErrInvalidLocalConfig) {
+		t.Fatalf("host mode: err = %v, want %s", err, errcode.SessionAccountHostMode)
+	}
+	if err := (LocalDevice{Enable: []Capability{CapabilityTerminal}, SessionAccount: true}).ValidateSettings(); !errors.Is(err, ErrSessionAccountHostMode) {
+		t.Fatalf("ValidateSettings in host mode = %v, want %s", err, errcode.SessionAccountHostMode)
+	}
+	if _, err := parseLocal([]byte(logins), "linux"); err != nil {
+		t.Fatalf("host mode with logins: %v", err)
 	}
 }
 

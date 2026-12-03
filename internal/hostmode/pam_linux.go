@@ -1,0 +1,171 @@
+//go:build linux
+
+package hostmode
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+
+	"github.com/localport/agent/internal/errcode"
+)
+
+// pamServices are the host services tried in order when the operator names
+// none: a dedicated service the operator installed on the host, the host's
+// remote login policy, its console login policy. Linux-PAM would fall back
+// to `other` for a missing service, which many hosts deny on (Yocto) and
+// others allow on (Debian), so a missing service is refused instead.
+var pamServices = []string{"localport", "sshd", "login"}
+
+// The directories Linux-PAM reads service files from, in its order
+// (libpam/pam_private.h); /etc/pam.conf only when neither exists.
+var pamDirs = []string{"/etc/pam.d", "/usr/lib/pam.d"}
+
+const pamConf = "/etc/pam.conf"
+
+// HostHasPAM reports whether the host at root has a PAM configuration, as
+// Linux-PAM decides it: a service directory or /etc/pam.conf.
+func HostHasPAM(root string) bool {
+	for _, d := range pamDirs {
+		if p, err := Resolve(root, d); err == nil {
+			if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+				return true
+			}
+		}
+	}
+	p, err := Resolve(root, pamConf)
+	if err != nil {
+		return false
+	}
+	fi, err := os.Stat(p)
+	return err == nil && fi.Mode().IsRegular()
+}
+
+// PAMService returns the PAM service host sessions open on this host: the
+// one PAMServiceEnvVar names, else the first of pamServices the host
+// defines. It returns "" on a host without PAM. A host with PAM and no such
+// service, or an invalid name, is errcode.HostModePAMService.
+func PAMService() (string, error) {
+	return pamService(HostRoot, os.Getenv(PAMServiceEnvVar))
+}
+
+func pamService(root, override string) (string, error) {
+	if !HostHasPAM(root) {
+		return "", nil
+	}
+	candidates := pamServices
+	if override != "" {
+		if !ValidPAMService(override) {
+			return "", errcode.New(errcode.HostModePAMService).With(nil, fmt.Sprintf("%s %q is not a PAM service name", PAMServiceEnvVar, override))
+		}
+		candidates = []string{override}
+	}
+	for _, s := range candidates {
+		ok, err := hostDefinesService(root, s)
+		if err != nil {
+			return "", unreadable(err, "the host's PAM configuration")
+		}
+		if ok {
+			return s, nil
+		}
+	}
+	return "", errcode.New(errcode.HostModePAMService).With(nil, "the host defines none of the PAM services "+strings.Join(candidates, ", "))
+}
+
+// hostDefinesService reports whether Linux-PAM on the host at root finds a
+// configuration for service: its file in a service directory, or, when no
+// service directory exists, its lines in /etc/pam.conf.
+func hostDefinesService(root, service string) (bool, error) {
+	dirMode := false
+	for _, d := range pamDirs {
+		dir, err := Resolve(root, d)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+			continue
+		}
+		dirMode = true
+		p, err := Resolve(root, path.Join(d, service))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+			return true, nil
+		}
+	}
+	if dirMode {
+		return false, nil
+	}
+	p, err := Resolve(root, pamConf)
+	if err != nil {
+		return false, nil
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		if fields := strings.Fields(sc.Text()); len(fields) > 0 && fields[0] == service {
+			return true, nil
+		}
+	}
+	return false, sc.Err()
+}
+
+// maxLinkHops caps the symlinks one Resolve follows (the kernel's ELOOP limit).
+const maxLinkHops = 40
+
+// Resolve returns the path of name inside root, following symlinks as the
+// host would: an absolute target restarts from root, never from this
+// process's root, and ".." never leaves root. It fails when a component does
+// not exist. root is HostRoot in the container.
+func Resolve(root, name string) (string, error) {
+	rest := strings.Split(strings.Trim(path.Clean("/"+name), "/"), "/")
+	cur := "/"
+	for hops := 0; len(rest) > 0; {
+		part := rest[0]
+		rest = rest[1:]
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			cur = path.Dir(cur)
+			continue
+		}
+		next := path.Join(cur, part)
+		fi, err := os.Lstat(filepath.Join(root, next))
+		if err != nil {
+			return "", err
+		}
+		if fi.Mode()&fs.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		if hops++; hops > maxLinkHops {
+			return "", fmt.Errorf("%s: too many levels of symbolic links", name)
+		}
+		target, err := os.Readlink(filepath.Join(root, next))
+		if err != nil {
+			return "", err
+		}
+		if strings.HasPrefix(target, "/") {
+			cur = "/"
+		}
+		rest = append(strings.Split(strings.Trim(target, "/"), "/"), rest...)
+	}
+	return filepath.Join(root, cur), nil
+}

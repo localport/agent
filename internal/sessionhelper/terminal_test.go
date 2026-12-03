@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/launcher"
 )
 
@@ -550,5 +551,29 @@ func TestNotAgentAccount(t *testing.T) {
 	agentAccountUID = func() (uint32, error) { return 0, errors.New("nss down") }
 	if err := notAgentAccount(account{Name: "pi", UID: 1000}); err == nil {
 		t.Fatal("a login was accepted while the agent account could not be resolved")
+	}
+}
+
+// In host mode the helper takes the agent uid from the launcher instead of
+// resolving the container-only account; a malformed value is refused.
+func TestAgentAccountUIDFromTheLauncher(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  uint32
+		ok    bool
+	}{
+		{value: "64101", want: 64101, ok: true},
+		{value: ""},
+		{value: "0"},
+		{value: "064101"},
+		{value: "-1"},
+		{value: "4294967296"},
+		{value: "localport"},
+	} {
+		t.Setenv(hostmode.AgentUIDEnvVar, tc.value)
+		uid, err := agentAccountUID()
+		if tc.ok != (err == nil) || uid != tc.want {
+			t.Errorf("agentAccountUID with %q = %d, %v; want %d, ok %v", tc.value, uid, err, tc.want, tc.ok)
+		}
 	}
 }

@@ -1835,6 +1835,39 @@ launcher; started helpers run on. The CLI waits 5 s for it, then kills it. A
 launcher that exits on its own (an error, a signal) while the child serves
 stops the child, and the run fails with AG172.
 
+The `agent-host` image (`packaging/host/Dockerfile`, `LOCALPORT_HOST_MODE=1`)
+runs this root foreground path in a privileged container that shares the
+host's PID and network namespaces (`internal/hostmode`). Before `up` or `run`
+reads a token or a config, and again when the launcher starts, a preflight
+refuses a user namespace (AG173), a container without the host's PID or
+network namespace (AG174), missing capabilities (AG175), an image account id
+that a host account, group or process uses (AG176), a host file it cannot
+read (AG178) and a host with PAM but no PAM service for sessions (AG179). The
+launcher and the agent-account child stay in the container's mount
+namespace; the launcher refuses a `session_account` start
+(`login_not_enabled`), which device validation already refuses (AG177). Each
+helper the launcher starts gets `LOCALPORT_HOST_SESSION=1`, the resolved
+host PAM service, `LOCALPORT_HOST_BUILDS`, the number of host build
+descriptors it passes from descriptor 5 on, and `LOCALPORT_HOST_AGENT_UID`,
+the agent account's uid, in its environment. The agent account exists only in
+the container, so the helper refuses a login with that uid by number rather
+than by resolving the account's name on the host. The helper is
+the image's static `localport-session`: a constructor that runs before the Go
+runtime opens every `/proc/1/ns/*` descriptor, clears `PR_SET_DUMPABLE` and
+enters PID 1's mount, UTS and IPC namespaces. The helper then takes exactly
+that many build descriptors, finds the host's dynamic loader (the
+`PT_INTERP` of the host's PID 1 executable, else of `/bin/sh`), and runs the
+image's host-install build made for that loader (the same loader file name,
+in whatever directory the host keeps it) by invoking the loader with the
+build's descriptor as its program (ld.so(8) direct invocation). That build
+serves the session as on a host install, with the host's NSS, PAM service,
+utmp and login shell; it keeps its own descriptor and re-executes itself
+through the same loader. A host with no dynamic loader or no matching build,
+a needed library or symbol version the host lacks, a malformed build count
+or a closed build descriptor, an invalid host PAM service name, or a failed
+exec of the loader refuses the start `host_login_unavailable`. The probe answers `pam` or
+`no_pam` for the host, so `session_auth` describes the host.
+
 ## Native SSH clients (`localport ssh`)
 
 The CLI reaches a device's SSH server with the system OpenSSH client and a

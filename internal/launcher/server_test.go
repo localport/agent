@@ -404,6 +404,17 @@ func TestSessionAccountDeviceStartsTheSessionAccount(t *testing.T) {
 	}
 }
 
+// The agent-host launcher has no session account (newServer sets it to ""),
+// so a session_account device starts nothing, even for the account's name.
+func TestSessionAccountDeviceRefusedWithoutASessionAccount(t *testing.T) {
+	s := &Server{SessionAccount: "", LoadConfig: testConfig(t, config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal}, SessionAccount: true})}
+	for _, login := range []string{SessionAccount, ""} {
+		if _, err := s.authorize(terminalRequest(login), ""); CodeOf(err) != CodeLoginNotEnabled {
+			t.Errorf("authorize(%q) = %v, want %s", login, err, CodeLoginNotEnabled)
+		}
+	}
+}
+
 // A file session needs files enabled, not terminal, and is confined to the
 // device's files_root; a terminal session needs terminal.
 func TestAuthorizeFileSessions(t *testing.T) {

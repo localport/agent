@@ -297,8 +297,10 @@ func sessionEnv(a account, shell, term, path, clientAddr string, pamEnv []string
 // startChild starts every process the helper runs. PAM modules and NSS open
 // descriptors without O_CLOEXEC, so each start first marks every descriptor
 // close-on-exec; the child gets only its standard descriptors and the
-// ExtraFiles exec.Cmd duplicates into place.
+// ExtraFiles exec.Cmd duplicates into place. bindSelf sends a re-execution of
+// this binary through the host's loader when that loader runs this process.
 func startChild(cmd *exec.Cmd) error {
+	bindSelf(cmd)
 	closeExtraFDs()
 	return cmd.Start()
 }

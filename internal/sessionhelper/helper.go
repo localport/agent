@@ -31,12 +31,20 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/launcher"
 )
 
-// pamServiceFor is the PAM service a session on goos runs, which is
-// launcher.PAMService except for the session account on macOS.
-func pamServiceFor(goos string, sessionAccount bool) string {
+// pamServiceFor is the PAM service a session on goos runs. A host-mode
+// session runs hostService, the host's own service the agent-host launcher
+// resolved (hostmode.PAMService); host mode has no session account. macOS
+// gives the session account, whose shell is nologin, a service whose account
+// stage skips the login-shell check; every other session runs
+// launcher.PAMService.
+func pamServiceFor(goos string, sessionAccount bool, hostService string) string {
+	if hostService != "" {
+		return hostService
+	}
 	if goos == "darwin" && sessionAccount {
 		return launcher.PAMSessionAccountService
 	}
@@ -46,6 +54,10 @@ func pamServiceFor(goos string, sessionAccount bool) string {
 // Run serves one session and returns the helper's exit status: 0 after a
 // session ran, 1 when it did not start.
 func Run(log func(string, ...any)) int {
+	// In the agent-host image this re-executes the build the host can load,
+	// before 3 and 4 become close-on-exec; a failure is refused once the
+	// request is read.
+	hostErr := execHostBuild()
 	// The helper keeps using 3 and 4; no child may inherit either. startChild
 	// marks every descriptor; these two are marked here as well so a host
 	// where it cannot list descriptors still keeps them from the children.
@@ -82,6 +94,14 @@ func Run(log func(string, ...any)) int {
 		log("sessionhelper: %s for %q: %v", code, req.Login, err)
 		_ = launcher.WriteHelperReply(control, launcher.HelperReply{Refused: code, Messages: msgs.messages()})
 		return 1
+	}
+	if hostErr != nil {
+		return refuse(launcher.CodeHostLoginUnavailable, hostErr)
+	}
+	// Set by the agent-host launcher only (hostmode.PAMServiceEnvVar).
+	hostPAMService := os.Getenv(hostmode.PAMServiceEnvVar)
+	if hostPAMService != "" && !hostmode.ValidPAMService(hostPAMService) {
+		return refuse(launcher.CodeHostLoginUnavailable, fmt.Errorf("invalid host PAM service %q", hostPAMService))
 	}
 	if req.Kind != launcher.KindTerminal && req.Kind != launcher.KindExec && req.Kind != launcher.KindSFTP && req.Kind != launcher.KindForward {
 		return refuse(launcher.CodeUnsupportedKind, errors.New(req.Kind))
@@ -154,7 +174,7 @@ func Run(log func(string, ...any)) int {
 			return refuse(launcher.CodePAMFailed, err)
 		}
 		rhost, _, _ := launcher.SplitClientAddr(req.ClientAddr)
-		pam, err = openPAM(pamServiceFor(runtime.GOOS, req.SessionAccount), a.Name, pamTTY, rhost, a.GID, msgs)
+		pam, err = openPAM(pamServiceFor(runtime.GOOS, req.SessionAccount, hostPAMService), a.Name, pamTTY, rhost, a.GID, msgs)
 		if err != nil {
 			closePTY()
 			if errors.Is(err, errPAMAccount) {
@@ -178,12 +198,11 @@ func Run(log func(string, ...any)) int {
 		cred: &syscall.Credential{Uid: a.UID, Gid: a.GID, Groups: a.Groups, NoSetGroups: pam != nil && pamAvailable},
 	}
 	if req.Kind == launcher.KindSFTP {
-		// The file server is this binary run as the login, as sshd runs sftp-server:
-		// confined to files_root, else the whole file system with relative paths
-		// starting at the login's home, which must be a directory (/ for the
-		// session account). Without Full Disk
-		// Access filesSession confines it.
-		if plan.path, err = os.Executable(); err != nil {
+		// The file server is this binary run as the login, as sshd runs
+		// sftp-server. It sees files_root, else the whole file system with
+		// relative paths from the login's home (/ for the session account).
+		// Without Full Disk Access it is confined to files_root, else the home.
+		if plan.path, err = selfExecutable(); err != nil {
 			pam.close()
 			return refuse(launcher.CodeSpawnFailed, err)
 		}
@@ -210,7 +229,7 @@ func Run(log func(string, ...any)) int {
 	switch shellSpawn(req.Kind, req.FullDiskAccess, disclaimAvailable()) {
 	case spawnShellExec:
 		var exe string
-		if exe, err = os.Executable(); err != nil {
+		if exe, err = selfExecutable(); err != nil {
 			pam.close()
 			closePTY()
 			return refuse(launcher.CodeSpawnFailed, err)
@@ -269,7 +288,7 @@ func Run(log func(string, ...any)) int {
 // each connected socket to the agent over channel. Its stderr is relayed to
 // log until logDone closes, which the caller waits for before cmd.Wait.
 func startForwardServer(channel *os.File, plan spawnPlan, login string, log func(string, ...any)) (cmd *exec.Cmd, logDone <-chan struct{}, err error) {
-	exe, err := os.Executable()
+	exe, err := selfExecutable()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -436,10 +455,25 @@ func noteNologin(msgs *pamMessages, err error, path string) {
 	}
 }
 
-// agentAccountUID returns the agent account's uid; tests replace it.
+// agentAccountUID returns the agent account's uid; tests replace it. In host
+// mode it comes from the launcher (hostmode.AgentUIDEnvVar): the account
+// exists only in the container, and the helper resolves names on the host.
 var agentAccountUID = func() (uint32, error) {
+	if v, ok := os.LookupEnv(hostmode.AgentUIDEnvVar); ok {
+		return parseAgentUID(v)
+	}
 	a, err := lookupAccount(launcher.AgentAccount)
 	return a.UID, err
+}
+
+// parseAgentUID parses the launcher's decimal agent uid; anything else, root
+// included, is refused.
+func parseAgentUID(v string) (uint32, error) {
+	uid, err := strconv.ParseUint(v, 10, 32)
+	if err != nil || uid == 0 || strconv.FormatUint(uid, 10) != v {
+		return 0, fmt.Errorf("%s %q is not an agent uid", hostmode.AgentUIDEnvVar, v)
+	}
+	return uint32(uid), nil
 }
 
 // notAgentAccount refuses a login that resolves to the agent account's uid,

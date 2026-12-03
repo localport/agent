@@ -14,6 +14,7 @@ import (
 	"github.com/localport/agent/internal/agent"
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/service"
@@ -70,6 +71,13 @@ func runUp(version string, args []string) (retErr error) {
 	if len(positional) > 0 {
 		fs.Usage()
 		return errExtraArgument.With(nil, fmt.Sprintf("%q; put every flag before the join token or right after it", security.SanitizeDisplay(positional[0])))
+	}
+	// The agent-host image refuses a container that cannot keep sessions
+	// apart from the agent, before anything is read, written or spent.
+	if hostmode.Enabled() {
+		if err := hostmode.Check(); err != nil {
+			return err
+		}
 	}
 
 	if *configPath != "" {

@@ -62,6 +62,8 @@ irm https://localport.io/install.ps1 | iex
 docker run --rm ghcr.io/localport/agent:latest version
 ```
 
+On a host that runs only containers, `ghcr.io/localport/agent-host` runs a device whose sessions log in as host accounts under the host's PAM. It needs `--privileged --pid=host --network=host` on rootful Docker, which gives the container root on the host; the agent inside still runs as an unprivileged account (uid 64101). Two processes keep root: the `localport` parent (`up` or `run`), which holds the run lock, enrols a new device and waits for the agent, and the session launcher. The [installation guide](https://localport.io/docs/installation#sessions-on-the-container-host) covers when to use it, the run and compose forms, and the start-up checks (AG173 to AG179 in [docs/ERRORS.md](docs/ERRORS.md)).
+
 On Debian, Ubuntu, RHEL, Rocky Linux, Amazon Linux, Fedora and Alpine, the install script sets up the signed package repository at `pkg.localport.io`, so upgrades come through `apt`, `dnf` or `apk`. Manual repository setup, direct downloads from the [releases page](https://github.com/localport/agent/releases), and platform-specific notes are in the [installation guide](https://localport.io/docs/installation).
 
 Windows:

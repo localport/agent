@@ -46,15 +46,17 @@ func TestPAMServiceFor(t *testing.T) {
 	for _, tc := range []struct {
 		goos           string
 		sessionAccount bool
+		hostService    string
 		want           string
 	}{
-		{"darwin", true, launcher.PAMSessionAccountService},
-		{"darwin", false, launcher.PAMService},
-		{"linux", true, launcher.PAMService},
-		{"linux", false, launcher.PAMService},
+		{"darwin", true, "", launcher.PAMSessionAccountService},
+		{"darwin", false, "", launcher.PAMService},
+		{"linux", true, "", launcher.PAMService},
+		{"linux", false, "", launcher.PAMService},
+		{"linux", false, "sshd", "sshd"},
 	} {
-		if got := pamServiceFor(tc.goos, tc.sessionAccount); got != tc.want {
-			t.Errorf("pamServiceFor(%s, %v) = %q, want %q", tc.goos, tc.sessionAccount, got, tc.want)
+		if got := pamServiceFor(tc.goos, tc.sessionAccount, tc.hostService); got != tc.want {
+			t.Errorf("pamServiceFor(%s, %v, %q) = %q, want %q", tc.goos, tc.sessionAccount, tc.hostService, got, tc.want)
 		}
 	}
 }

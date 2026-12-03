@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/service"
 )
@@ -61,16 +62,16 @@ func runAsAgentAccountWith(args []string, stdin io.Reader, stdout io.Writer, ext
 	return err
 }
 
-// agentChildCmd is the child's command: fixed argv (--verbose first when
-// set, so the child prints its error the same way), no environment, the
-// root directory, and the agent account's uid, gid and only group.
+// agentChildCmd runs exe as the agent account (its uid, gid and only group)
+// in /, with hostmode.Environ as its whole environment. --verbose goes first
+// so the child prints its error the same way.
 func agentChildCmd(exe string, acct service.Account, args []string) *exec.Cmd {
 	argv := []string{agentChildCommand}
 	if verbose {
 		argv = []string{"--verbose", agentChildCommand}
 	}
 	cmd := exec.Command(exe, append(argv, args...)...)
-	cmd.Env = []string{}
+	cmd.Env = hostmode.Environ()
 	cmd.Dir = "/"
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{
 		Uid:    uint32(acct.UID),
@@ -138,17 +139,16 @@ type runLauncher struct {
 // startRunLauncher is execRunLauncher; tests serve the broker in process.
 var startRunLauncher = execRunLauncher
 
-// execRunLauncher starts path as the run's launcher (`localport-session
-// launcher --broker`) as root with sock, the parent end of the broker, as its
-// descriptor 3, and closes this process's sock. It runs in its own session,
-// so a terminal's signals reach this process, which ends it through the
-// child, and no environment reaches it.
+// execRunLauncher starts path as root (`localport-session launcher --broker`)
+// with sock, the parent end of the broker, as descriptor 3, and closes sock
+// here. It runs in its own session with only hostmode.Environ, so terminal
+// signals reach this process, which ends the launcher through the child.
 func execRunLauncher(path string, sock *os.File) (*runLauncher, error) {
 	defer sock.Close()
 	cmd := &exec.Cmd{
 		Path:        path,
 		Args:        []string{"localport-session", "launcher", "--broker"},
-		Env:         []string{},
+		Env:         hostmode.Environ(),
 		Dir:         "/",
 		Stderr:      os.Stderr,
 		ExtraFiles:  []*os.File{sock},

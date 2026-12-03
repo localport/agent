@@ -24,6 +24,7 @@ import (
 
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/service"
@@ -34,6 +35,12 @@ func TestAgentChildCmdPassesNoEnvironment(t *testing.T) {
 	cmd := agentChildCmd("/usr/bin/localport", service.Account{UID: 990, GID: 991}, []string{"set-pins"})
 	if cmd.Env == nil || len(cmd.Env) != 0 {
 		t.Errorf("Env = %q, want an empty, non-nil environment", cmd.Env)
+	}
+	// In the agent-host image the child gets the host-mode variable and
+	// nothing else, so its config load refuses what host mode refuses.
+	t.Setenv(hostmode.EnvVar, "1")
+	if env := agentChildCmd("/usr/bin/localport", service.Account{UID: 990, GID: 991}, nil).Env; !slices.Equal(env, []string{hostmode.EnvVar + "=1"}) {
+		t.Errorf("host mode Env = %q, want only %s=1", env, hostmode.EnvVar)
 	}
 	if !slices.Equal(cmd.Args, []string{"/usr/bin/localport", agentChildCommand, "set-pins"}) {
 		t.Errorf("Args = %q", cmd.Args)

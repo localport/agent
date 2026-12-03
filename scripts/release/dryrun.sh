@@ -53,3 +53,13 @@ image="localport-dryrun:$$"
 docker buildx build --quiet --load -f packaging/Dockerfile -t "$image" dist >/dev/null
 docker run --rm "$image" version
 docker rmi "$image" >/dev/null
+
+echo ">>> agent-host image"
+docker buildx build --quiet --load -f packaging/host/Dockerfile --build-context host=packaging/host -t "$image" dist >/dev/null
+docker run --rm "$image" version
+# The static launcher loads in the image: without arguments it prints its
+# usage and exits 2.
+rc=0
+docker run --rm --entrypoint /usr/bin/localport-session "$image" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || { echo "agent-host image: localport-session exited $rc, want 2 (usage)" >&2; exit 1; }
+docker rmi "$image" >/dev/null

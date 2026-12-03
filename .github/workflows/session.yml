@@ -49,6 +49,9 @@ jobs:
           - linux/amd64:musl::linux_amd64_musl_nopam
           - linux/arm64:musl::linux_arm64_musl_nopam
           - linux/arm/v6:musl::linux_arm_musl_nopam
+          - linux/amd64:musl::linux_amd64_musl_static
+          - linux/arm64:musl::linux_arm64_musl_static
+          - linux/arm/v6:musl::linux_arm_musl_static
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,7 +100,6 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # 32-bit ARM glibc with PAM, for ARMv6 hard float.
   linux-arm:
     name: localport-session (ARMv6 glibc)
     runs-on: ubuntu-26.04
@@ -145,9 +147,6 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # Agent and localport-session for darwin, ad-hoc signed with the hardened
-  # runtime, and the launcher packed in Localport.app
-  # (localport-session-darwin-<arch>.tar.gz). codesign needs macOS.
   darwin:
     name: darwin (ad-hoc signed)
     runs-on: macos-26

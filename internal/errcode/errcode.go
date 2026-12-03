@@ -25,8 +25,8 @@ type Code string
 type Error struct {
 	Code Code
 	Msg  string
-	// Detail is local text the user sees after Msg: a path, a value, a
-	// remedy. Never text from the network, the control plane or the edge.
+	// Detail is local text the user sees after Msg, such as a path or a
+	// value. Never text from the network, the control plane or the edge.
 	Detail string
 	// Err is the cause. Render shows only its typed parts (see Render).
 	Err error
@@ -219,6 +219,13 @@ const (
 	KeySetStale             Code = "AG170"
 	AgentStateUnusable      Code = "AG171"
 	RunLauncherStopped      Code = "AG172"
+	HostModeUserNamespace   Code = "AG173"
+	HostModeNamespaces      Code = "AG174"
+	HostModeCapabilities    Code = "AG175"
+	HostModeIDCollision     Code = "AG176"
+	SessionAccountHostMode  Code = "AG177"
+	HostModeUnreadable      Code = "AG178"
+	HostModePAMService      Code = "AG179"
 )
 
 // NewJoinCommand is the remedy for every lost or unusable device credential.
@@ -353,6 +360,13 @@ var registry = []Entry{
 	{KeySetStale, "Key set older than stored", "the control plane sent a key set older than the one this device holds"},
 	{AgentStateUnusable, "Agent state unusable", "the agent state directory cannot be created, read or removed"},
 	{RunLauncherStopped, "Run launcher stopped", "the session launcher this foreground run started as root did not start or exited before the run (its error is above)"},
+	{HostModeUserNamespace, "Host mode under a user namespace", "the agent-host image runs only on rootful Docker without user namespace remapping"},
+	{HostModeNamespaces, "Host mode without host namespaces", "the agent-host image needs the host's PID and network namespaces: run it with --pid=host --network=host"},
+	{HostModeCapabilities, "Host mode without privileges", "the agent-host image needs a privileged container: run it with --privileged"},
+	{HostModeIDCollision, "Host mode account ids in use", "a host account, group or process uses an id reserved for the agent-host image's accounts"},
+	{SessionAccountHostMode, "session_account in the agent-host image", "session_account is not available in the agent-host image, whose session account exists only in the container; name host logins with --logins"},
+	{HostModeUnreadable, "Host view unreadable", "the agent-host image cannot read the host's process, namespace or account files it checks"},
+	{HostModePAMService, "Host PAM service missing", "the host has a PAM configuration but none of the PAM services localport, sshd or login; name an existing one with LOCALPORT_HOST_PAM_SERVICE"},
 	{AccountMissing, "System account missing", "a localport system account does not exist; run sudo localport service install"},
 	{AccountNotChanged, "System account not changed", "a localport system account or group could not be created, looked up or inspected"},
 	{SystemNeedsRoot, "Needs root", "only root or an elevated Administrator changes the device config directory"},

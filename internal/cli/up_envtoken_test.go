@@ -2,12 +2,15 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/identity"
 )
 
@@ -107,5 +110,27 @@ func TestEnvJoinTokenSources(t *testing.T) {
 	t.Setenv(joinTokenEnv+"_FILE", "")
 	if !resumesDevices(nil) {
 		t.Fatal("a bare up without a token in the environment does not resume devices")
+	}
+}
+
+// In the agent-host image the preflight runs before any argument is acted
+// on: a container without the host-mode privileges reports that, not a
+// missing token, and spends nothing.
+func TestHostModeUpRunsThePreflightFirst(t *testing.T) {
+	asUnprivileged(t)
+	t.Setenv(identity.HomeEnv, t.TempDir())
+	t.Setenv(hostmode.EnvVar, "1")
+	if hostmode.Check() == nil {
+		t.Skip("this environment passes the host-mode preflight")
+	}
+	calls := fakeEnrol(t, deviceRef("factory.gw-01"))
+	for _, args := range [][]string{nil, {"lpj_x", "--api", "https://127.0.0.1:1", "--wait", "0"}, {"--config", "x.yaml"}} {
+		err := runUp("test", args)
+		if err == nil || errors.Is(err, errcode.New(errcode.JoinTokenRequired)) || errors.Is(err, errcode.New(errcode.InvalidConfigValue)) {
+			t.Fatalf("up %q = %v, want the preflight refusal", args, err)
+		}
+	}
+	if *calls != 0 {
+		t.Fatalf("enrolled %d times", *calls)
 	}
 }

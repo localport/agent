@@ -41,15 +41,18 @@ COPY . .
 ARG TAGS
 ARG LDFLAGS
 ARG BUILDVCS=auto
+# The musl stage only.
+ARG STATIC=
 # The git directory of a fresh clone of HEAD (build context "git") is mounted
 # for the build only, so the binary carries the same VCS stamp as the other
 # release builds and no layer holds the repository. The files belong to the
 # host user, hence safe.directory.
 RUN --mount=type=bind,from=git,target=/src/.git \
 	GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/src \
-	go build -trimpath -buildvcs="$BUILDVCS" -tags "$TAGS" -ldflags "$LDFLAGS" \
+	go build -trimpath -buildvcs="$BUILDVCS" -tags "$TAGS" \
+	-ldflags "$LDFLAGS${STATIC:+ -linkmode=external -extldflags=-static}" \
 	-o /out/localport-session ./cmd/localport-session
-RUN packaging/session/check.sh /out/localport-session "$TAGS" "${GLIBC_FLOOR:-}"
+RUN STATIC="$STATIC" packaging/session/check.sh /out/localport-session "$TAGS" "${GLIBC_FLOOR:-}"
 
 FROM scratch
 ARG NAME

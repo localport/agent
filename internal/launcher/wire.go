@@ -79,6 +79,11 @@ const (
 	CodeSpawnFailed        = "spawn_failed"
 	CodeConfigUnreadable   = "config_unreadable"
 	CodeInternal           = "internal"
+	// CodeHostLoginUnavailable: in the agent-host image the helper cannot run
+	// a host build (no build the host's loader loads, a malformed or closed
+	// build descriptor set, an invalid host PAM service, or a failed loader
+	// exec; the agent-host paragraph of docs/PROTOCOL.md).
+	CodeHostLoginUnavailable = "host_login_unavailable"
 	// CodeVersionMismatch refuses a request of another Version: the agent
 	// and the launcher service come from different releases.
 	CodeVersionMismatch = "version_mismatch"

@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/testroot"
 )
@@ -26,6 +27,7 @@ import (
 // TestMain runs this test binary as the helper when started with the
 // launcher's helper argv.
 func TestMain(m *testing.M) {
+	AdoptHostProgram()
 	if os.Getenv(fileLimitTestStage) != "" {
 		os.Exit(runFileLimitStage())
 	}
@@ -35,8 +37,17 @@ func TestMain(m *testing.M) {
 	if os.Getenv(auditProbeEnv) != "" {
 		os.Exit(runAuditProbe())
 	}
+	// A host-mode helper (TestRootHostModeSession) must replace itself with
+	// the host build it was passed; reaching here means it served nothing.
+	if os.Getenv(hostmode.HelperEnvVar) == "1" {
+		log.Printf("host-mode helper did not execute a host build: %v", execHostBuild())
+		os.Exit(97)
+	}
 	if len(os.Args) == 2 && os.Args[1] == "helper" {
 		os.Exit(Run(log.New(os.Stderr, "", 0).Printf))
+	}
+	if len(os.Args) > 1 && os.Args[1] == FilesServerMode {
+		os.Exit(FilesServerMain(os.Args[2:], log.New(os.Stderr, "", 0).Printf))
 	}
 	if len(os.Args) > 2 && os.Args[1] == ownUIDTestCommand {
 		os.Exit(runOwnUIDTestMode(os.Args[2:]))

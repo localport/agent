@@ -6,8 +6,9 @@
 # A build without the pam tag must not link libpam. With a glibc floor
 # (for example 2.28), no symbol may need a newer GLIBC_ version. With an
 # ARM arch (for example v6), the ELF attribute Tag_CPU_arch must name it.
-# READELF and OBJDUMP select cross binutils; the defaults are readelf and
-# objdump.
+# With STATIC=1 the build must have no program interpreter and no needed
+# library. READELF and OBJDUMP select cross binutils; the defaults are
+# readelf and objdump.
 set -eu
 
 bin="${1:?usage: check.sh <binary> <tags> [glibc floor] [arm arch]}"
@@ -20,11 +21,20 @@ objdump="${OBJDUMP:-objdump}"
 die() { printf 'error: %s: %s\n' "$bin" "$*" >&2; exit 1; }
 
 [ -f "$bin" ] || die "missing"
+# Captured first: a readelf failure inside an if pipeline would read as a pass.
+dynamic=$("$readelf" -d "$bin") || die "$readelf -d failed"
 
 case ",$tags," in
 *,pam,*) ;;
-*) if "$readelf" -d "$bin" | grep -q 'libpam'; then die "built without pam but links libpam"; fi ;;
+*) if printf '%s\n' "$dynamic" | grep -q 'libpam'; then die "built without pam but links libpam"; fi ;;
 esac
+
+if [ "${STATIC-}" = 1 ]; then
+	headers=$("$readelf" -l "$bin") || die "$readelf -l failed"
+	if printf '%s\n' "$headers" | grep -q 'INTERP'; then die "built static but has a program interpreter"; fi
+	if printf '%s\n' "$dynamic" | grep -q 'NEEDED'; then die "built static but needs shared libraries"; fi
+	echo "$bin: static"
+fi
 
 if [ -n "$floor" ]; then
 	max=$("$objdump" -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' |

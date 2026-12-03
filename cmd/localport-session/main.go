@@ -23,6 +23,7 @@ import (
 	"syscall"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/logfile"
@@ -39,6 +40,7 @@ func init() {
 }
 
 func main() {
+	sessionhelper.AdoptHostProgram()
 	logger := log.New(os.Stderr, "", 0)
 	if len(os.Args) < 2 {
 		logger.Print("usage: localport-session launcher [--log-file <path>] | helper")
@@ -84,6 +86,14 @@ func main() {
 		broker := fs.Bool("broker", false, "serve the broker on descriptor 3 for one root foreground run, logging to stderr")
 		if err := fs.Parse(os.Args[2:]); err != nil || fs.NArg() != 0 || (*broker && *logFile != "") {
 			os.Exit(2)
+		}
+		// The CLI ran the same preflight before it started this launcher; the
+		// launcher checks again, as it is what starts sessions on the host.
+		if hostmode.Enabled() {
+			if err := hostmode.Check(); err != nil {
+				logger.Printf("localport-session: %v", err)
+				os.Exit(1)
+			}
 		}
 		if *broker {
 			if err := runBrokerLauncher(logger); err != nil {
@@ -143,7 +153,7 @@ func newServer(logger *log.Logger) (*launcher.Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &launcher.Server{
+	s := &launcher.Server{
 		SessionAccount: launcher.SessionAccount,
 		LoadConfig:     func() (*config.LocalConfig, error) { return config.LoadLocal(file) },
 		HelperPath:     exe,
@@ -153,7 +163,36 @@ func newServer(logger *log.Logger) (*launcher.Server, error) {
 		FullDiskAccess: sessionFullDiskAccess,
 		Holder:         launcher.NewStoreHolder(store, logger.Printf),
 		Log:            logger.Printf,
-	}, nil
+	}
+	if hostmode.Enabled() {
+		// Sessions run as host accounts, so no request may name the
+		// container's session account. Each helper enters the host's
+		// namespaces and runs a build the host can load; the probe reports the
+		// host's PAM, and PAM sessions open the host's localport service.
+		service, err := hostmode.PAMService()
+		if err != nil {
+			return nil, err
+		}
+		// The agent account is the image's own, and helpers in the host's
+		// namespaces get its uid from the launcher. Host mode serves only
+		// through the per-run launcher, which takes no socket peers, so the
+		// uid is set here.
+		agentUID, _, err := sessionhelper.LookupIDs(agentAccount)
+		if err != nil {
+			return nil, fmt.Errorf("the agent account %s: %w", agentAccount, err)
+		}
+		s.AgentUID = agentUID
+		s.SessionAccount = ""
+		s.HelperEnv = []string{hostmode.HelperEnvVar + "=1"}
+		if service != "" {
+			s.HelperEnv = append(s.HelperEnv, hostmode.PAMServiceEnvVar+"="+service)
+		}
+		s.HostBuilds = hostmode.HostBuilds
+		s.Probe = func() launcher.Probe {
+			return launcher.Probe{PAM: sessionhelper.HostPAM(hostmode.HostRoot, hostmode.HostBuilds, logger.Printf)}
+		}
+	}
+	return s, nil
 }
 
 // runBrokerLauncher is a per-run launcher: it serves the broker on brokerFD

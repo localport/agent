@@ -17,6 +17,7 @@ import (
 	"github.com/localport/agent/internal/agent"
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/recording"
@@ -56,9 +57,8 @@ func runServesInForeground(args []string) bool {
 }
 
 // runRun runs every device enrolled in the local config. Every generated
-// service definition runs it with --service. Started by the Windows service
-// control manager, it runs under the manager's control loop and stops when
-// the manager stops the service.
+// service definition runs it with --service; under the Windows service
+// control manager it runs inside the manager's control loop.
 func runRun(version string, args []string) error {
 	fs, f := newRunFlags()
 	fs.SetOutput(os.Stderr)
@@ -75,6 +75,13 @@ func runRun(version string, args []string) error {
 	// reach, which only root's (an elevated Administrator's) is.
 	if *system && !*asService && !asAgentChild && !privilegedProcess() {
 		return errcode.New(errcode.SystemRunNotPrivileged)
+	}
+	// The agent-host image refuses a container that cannot keep sessions
+	// apart from the agent; the agent child's root parent checked already.
+	if hostmode.Enabled() && !asAgentChild {
+		if err := hostmode.Check(); err != nil {
+			return err
+		}
 	}
 	if *logFile != "" {
 		// Rotation runs for the life of the process.
