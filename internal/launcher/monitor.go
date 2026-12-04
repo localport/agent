@@ -552,7 +552,7 @@ func (c *monitorConn) storeOperation(req MonitorRequest) (MonitorReply, error) {
 		return MonitorReply{Refused: &Refused{Code: CodeUnsupportedKind}}, nil
 	}
 	var m *identity.DeviceMaterial
-	var added, fetching bool
+	var added bool
 	var err error
 	switch {
 	case req.Material != nil:
@@ -574,11 +574,15 @@ func (c *monitorConn) storeOperation(req MonitorRequest) (MonitorReply, error) {
 		}
 	case req.RefreshKeys != nil:
 		var ref identity.Ref
+		var fetch identity.FetchID
 		if ref, err = deviceRef(req.RefreshKeys.Device); err == nil {
-			fetching, err = s.store.RefreshKeys(ref)
+			fetch, err = s.store.RefreshKeys(ref)
+		}
+		if err == nil && fetch.Number == 0 {
+			return MonitorReply{}, nil
 		}
 		if err == nil {
-			return MonitorReply{Fetching: fetching}, nil
+			return MonitorReply{Fetch: &fetch}, nil
 		}
 	case req.Promote != nil:
 		r := req.Promote

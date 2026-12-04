@@ -31,6 +31,27 @@ func (w *recordingWatcher) snapshot() []int {
 	return append([]int(nil), w.calls...)
 }
 
+// A watched removal refusal of the pending credential reaches the device
+// once, with the pending serial.
+func TestDeviceWatchReportsAPendingRemovalOnce(t *testing.T) {
+	ref := identity.Ref{Team: "01kpq7x2abcd34", Kind: identity.KindDevice, Identity: "tun12345.gw-01"}
+	var reports []*identity.RemovedError
+	w := &deviceWatch{devices: map[identity.Ref]*watchedDevice{ref: {
+		device:    identity.NewHeldDevice(nil, ref),
+		onRemoved: func(e *identity.RemovedError) { reports = append(reports, e) },
+	}}}
+	ch := launcher.WatchedMaterial{Device: ref.String(), Version: make([]byte, 32), Material: &identity.DeviceMaterial{
+		Current: identity.DeviceCert{Meta: identity.Meta{Serial: "2a"}},
+		Pending: &identity.DeviceCert{Meta: identity.Meta{Serial: "5b"}},
+		Removed: &identity.Refusal{Status: 404, Code: identity.CodeDeviceUnknown, Serial: "5b"},
+	}}
+	w.apply(ch)
+	w.apply(ch)
+	if len(reports) != 1 || reports[0].Serial != "5b" || reports[0].Code != identity.CodeDeviceUnknown {
+		t.Fatalf("removal reports = %+v, want one for the pending serial 5b", reports)
+	}
+}
+
 // Once the last device leaves the watch, the loop sends one watch of no
 // device, which ends the holder's lifecycle for it, and then waits for the
 // next device instead of watching.

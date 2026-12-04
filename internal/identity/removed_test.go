@@ -96,7 +96,7 @@ func TestRenewPendingReportsARemovalOfThePendingCertificate(t *testing.T) {
 	}
 
 	refusing := newServer(t, refuseWith(t, http.StatusNotFound, CodeDeviceUnknown))
-	_, err = (&Renewer{Device: custodyDevice(t, store, deviceRef), Ref: deviceRef, Client: &Client{BaseURL: refusing.URL, HTTP: refusing.Client()}}).RenewPending(context.Background())
+	_, err = (&Renewer{Device: custodyDevice(t, store, deviceRef), Ref: deviceRef, Client: &Client{BaseURL: refusing.URL, HTTP: refusing.Client()}}).RenewPending(context.Background(), pending.Meta.Serial)
 	var removed *RemovedError
 	if !errors.As(err, &removed) || removed.Serial != pending.Meta.Serial {
 		t.Fatalf("RenewPending refused with SE018 = %v, want a RemovedError for the pending serial", err)

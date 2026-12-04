@@ -1736,7 +1736,9 @@ and a JSON object of at most 2 MiB, checked before the body is read. Each
 field has its own cap: a field the launcher signs over at most 4 KiB, a
 watch at most 64 devices.
 
-A request carries `v` (1) and exactly one operation. Binary fields are
+A request carries `v` (2) and exactly one operation; a request of another
+version is refused `version_mismatch` and ends the connection, and the agent
+reports a refused version the same way. Binary fields are
 base64. A key is named by the SHA-256 of its certificate's
 SubjectPublicKeyInfo and must be the current or the pending credential's.
 
@@ -1755,8 +1757,8 @@ SubjectPublicKeyInfo and must be the current or the pending credential's.
 | `material` | `device` | a stored device credential | `material` |
 | `promote` | `device`, `serial` | serial of 1 to 64 bytes, the pending credential's (`no_pending`, `pending_changed`) | `material` |
 | `hint` | `device`, `kids` | at most 256 kids | `material`, and `added` when the held key set took a hint |
-| `renew_pending` | `device`, `serial` | the pending credential's serial (`no_pending`, `pending_changed`) | empty; the launcher renews from that pending key, at most one such renewal per device at a time |
-| `refresh_keys` | `device` | a stored device credential | `fetching` when a key set fetch runs (none within 5 minutes of the last, or while no watch serves the device's sessions) |
+| `renew_pending` | `device`, `serial` | the pending credential's serial (`no_pending`, `pending_changed`) | empty; the launcher renews from the pending key of the latest serial asked for, one such run per device at a time (below) |
+| `refresh_keys` | `device` | a stored device credential | `fetch` (`instance`, `number`), the fetch to wait for: the one started or joined, the last one ended within 5 minutes of the last start or while no watch serves the device's sessions; empty when the device had no fetch in this launcher |
 | `watch` | `devices`: each `device`, `version` (at most 32 bytes, empty for none) and `sessions` | at most 64 devices; replaces the connection's earlier watch | `watched`: each changed device's `device`, `version` and `material`, empty after 25 s with no change; a watch of no device answers empty at once |
 
 The store requests name a device credential as `<team>/device/<tunnel>.<prefix>`;
@@ -1764,9 +1766,13 @@ The store requests name a device credential as `<team>/device/<tunnel>.<prefix>`
 request: `current` and, when a renewal is pending, `pending` (each `meta` and
 `cert_pem`), `keys`, the held key set's public parts (`version`, `ca`,
 `receipt`, `recording`, `hinted`), and the launcher's lifecycle state:
-`fetching` while a key set fetch runs, `refused` (the last definitive renewal
-refusal: `status`, `code`, `message`) until a renewal lands, and `removed`
-(a removal refusal, SE018 or SE041, with the refused `serial`). No request
+`fetching` while a key set fetch runs, `fetched` (`instance`, `number`: the
+launcher's random instance id and its last ended key set fetch of the
+device, number 0 before the first), `refused` (the last definitive renewal
+refusal: `status`, `code`, `message`) and `removed` (a removal refusal, SE018
+or SE041, with the refused `serial`). A refusal is reported while the serial
+it refused is the device's current or pending one, until a renewal lands; a
+re-enrolled or replaced credential reports none. No request
 carries a control plane answer, and no store request waits on a lock: each
 takes it without blocking and answers its code at once (`store_busy` while a
 purge holds the store, `renewal_in_progress` while a renewal holds the
@@ -1783,7 +1789,20 @@ the device's pinned root and signs that certificate) and a key set answer
 (verified against the pinned root and the fetch's nonce) before it writes;
 an answer that does not verify writes nothing. A renewal refused with SE018
 or SE041 deletes nothing; the device's renewals then wait 5 minutes doubling
-to 1 hour, and its material carries `removed`. A watch's `version` is the
+to 1 hour, counted from the last renewal that landed, and its material
+carries `removed`. The refusals and the removal backoff outlive the watch:
+a lifecycle started again waits out the backoff left, so a device restored in
+the dashboard renews when its backoff ends, at most 1 hour, or at once after
+a launcher restart, which starts every device without a refusal. A
+`renew_pending` is an explicit request and runs during a removal backoff;
+when another renewal of the device holds its lock it waits for that renewal
+to end (one this launcher began) or retries every minute (another process's),
+at most 3 minutes in all, then renews the latest serial asked for while it is
+still the pending one. The agent's wait after `refresh_keys` ends at a
+material whose `fetched` has the same `instance` and a `number` at least the
+one named; the agent ignores a material of the same instance with a lower
+`fetched` than the one it holds, so a reply read before a fetch ended never
+rolls its key set back. A watch's `version` is the
 SHA-256 of the device's material in its JSON encoding; the launcher answers
 at once when it differs, else at its next own write or lifecycle change, else
 empty after 25 s, so a write by another process (the root CLI) is seen at the

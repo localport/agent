@@ -38,10 +38,14 @@ var ErrKeyRefresherStopped = errors.New("session CA key refresher is not running
 // request bound to Run's context. OnEvent is never called with mu held.
 type KeyRefresher struct {
 	Device *CustodyDevice
-	// OnFetching, optional, receives true when a fetch starts and false when
-	// it ends, before the fetch's waiters are released. Called with mu held:
-	// it must not call into the KeyRefresher.
-	OnFetching func(bool)
+	// OnFetching, optional, receives true and the fetch's number when a fetch
+	// starts, and false and the same number when it ends, before its waiters
+	// are released. It runs with mu held and must not call the KeyRefresher.
+	OnFetching func(fetching bool, fetch uint64)
+	// NextFetch, optional, numbers each fetch, so a holder keeps one sequence
+	// across a device's KeyRefreshers; without it fetches count from 1.
+	// It runs with mu held and must not call the KeyRefresher.
+	NextFetch func() uint64
 	// OnEvent receives one line per notable transition. Optional.
 	OnEvent func(string)
 	// OnRemoved, optional, receives a refusal that says the device was
@@ -68,6 +72,7 @@ type KeyRefresher struct {
 	runCtx      context.Context
 	inflight    *keyFetch
 	lastAttempt time.Time // start of the latest fetch
+	lastFetch   uint64    // number of the latest fetch, 0 before the first
 	lastErr     error     // result of the latest finished fetch
 	backoff     time.Duration
 	nextDue     time.Time
@@ -76,11 +81,12 @@ type KeyRefresher struct {
 	hinted bool
 }
 
-// keyFetch is one fetch that RefreshNow callers share. err is written before
-// done closes and read only after.
+// keyFetch is one fetch that RefreshNow callers share, numbered when it
+// starts. err is written before done closes and read only after.
 type keyFetch struct {
-	done chan struct{}
-	err  error
+	number uint64
+	done   chan struct{}
+	err    error
 }
 
 // keyClock is the time source of a KeyRefresher. NewTimer returns the timer's
@@ -246,9 +252,9 @@ func (r *KeyRefresher) floorDueLocked() time.Time {
 	return now
 }
 
-func (r *KeyRefresher) notifyFetchingLocked(fetching bool) {
+func (r *KeyRefresher) notifyFetchingLocked(fetching bool, fetch uint64) {
 	if r.OnFetching != nil {
-		r.OnFetching(fetching)
+		r.OnFetching(fetching, fetch)
 	}
 }
 
@@ -259,23 +265,23 @@ func (r *KeyRefresher) Fetching() bool {
 	return r.inflight != nil
 }
 
-// Start starts or joins a fetch, as RefreshNow does, without waiting for it:
-// fetching is false when keyRefreshFloor holds the fetch back. It returns
-// ErrKeyRefresherStopped while Run is not running.
-func (r *KeyRefresher) Start() (fetching bool, err error) {
+// Start starts or joins a fetch, as RefreshNow does, without waiting for it,
+// and returns the fetch's number. When keyRefreshFloor holds the fetch back
+// it returns the number of the latest fetch, which has ended, or 0 when no
+// fetch ran. It returns ErrKeyRefresherStopped while Run is not running.
+func (r *KeyRefresher) Start() (fetch uint64, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.running {
-		return false, ErrKeyRefresherStopped
+		return 0, ErrKeyRefresherStopped
 	}
 	if r.inflight != nil {
-		return true, nil
+		return r.inflight.number, nil
 	}
 	if !r.lastAttempt.IsZero() && r.now().Sub(r.lastAttempt) < keyRefreshFloor {
-		return false, nil
+		return r.lastFetch, nil
 	}
-	r.startLocked(r.runCtx)
-	return true, nil
+	return r.startLocked(r.runCtx).number, nil
 }
 
 func (r *KeyRefresher) notifyDecided() {
@@ -284,14 +290,19 @@ func (r *KeyRefresher) notifyDecided() {
 	}
 }
 
-// startLocked starts a fetch under ctx. The caller holds mu, has seen no fetch
-// in flight and has checked that Run is running.
+// startLocked numbers and starts a fetch under ctx. The caller holds mu, has
+// seen no fetch in flight and has checked that Run is running.
 func (r *KeyRefresher) startLocked(ctx context.Context) *keyFetch {
-	f := &keyFetch{done: make(chan struct{})}
+	if r.NextFetch != nil {
+		r.lastFetch = r.NextFetch()
+	} else {
+		r.lastFetch++
+	}
+	f := &keyFetch{number: r.lastFetch, done: make(chan struct{})}
 	r.inflight = f
 	r.hinted = false
 	r.lastAttempt = r.now()
-	r.notifyFetchingLocked(true)
+	r.notifyFetchingLocked(true, f.number)
 	r.fetches.Add(1)
 	go func() {
 		defer r.fetches.Done()
@@ -300,7 +311,7 @@ func (r *KeyRefresher) startLocked(ctx context.Context) *keyFetch {
 		retryIn := r.finishLocked(err)
 		r.inflight = nil
 		f.err = err
-		r.notifyFetchingLocked(false)
+		r.notifyFetchingLocked(false, f.number)
 		r.mu.Unlock()
 		close(f.done)
 		select {

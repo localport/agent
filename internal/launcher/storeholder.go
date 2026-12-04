@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"sync"
 	"time"
 
@@ -45,6 +48,17 @@ type StoreHolder struct {
 	// onReload, when set, runs each time the held keys are read from the
 	// store again; tests count reads with it.
 	onReload func()
+	// removedDelay is identity.RemovedRetryDelay; tests replace it.
+	removedDelay func(attempt int) time.Duration
+	// onPendingWait, when set, runs before a RenewPending run waits for a
+	// renewal in flight (woke false) and after the wait (woke true);
+	// onBackoff, when set, runs before a lifecycle waits out a removal
+	// backoff left. Tests hold or observe the runs there.
+	onPendingWait func(woke bool)
+	onBackoff     func(wait time.Duration)
+	// instance names this holder in the key set fetches it numbers
+	// (identity.FetchID), drawn at random in NewStoreHolder.
+	instance uint64
 
 	// ctx ends at Close; every lifecycle goroutine and store write runs under it.
 	ctx    context.Context
@@ -61,19 +75,24 @@ type StoreHolder struct {
 	gen     identity.Generation
 	indexed bool
 	keysGen map[identity.Ref]identity.Generation
-	// renewals holds each device's renewal begun, until stored or abandoned;
-	// fetches the last key fetch nonce signed per device.
-	renewals map[identity.Ref]*heldRenewal
-	fetches  map[identity.Ref]keyFetch
+	// renewals holds each device's renewal begun, until stored or abandoned.
+	// renewalEnds holds its channel, closed when the renewal lock is released
+	// (after StoreRenewal's write returns, so after renewals dropped it).
+	// fetches holds the last key fetch nonce signed per device.
+	renewals    map[identity.Ref]*heldRenewal
+	renewalEnds map[identity.Ref]chan struct{}
+	fetches     map[identity.Ref]keyFetch
 
 	lmu sync.Mutex
 	// lives holds the lifecycle of each watched device; watches the devices
 	// each watching connection names, with whether it serves their sessions.
 	lives   map[identity.Ref]*deviceLife
 	watches map[any]map[identity.Ref]bool
-	// pendingRuns holds the devices with a renewal from the pending key
-	// running (RenewPending).
-	pendingRuns map[identity.Ref]bool
+	// standings holds what each device keeps across its lifecycles.
+	standings map[identity.Ref]*deviceStanding
+	// pendingRuns holds, for each device with a renewal from the pending key
+	// running (RenewPending), the latest pending serial a request asked for.
+	pendingRuns map[identity.Ref]string
 	// changed is closed and replaced on every change a watch reports.
 	changed chan struct{}
 	closed  bool
@@ -85,8 +104,8 @@ type heldCredential struct {
 }
 
 // heldRenewal is a renewal begun: the key it renews (spki, serial from), the
-// next key and the request over it, the key set's hint mark read at the
-// start, and the renewal lock it holds until stored or abandoned.
+// next key and the request over it, the key set's hint mark at the start, the
+// renewal lock it holds until stored or abandoned, and its renewalEnds end.
 type heldRenewal struct {
 	spki     []byte
 	from     string
@@ -94,6 +113,7 @@ type heldRenewal struct {
 	csr      []byte
 	hintMark uint64
 	release  func()
+	end      chan struct{}
 }
 
 // keyFetch is the last key fetch proof signed for a device: its nonce and the
@@ -104,16 +124,53 @@ type keyFetch struct {
 }
 
 // deviceLife is one watched device's lifecycle: the renewal loop, the key
-// refresh loop once a watch serves the device's sessions, and the state
-// material reports. Its fields are guarded by StoreHolder.lmu.
+// refresh loop once a watch serves the device's sessions, and whether a key
+// fetch runs. Its fields are guarded by StoreHolder.lmu.
 type deviceLife struct {
 	device    *identity.CustodyDevice
 	ctx       context.Context
 	cancel    context.CancelFunc
 	refresher *identity.KeyRefresher
 	fetching  bool
-	refused   *identity.Refusal
-	removed   *identity.Refusal
+}
+
+// deviceStanding is what the holder keeps of a device across its
+// lifecycles, from the first event to Close: the last definitive refusal and
+// the serial it refused, the last removal refusal (its Serial the refused
+// credential), the removal episodes since a renewal landed and the end of
+// the last removal backoff, and the key set fetch sequence (the last number
+// given and the last one ended). A refusal is reported while its serial is
+// the device's current or pending one and dropped once it is neither; the
+// removal count and backoff go with the removal. Guarded by StoreHolder.lmu.
+type deviceStanding struct {
+	refused       *identity.Refusal
+	refusedSerial string
+	removed       *identity.Refusal
+	removals      int
+	backoffEnd    time.Time
+
+	fetchGiven, fetchEnded uint64
+}
+
+// landed clears the refusals and the removal backoff after a renewal landed.
+func (s *deviceStanding) landed() {
+	s.refused, s.refusedSerial = nil, ""
+	s.dropRemoval()
+}
+
+func (s *deviceStanding) dropRemoval() {
+	s.removed, s.removals, s.backoffEnd = nil, 0, time.Time{}
+}
+
+// dropStale drops each refusal whose serial is neither cur nor pending.
+func (s *deviceStanding) dropStale(cur, pending string) {
+	bound := func(serial string) bool { return serial == cur || (pending != "" && serial == pending) }
+	if s.refused != nil && !bound(s.refusedSerial) {
+		s.refused, s.refusedSerial = nil, ""
+	}
+	if s.removed != nil && !bound(s.removed.Serial) {
+		s.dropRemoval()
+	}
 }
 
 var _ identity.DeviceCustody = (*StoreHolder)(nil)
@@ -122,12 +179,17 @@ var _ identity.DeviceCustody = (*StoreHolder)(nil)
 // the store and lifecycle detail the agent sees only as a code or state.
 func NewStoreHolder(store *identity.Store, log func(format string, args ...any)) *StoreHolder {
 	ctx, cancel := context.WithCancel(context.Background())
+	var instance [8]byte
+	_, _ = rand.Read(instance[:]) // crypto/rand.Read never fails
 	return &StoreHolder{store: store, log: log, watchWait: watchTimeout, ctx: ctx, cancel: cancel,
+		removedDelay: identity.RemovedRetryDelay, instance: binary.BigEndian.Uint64(instance[:]),
 		held: map[identity.Ref]heldCredential{}, index: map[[sha256.Size]byte]HeldKey{},
 		keysGen:  map[identity.Ref]identity.Generation{},
-		renewals: map[identity.Ref]*heldRenewal{}, fetches: map[identity.Ref]keyFetch{},
-		lives: map[identity.Ref]*deviceLife{}, watches: map[any]map[identity.Ref]bool{},
-		pendingRuns: map[identity.Ref]bool{}, changed: make(chan struct{})}
+		renewals: map[identity.Ref]*heldRenewal{}, renewalEnds: map[identity.Ref]chan struct{}{},
+		fetches: map[identity.Ref]keyFetch{},
+		lives:   map[identity.Ref]*deviceLife{}, watches: map[any]map[identity.Ref]bool{},
+		standings: map[identity.Ref]*deviceStanding{}, pendingRuns: map[identity.Ref]string{},
+		changed: make(chan struct{})}
 }
 
 // Key returns the held key, a stored device's current credential or pending
@@ -260,8 +322,20 @@ func (h *StoreHolder) BeginRenewal(leaf *x509.Certificate) ([]byte, error) {
 		release()
 		return nil, err
 	}
-	h.renewals[k.Ref] = &heldRenewal{spki: spki, from: k.Leaf.SerialNumber.Text(16), key: key, csr: csr, hintMark: mark, release: release}
+	end := make(chan struct{})
+	h.renewals[k.Ref] = &heldRenewal{spki: spki, from: k.Leaf.SerialNumber.Text(16), key: key, csr: csr, hintMark: mark, release: release, end: end}
+	h.renewalEnds[k.Ref] = end
 	return csr, nil
+}
+
+// endRenewalLocked releases r's renewal lock and signals its end. The caller
+// holds mu and has removed r from renewals.
+func (h *StoreHolder) endRenewalLocked(ref identity.Ref, r *heldRenewal) {
+	r.release()
+	if h.renewalEnds[ref] == r.end {
+		delete(h.renewalEnds, ref)
+	}
+	close(r.end)
 }
 
 // SignRenewal signs the renewal proof (identity.RenewalDigest) over csr, the
@@ -290,8 +364,8 @@ func (h *StoreHolder) AbandonRenewal(leaf *x509.Certificate, csr []byte) error {
 	defer h.mu.Unlock()
 	for ref, r := range h.renewals {
 		if bytes.Equal(r.spki, spki) && bytes.Equal(r.csr, csr) {
-			r.release()
 			delete(h.renewals, ref)
+			h.endRenewalLocked(ref, r)
 		}
 	}
 	return nil
@@ -309,7 +383,11 @@ func (h *StoreHolder) StoreRenewal(ref identity.Ref, body []byte) (*identity.Dev
 		return nil, errNoRenewal
 	}
 	// The lock stays held until the write returns.
-	defer r.release()
+	defer func() {
+		h.mu.Lock()
+		h.endRenewalLocked(ref, r)
+		h.mu.Unlock()
+	}()
 	next, keysErr, err := h.store.StoreDeviceRenewal(h.ctx, identity.KeySetLockWait, ref, r.from, r.key, body, r.hintMark)
 	if err != nil {
 		return nil, err
@@ -398,6 +476,15 @@ func (h *StoreHolder) material(ref identity.Ref) (*identity.DeviceMaterial, *ide
 		return nil, nil, err
 	}
 	cur, pending, err := h.store.DeviceCerts(ref)
+	if errors.Is(err, fs.ErrNotExist) {
+		// The credential is gone: a refusal of it describes nothing now.
+		h.lmu.Lock()
+		if s := h.standings[ref]; s != nil {
+			s.refused, s.refusedSerial = nil, ""
+			s.dropRemoval()
+		}
+		h.lmu.Unlock()
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -423,11 +510,21 @@ func (h *StoreHolder) material(ref identity.Ref) (*identity.DeviceMaterial, *ide
 		h.mu.Unlock()
 	}
 	m := &identity.DeviceMaterial{Current: cur, Pending: pending, Keys: keys.View()}
+	var pendingSerial string
+	if pending != nil {
+		pendingSerial = pending.Meta.Serial
+	}
 	h.lmu.Lock()
 	if l := h.lives[ref]; l != nil {
-		m.Fetching, m.Refused, m.Removed = l.fetching, l.refused, l.removed
+		m.Fetching = l.fetching
+	}
+	var ended uint64
+	if s := h.standings[ref]; s != nil {
+		s.dropStale(cur.Meta.Serial, pendingSerial)
+		m.Refused, m.Removed, ended = s.refused, s.removed, s.fetchEnded
 	}
 	h.lmu.Unlock()
+	m.Fetched = &identity.FetchID{Instance: h.instance, Number: ended}
 	return m, keys, nil
 }
 
@@ -464,10 +561,11 @@ func (h *StoreHolder) Hint(ref identity.Ref, kids []string) (bool, *identity.Dev
 	return added, m, nil
 }
 
-// RenewPending starts a renewal of ref from its pending credential with
-// serial, which the edge refused, unless one runs, and returns without
-// waiting. A serial that is not the pending one is identity.ErrNoPending or
-// identity.ErrPendingChanged.
+// RenewPending asks for a renewal of ref from its pending credential with
+// serial, which the edge refused, and returns without waiting. The request
+// is recorded as the device's latest; one run per device renews the latest
+// request while it is still the pending credential (runPending). A serial
+// that is not pending fails with ErrNoPending or ErrPendingChanged.
 func (h *StoreHolder) RenewPending(ref identity.Ref, serial string) error {
 	_, pending, err := h.store.DeviceSerials(ref)
 	switch {
@@ -480,43 +578,149 @@ func (h *StoreHolder) RenewPending(ref identity.Ref, serial string) error {
 	}
 	h.lmu.Lock()
 	defer h.lmu.Unlock()
-	if h.closed || h.pendingRuns[ref] {
+	if h.closed {
 		return nil
 	}
-	h.pendingRuns[ref] = true
-	h.loops.Go(func() {
-		r := &identity.Renewer{Device: identity.NewCustodyDevice(h, ref), Ref: ref, OnEvent: h.event, Client: h.client}
-		_, err := r.RenewPending(h.ctx)
-		h.lmu.Lock()
-		delete(h.pendingRuns, ref)
-		h.lmu.Unlock()
-		switch removed, isRemoved := errors.AsType[*identity.RemovedError](err); {
-		case err == nil:
-			h.setState(ref, func(l *deviceLife) { l.refused, l.removed = nil, nil })
-		case isRemoved:
-			h.setState(ref, func(l *deviceLife) { l.removed = removalOf(removed) })
-		case identity.DefinitiveRefusal(err):
-			h.setState(ref, func(l *deviceLife) { l.refused = identity.NewRefusal(err, "") })
-		case !errors.Is(err, identity.ErrRenewalInProgress) && h.ctx.Err() == nil:
-			h.log("launcher: renewing %s from its pending certificate failed: %v", ref, err)
-		}
-	})
+	_, running := h.pendingRuns[ref]
+	h.pendingRuns[ref] = serial
+	if !running {
+		h.loops.Go(func() { h.runPending(ref, serial) })
+	}
 	return nil
 }
 
-// RefreshKeys starts or joins a fetch of ref's key set and returns without
-// waiting: fetching is false when no fetch runs (keyRefreshFloor, or the
-// device's sessions are not watched).
-func (h *StoreHolder) RefreshKeys(ref identity.Ref) (fetching bool, err error) {
-	f := h.refresher(ref)
-	if f == nil {
-		return false, nil
+// runPending renews ref from its pending credential with serial, then from
+// each later request's serial, until the latest request is answered. A
+// renewal of the device in flight is waited out (waitRenewalEnd) within
+// identity.PendingRenewalWait of the first wait for the serial. A serial that
+// stopped being pending ends the attempt without a renewal, since the watch
+// reports the new pending credential. The result goes to the device's
+// standing; a failure other than a definitive refusal is logged.
+func (h *StoreHolder) runPending(ref identity.Ref, serial string) {
+	r := &identity.Renewer{Device: identity.NewCustodyDevice(h, ref), Ref: ref, OnEvent: h.event, Client: h.client}
+	var waitUntil time.Time
+	ownEndSeen := true
+	for {
+		_, err := r.RenewPending(h.ctx, serial)
+		if errors.Is(err, identity.ErrRenewalInProgress) {
+			if waitUntil.IsZero() {
+				waitUntil = time.Now().Add(identity.PendingRenewalWait)
+			}
+			if h.onPendingWait != nil {
+				h.onPendingWait(false)
+			}
+			waited := h.waitRenewalEnd(ref, waitUntil, &ownEndSeen)
+			if h.onPendingWait != nil {
+				h.onPendingWait(true)
+			}
+			if waited {
+				continue
+			}
+		}
+		next, more := h.endPendingAttempt(ref, serial, err)
+		if !more {
+			return
+		}
+		serial, waitUntil, ownEndSeen = next, time.Time{}, true
 	}
-	fetching, err = f.Start()
-	if errors.Is(err, identity.ErrKeyRefresherStopped) {
-		return false, nil
+}
+
+// endPendingAttempt records the result of a renewal of ref from its pending
+// credential with serial and returns the next request's serial, with more
+// false when serial is still the latest request, which is then cleared.
+func (h *StoreHolder) endPendingAttempt(ref identity.Ref, serial string, err error) (next string, more bool) {
+	h.lmu.Lock()
+	defer h.lmu.Unlock()
+	removed, isRemoved := errors.AsType[*identity.RemovedError](err)
+	switch {
+	case err == nil:
+		h.standingLocked(ref).landed()
+	case isRemoved:
+		h.recordRemovalLocked(ref, removed, true)
+	case identity.DefinitiveRefusal(err):
+		h.refuseLocked(ref, err)
+	case errors.Is(err, identity.ErrPendingChanged), errors.Is(err, identity.ErrNoPending), h.ctx.Err() != nil:
+	default:
+		h.log("launcher: renewing %s from its pending certificate %s failed: %v", ref, serial, err)
 	}
-	return fetching, err
+	h.rotateLocked()
+	if latest := h.pendingRuns[ref]; latest != serial && !h.closed {
+		return latest, true
+	}
+	delete(h.pendingRuns, ref)
+	return "", false
+}
+
+// waitRenewalEnd waits, bounded by until and the holder's context, for the
+// renewal of ref in flight to end, and reports whether to try again. A
+// renewal this holder began is waited for until its lock is released. With
+// none begun here the lock is another process's, or the renewal ended since
+// the attempt: the first such wait after a signalled end retries at once,
+// any later one after identity.RenewalRetryInterval. ownEndSeen carries
+// that state between calls.
+func (h *StoreHolder) waitRenewalEnd(ref identity.Ref, until time.Time, ownEndSeen *bool) bool {
+	left := time.Until(until)
+	if left <= 0 {
+		return false
+	}
+	h.mu.Lock()
+	end := h.renewalEnds[ref]
+	h.mu.Unlock()
+	var retry <-chan time.Time
+	switch {
+	case end != nil:
+		*ownEndSeen = true
+	case *ownEndSeen:
+		*ownEndSeen = false
+		return true
+	default:
+		t := time.NewTimer(min(identity.RenewalRetryInterval, left))
+		defer t.Stop()
+		retry = t.C
+	}
+	bound := time.NewTimer(left)
+	defer bound.Stop()
+	select {
+	case <-end:
+		return true
+	case <-retry:
+		return true
+	case <-bound.C:
+		return false
+	case <-h.ctx.Done():
+		return false
+	}
+}
+
+// RefreshKeys starts or joins a fetch of ref's key set and returns, without
+// waiting, the fetch to wait for: the one started or joined, the last one
+// ended when keyRefreshFloor holds it back or no key refresh runs (the
+// device's sessions are not watched), or the zero FetchID when the device
+// had no fetch in this holder.
+func (h *StoreHolder) RefreshKeys(ref identity.Ref) (identity.FetchID, error) {
+	if f := h.refresher(ref); f != nil {
+		n, err := f.Start()
+		switch {
+		case err == nil:
+			return h.fetchID(n), nil
+		case !errors.Is(err, identity.ErrKeyRefresherStopped):
+			return identity.FetchID{}, err
+		}
+	}
+	h.lmu.Lock()
+	defer h.lmu.Unlock()
+	if s := h.standings[ref]; s != nil {
+		return h.fetchID(s.fetchEnded), nil
+	}
+	return identity.FetchID{}, nil
+}
+
+// fetchID names this holder's fetch number n, the zero FetchID for 0.
+func (h *StoreHolder) fetchID(n uint64) identity.FetchID {
+	if n == 0 {
+		return identity.FetchID{}
+	}
+	return identity.FetchID{Instance: h.instance, Number: n}
 }
 
 // refresher is ref's key refresher, nil when none runs.
@@ -681,9 +885,28 @@ func (h *StoreHolder) startLifeLocked(ref identity.Ref) *deviceLife {
 // its material, which Run needs. The caller holds lmu.
 func (h *StoreHolder) startRefresherLocked(ref identity.Ref, l *deviceLife) {
 	f := &identity.KeyRefresher{Device: l.device, OnEvent: h.event, Client: h.client,
-		OnFetching: func(fetching bool) { h.setLifeState(ref, l, func(l *deviceLife) { l.fetching = fetching }) },
+		NextFetch: func() uint64 {
+			h.lmu.Lock()
+			defer h.lmu.Unlock()
+			s := h.standingLocked(ref)
+			s.fetchGiven++
+			return s.fetchGiven
+		},
+		OnFetching: func(fetching bool, fetch uint64) {
+			h.lmu.Lock()
+			defer h.lmu.Unlock()
+			if h.lives[ref] == l {
+				l.fetching = fetching
+			}
+			// Whatever lifecycle the fetch belonged to: an older one's fetch
+			// ending late never lowers the number.
+			if s := h.standingLocked(ref); !fetching && fetch > s.fetchEnded {
+				s.fetchEnded = fetch
+			}
+			h.rotateLocked()
+		},
 		OnRemoved: func(e *identity.RemovedError) {
-			h.setLifeState(ref, l, func(l *deviceLife) { l.removed = removalOf(e) })
+			h.setStanding(func() { h.recordRemovalLocked(ref, e, false) })
 		},
 	}
 	l.refresher = f
@@ -695,40 +918,95 @@ func (h *StoreHolder) startRefresherLocked(ref identity.Ref, l *deviceLife) {
 	})
 }
 
-// runRenewals renews ref until ctx ends, while its credential renews. A
-// removal refusal ends a Renewer run; the next starts after the hibernation
-// backoff (identity.RemovedRetryDelay), and nothing is deleted.
+// runRenewals renews ref until ctx ends, while its credential renews. It
+// starts once the device's removal backoff ended, which may outlive an
+// earlier lifecycle. A removal refusal ends a Renewer run and records a
+// removal episode; the next run starts after its hibernation backoff
+// (identity.RemovedRetryDelay of the episodes since a renewal landed), and
+// nothing is deleted.
 func (h *StoreHolder) runRenewals(ctx context.Context, ref identity.Ref, l *deviceLife) {
 	if m, err := l.device.Material(); err == nil && !m.Current.Meta.Source.Renewable() {
 		return
 	}
-	for removals := 0; ; removals++ {
+	for {
+		if !h.waitRemovalBackoff(ctx, ref) {
+			return
+		}
 		removed := false
 		r := &identity.Renewer{Device: l.device, Ref: ref, OnEvent: h.event, Client: h.client,
 			OnRefused: func(err error) {
-				h.setLifeState(ref, l, func(l *deviceLife) {
-					l.refused = identity.NewRefusal(err, "")
+				h.setStanding(func() {
 					if err == nil {
-						l.removed = nil
+						h.standingLocked(ref).landed()
+					} else {
+						h.refuseLocked(ref, err)
 					}
 				})
 			},
 			OnRemoved: func(e *identity.RemovedError) {
 				removed = true
-				h.setLifeState(ref, l, func(l *deviceLife) { l.removed = removalOf(e) })
+				h.setStanding(func() { h.recordRemovalLocked(ref, e, true) })
 			},
 		}
 		r.Run(ctx)
 		if !removed {
 			return
 		}
-		t := time.NewTimer(identity.RemovedRetryDelay(removals))
+	}
+}
+
+// waitRemovalBackoff waits until ref's removal backoff ends and reports
+// whether ctx was still live then.
+func (h *StoreHolder) waitRemovalBackoff(ctx context.Context, ref identity.Ref) bool {
+	h.lmu.Lock()
+	var end time.Time
+	if s := h.standings[ref]; s != nil {
+		end = s.backoffEnd
+	}
+	h.lmu.Unlock()
+	if wait := time.Until(end); wait > 0 {
+		if h.onBackoff != nil {
+			h.onBackoff(wait)
+		}
+		t := time.NewTimer(wait)
+		defer t.Stop()
 		select {
 		case <-ctx.Done():
-			t.Stop()
-			return
+			return false
 		case <-t.C:
 		}
+	}
+	return ctx.Err() == nil
+}
+
+// standingLocked is ref's standing, created if missing. The caller holds lmu.
+func (h *StoreHolder) standingLocked(ref identity.Ref) *deviceStanding {
+	s := h.standings[ref]
+	if s == nil {
+		s = &deviceStanding{}
+		h.standings[ref] = s
+	}
+	return s
+}
+
+// refuseLocked records err, a definitive renewal refusal, bound to the
+// serial its *identity.RefusedError names. The caller holds lmu.
+func (h *StoreHolder) refuseLocked(ref identity.Ref, err error) {
+	s := h.standingLocked(ref)
+	s.refused, s.refusedSerial = identity.NewRefusal(err, ""), ""
+	if refused, ok := errors.AsType[*identity.RefusedError](err); ok {
+		s.refusedSerial = refused.Serial
+	}
+}
+
+// recordRemovalLocked records e, a removal refusal, under lmu. episode, set
+// for a renewal's refusal, also counts a removal episode and starts its backoff.
+func (h *StoreHolder) recordRemovalLocked(ref identity.Ref, e *identity.RemovedError, episode bool) {
+	s := h.standingLocked(ref)
+	s.removed = removalOf(e)
+	if episode {
+		s.backoffEnd = time.Now().Add(h.removedDelay(s.removals))
+		s.removals++
 	}
 }
 
@@ -740,25 +1018,11 @@ func removalOf(e *identity.RemovedError) *identity.Refusal {
 	return &identity.Refusal{Code: e.Code, Serial: e.Serial}
 }
 
-// setLifeState applies f to l when l is still ref's lifecycle and wakes the
-// watches.
-func (h *StoreHolder) setLifeState(ref identity.Ref, l *deviceLife, f func(*deviceLife)) {
+// setStanding runs f, a standing change, under lmu and wakes the watches.
+func (h *StoreHolder) setStanding(f func()) {
 	h.lmu.Lock()
 	defer h.lmu.Unlock()
-	if h.lives[ref] == l {
-		f(l)
-		h.rotateLocked()
-	}
-}
-
-// setState applies f to ref's lifecycle, when it has one, and wakes the
-// watches.
-func (h *StoreHolder) setState(ref identity.Ref, f func(*deviceLife)) {
-	h.lmu.Lock()
-	defer h.lmu.Unlock()
-	if l := h.lives[ref]; l != nil {
-		f(l)
-	}
+	f()
 	h.rotateLocked()
 }
 
@@ -789,6 +1053,7 @@ func (h *StoreHolder) Close() {
 		l.cancel()
 		delete(h.lives, ref)
 	}
+	clear(h.standings)
 	h.rotateLocked()
 	h.lmu.Unlock()
 	h.cancel()
@@ -796,7 +1061,7 @@ func (h *StoreHolder) Close() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for ref, r := range h.renewals {
-		r.release()
 		delete(h.renewals, ref)
+		h.endRenewalLocked(ref, r)
 	}
 }

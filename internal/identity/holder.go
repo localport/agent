@@ -37,10 +37,25 @@ type DeviceHolder interface {
 	// credential with serial, which the edge refused, without waiting for it.
 	// A serial that is not pending returns ErrNoPending or ErrPendingChanged.
 	RenewPending(ref Ref, serial string) error
-	// RefreshKeys starts, or joins, a fetch of ref's key set and returns
-	// without waiting for it; fetching is false when keyRefreshFloor holds
-	// the fetch back.
-	RefreshKeys(ref Ref) (fetching bool, err error)
+	// RefreshKeys starts, or joins, a fetch of ref's key set and returns,
+	// without waiting for it, the fetch to wait for: the one started or
+	// joined, the last one ended when keyRefreshFloor holds the fetch back,
+	// or the zero FetchID when the device had no fetch in the holder.
+	RefreshKeys(ref Ref) (FetchID, error)
+}
+
+// FetchID names a key set fetch: the holder instance, drawn at random when
+// the holder starts, and the fetch's number in the device's sequence, which
+// only grows for the holder's life. Number 0 names no fetch.
+type FetchID struct {
+	Instance uint64 `json:"instance"`
+	Number   uint64 `json:"number"`
+}
+
+// covers reports whether f, a material's last ended fetch, is want or a
+// later fetch of the same holder.
+func (f *FetchID) covers(want FetchID) bool {
+	return f != nil && f.Instance == want.Instance && f.Number >= want.Number
 }
 
 // DeviceCustody is the custody of device keys inside the process that holds
@@ -80,6 +95,9 @@ type DeviceMaterial struct {
 	Keys    KeySetView  `json:"keys"`
 	// Fetching is set while a key set fetch runs.
 	Fetching bool `json:"fetching,omitempty"`
+	// Fetched is the holder's last ended key set fetch of the device, Number
+	// 0 before the first.
+	Fetched *FetchID `json:"fetched,omitempty"`
 	// Refused is the last definitive renewal refusal, until a renewal lands.
 	Refused *Refusal `json:"refused,omitempty"`
 	// Removed is the last refusal of a renewal or key fetch that says the
@@ -167,15 +185,23 @@ func (d *HeldDevice) Latest() *DeviceMaterial {
 	return d.latest
 }
 
-// Seen caches m, material a watch answered, and wakes the callers waiting
-// on a change.
+// Seen caches m, material the holder answered, and wakes the callers
+// waiting on a change. A material of the cached one's holder instance whose
+// last ended fetch is older than the cached one's was read before that
+// fetch ended and is ignored, so a late reply never rolls the key set back.
+// Replies of several connections may arrive out of order; d.mu orders the
+// check and the cache write.
 func (d *HeldDevice) Seen(m *DeviceMaterial) {
-	d.keys.set(m.Keys)
 	d.mu.Lock()
+	defer d.mu.Unlock()
+	if old := d.latest; old != nil && old.Fetched != nil && m.Fetched != nil &&
+		m.Fetched.Instance == old.Fetched.Instance && m.Fetched.Number < old.Fetched.Number {
+		return
+	}
+	d.keys.set(m.Keys)
 	d.latest = m
 	close(d.changed)
 	d.changed = make(chan struct{})
-	d.mu.Unlock()
 }
 
 // seen caches m when err is nil and returns m and err.
@@ -198,30 +224,28 @@ func (d *HeldDevice) Promote(serial string) error {
 // RenewPending is DeviceHolder.RenewPending for this device.
 func (d *HeldDevice) RenewPending(serial string) error { return d.holder.RenewPending(d.ref, serial) }
 
-// RefreshKeys asks the holder to fetch the key set and waits, bounded by
-// ctx, for the material that shows the fetch ended. It returns nil once the
-// fetch ended, whether or not it stored a set: the cached set is then the
-// holder's. Within keyRefreshFloor of the last fetch it returns at once.
+// RefreshKeys asks the holder to fetch the key set and waits, bounded by ctx,
+// until a material shows that fetch, or a later one of the same holder
+// instance, ended, whether or not it stored a set. A material of another
+// instance (a restarted launcher) does not end the wait. When the holder
+// names no fetch it returns at once.
 func (d *HeldDevice) RefreshKeys(ctx context.Context) error {
-	d.mu.Lock()
-	wake := d.changed
-	d.mu.Unlock()
-	fetching, err := d.holder.RefreshKeys(d.ref)
-	if err != nil || !fetching {
+	want, err := d.holder.RefreshKeys(d.ref)
+	if err != nil || want.Number == 0 {
 		return err
 	}
 	for {
+		d.mu.Lock()
+		done := d.latest != nil && d.latest.Fetched.covers(want)
+		wake := d.changed
+		d.mu.Unlock()
+		if done {
+			return nil
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-wake:
-		}
-		d.mu.Lock()
-		done := d.latest != nil && !d.latest.Fetching
-		wake = d.changed
-		d.mu.Unlock()
-		if done {
-			return nil
 		}
 	}
 }

@@ -1067,15 +1067,15 @@ func TestMonitorEndsTheConnection(t *testing.T) {
 		name string
 		body []byte
 	}{
-		{"unknown purpose", []byte(`{"v":1,"sign_anything":{"data":"AA=="}}`)},
+		{"unknown purpose", []byte(`{"v":2,"sign_anything":{"data":"AA=="}}`)},
 		// The holder renews and fetches key sets itself: the agent can ask for
 		// no renewal or key fetch proof and relays no answer.
-		{"key fetch proof", []byte(`{"v":1,"key_fetch":{"key":"AA==","nonce":"AA=="}}`)},
-		{"renewal begin", []byte(`{"v":1,"renewal_begin":{"key":"AA=="}}`)},
-		{"renewal proof", []byte(`{"v":1,"renewal_proof":{"key":"AA==","csr":"AA=="}}`)},
-		{"store renewal", []byte(`{"v":1,"store_renewal":{"device":"t/device/a.b","answer":"AA=="}}`)},
-		{"store key set", []byte(`{"v":1,"store_key_set":{"device":"t/device/a.b","nonce":"AA==","answer":"AA=="}}`)},
-		{"no operation", []byte(`{"v":1}`)},
+		{"key fetch proof", []byte(`{"v":2,"key_fetch":{"key":"AA==","nonce":"AA=="}}`)},
+		{"renewal begin", []byte(`{"v":2,"renewal_begin":{"key":"AA=="}}`)},
+		{"renewal proof", []byte(`{"v":2,"renewal_proof":{"key":"AA==","csr":"AA=="}}`)},
+		{"store renewal", []byte(`{"v":2,"store_renewal":{"device":"t/device/a.b","answer":"AA=="}}`)},
+		{"store key set", []byte(`{"v":2,"store_key_set":{"device":"t/device/a.b","nonce":"AA==","answer":"AA=="}}`)},
+		{"no operation", []byte(`{"v":2}`)},
 		{"two operations", mustJSON(t, MonitorRequest{V: MonitorVersion, TLS: tlsRequest(h.key.Leaf).TLS, OpenContext: &OpenContext{Key: key}})},
 		{"trailing data", append(mustJSON(t, MonitorRequest{V: MonitorVersion, OpenContext: &OpenContext{Key: key}}), '{')},
 		{"end of a context never opened", mustJSON(t, MonitorRequest{V: MonitorVersion, EndContext: &EndContext{Context: 1}})},
@@ -1092,7 +1092,8 @@ func TestMonitorEndsTheConnection(t *testing.T) {
 	wantEnded(t, "oversized message", conn, done)
 
 	conn, done = h.connect(t)
-	writeRaw(t, conn, []byte(`{"v":2,"open_context":{"key":"AA=="}}`))
+	// Version 1, before the fetch-numbered refresh_keys reply.
+	writeRaw(t, conn, []byte(`{"v":1,"open_context":{"key":"AA=="}}`))
 	reply, err := readMonitorReply(conn)
 	if err != nil || reply.Refused == nil || reply.Refused.Code != CodeVersionMismatch {
 		t.Fatalf("version mismatch reply = %+v, %v", reply, err)

@@ -96,10 +96,10 @@ func (l *MonitorLink) RenewPending(ref identity.Ref, serial string) error {
 }
 
 // RefreshKeys is Monitor.RefreshKeys.
-func (l *MonitorLink) RefreshKeys(ref identity.Ref) (bool, error) {
+func (l *MonitorLink) RefreshKeys(ref identity.Ref) (identity.FetchID, error) {
 	m, err := l.monitor()
 	if err != nil {
-		return false, err
+		return identity.FetchID{}, err
 	}
 	return m.RefreshKeys(ref)
 }
@@ -204,7 +204,9 @@ func (d *DeviceLinks) RenewPending(ref identity.Ref, serial string) error {
 }
 
 // RefreshKeys is MonitorLink.RefreshKeys on the store link.
-func (d *DeviceLinks) RefreshKeys(ref identity.Ref) (bool, error) { return d.store.RefreshKeys(ref) }
+func (d *DeviceLinks) RefreshKeys(ref identity.Ref) (identity.FetchID, error) {
+	return d.store.RefreshKeys(ref)
+}
 
 // Watch is MonitorLink.Watch on the watch link.
 func (d *DeviceLinks) Watch(devices []WatchedDevice) ([]WatchedMaterial, error) {

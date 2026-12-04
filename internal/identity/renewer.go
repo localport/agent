@@ -76,7 +76,7 @@ var ErrRenewalInProgress = errcode.New(errcode.RenewalInProgress)
 // stored or abandoned.
 func (r *Renewer) RenewOnce(ctx context.Context) (*Material, error) {
 	if r.Device != nil {
-		return r.renewDevice(ctx, false)
+		return r.renewDevice(ctx, "")
 	}
 	release, held, err := r.lock()
 	if err != nil {
@@ -114,21 +114,22 @@ func (r *Renewer) renewLocked(ctx context.Context, client *Client, cur *Material
 }
 
 // renewDevice renews the device's current credential, or its pending one when
-// fromPending, through its custody: the custody generates the next key and
-// signs the proof, the request is posted, and the custody verifies the
-// answer and stores it as the pending credential with its key set. A
-// request that fails abandons the renewal. It returns
-// ErrNoPending when fromPending and nothing is pending, and
-// ErrRenewalInProgress while another renewal of the credential runs.
-func (r *Renewer) renewDevice(ctx context.Context, fromPending bool) (*Material, error) {
+// pendingSerial names it, through its custody, which makes the next key,
+// signs the proof, verifies the answer and stores it as pending with its key
+// set. A definitive refusal is a *RemovedError or *RefusedError naming the
+// serial presented. Its other errors match RenewPending's.
+func (r *Renewer) renewDevice(ctx context.Context, pendingSerial string) (*Material, error) {
 	m, err := r.Device.Material()
 	if err != nil {
 		return nil, err
 	}
 	from := m.Current
-	if fromPending {
-		if m.Pending == nil {
+	if pendingSerial != "" {
+		switch {
+		case m.Pending == nil:
 			return nil, ErrNoPending
+		case m.Pending.Meta.Serial != pendingSerial:
+			return nil, ErrPendingChanged
 		}
 		from = *m.Pending
 	}
@@ -154,7 +155,7 @@ func (r *Renewer) renewDevice(ctx context.Context, fromPending bool) (*Material,
 			r.log("identity: could not end the failed renewal of %s: %v", r.Ref, abandonErr)
 		}
 		// The refused certificate is the one presented.
-		return nil, removedError(err, from.Meta.Serial)
+		return nil, renewalRefusal(err, from.Meta.Serial)
 	}
 	next, err := r.Device.StoreRenewal(body)
 	if err != nil {
@@ -163,14 +164,17 @@ func (r *Renewer) renewDevice(ctx context.Context, fromPending bool) (*Material,
 	return &Material{CertPEM: next.CertPEM, Meta: next.Meta}, nil
 }
 
-// RenewPending renews a device's pending credential from its own key and
-// stores the result as the new pending one. The holder runs it when the
-// agent reports that the edge refused the pending certificate as neither
-// current nor pending (DeviceHolder.RenewPending). It returns
-// ErrNoPending when nothing is pending and ErrRenewalInProgress while another
-// renewal of the credential runs.
-func (r *Renewer) RenewPending(ctx context.Context) (*Material, error) {
-	next, err := r.renewDevice(ctx, true)
+// RenewPending renews the device's pending credential with serial from its
+// own key and stores the result as the next pending one. The holder runs it
+// when the edge refuses the pending certificate as neither current nor
+// pending. It returns ErrNoPending when nothing is pending,
+// ErrPendingChanged when another credential is, and ErrRenewalInProgress
+// while another renewal runs.
+func (r *Renewer) RenewPending(ctx context.Context, serial string) (*Material, error) {
+	if serial == "" {
+		return nil, ErrNoPending
+	}
+	next, err := r.renewDevice(ctx, serial)
 	if err != nil {
 		return nil, err
 	}

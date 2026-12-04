@@ -137,7 +137,7 @@ func (m *Monitor) callWith(req MonitorRequest, secret []byte, check func(Monitor
 	}
 	materialOp := req.Material != nil || req.Promote != nil || req.Hint != nil
 	if (reply.Material != nil) != materialOp || (reply.Added && req.Hint == nil) ||
-		(reply.Fetching && req.RefreshKeys == nil) || (reply.Watched != nil && req.Watch == nil) || !check(reply) {
+		(reply.Fetch != nil && req.RefreshKeys == nil) || (reply.Watched != nil && req.Watch == nil) || !check(reply) {
 		return MonitorReply{}, m.fail(errors.New("launcher monitor: bad reply"))
 	}
 	return reply, nil
@@ -468,13 +468,17 @@ func (m *Monitor) RenewPending(ref identity.Ref, serial string) error {
 	return err
 }
 
-// RefreshKeys asks the launcher to fetch ref's key set now; fetching reports
-// whether a fetch runs.
-func (m *Monitor) RefreshKeys(ref identity.Ref) (fetching bool, err error) {
+// RefreshKeys asks the launcher to fetch ref's key set now and returns the
+// fetch to wait for, the zero FetchID for none.
+func (m *Monitor) RefreshKeys(ref identity.Ref) (identity.FetchID, error) {
 	reply, err := m.call(MonitorRequest{RefreshKeys: &RefreshKeysRequest{Device: ref.String()}}, func(r MonitorReply) bool {
-		return r.Context == 0 && r.Signature == nil && r.Issued == 0 && r.Material == nil && r.Watched == nil
+		return r.Context == 0 && r.Signature == nil && r.Issued == 0 && r.Material == nil && r.Watched == nil &&
+			(r.Fetch == nil || r.Fetch.Number != 0)
 	})
-	return reply.Fetching, err
+	if err != nil || reply.Fetch == nil {
+		return identity.FetchID{}, err
+	}
+	return *reply.Fetch, nil
 }
 
 // Watch sends a watch of devices and returns the devices whose material

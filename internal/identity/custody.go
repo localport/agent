@@ -40,6 +40,13 @@ func (s *Store) TryRenewalLock(ref Ref) (release func(), held bool, err error) {
 // KeySetLockWait is how long the holder waits for the key set locks.
 const KeySetLockWait = keysLockWait
 
+// A holder renewal that finds another renewal of the device in flight retries
+// every RenewalRetryInterval and gives up after PendingRenewalWait.
+const (
+	RenewalRetryInterval = minInterval
+	PendingRenewalWait   = saveLockWait
+)
+
 // DeviceSerials returns the serials of ref's current and pending credentials;
 // pending is empty when there is none.
 func (s *Store) DeviceSerials(ref Ref) (cur, pending string, err error) {

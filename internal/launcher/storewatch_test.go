@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,14 +21,16 @@ import (
 
 // fakeAPI answers renewals and key fetches of one device pinned to
 // fixtureRoot and counts them; refuse, when set, answers every renewal 404
-// with that code.
+// with that code; holdKeys, when set, holds each key fetch answer until the
+// channel closes.
 type fakeAPI struct {
-	t       *testing.T
-	ref     identity.Ref
-	renews  atomic.Int32
-	fetches atomic.Int32
-	version atomic.Uint64
-	refuse  atomic.Pointer[string]
+	t        *testing.T
+	ref      identity.Ref
+	renews   atomic.Int32
+	fetches  atomic.Int32
+	version  atomic.Uint64
+	refuse   atomic.Pointer[string]
+	holdKeys atomic.Pointer[chan struct{}]
 }
 
 func (a *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -53,6 +56,13 @@ func (a *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(renewalAnswer(a.t, a.ref, renewal{key: csr.PublicKey, prefix: "gw-01", docRoot: fixtureRoot}))
 	case "/v1/devices/keys":
 		a.fetches.Add(1)
+		if hold := a.holdKeys.Load(); hold != nil {
+			select {
+			case <-*hold:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		nonce, err := base64.RawURLEncoding.DecodeString(req["nonce"])
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -148,9 +158,12 @@ func TestWatchAnswersAtOnceOrAfterItsTimeout(t *testing.T) {
 	if err != nil || len(changes) != 1 {
 		t.Fatalf("Watch with a stale version = %v, %v; want one change at once", changes, err)
 	}
-	// Renewal runs once the device is watched, so read the version after it
-	// landed.
-	m := watchUntil(t, h, new(int), ref, false, func(m *identity.DeviceMaterial) bool { return m.Pending != nil })
+	// Renewal runs once the device is watched and stores the pending
+	// credential before the key set its answer carries (version 2), so read
+	// the version once both landed.
+	m := watchUntil(t, h, new(int), ref, false, func(m *identity.DeviceMaterial) bool {
+		return m.Pending != nil && m.Keys.Version >= 2
+	})
 	v, err := MaterialVersion(m)
 	if err != nil {
 		t.Fatal(err)
@@ -172,18 +185,74 @@ func TestRefreshKeysEndsInTheWatchedMaterial(t *testing.T) {
 	owner := new(int)
 	watchUntil(t, h, owner, ref, true, func(*identity.DeviceMaterial) bool { return true })
 	waitFor(t, "the key refresher to run", func() bool { return h.refresher(ref) != nil })
-	var fetching bool
-	waitFor(t, "a refresh to start", func() bool {
-		var err error
-		fetching, err = h.RefreshKeys(ref)
-		return err == nil && fetching || api.fetches.Load() > 0
+	fetch := startedFetch(t, h, ref)
+	m := watchUntil(t, h, owner, ref, true, func(m *identity.DeviceMaterial) bool {
+		return !m.Fetching && m.Fetched != nil && m.Fetched.Number >= fetch.Number
 	})
-	m := watchUntil(t, h, owner, ref, true, func(m *identity.DeviceMaterial) bool { return !m.Fetching && m.Keys.Version >= 3 })
 	if api.fetches.Load() < 1 || m.Keys.Version < 3 {
 		t.Fatalf("fetches %d, key set version %d; want a stored fetch", api.fetches.Load(), m.Keys.Version)
 	}
-	if fetching, err := h.RefreshKeys(ref); err != nil || fetching {
-		t.Fatalf("RefreshKeys within the floor = %v, %v; want no fetch", fetching, err)
+	if again, err := h.RefreshKeys(ref); err != nil || again != *m.Fetched {
+		t.Fatalf("RefreshKeys within the floor = %+v, %v; want the ended fetch %+v", again, err, *m.Fetched)
+	}
+}
+
+// startedFetch waits for ref's key refresher to run and returns the fetch a
+// RefreshKeys started.
+func startedFetch(t *testing.T, h *StoreHolder, ref identity.Ref) identity.FetchID {
+	t.Helper()
+	var fetch identity.FetchID
+	waitFor(t, "a key fetch to start", func() bool {
+		var err error
+		fetch, err = h.RefreshKeys(ref)
+		return err == nil && fetch.Number != 0
+	})
+	return fetch
+}
+
+// Key set fetches are numbered per device for the holder's life: a fetch
+// started and one joined while it runs share a number, the floor path names
+// the last ended fetch, the end reaches the material's Fetched, the numbers
+// continue after a lifecycle restart, and an older lifecycle's fetch ending
+// late does not lower Fetched.
+func TestKeyFetchNumbersOutliveTheLifecycle(t *testing.T) {
+	h, ref, api := renewingHolder(t)
+	hold := make(chan struct{})
+	api.holdKeys.Store(&hold)
+	owner := new(int)
+	watchUntil(t, h, owner, ref, true, func(*identity.DeviceMaterial) bool { return true })
+	first := startedFetch(t, h, ref)
+	if first.Instance != h.instance {
+		t.Fatalf("fetch %+v, want the holder's instance %d", first, h.instance)
+	}
+	if joined, err := h.RefreshKeys(ref); err != nil || joined != first {
+		t.Fatalf("RefreshKeys while the fetch runs = %+v, %v; want %+v", joined, err, first)
+	}
+	close(hold)
+	m := watchUntil(t, h, owner, ref, true, func(m *identity.DeviceMaterial) bool {
+		return m.Fetched != nil && m.Fetched.Number >= first.Number
+	})
+	if *m.Fetched != first {
+		t.Fatalf("Fetched = %+v, want %+v", *m.Fetched, first)
+	}
+	if floor, err := h.RefreshKeys(ref); err != nil || floor != first {
+		t.Fatalf("RefreshKeys within the floor = %+v, %v; want the ended fetch %+v", floor, err, first)
+	}
+
+	oldEnd := h.refresher(ref).OnFetching
+	h.Unwatch(owner)
+	owner = new(int)
+	watchUntil(t, h, owner, ref, true, func(*identity.DeviceMaterial) bool { return true })
+	second := startedFetch(t, h, ref)
+	if second.Number != first.Number+1 || second.Instance != first.Instance {
+		t.Fatalf("fetch after the lifecycle restart = %+v, want number %d", second, first.Number+1)
+	}
+	watchUntil(t, h, owner, ref, true, func(m *identity.DeviceMaterial) bool {
+		return m.Fetched != nil && m.Fetched.Number >= second.Number
+	})
+	oldEnd(false, first.Number)
+	if m, err := h.Material(ref); err != nil || m.Fetched.Number != second.Number {
+		t.Fatalf("Fetched after the old lifecycle's fetch ended late = %+v, %v; want %d", m.Fetched, err, second.Number)
 	}
 }
 
@@ -223,6 +292,307 @@ func TestRenewalRemovalReachesTheMaterialAndDeletesNothing(t *testing.T) {
 	}
 	if removed := m.Removed.RemovedErr(); removed.Code != code || !identity.IsRemovalCode(removed.Code) {
 		t.Fatalf("RemovedErr = %+v", removed)
+	}
+}
+
+// standingOf is a copy of ref's standing, the zero one when it has none.
+func standingOf(h *StoreHolder, ref identity.Ref) deviceStanding {
+	h.lmu.Lock()
+	defer h.lmu.Unlock()
+	if s := h.standings[ref]; s != nil {
+		return *s
+	}
+	return deviceStanding{}
+}
+
+// pendingRequest is the latest serial a RenewPending run of ref renews, and
+// whether a run is recorded.
+func pendingRequest(h *StoreHolder, ref identity.Ref) (string, bool) {
+	h.lmu.Lock()
+	defer h.lmu.Unlock()
+	serial, ok := h.pendingRuns[ref]
+	return serial, ok
+}
+
+// renewedHolder is renewingHolder watched by owner until its first renewal
+// landed, with the material then.
+func renewedHolder(t *testing.T) (*StoreHolder, identity.Ref, *fakeAPI, any, *identity.DeviceMaterial) {
+	t.Helper()
+	h, ref, api := renewingHolder(t)
+	owner := new(int)
+	m := watchUntil(t, h, owner, ref, false, func(m *identity.DeviceMaterial) bool { return m.Pending != nil })
+	return h, ref, api, owner, m
+}
+
+// holdRenewal begins a renewal of m's current credential in h, which holds
+// the device's renewal lock until it is stored or abandoned.
+func holdRenewal(t *testing.T, h *StoreHolder, m *identity.DeviceMaterial) (*x509.Certificate, []byte) {
+	t.Helper()
+	leaf, err := m.Current.Leaf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := h.BeginRenewal(leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return leaf, csr
+}
+
+func wantWait(t *testing.T, waits <-chan bool, woke bool) {
+	t.Helper()
+	select {
+	case got := <-waits:
+		if got != woke {
+			t.Fatalf("RenewPending wait reported woke=%v, want %v", got, woke)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for the RenewPending run to report woke=%v", woke)
+	}
+}
+
+// A RenewPending that finds a renewal in flight waits for it to end and then
+// renews from the pending key.
+func TestRenewPendingWaitsOutARenewalInFlight(t *testing.T) {
+	h, ref, api, owner, m := renewedHolder(t)
+	waits := make(chan bool, 4)
+	h.onPendingWait = func(woke bool) { waits <- woke }
+	leaf, csr := holdRenewal(t, h, m)
+	first := m.Pending.Meta.Serial
+	if err := h.RenewPending(ref, first); err != nil {
+		t.Fatal(err)
+	}
+	wantWait(t, waits, false)
+	if err := h.AbandonRenewal(leaf, csr); err != nil {
+		t.Fatal(err)
+	}
+	wantWait(t, waits, true)
+	watchUntil(t, h, owner, ref, false, func(m *identity.DeviceMaterial) bool {
+		return m.Pending != nil && m.Pending.Meta.Serial != first
+	})
+	if n := api.renews.Load(); n != 2 {
+		t.Fatalf("renewals = %d, want 2", n)
+	}
+}
+
+// A renewal in flight that stores a new pending credential, with no request
+// for it, ends the RenewPending run without a renewal from the replaced key.
+func TestRenewPendingEndsWhenTheRenewalInFlightReplacesThePending(t *testing.T) {
+	h, ref, api, _, m := renewedHolder(t)
+	waits := make(chan bool, 4)
+	h.onPendingWait = func(woke bool) { waits <- woke }
+	_, csr := holdRenewal(t, h, m)
+	if err := h.RenewPending(ref, m.Pending.Meta.Serial); err != nil {
+		t.Fatal(err)
+	}
+	wantWait(t, waits, false)
+	stored, err := h.StoreRenewal(ref, renewalAnswer(t, ref, renewal{key: csrKey(t, csr), prefix: "gw-01", docRoot: fixtureRoot}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantWait(t, waits, true)
+	waitFor(t, "the RenewPending request to clear", func() bool { _, ok := pendingRequest(h, ref); return !ok })
+	if n := api.renews.Load(); n != 1 {
+		t.Fatalf("renewals = %d, want only the first", n)
+	}
+	if got, err := h.Material(ref); err != nil || got.Pending.Meta.Serial != stored.Pending.Meta.Serial {
+		t.Fatalf("pending after the run = %+v, %v; want the stored renewal %s", got.Pending, err, stored.Pending.Meta.Serial)
+	}
+}
+
+// A request for the new pending credential made while the run waits is
+// renewed by the same run.
+func TestRenewPendingRenewsTheLatestRequest(t *testing.T) {
+	h, ref, api, owner, m := renewedHolder(t)
+	waits := make(chan bool, 4)
+	release := make(chan struct{})
+	free := sync.OnceFunc(func() { close(release) })
+	// Before the holder's Close, which waits for the held run.
+	t.Cleanup(free)
+	h.onPendingWait = func(woke bool) {
+		waits <- woke
+		if woke {
+			<-release
+		}
+	}
+	_, csr := holdRenewal(t, h, m)
+	first := m.Pending.Meta.Serial
+	if err := h.RenewPending(ref, first); err != nil {
+		t.Fatal(err)
+	}
+	wantWait(t, waits, false)
+	stored, err := h.StoreRenewal(ref, renewalAnswer(t, ref, renewal{key: csrKey(t, csr), prefix: "gw-01", docRoot: fixtureRoot}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := stored.Pending.Meta.Serial
+	wantWait(t, waits, true)
+	if err := h.RenewPending(ref, second); err != nil {
+		t.Fatal(err)
+	}
+	if serial, ok := pendingRequest(h, ref); !ok || serial != second {
+		t.Fatalf("request = %q, %v; want %s on the running run", serial, ok, second)
+	}
+	free()
+	watchUntil(t, h, owner, ref, false, func(m *identity.DeviceMaterial) bool {
+		return m.Pending != nil && m.Pending.Meta.Serial != first && m.Pending.Meta.Serial != second
+	})
+	if n := api.renews.Load(); n != 2 {
+		t.Fatalf("renewals = %d, want the first and one from %s", n, second)
+	}
+}
+
+// A removal refusal outlives the watch: a new lifecycle reports it and waits
+// out its backoff before any renewal.
+func TestARemovalOutlivesTheWatch(t *testing.T) {
+	h, ref, api := renewingHolder(t)
+	h.removedDelay = func(int) time.Duration { return time.Hour }
+	backoffs := make(chan time.Duration, 4)
+	h.onBackoff = func(d time.Duration) { backoffs <- d }
+	code := identity.CodeDeviceUnknown
+	api.refuse.Store(&code)
+	owner := new(int)
+	watchUntil(t, h, owner, ref, false, func(m *identity.DeviceMaterial) bool { return m.Removed != nil })
+	h.Unwatch(owner)
+	m := watchUntil(t, h, new(int), ref, false, func(*identity.DeviceMaterial) bool { return true })
+	if m.Removed == nil || m.Removed.Serial != "2a" {
+		t.Fatalf("removal after the watch restart = %+v, want the one of 2a", m.Removed)
+	}
+	select {
+	case d := <-backoffs:
+		if d < 59*time.Minute {
+			t.Fatalf("backoff left %v, want about an hour", d)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the new lifecycle did not wait out the removal backoff")
+	}
+	if n := api.renews.Load(); n != 1 {
+		t.Fatalf("renewals = %d, want none after the removal", n)
+	}
+}
+
+// A landed renewal resets the removal count: the loop's removal of the current
+// serial backs off with attempt 0, a RenewPending renewal lands, and the
+// RenewPending removal of the new pending serial backs off with attempt 0 again.
+func TestALandedRenewalResetsTheRemovalCount(t *testing.T) {
+	h, ref, api := renewingHolder(t)
+	attempts := make(chan int, 4)
+	h.removedDelay = func(n int) time.Duration { attempts <- n; return time.Hour }
+	wantAttempt := func(what string) {
+		t.Helper()
+		select {
+		case n := <-attempts:
+			if n != 0 {
+				t.Fatalf("%s backs off with attempt %d, want 0", what, n)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no removal backoff for %s", what)
+		}
+	}
+	// A pending renewal already due, so the loop renews from the current
+	// credential at once.
+	cur, err := h.Material(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, csr := holdRenewal(t, h, cur)
+	var answer map[string]any
+	if err := json.Unmarshal(renewalAnswer(t, ref, renewal{key: csrKey(t, csr), prefix: "gw-01", docRoot: fixtureRoot}), &answer); err != nil {
+		t.Fatal(err)
+	}
+	answer["renew_after"] = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	stored, err := h.StoreRenewal(ref, mustMarshal(t, answer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := stored.Pending.Meta.Serial
+
+	code := identity.CodeDeviceUnknown
+	api.refuse.Store(&code)
+	owner := new(int)
+	watchUntil(t, h, owner, ref, false, func(m *identity.DeviceMaterial) bool {
+		return m.Removed != nil && m.Removed.Serial == "2a"
+	})
+	wantAttempt("the loop's removal of 2a")
+	api.refuse.Store(nil)
+	if err := h.RenewPending(ref, first); err != nil {
+		t.Fatal(err)
+	}
+	m := watchUntil(t, h, owner, ref, false, func(m *identity.DeviceMaterial) bool {
+		return m.Removed == nil && m.Pending != nil && m.Pending.Meta.Serial != first
+	})
+	second := m.Pending.Meta.Serial
+	api.refuse.Store(&code)
+	if err := h.RenewPending(ref, second); err != nil {
+		t.Fatal(err)
+	}
+	watchUntil(t, h, owner, ref, false, func(m *identity.DeviceMaterial) bool {
+		return m.Removed != nil && m.Removed.Serial == second
+	})
+	wantAttempt("the removal of " + second + " after a renewal landed")
+}
+
+// A definitive refusal outlives the watch and clears when a renewal lands.
+func TestADefinitiveRefusalOutlivesTheWatch(t *testing.T) {
+	h, ref, api, owner, m := renewedHolder(t)
+	code := "SE100"
+	api.refuse.Store(&code)
+	first := m.Pending.Meta.Serial
+	if err := h.RenewPending(ref, first); err != nil {
+		t.Fatal(err)
+	}
+	watchUntil(t, h, owner, ref, false, func(m *identity.DeviceMaterial) bool { return m.Refused != nil })
+	h.Unwatch(owner)
+	owner = new(int)
+	m = watchUntil(t, h, owner, ref, false, func(*identity.DeviceMaterial) bool { return true })
+	if m.Refused == nil || m.Refused.Code != code {
+		t.Fatalf("refusal after the watch restart = %+v, want %s", m.Refused, code)
+	}
+	api.refuse.Store(nil)
+	if err := h.RenewPending(ref, first); err != nil {
+		t.Fatal(err)
+	}
+	watchUntil(t, h, owner, ref, false, func(m *identity.DeviceMaterial) bool {
+		return m.Refused == nil && m.Pending != nil && m.Pending.Meta.Serial != first
+	})
+}
+
+// A credential replaced with a new serial reports no refusal of the old one.
+func TestAReplacedCredentialReportsNoOldRefusal(t *testing.T) {
+	h, ref, api := renewingHolder(t)
+	code := identity.CodeDeviceUnknown
+	api.refuse.Store(&code)
+	owner := new(int)
+	watchUntil(t, h, owner, ref, false, func(m *identity.DeviceMaterial) bool { return m.Removed != nil })
+	h.Unwatch(owner)
+	if again := storeDevice(t, h.store, "gw-01", 0x5b); again != ref {
+		t.Fatalf("re-enrolled ref %s, want %s", again, ref)
+	}
+	m, err := h.Material(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Current.Meta.Serial != "5b" || m.Removed != nil {
+		t.Fatalf("material of the replaced credential: serial %s, removal %+v; want 5b and none", m.Current.Meta.Serial, m.Removed)
+	}
+}
+
+// Deleting a credential's files drops its standing at the next material read.
+func TestADeletedCredentialDropsItsStanding(t *testing.T) {
+	h, ref, api := renewingHolder(t)
+	code := identity.CodeDeviceUnknown
+	api.refuse.Store(&code)
+	owner := new(int)
+	watchUntil(t, h, owner, ref, false, func(m *identity.DeviceMaterial) bool { return m.Removed != nil })
+	h.Unwatch(owner)
+	if err := h.store.Remove(context.Background(), ref); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Material(ref); err == nil {
+		t.Fatal("Material of a removed credential succeeded")
+	}
+	if s := standingOf(h, ref); s.removed != nil || s.removals != 0 || !s.backoffEnd.IsZero() {
+		t.Fatalf("standing after the credential was deleted = %+v, want no removal", s)
 	}
 }
 

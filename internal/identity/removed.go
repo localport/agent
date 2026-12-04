@@ -62,3 +62,25 @@ func removedError(err error, serial string) error {
 	}
 	return &RemovedError{Code: apiErr.Code, Serial: serial, Err: err}
 }
+
+// RefusedError is a definitive refusal (DefinitiveRefusal) of a renewal
+// request that presented the device credential with serial Serial.
+type RefusedError struct {
+	Err    error
+	Serial string
+}
+
+func (e *RefusedError) Error() string { return e.Err.Error() }
+func (e *RefusedError) Unwrap() error { return e.Err }
+
+// renewalRefusal wraps err, the failure of a renewal request that presented
+// the credential with serial, in a RemovedError for a removal refusal and in
+// a RefusedError for another definitive refusal.
+func renewalRefusal(err error, serial string) error {
+	if err = removedError(err, serial); DefinitiveRefusal(err) {
+		if _, removed := errors.AsType[*RemovedError](err); !removed {
+			return &RefusedError{Err: err, Serial: serial}
+		}
+	}
+	return err
+}

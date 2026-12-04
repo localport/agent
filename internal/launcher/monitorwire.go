@@ -21,7 +21,7 @@ const KindMonitor = "monitor"
 
 // MonitorVersion is the monitor message schema version. A request of another
 // version ends the connection after a CodeVersionMismatch reply.
-const MonitorVersion = 1
+const MonitorVersion = 2
 
 // MaxMonitorMessage bounds one monitor request or reply body in bytes,
 // checked before the body is read. A watch answer carries the changed
@@ -329,7 +329,7 @@ type RecordingRequestSign struct {
 // result (Context for OpenContext, Signature for a signing request,
 // Signature and Nonce for HelloReply, Admitted for Admit, Signature and
 // Issued for RecordingRequest, Material for material, promote and hint and
-// Added beside it for hint, Fetching for refresh_keys, Watched for watch;
+// Added beside it for hint, Fetch for refresh_keys, Watched for watch;
 // nothing for EndContext, Logon and RenewPending).
 type MonitorReply struct {
 	Refused   *Refused                 `json:"refused,omitempty"`
@@ -340,14 +340,14 @@ type MonitorReply struct {
 	Issued    int64                    `json:"issued,omitempty"`
 	Material  *identity.DeviceMaterial `json:"material,omitempty"`
 	Added     bool                     `json:"added,omitempty"`
-	Fetching  bool                     `json:"fetching,omitempty"`
+	Fetch     *identity.FetchID        `json:"fetch,omitempty"`
 	Watched   []WatchedMaterial        `json:"watched,omitempty"`
 }
 
 // empty reports whether r carries no result.
 func (r MonitorReply) empty() bool {
 	return r.Context == 0 && r.Signature == nil && r.Nonce == nil && r.Admitted == "" && r.Issued == 0 &&
-		r.Material == nil && !r.Added && !r.Fetching && r.Watched == nil
+		r.Material == nil && !r.Added && r.Fetch == nil && r.Watched == nil
 }
 
 // errMonitorFatal is a request that ends the monitor connection: malformed,
