@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/securitytest"
 )
 
 func TestWritePrivateFileAtomicIsOwnerOnly(t *testing.T) {
@@ -122,7 +125,7 @@ func TestEnsurePrivateDirTightensAnExistingDirectory(t *testing.T) {
 // LoadCredential= and docker secrets both deliver a token as a file rather than
 // an environment variable, which keeps it out of /proc/<pid>/environ.
 func TestResolveOptionalTokenReadsTheFileForm(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "token")
+	path := filepath.Join(securitytest.SecretDir(t), "token")
 	if err := WritePrivateFileAtomic(path, []byte("tok_from_file\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -147,14 +150,20 @@ func TestResolveOptionalTokenReadsTheFileForm(t *testing.T) {
 	}
 }
 
-func TestResolveOptionalTokenRefusesAWorldReadableTokenFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(path, []byte("tok_exposed"), 0o644); err != nil {
+// A token file another account can write is refused through ReadSecretFile,
+// as AG146 around the AG012 refusal.
+func TestResolveOptionalTokenRefusesAGroupWritableTokenFile(t *testing.T) {
+	path := filepath.Join(securitytest.SecretDir(t), "token")
+	if err := os.WriteFile(path, []byte("tok_exposed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o620); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("LP_TEST_TOKEN_FILE", path)
-	if _, err := ResolveOptionalToken("", "LP_TEST_TOKEN"); err == nil {
-		t.Fatal("expected a 0644 token file to be refused")
+	_, err := ResolveOptionalToken("", "LP_TEST_TOKEN")
+	if !errors.Is(err, errcode.New(errcode.TokenFileUnreadable)) || !errors.Is(err, ErrUntrustedPath) {
+		t.Fatalf("ResolveOptionalToken with a 0620 token file = %v, want %s around %s", err, errcode.TokenFileUnreadable, errcode.UntrustedPath)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/identity"
+	"github.com/localport/agent/internal/securitytest"
 )
 
 // serveCapture replaces serveEnrolled for the test and returns the devices
@@ -77,7 +78,7 @@ func TestArgumentJoinTokenIsSpentBesideAHeldDevice(t *testing.T) {
 // and the file alone is read; a bare up with either set enrols.
 func TestEnvJoinTokenSources(t *testing.T) {
 	asUnprivileged(t)
-	secret := filepath.Join(t.TempDir(), "join")
+	secret := filepath.Join(securitytest.SecretDir(t), "join")
 	if err := os.WriteFile(secret, []byte("lpj_file\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}

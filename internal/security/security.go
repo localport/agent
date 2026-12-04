@@ -41,8 +41,7 @@ func ResolveOptionalToken(flagValue, envName string) (string, error) {
 	if path == "" {
 		return "", nil
 	}
-	// Token files follow the owner-only rules for private keys.
-	data, err := ReadPrivateFile(path)
+	data, err := ReadSecretFile(path)
 	if err != nil {
 		return "", errcode.New(errcode.TokenFileUnreadable).With(err, envName+"_FILE")
 	}
@@ -62,11 +61,10 @@ func RedactString(text string, secrets ...string) string {
 	return out
 }
 
-// RedactError wraps err so its Error() and its errcode.Render text have every
-// occurrence of each secret swapped for [REDACTED]. The chain stays reachable
-// through errors.Is and errors.As. It is the output layer: code that builds
-// an error from text holding a secret redacts it there too, since a caller
-// that formats an inner node itself bypasses this wrapper.
+// RedactError wraps err so its Error() and errcode.Render text show each secret
+// as [REDACTED]; errors.Is and errors.As still reach the chain. A caller that
+// formats an inner error directly bypasses the wrapper, so code that builds an
+// error from text holding a secret redacts it there too.
 func RedactError(err error, secrets ...string) error {
 	if err == nil {
 		return nil
