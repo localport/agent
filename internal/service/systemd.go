@@ -3,6 +3,8 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -67,6 +69,9 @@ type systemd struct {
 	// systemctl is the absolute path of systemctl.
 	systemctl string
 	run       runner
+	// deviceDir holds the launcher socket digest record
+	// (socketDigestName): systemdDeviceDir; tests point it elsewhere.
+	deviceDir string
 }
 
 // detectSystemd builds the manager: package mode when dirs.vendor holds an
@@ -76,7 +81,7 @@ func detectSystemd(dirs systemdDirs, systemctl string, run runner, executable fu
 	if err != nil {
 		return systemd{}, err
 	}
-	return systemd{dirs: dirs, pkg: pkg, executable: executable, systemctl: systemctl, run: run}, nil
+	return systemd{dirs: dirs, pkg: pkg, executable: executable, systemctl: systemctl, run: run, deviceDir: systemdDeviceDir}, nil
 }
 
 func (s systemd) Name() string { return SystemdUnit }
@@ -523,7 +528,7 @@ func (s systemd) Install(ctx context.Context, exe string) error {
 			return err
 		}
 	}
-	return s.sequence(ctx,
+	if err := s.sequence(ctx,
 		[]string{"daemon-reload"},
 		[]string{"enable", "--now", SystemdLauncherSocket, SystemdStatusSocket},
 		[]string{"try-restart", SystemdLauncherService},
@@ -531,7 +536,65 @@ func (s systemd) Install(ctx context.Context, exe string) error {
 		// restart starts a stopped unit and restarts a running one, so a
 		// reinstall or an upgrade runs the new definition and binary.
 		[]string{"restart", SystemdUnit},
-	)
+	); err != nil {
+		return err
+	}
+	digest, err := s.socketDigest(ctx)
+	if err != nil {
+		return err
+	}
+	return s.recordSocketDigest(digest)
+}
+
+// socketDigestName is the record of the launcher sockets' digest in the
+// device directory, root:root 0600: the definition the running sockets
+// listen with, so Upgrade restarts them only when it changed. It is not in
+// the agent's StateDirectory, which the agent account owns: a forged record
+// would skip a socket change.
+const socketDigestName = "launcher-sockets.sha256"
+
+// socketDigest is the SHA-256 of the sockets' effective definitions,
+// drop-ins included. Call it after daemon-reload.
+func (s systemd) socketDigest(ctx context.Context) (string, error) {
+	out, err := s.run(ctx, s.systemctl, "cat", SystemdLauncherSocket, SystemdStatusSocket)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(out))
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func (s systemd) socketDigestPath() string { return filepath.Join(s.deviceDir, socketDigestName) }
+
+// recordSocketDigest replaces the record with digest. Without a device
+// directory nothing is recorded, and the next Upgrade restarts the sockets.
+// The caller holds the service-definition lock.
+func (s systemd) recordSocketDigest(digest string) error {
+	if _, err := os.Lstat(s.deviceDir); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err := security.WritePrivateFileAtomic(s.socketDigestPath(), []byte(digest+"\n")); err != nil {
+		return errDefinition.With(err, "record the launcher socket definitions")
+	}
+	return nil
+}
+
+// recordedSocketDigest is the recorded digest, or "" when there is none or it
+// cannot be read, which makes Upgrade restart the sockets.
+func (s systemd) recordedSocketDigest() string {
+	b, err := security.ReadPrivateFile(s.socketDigestPath())
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// removeSocketDigest removes the record; a missing one is not an error.
+func (s systemd) removeSocketDigest() error {
+	if err := os.Remove(s.socketDigestPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return errDefinition.With(err, "remove "+s.socketDigestPath())
+	}
+	return nil
 }
 
 // writeUnit writes one unit file; tests replace it to fail a write.
@@ -605,18 +668,14 @@ func mkdirAllMode(dir string, mode os.FileMode) error {
 	return os.Chmod(dir, mode)
 }
 
-// Upgrade writes the four units for exe in tarball mode (package mode writes
-// none: the package replaced them, and refuses ErrOtherInstall first),
-// reloads systemd and restarts the
-// units that were running before it, in the order Manager.Upgrade states: the
-// agent stops, the active sockets and the launcher restart, then the agent
-// starts. The launcher units restart in one systemctl call, one transaction:
-// a socket's restart also restarts the launcher, which Requires it, so
-// separate calls would start it once per unit and reach systemd's start rate
-// limit (start-limit-hit) on back-to-back upgrades. A masked unit is never
-// started or restarted, and while any launcher unit is masked none of them
-// is: the launcher Requires both sockets, so its restart would stop a running
-// launcher and fail to start it again.
+// Upgrade writes the units (tarball mode only), reloads systemd and restarts
+// the units that were running: the agent stops, the launcher restarts, the
+// agent starts. With unchanged socket definitions only the launcher service
+// restarts and the sockets keep queueing connections; otherwise the running
+// sockets stop and one start brings them and the launcher back. Restarting
+// each socket instead would start the launcher once per unit on systemd
+// before 262 and hit its start rate limit. While any launcher unit is masked
+// none of them is touched, since the launcher Requires both sockets.
 func (s systemd) Upgrade(ctx context.Context, exe string) error {
 	if err := s.checkOwner(); err != nil {
 		return err
@@ -637,22 +696,50 @@ func (s systemd) Upgrade(ctx context.Context, exe string) error {
 	if running[SystemdUnit] {
 		steps = append(steps, []string{"stop", SystemdUnit})
 	}
+	if err := s.sequence(ctx, steps...); err != nil {
+		return err
+	}
 	launcherUnits := []string{SystemdLauncherSocket, SystemdStatusSocket, SystemdLauncherService}
-	launcher := []string{"restart"}
 	if !slices.ContainsFunc(launcherUnits, func(u string) bool { return masked[u] }) {
-		for _, u := range launcherUnits {
-			if running[u] {
-				launcher = append(launcher, u)
-			}
+		digest, err := s.socketDigest(ctx)
+		if err != nil {
+			return err
+		}
+		if err := s.sequence(ctx, launcherRestart(running, digest == s.recordedSocketDigest())...); err != nil {
+			return err
+		}
+		if err := s.recordSocketDigest(digest); err != nil {
+			return err
 		}
 	}
-	if len(launcher) > 1 {
-		steps = append(steps, launcher)
-	}
 	if running[SystemdUnit] {
-		steps = append(steps, []string{"start", SystemdUnit})
+		return s.sequence(ctx, []string{"start", SystemdUnit})
 	}
-	return s.sequence(ctx, steps...)
+	return nil
+}
+
+// launcherRestart returns the steps that restart the running launcher units,
+// starting the launcher at most once. Stopping the sockets also stops the
+// service through Requires=.
+func launcherRestart(running map[string]bool, socketsUnchanged bool) [][]string {
+	var sockets []string
+	for _, u := range []string{SystemdLauncherSocket, SystemdStatusSocket} {
+		if running[u] {
+			sockets = append(sockets, u)
+		}
+	}
+	service := running[SystemdLauncherService]
+	switch {
+	case socketsUnchanged || len(sockets) == 0:
+		if service {
+			return [][]string{{"restart", SystemdLauncherService}}
+		}
+		return nil
+	case service:
+		return [][]string{append([]string{"stop"}, sockets...), append(append([]string{"start"}, sockets...), SystemdLauncherService)}
+	default:
+		return [][]string{append([]string{"stop"}, sockets...), append([]string{"start"}, sockets...)}
+	}
 }
 
 // systemdRunning are the ActiveState values of a unit Upgrade restarts:
@@ -772,6 +859,9 @@ func (s systemd) Uninstall(ctx context.Context) error {
 		return err
 	}
 	if err := s.removeEnablementLinks(); err != nil {
+		return err
+	}
+	if err := s.removeSocketDigest(); err != nil {
 		return err
 	}
 	if !s.pkg {

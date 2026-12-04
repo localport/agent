@@ -247,7 +247,7 @@ func testSystemdDirs(t *testing.T) systemdDirs {
 
 // newSystemd is a tarball-mode manager running exe over empty unit directories.
 func newSystemd(t *testing.T, r *recorder) systemd {
-	return systemd{dirs: testSystemdDirs(t), executable: func() (string, error) { return exe, nil }, systemctl: "systemctl", run: r.run}
+	return systemd{dirs: testSystemdDirs(t), executable: func() (string, error) { return exe, nil }, systemctl: "systemctl", run: r.run, deviceDir: t.TempDir()}
 }
 
 // agentUnit is the agent unit a tarball install writes to dirs.local.
@@ -255,7 +255,7 @@ func (s systemd) agentUnit() string { return filepath.Join(s.dirs.local, Systemd
 
 func TestSystemdInstallSequence(t *testing.T) {
 	unixInitOnly(t)
-	r := &recorder{}
+	r := &recorder{out: map[string]string{systemdSocketCat: socketText}}
 	s := newSystemd(t, r)
 	if err := s.Install(context.Background(), exe); err != nil {
 		t.Fatal(err)
@@ -266,9 +266,17 @@ func TestSystemdInstallSequence(t *testing.T) {
 		"systemctl try-restart " + SystemdLauncherService,
 		"systemctl enable " + SystemdUnit,
 		"systemctl restart " + SystemdUnit,
+		systemdSocketCat,
 	}
 	if !slices.Equal(r.calls, want) {
 		t.Fatalf("commands = %q, want %q", r.calls, want)
+	}
+	// Install records the sockets it started, root:root 0600.
+	if got := recordedDigest(t, s); got != digestOf(socketText) {
+		t.Fatalf("socket digest record = %q, want %q", got, digestOf(socketText))
+	}
+	if fi, err := os.Stat(s.socketDigestPath()); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("socket digest record mode = %v, %v, want 0600", fi, err)
 	}
 	for _, path := range unitPaths(s.dirs.local) {
 		if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o644 {
@@ -438,6 +446,9 @@ func TestSystemdUninstall(t *testing.T) {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("%s still there: %v", path, err)
 		}
+	}
+	if _, err := os.Stat(s.socketDigestPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("socket digest record after Uninstall: %v, want it removed", err)
 	}
 }
 

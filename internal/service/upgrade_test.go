@@ -2,8 +2,11 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -32,76 +35,178 @@ func systemdShow(agent, launcherSocket, statusSocket, launcher string, masked ..
 // systemdStateQuery is Upgrade's state query command.
 var systemdStateQuery = "systemctl show -p Id,ActiveState,LoadState " + strings.Join([]string{SystemdUnit, SystemdLauncherSocket, SystemdStatusSocket, SystemdLauncherService}, " ")
 
-// Upgrade rewrites the units and restarts only what ran before it, the agent
-// stopped first and started last. A masked unit is never started or
-// restarted, even one masked while it runs.
+// systemdSocketCat is the socket definitions query; socketText its answer
+// in these tests.
+var systemdSocketCat = "systemctl cat " + SystemdLauncherSocket + " " + SystemdStatusSocket
+
+const socketText = "# /usr/lib/systemd/system/localport-session.socket\n[Socket]\nListenStream=/run/localport/session.sock\n"
+
+// digestOf is the record socketDigest makes of the definitions text.
+func digestOf(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
+// recordedDigest is s's record, "" when there is none.
+func recordedDigest(t *testing.T, s systemd) string {
+	t.Helper()
+	b, err := os.ReadFile(s.socketDigestPath())
+	if errors.Is(err, fs.ErrNotExist) {
+		return ""
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// Upgrade rewrites the units and restarts only what ran before: the agent
+// stops first and starts last, the launcher starts at most once. With the
+// sockets' definitions as recorded only the launcher service restarts; changed
+// or unrecorded, the running sockets stop and one start brings them back with
+// the launcher. A masked unit is never started or restarted, even if masked
+// while running, and a masked launcher unit leaves nothing recorded.
 func TestSystemdUpgradeRestartsOnlyWhatRan(t *testing.T) {
 	unixInitOnly(t)
 	show := systemdStateQuery
 	stopAgent, startAgent := "systemctl stop "+SystemdUnit, "systemctl start "+SystemdUnit
-	// The launcher units restart in one call, so systemd starts the launcher
-	// once per upgrade.
-	restart := func(units ...string) string { return "systemctl restart " + strings.Join(units, " ") }
-	allLauncher := restart(SystemdLauncherSocket, SystemdStatusSocket, SystemdLauncherService)
+	call := func(verb string, units ...string) string { return "systemctl " + verb + " " + strings.Join(units, " ") }
+	sockets := []string{SystemdLauncherSocket, SystemdStatusSocket}
+	stopSockets, startAll := call("stop", sockets...), call("start", SystemdLauncherSocket, SystemdStatusSocket, SystemdLauncherService)
+	restartService := call("restart", SystemdLauncherService)
 	for _, c := range []struct {
 		name  string
 		state string
-		want  []string
+		// changed is the commands with the definitions changed or not
+		// recorded, same with them as recorded; nil masked records nothing.
+		changed, same []string
+		masked        bool
 	}{
 		{"running", systemdShow("active", "active", "active", "active"),
-			[]string{stopAgent, allLauncher, startAgent}},
+			[]string{stopAgent, systemdSocketCat, stopSockets, startAll, startAgent},
+			[]string{stopAgent, systemdSocketCat, restartService, startAgent}, false},
 		{"restarting after a crash", systemdShow("activating", "active", "active", "active"),
-			[]string{stopAgent, allLauncher, startAgent}},
+			[]string{stopAgent, systemdSocketCat, stopSockets, startAll, startAgent},
+			[]string{stopAgent, systemdSocketCat, restartService, startAgent}, false},
 		{"agent stopped", systemdShow("inactive", "active", "active", "active"),
-			[]string{allLauncher}},
+			[]string{systemdSocketCat, stopSockets, startAll},
+			[]string{systemdSocketCat, restartService}, false},
 		{"socket-activated launcher not started", systemdShow("active", "active", "active", "inactive"),
-			[]string{stopAgent, restart(SystemdLauncherSocket, SystemdStatusSocket), startAgent}},
+			[]string{stopAgent, systemdSocketCat, stopSockets, call("start", sockets...), startAgent},
+			[]string{stopAgent, systemdSocketCat, startAgent}, false},
 		{"only the launcher socket", systemdShow("inactive", "active", "inactive", "inactive"),
-			[]string{restart(SystemdLauncherSocket)}},
-		{"disabled", systemdShow("inactive", "inactive", "inactive", "inactive"), nil},
+			[]string{systemdSocketCat, call("stop", SystemdLauncherSocket), call("start", SystemdLauncherSocket)},
+			[]string{systemdSocketCat}, false},
+		{"launcher running without its sockets", systemdShow("inactive", "inactive", "inactive", "active"),
+			[]string{systemdSocketCat, restartService},
+			[]string{systemdSocketCat, restartService}, false},
+		{"disabled", systemdShow("inactive", "inactive", "inactive", "inactive"),
+			[]string{systemdSocketCat}, []string{systemdSocketCat}, false},
 		{"agent stopping", systemdShow("deactivating", "active", "active", "active"),
-			[]string{allLauncher}},
+			[]string{systemdSocketCat, stopSockets, startAll},
+			[]string{systemdSocketCat, restartService}, false},
 		// The launcher Requires both sockets: with one masked, no launcher unit
 		// restarts, so a running launcher is not stopped for a start that fails.
 		{"masked launcher socket", systemdShow("active", "inactive", "active", "inactive", SystemdLauncherSocket),
-			[]string{stopAgent, startAgent}},
+			[]string{stopAgent, startAgent}, []string{stopAgent, startAgent}, true},
 		{"launcher socket masked while the launcher runs", systemdShow("active", "active", "active", "active", SystemdLauncherSocket),
-			[]string{stopAgent, startAgent}},
-		{"masked status socket", systemdShow("inactive", "active", "inactive", "active", SystemdStatusSocket), nil},
+			[]string{stopAgent, startAgent}, []string{stopAgent, startAgent}, true},
+		{"masked status socket", systemdShow("inactive", "active", "inactive", "active", SystemdStatusSocket), nil, nil, true},
 		{"masked agent", systemdShow("active", "active", "active", "active", SystemdUnit),
-			[]string{allLauncher}},
+			[]string{systemdSocketCat, stopSockets, startAll},
+			[]string{systemdSocketCat, restartService}, false},
 	} {
-		// Tarball mode rewrites its units; package mode runs the same commands
-		// and leaves the package's units as they are.
-		t.Run("tarball/"+c.name, func(t *testing.T) {
-			r := &recorder{out: map[string]string{show: c.state}}
-			s := newSystemd(t, r)
-			if err := s.Upgrade(context.Background(), "/usr/bin/localport"); err != nil {
-				t.Fatal(err)
+		for _, record := range []struct {
+			name, digest string
+			same         bool
+		}{{"unrecorded", "", false}, {"changed", digestOf("an older definition"), false}, {"unchanged", digestOf(socketText), true}} {
+			want := c.changed
+			if record.same {
+				want = c.same
 			}
-			want := append([]string{show, "systemctl daemon-reload"}, c.want...)
-			if !slices.Equal(r.calls, want) {
-				t.Fatalf("commands = %q, want %q", r.calls, want)
+			check := func(t *testing.T, s systemd, r *recorder) {
+				t.Helper()
+				if record.digest != "" {
+					if err := s.recordSocketDigest(record.digest); err != nil {
+						t.Fatal(err)
+					}
+				}
+				exe := "/usr/bin/localport"
+				if s.pkg {
+					exe = PackageExecutable
+				}
+				if err := s.Upgrade(context.Background(), exe); err != nil {
+					t.Fatal(err)
+				}
+				if want := append([]string{show, "systemctl daemon-reload"}, want...); !slices.Equal(r.calls, want) {
+					t.Fatalf("commands = %q, want %q", r.calls, want)
+				}
+				wantRecord := digestOf(socketText)
+				if c.masked {
+					wantRecord = record.digest
+				}
+				if got := recordedDigest(t, s); got != wantRecord {
+					t.Fatalf("record after the upgrade = %q, want %q", got, wantRecord)
+				}
 			}
-			if !strings.Contains(readFile(t, s.agentUnit()), "ExecStart=/usr/bin/localport run") {
-				t.Fatal("the agent unit was not rewritten for the new binary")
-			}
-		})
-		t.Run("package/"+c.name, func(t *testing.T) {
-			r := &recorder{out: map[string]string{show: c.state}}
-			s := newPackageSystemd(t, r)
-			before := readFile(t, filepath.Join(s.dirs.vendor, SystemdUnit))
-			if err := s.Upgrade(context.Background(), PackageExecutable); err != nil {
-				t.Fatal(err)
-			}
-			want := append([]string{show, "systemctl daemon-reload"}, c.want...)
-			if !slices.Equal(r.calls, want) {
-				t.Fatalf("commands = %q, want %q", r.calls, want)
-			}
-			if readFile(t, filepath.Join(s.dirs.vendor, SystemdUnit)) != before {
-				t.Fatal("package-mode upgrade changed the package's agent unit")
-			}
-		})
+			// Tarball mode rewrites its units; package mode runs the same
+			// commands and leaves the package's units as they are.
+			t.Run("tarball/"+c.name+"/"+record.name, func(t *testing.T) {
+				r := &recorder{out: map[string]string{show: c.state, systemdSocketCat: socketText}}
+				s := newSystemd(t, r)
+				check(t, s, r)
+				if !strings.Contains(readFile(t, s.agentUnit()), "ExecStart=/usr/bin/localport run") {
+					t.Fatal("the agent unit was not rewritten for the new binary")
+				}
+			})
+			t.Run("package/"+c.name+"/"+record.name, func(t *testing.T) {
+				r := &recorder{out: map[string]string{show: c.state, systemdSocketCat: socketText}}
+				s := newPackageSystemd(t, r)
+				before := readFile(t, filepath.Join(s.dirs.vendor, SystemdUnit))
+				check(t, s, r)
+				if readFile(t, filepath.Join(s.dirs.vendor, SystemdUnit)) != before {
+					t.Fatal("package-mode upgrade changed the package's agent unit")
+				}
+			})
+		}
+	}
+}
+
+// A failed launcher restart records nothing, so the next upgrade restarts
+// the sockets again.
+func TestSystemdUpgradeRecordsNothingAfterAFailedRestart(t *testing.T) {
+	unixInitOnly(t)
+	stopSockets := "systemctl stop " + SystemdLauncherSocket + " " + SystemdStatusSocket
+	r := &recorder{
+		out:  map[string]string{systemdStateQuery: systemdShow("active", "active", "active", "active"), systemdSocketCat: socketText},
+		fail: map[string]error{stopSockets: statusExit(1)},
+	}
+	s := newSystemd(t, r)
+	if err := s.Upgrade(context.Background(), exe); err == nil {
+		t.Fatal("Upgrade with a failing socket stop succeeded")
+	}
+	if got := recordedDigest(t, s); got != "" {
+		t.Fatalf("record after a failed restart = %q, want none", got)
+	}
+}
+
+// A drop-in added to a socket changes what systemctl cat prints, so the
+// digest differs from the record and the sockets restart.
+func TestSystemdSocketDropInChangesTheDigest(t *testing.T) {
+	unixInitOnly(t)
+	r := &recorder{out: map[string]string{systemdSocketCat: socketText}}
+	s := newSystemd(t, r)
+	before, err := s.socketDigest(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.out[systemdSocketCat] = socketText + "\n# /etc/systemd/system/localport-session.socket.d/backlog.conf\n[Socket]\nBacklog=8\n"
+	after, err := s.socketDigest(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == after {
+		t.Fatal("a drop-in left the socket digest unchanged")
 	}
 }
 

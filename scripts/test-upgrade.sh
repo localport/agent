@@ -171,11 +171,17 @@ target() {
 	docker run -d --platform "linux/$arch" --name "$id" "${@:6}" ${extra[@]+"${extra[@]}"} --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
 		--tmpfs /run --tmpfs /run/lock -v "$work/pkg:/pkg:ro" \
 		-v "$root/scripts/test-upgrade-guest.sh:/test-upgrade-guest.sh:ro" "$id" >/dev/null
-	if [ "$3" != apk ]; then
-		docker exec "$id" sh -c 'systemctl is-system-running --wait >/dev/null 2>&1 || true'
-	fi
 	status=0
-	if [ -n "$session" ]; then
+	# is-system-running returns at once, with no state, until PID 1 has created
+	# the system bus; degraded counts as booted (a container has failed units).
+	if [ "$3" != apk ] && ! docker exec "$id" sh -c 'for _ in $(seq 120); do
+		case $(timeout 60 systemctl is-system-running --wait 2>/dev/null) in running | degraded) exit 0 ;; esac
+		sleep 0.5
+	done
+	echo "FAIL: systemd did not finish booting in 60 s: $(systemctl is-system-running 2>&1)" >&2
+	exit 1'; then
+		status=1
+	elif [ -n "$session" ]; then
 		target_session "$1" "$3" || status=$?
 	else
 		guest "$3" all || status=$?

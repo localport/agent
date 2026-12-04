@@ -49,6 +49,7 @@ func newPackageSystemd(t *testing.T, r *recorder) systemd {
 	if !s.pkg {
 		t.Fatal("the package's units in the vendor directory did not select package mode")
 	}
+	s.deviceDir = t.TempDir()
 	return s
 }
 
@@ -486,6 +487,7 @@ func TestSystemdPackageModeWritesNoUnit(t *testing.T) {
 		"systemctl try-restart " + SystemdLauncherService,
 		"systemctl enable " + SystemdUnit,
 		"systemctl restart " + SystemdUnit,
+		systemdSocketCat,
 	}
 	if !slices.Equal(r.calls, want) {
 		t.Fatalf("install commands = %q, want %q", r.calls, want)
@@ -494,7 +496,8 @@ func TestSystemdPackageModeWritesNoUnit(t *testing.T) {
 	if err := s.Upgrade(context.Background(), PackageExecutable); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{systemdStateQuery, "systemctl daemon-reload", "systemctl stop " + SystemdUnit, "systemctl restart " + SystemdLauncherSocket + " " + SystemdStatusSocket + " " + SystemdLauncherService, "systemctl start " + SystemdUnit}; !slices.Equal(r.calls, want) {
+	// The sockets are as Install recorded them: only the launcher restarts.
+	if want := []string{systemdStateQuery, "systemctl daemon-reload", "systemctl stop " + SystemdUnit, systemdSocketCat, "systemctl restart " + SystemdLauncherService, "systemctl start " + SystemdUnit}; !slices.Equal(r.calls, want) {
 		t.Fatalf("upgrade commands = %q, want %q", r.calls, want)
 	}
 	enable(t, s, "multi-user.target.wants", SystemdUnit)

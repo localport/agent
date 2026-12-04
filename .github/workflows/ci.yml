@@ -172,6 +172,11 @@ jobs:
     name: Test as root (PAM)
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    env:
+      # TestRootHelperKeepsThePAMFileLimit: the test login's nofile soft
+      # limit, unlike the runner's default, so the test passes only when
+      # pam_limits applied it.
+      LOCALPORT_TEST_NOFILE: "4099"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -188,7 +193,7 @@ jobs:
           sudo useradd --create-home --shell /bin/sh lptest
       - name: the test login's nofile limit
         run: |
-          printf 'lptest soft nofile 4099\nlptest hard nofile 8192\n' | sudo tee /etc/security/limits.d/lptest.conf >/dev/null
+          printf 'lptest soft nofile %s\nlptest hard nofile %s\n' "$LOCALPORT_TEST_NOFILE" "$((LOCALPORT_TEST_NOFILE * 2))" | sudo tee /etc/security/limits.d/lptest.conf >/dev/null
           echo "runner ulimit -n under sudo: $(sudo sh -c 'ulimit -n')"
       - name: the localport accounts, as the package creates them
         run: |
@@ -196,7 +201,7 @@ jobs:
           sudo sh packaging/nfpm/postinstall.sh
       - name: localport up accepts the accounts the package created
         run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootSystemLayout$' ./internal/cli
-      - run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_LOGIN=lptest LOCALPORT_TEST_NOFILE=4099 LOCALPORT_TEST_SESSION_ACCOUNT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 make test-root
+      - run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_LOGIN=lptest "LOCALPORT_TEST_NOFILE=$LOCALPORT_TEST_NOFILE" LOCALPORT_TEST_SESSION_ACCOUNT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 make test-root
 
   test-root-macos:
     name: Test as root (PAM, macOS)
