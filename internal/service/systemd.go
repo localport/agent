@@ -515,7 +515,10 @@ func (s systemd) MainPID(ctx context.Context) (int, error) {
 // sockets and the agent, and (re)starts them. The launcher is restarted only
 // when it is running (try-restart), so an upgraded binary takes effect; its
 // sessions survive (KillMode=process). In package mode it writes nothing,
-// and refuses ErrOtherInstall first.
+// and refuses ErrOtherInstall first. It records the sockets' digest when
+// they started with this definition: `enable --now` leaves an active socket
+// on the one it started with, so then a differing record is removed and the
+// next Upgrade restarts the sockets.
 func (s systemd) Install(ctx context.Context, exe string) error {
 	if err := s.checkOwner(); err != nil {
 		return err
@@ -527,6 +530,10 @@ func (s systemd) Install(ctx context.Context, exe string) error {
 		if err := s.writeUnits(exe); err != nil {
 			return err
 		}
+	}
+	running, _, err := s.unitStates(ctx)
+	if err != nil {
+		return err
 	}
 	if err := s.sequence(ctx,
 		[]string{"daemon-reload"},
@@ -542,6 +549,9 @@ func (s systemd) Install(ctx context.Context, exe string) error {
 	digest, err := s.socketDigest(ctx)
 	if err != nil {
 		return err
+	}
+	if (running[SystemdLauncherSocket] || running[SystemdStatusSocket]) && digest != s.recordedSocketDigest() {
+		return s.removeSocketDigest()
 	}
 	return s.recordSocketDigest(digest)
 }
@@ -700,22 +710,27 @@ func (s systemd) Upgrade(ctx context.Context, exe string) error {
 		return err
 	}
 	launcherUnits := []string{SystemdLauncherSocket, SystemdStatusSocket, SystemdLauncherService}
+	// A digest that cannot be read restarts the sockets as a missing record
+	// does and records nothing. It and a failed record write leave the old
+	// record or none, which the next Upgrade handles, and are reported after
+	// the agent is started again.
+	var recordErr error
 	if !slices.ContainsFunc(launcherUnits, func(u string) bool { return masked[u] }) {
 		digest, err := s.socketDigest(ctx)
-		if err != nil {
+		unchanged := err == nil && digest == s.recordedSocketDigest()
+		if err := s.sequence(ctx, launcherRestart(running, unchanged)...); err != nil {
 			return err
 		}
-		if err := s.sequence(ctx, launcherRestart(running, digest == s.recordedSocketDigest())...); err != nil {
-			return err
-		}
-		if err := s.recordSocketDigest(digest); err != nil {
-			return err
+		if recordErr = err; err == nil {
+			recordErr = s.recordSocketDigest(digest)
 		}
 	}
 	if running[SystemdUnit] {
-		return s.sequence(ctx, []string{"start", SystemdUnit})
+		if err := s.sequence(ctx, []string{"start", SystemdUnit}); err != nil {
+			return errors.Join(err, recordErr)
+		}
 	}
-	return nil
+	return recordErr
 }
 
 // launcherRestart returns the steps that restart the running launcher units,

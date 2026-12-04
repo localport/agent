@@ -56,6 +56,9 @@ type StoreHolder struct {
 	// backoff left. Tests hold or observe the runs there.
 	onPendingWait func(woke bool)
 	onBackoff     func(wait time.Duration)
+	// onMaterialKeys, when set, runs after a material read took the key set
+	// and before it reads the device's standing; tests end a fetch there.
+	onMaterialKeys func()
 	// instance names this holder in the key set fetches it numbers
 	// (identity.FetchID), drawn at random in NewStoreHolder.
 	instance uint64
@@ -488,6 +491,14 @@ func (h *StoreHolder) material(ref identity.Ref) (*identity.DeviceMaterial, *ide
 	if err != nil {
 		return nil, nil, err
 	}
+	// The last ended fetch is read before the key set: a fetch stores its set
+	// before its end raises fetchEnded, so the set read next holds that fetch's.
+	var ended uint64
+	h.lmu.Lock()
+	if s := h.standings[ref]; s != nil {
+		ended = s.fetchEnded
+	}
+	h.lmu.Unlock()
 	keys, err := h.store.TicketKeys(ref)
 	if err != nil {
 		return nil, nil, err
@@ -510,6 +521,9 @@ func (h *StoreHolder) material(ref identity.Ref) (*identity.DeviceMaterial, *ide
 		h.mu.Unlock()
 	}
 	m := &identity.DeviceMaterial{Current: cur, Pending: pending, Keys: keys.View()}
+	if h.onMaterialKeys != nil {
+		h.onMaterialKeys()
+	}
 	var pendingSerial string
 	if pending != nil {
 		pendingSerial = pending.Meta.Serial
@@ -518,10 +532,9 @@ func (h *StoreHolder) material(ref identity.Ref) (*identity.DeviceMaterial, *ide
 	if l := h.lives[ref]; l != nil {
 		m.Fetching = l.fetching
 	}
-	var ended uint64
 	if s := h.standings[ref]; s != nil {
 		s.dropStale(cur.Meta.Serial, pendingSerial)
-		m.Refused, m.Removed, ended = s.refused, s.removed, s.fetchEnded
+		m.Refused, m.Removed = s.refused, s.removed
 	}
 	h.lmu.Unlock()
 	m.Fetched = &identity.FetchID{Instance: h.instance, Number: ended}
@@ -955,28 +968,35 @@ func (h *StoreHolder) runRenewals(ctx context.Context, ref identity.Ref, l *devi
 	}
 }
 
-// waitRemovalBackoff waits until ref's removal backoff ends and reports
-// whether ctx was still live then.
+// waitRemovalBackoff waits until ref's removal backoff ends, or a renewal
+// that landed cleared it, and reports whether ctx was still live then. Every
+// standing change rotates h.changed, which makes the wait read the end again.
 func (h *StoreHolder) waitRemovalBackoff(ctx context.Context, ref identity.Ref) bool {
-	h.lmu.Lock()
-	var end time.Time
-	if s := h.standings[ref]; s != nil {
-		end = s.backoffEnd
-	}
-	h.lmu.Unlock()
-	if wait := time.Until(end); wait > 0 {
-		if h.onBackoff != nil {
+	for first := true; ; first = false {
+		h.lmu.Lock()
+		var end time.Time
+		if s := h.standings[ref]; s != nil {
+			end = s.backoffEnd
+		}
+		wake := h.changed
+		h.lmu.Unlock()
+		wait := time.Until(end)
+		if wait <= 0 {
+			return ctx.Err() == nil
+		}
+		if first && h.onBackoff != nil {
 			h.onBackoff(wait)
 		}
 		t := time.NewTimer(wait)
-		defer t.Stop()
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return false
+		case <-wake:
 		case <-t.C:
 		}
+		t.Stop()
 	}
-	return ctx.Err() == nil
 }
 
 // standingLocked is ref's standing, created if missing. The caller holds lmu.

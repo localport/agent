@@ -255,12 +255,13 @@ func (s systemd) agentUnit() string { return filepath.Join(s.dirs.local, Systemd
 
 func TestSystemdInstallSequence(t *testing.T) {
 	unixInitOnly(t)
-	r := &recorder{out: map[string]string{systemdSocketCat: socketText}}
+	r := &recorder{out: map[string]string{systemdStateQuery: systemdIdle, systemdSocketCat: socketText}}
 	s := newSystemd(t, r)
 	if err := s.Install(context.Background(), exe); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{
+		systemdStateQuery,
 		"systemctl daemon-reload",
 		"systemctl enable --now " + SystemdLauncherSocket + " " + SystemdStatusSocket,
 		"systemctl try-restart " + SystemdLauncherService,
@@ -310,7 +311,7 @@ func TestSystemdInstallSequence(t *testing.T) {
 
 func TestSystemdCommandFailureIsSurfaced(t *testing.T) {
 	failure := &CommandError{Command: "systemctl enable " + SystemdUnit, ExitCode: 1, Err: errors.New("exit status 1")}
-	r := &recorder{fail: map[string]error{"systemctl enable " + SystemdUnit: failure}}
+	r := &recorder{out: map[string]string{systemdStateQuery: systemdIdle}, fail: map[string]error{"systemctl enable " + SystemdUnit: failure}}
 	s := newSystemd(t, r)
 	err := s.Install(context.Background(), exe)
 	var cmdErr *CommandError
@@ -418,7 +419,7 @@ func TestForeignDefinitionIsRefused(t *testing.T) {
 }
 
 func TestSystemdUninstall(t *testing.T) {
-	r := &recorder{}
+	r := &recorder{out: map[string]string{systemdStateQuery: systemdIdle}}
 	s := newSystemd(t, r)
 	if err := s.Uninstall(context.Background()); !errors.Is(err, ErrNotInstalled) {
 		t.Fatalf("Uninstall with nothing installed = %v, want ErrNotInstalled", err)

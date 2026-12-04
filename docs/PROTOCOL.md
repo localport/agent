@@ -1792,8 +1792,9 @@ or SE041 deletes nothing; the device's renewals then wait 5 minutes doubling
 to 1 hour, counted from the last renewal that landed, and its material
 carries `removed`. The refusals and the removal backoff outlive the watch:
 a lifecycle started again waits out the backoff left, so a device restored in
-the dashboard renews when its backoff ends, at most 1 hour, or at once after
-a launcher restart, which starts every device without a refusal. A
+the dashboard renews when its backoff ends, at most 1 hour, as soon as a
+`renew_pending` renewal of it lands, or at once after a launcher restart,
+which starts every device without a refusal. A
 `renew_pending` is an explicit request and runs during a removal backoff;
 when another renewal of the device holds its lock it waits for that renewal
 to end (one this launcher began) or retries every minute (another process's),

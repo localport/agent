@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/base64"
@@ -11,6 +12,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -256,6 +259,67 @@ func TestKeyFetchNumbersOutliveTheLifecycle(t *testing.T) {
 	}
 }
 
+// A material read that took the key set before a fetch stored its set and
+// read the standing after the fetch ended names an earlier fetch, never the
+// one whose set it lacks.
+func TestAMaterialNamesNoFetchWhoseKeysItLacks(t *testing.T) {
+	h, ref, api := renewingHolder(t)
+	// The lifecycle reads material too: only the test's reader is held.
+	var reader atomic.Uint64
+	entered, release := make(chan struct{}), make(chan struct{})
+	h.onMaterialKeys = func() {
+		if id := goroutineID(); id == reader.Load() {
+			close(entered)
+			<-release
+		}
+	}
+	hold := make(chan struct{})
+	api.holdKeys.Store(&hold)
+	owner := new(int)
+	before := watchUntil(t, h, owner, ref, true, func(m *identity.DeviceMaterial) bool {
+		return m.Pending != nil && m.Keys.Version >= 2
+	})
+	fetch := startedFetch(t, h, ref)
+
+	read := make(chan *identity.DeviceMaterial, 1)
+	go func() {
+		reader.Store(goroutineID())
+		m, err := h.Material(ref)
+		if err != nil {
+			t.Errorf("Material = %v", err)
+		}
+		read <- m
+	}()
+	<-entered
+	close(hold)
+	waitFor(t, "the fetch to end", func() bool {
+		h.lmu.Lock()
+		defer h.lmu.Unlock()
+		s := h.standings[ref]
+		return s != nil && s.fetchEnded >= fetch.Number
+	})
+	close(release)
+	m := <-read
+	if m == nil {
+		t.FailNow()
+	}
+	if m.Keys.Version != before.Keys.Version {
+		t.Fatalf("the held read's key set version %d, want the set before the fetch, %d", m.Keys.Version, before.Keys.Version)
+	}
+	if m.Fetched.Number >= fetch.Number {
+		t.Fatalf("material with the key set before fetch %d names fetch %d", fetch.Number, m.Fetched.Number)
+	}
+}
+
+// goroutineID is the calling goroutine's number, from its stack header
+// "goroutine N [".
+func goroutineID() uint64 {
+	buf := make([]byte, 32)
+	buf = buf[:runtime.Stack(buf, false)]
+	id, _ := strconv.ParseUint(string(bytes.Fields(buf)[1]), 10, 64)
+	return id
+}
+
 // RenewPending refuses a serial that is not the pending one and renews from
 // the pending key otherwise, without waiting.
 func TestRenewPendingRenewsFromThePendingKey(t *testing.T) {
@@ -468,6 +532,29 @@ func TestARemovalOutlivesTheWatch(t *testing.T) {
 	}
 	if n := api.renews.Load(); n != 1 {
 		t.Fatalf("renewals = %d, want none after the removal", n)
+	}
+}
+
+// A renewal that lands during a removal backoff ends the lifecycle's wait at
+// once, not when the backoff would have ended.
+func TestALandedRenewalEndsTheRemovalBackoffWait(t *testing.T) {
+	h, ref, _ := renewingHolder(t)
+	h.setStanding(func() { h.standingLocked(ref).backoffEnd = time.Now().Add(time.Hour) })
+	done := make(chan bool, 1)
+	go func() { done <- h.waitRemovalBackoff(context.Background(), ref) }()
+	select {
+	case <-done:
+		t.Fatal("the wait ended during the backoff")
+	case <-time.After(50 * time.Millisecond):
+	}
+	h.setStanding(func() { h.standingLocked(ref).landed() })
+	select {
+	case live := <-done:
+		if !live {
+			t.Fatal("waitRemovalBackoff = false, want true with a live context")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wait went on after a renewal landed")
 	}
 }
 

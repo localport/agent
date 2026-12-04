@@ -174,8 +174,9 @@ target() {
 	status=0
 	# is-system-running returns at once, with no state, until PID 1 has created
 	# the system bus; degraded counts as booted (a container has failed units).
-	if [ "$3" != apk ] && ! docker exec "$id" sh -c 'for _ in $(seq 120); do
-		case $(timeout 60 systemctl is-system-running --wait 2>/dev/null) in running | degraded) exit 0 ;; esac
+	if [ "$3" != apk ] && ! docker exec "$id" sh -c 'end=$(($(date +%s) + 60))
+	while left=$((end - $(date +%s))); [ "$left" -gt 0 ]; do
+		case $(timeout "$left" systemctl is-system-running --wait 2>/dev/null) in running | degraded) exit 0 ;; esac
 		sleep 0.5
 	done
 	echo "FAIL: systemd did not finish booting in 60 s: $(systemctl is-system-running 2>&1)" >&2

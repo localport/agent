@@ -169,7 +169,7 @@ func failLocalWrites(t *testing.T, dir string, errno syscall.Errno) {
 // write failure is returned and nothing is written to /etc.
 func TestSystemdInstallFallsBackToEtcOnlyOnReadOnlyLocal(t *testing.T) {
 	unixInitOnly(t)
-	s := newSystemd(t, &recorder{})
+	s := newSystemd(t, &recorder{out: map[string]string{systemdStateQuery: systemdIdle}})
 	failLocalWrites(t, s.dirs.local, syscall.EROFS)
 	if err := s.Install(context.Background(), exe); err != nil {
 		t.Fatal(err)
@@ -472,7 +472,8 @@ func TestSystemdKeptOverridesSkipsMasksAndTheFallbackInstall(t *testing.T) {
 // writes or removes a file in the vendor directory, or a unit anywhere.
 func TestSystemdPackageModeWritesNoUnit(t *testing.T) {
 	unixInitOnly(t)
-	r := &recorder{out: map[string]string{systemdStateQuery: systemdShow("active", "active", "active", "active")}}
+	// Nothing runs before the install; the upgrade finds everything running.
+	r := &recorder{out: map[string]string{systemdStateQuery: systemdShow("inactive", "inactive", "inactive", "inactive")}}
 	s := newPackageSystemd(t, r)
 	vendor := map[string]string{}
 	for _, path := range unitPaths(s.dirs.vendor) {
@@ -482,6 +483,7 @@ func TestSystemdPackageModeWritesNoUnit(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
+		systemdStateQuery,
 		"systemctl daemon-reload",
 		"systemctl enable --now " + SystemdLauncherSocket + " " + SystemdStatusSocket,
 		"systemctl try-restart " + SystemdLauncherService,
@@ -493,6 +495,7 @@ func TestSystemdPackageModeWritesNoUnit(t *testing.T) {
 		t.Fatalf("install commands = %q, want %q", r.calls, want)
 	}
 	r.calls = nil
+	r.out[systemdStateQuery] = systemdShow("active", "active", "active", "active")
 	if err := s.Upgrade(context.Background(), PackageExecutable); err != nil {
 		t.Fatal(err)
 	}

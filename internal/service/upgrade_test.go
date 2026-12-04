@@ -32,6 +32,9 @@ func systemdShow(agent, launcherSocket, statusSocket, launcher string, masked ..
 	return b.String()
 }
 
+// systemdIdle is the state query's answer when no unit runs.
+var systemdIdle = systemdShow("inactive", "inactive", "inactive", "inactive")
+
 // systemdStateQuery is Upgrade's state query command.
 var systemdStateQuery = "systemctl show -p Id,ActiveState,LoadState " + strings.Join([]string{SystemdUnit, SystemdLauncherSocket, SystemdStatusSocket, SystemdLauncherService}, " ")
 
@@ -187,6 +190,100 @@ func TestSystemdUpgradeRecordsNothingAfterAFailedRestart(t *testing.T) {
 	}
 	if got := recordedDigest(t, s); got != "" {
 		t.Fatalf("record after a failed restart = %q, want none", got)
+	}
+}
+
+// Install records the sockets' digest only when they start with this
+// definition: with a socket already active (enable --now leaves it on the
+// definition it started with) a differing record is removed and an equal one
+// kept, so the next Upgrade restarts changed sockets.
+func TestSystemdInstallRecordsOnlyTheDefinitionTheSocketsRun(t *testing.T) {
+	unixInitOnly(t)
+	for _, c := range []struct {
+		name, state, record, want string
+	}{
+		{"inactive, no record", systemdShow("inactive", "inactive", "inactive", "inactive"), "", digestOf(socketText)},
+		{"inactive, other record", systemdShow("inactive", "inactive", "inactive", "inactive"), "old", digestOf(socketText)},
+		{"active, other record", systemdShow("active", "active", "inactive", "active"), "old", ""},
+		{"status socket active, no record", systemdShow("active", "inactive", "active", "inactive"), "", ""},
+		{"active, equal record", systemdShow("active", "active", "active", "active"), digestOf(socketText), digestOf(socketText)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := &recorder{out: map[string]string{systemdStateQuery: c.state, systemdSocketCat: socketText}}
+			s := newSystemd(t, r)
+			if c.record != "" {
+				if err := s.recordSocketDigest(c.record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.Install(context.Background(), exe); err != nil {
+				t.Fatal(err)
+			}
+			if got := recordedDigest(t, s); got != c.want {
+				t.Fatalf("record = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// An Upgrade whose record write or socket digest fails starts the agent it
+// stopped, then reports the failure; an unreadable digest restarts the
+// sockets as a missing record does and records nothing. When the agent
+// start fails too, both errors are reported.
+func TestSystemdUpgradeStartsTheAgentWhenTheRecordFails(t *testing.T) {
+	unixInitOnly(t)
+	startAgent := "systemctl start " + SystemdUnit
+	stopSockets := "systemctl stop " + SystemdLauncherSocket + " " + SystemdStatusSocket
+	for _, c := range []struct {
+		name                 string
+		catFails, startFails bool
+	}{
+		{name: "record write fails"},
+		{name: "digest fails", catFails: true},
+		{name: "record write and agent start fail", startFails: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := &recorder{
+				out:  map[string]string{systemdStateQuery: systemdShow("active", "active", "active", "active"), systemdSocketCat: socketText},
+				fail: map[string]error{},
+			}
+			catErr, startErr := statusExit(1), statusExit(2)
+			if c.catFails {
+				r.fail[systemdSocketCat] = catErr
+			}
+			if c.startFails {
+				r.fail[startAgent] = startErr
+			}
+			s := newSystemd(t, r)
+			if !c.catFails {
+				// A directory at the record's path fails its atomic replace.
+				if err := os.Mkdir(s.socketDigestPath(), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := s.recordSocketDigest(digestOf(socketText)); err != nil {
+				t.Fatal(err)
+			}
+			err := s.Upgrade(context.Background(), exe)
+			if err == nil {
+				t.Fatal("Upgrade succeeded")
+			}
+			if last := r.calls[len(r.calls)-1]; last != startAgent {
+				t.Fatalf("last command %q, want the agent started", last)
+			}
+			if c.catFails && !errors.Is(err, catErr) {
+				t.Fatalf("Upgrade = %v, want the digest failure", err)
+			}
+			// No readable record or no digest: the sockets restart.
+			if !slices.Contains(r.calls, stopSockets) {
+				t.Fatalf("commands %q, want the sockets stopped and started", r.calls)
+			}
+			if c.catFails && recordedDigest(t, s) != digestOf(socketText) {
+				t.Fatal("an unreadable digest changed the record")
+			}
+			if joined, ok := err.(interface{ Unwrap() []error }); c.startFails && (!ok || len(joined.Unwrap()) != 2 || !errors.Is(err, startErr)) {
+				t.Fatalf("Upgrade = %v, want the agent start and the record failure", err)
+			}
+		})
 	}
 }
 
