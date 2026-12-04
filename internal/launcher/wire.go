@@ -59,8 +59,7 @@ const (
 	// devices (the device service, or a root foreground run's agent child):
 	// after the launcher answers Publishing, the connection carries status
 	// frames (status.go) until it closes. It takes no helper slot. Over a
-	// broker connection only a per-run launcher with Server.BrokerStatus
-	// takes it; another refuses CodeStatusElsewhere.
+	// broker, Server.RunStatus decides whether it is served.
 	KindStatus = "status"
 	// KindConnect asks a per-run launcher's broker (Server.ServeBroker) for a
 	// fresh launcher connection, answered Connected with its agent end
@@ -116,6 +115,23 @@ const (
 	// launcher serves no status endpoint because a launcher is installed,
 	// which owns StatusSocketPath; the publisher goes there instead.
 	CodeStatusElsewhere = "status_elsewhere"
+	// CodeStatusUnavailable refuses a brokered KindStatus when the run's
+	// launcher decided it cannot serve the status endpoint (the status
+	// group, the agent account, the service manager or the bind failed), so
+	// the run publishes no status; Response.Messages carries the logged cause.
+	CodeStatusUnavailable = "status_unavailable"
+	// CodeStatusPending refuses a brokered KindStatus while the run's
+	// launcher has not decided its status endpoint within requestTimeout;
+	// the publisher retries.
+	CodeStatusPending = "status_pending"
+	// CodePendingLimit refuses a connection past maxPending connections that
+	// have not sent their request yet; the client treats it as the launcher
+	// being unavailable (ErrUnavailable) and may retry.
+	CodePendingLimit = "pending_limit"
+	// CodeSessionAccountUnsafe refuses a session-account session when the
+	// session account fails its shape check at the start (for example it was
+	// added to another group); the launcher logs the failing rule.
+	CodeSessionAccountUnsafe = "session_account_unsafe"
 )
 
 // contextNameLen is the length of an admission's name (AdmitRequest): 16
@@ -353,7 +369,8 @@ type Response struct {
 	// is a launcher connection that takes one request.
 	Connected bool `json:"connected,omitempty"`
 	// Messages are the session setup's PAM messages for the client, in
-	// order (HelperReply.Messages).
+	// order (HelperReply.Messages), or beside a CodeStatusUnavailable
+	// refusal its cause.
 	Messages []string `json:"messages,omitempty"`
 	// FullDiskAccess is the launcher's reading for this terminal, exec, sftp
 	// or forward request (macOS), beside Started or Refused; empty where the
@@ -514,6 +531,8 @@ func clientRefusal(code string, messages []string, fullDiskAccess string) error 
 		return ErrLauncherVersion.With(r, "")
 	case CodeBinaryReplaced:
 		return ErrBinaryReplaced.With(r, "")
+	case CodePendingLimit:
+		return fmt.Errorf("%w: %w", ErrUnavailable, r)
 	}
 	return r
 }

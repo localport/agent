@@ -119,7 +119,7 @@ func TestSessionStartRefusedWhenTheWatchFails(t *testing.T) {
 			if w.pid == 0 {
 				t.Fatal("the watch was never registered")
 			}
-			// Reaped: the pid no longer names a process of the test.
+			// Reaped: the pid names no process of the test.
 			if err := syscall.Kill(w.pid, 0); !errors.Is(err, syscall.ESRCH) {
 				t.Fatalf("child %d after the refused start: %v", w.pid, err)
 			}
@@ -176,6 +176,7 @@ func TestPipeSessionUnobservedExitSignalsOnlyTheCommand(t *testing.T) {
 	groups := recordGroupSignals(t)
 	p, agent, _ := startPipeUnwatched(t, "trap '' HUP; echo ready; while :; do sleep 0.1; done", 0)
 	waitReady(t, launcher.NewFrameReader(agent))
+	waitExitUnobserved(t, p)
 	p.finish()
 	done := make(chan struct{})
 	go func() { p.Wait(); close(done) }()
@@ -186,6 +187,26 @@ func TestPipeSessionUnobservedExitSignalsOnlyTheCommand(t *testing.T) {
 	}
 	if n := groups.count(); n != 0 {
 		t.Fatalf("%d group signals with the exit unobservable; want 0", n)
+	}
+}
+
+// waitExitUnobserved waits until the waiter has recorded the failed watch,
+// the state in which the end path must not signal the group. Before that the
+// command is a watched, unreaped process whose group number cannot be reused.
+func waitExitUnobserved(t *testing.T, p *pipeSession) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p.procMu.Lock()
+		unobserved := p.exitUnobserved
+		p.procMu.Unlock()
+		if unobserved {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the waiter did not record the failed exit watch")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

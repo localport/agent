@@ -24,13 +24,19 @@ const (
 // returns only when the launcher closes it.
 type Opener func(context.Context) (io.ReadWriteCloser, error)
 
+// ErrEndpointUnavailable is an Opener's error when the run's own launcher
+// decided it cannot serve the status endpoint; its text carries the cause.
+// Publish stops on it, since no retry can change that decision for the run.
+var ErrEndpointUnavailable = errors.New("the run's session launcher serves no status endpoint")
+
 // Publish sends b's latest document to the launcher over one connection
 // opened with open, and each newer one as the board changes, until ctx ends;
 // it closes the connection before it returns. Changes made while a write is
 // in flight coalesce into the newest document. A failure to reach the
 // launcher is retried with jittered backoff from 1 s to 1 min and logged once
 // per outage, since a run without the device service has no launcher at all;
-// it never affects the devices.
+// an ErrEndpointUnavailable from open is logged once and ends Publish. It
+// never affects the devices.
 func Publish(ctx context.Context, b *Board, open Opener, logf func(format string, args ...any)) {
 	backoff := publishRetryMin
 	unreachable := false
@@ -38,6 +44,10 @@ func Publish(ctx context.Context, b *Board, open Opener, logf func(format string
 		conn, err := open(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, ErrEndpointUnavailable) {
+				logf("status: not published for this run: %v", err)
 				return
 			}
 			if !unreachable {

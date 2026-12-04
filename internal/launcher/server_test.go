@@ -21,6 +21,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/ports"
 	"github.com/localport/agent/internal/sessioncert"
@@ -125,6 +126,8 @@ func serve(t *testing.T, uid uint32, load func() (*config.LocalConfig, error), e
 	// without racing the serving goroutine. A start needs one: give such a
 	// server keys (withKeys).
 	s.monitor = serverMonitor(s.Keys, s.Holder, s.Log)
+	// Likewise the pending slots, which the pending cap tests count.
+	s.pending = newPendingSlots()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(ctx, ln) }()
@@ -414,6 +417,45 @@ func TestSessionAccountDeviceRefusedWithoutASessionAccount(t *testing.T) {
 		if _, err := s.authorize(terminalRequest(login), ""); CodeOf(err) != CodeLoginNotEnabled {
 			t.Errorf("authorize(%q) = %v, want %s", login, err, CodeLoginNotEnabled)
 		}
+	}
+}
+
+// A session-account session runs only when the session account passes its
+// shape check at that start: a failed check (an account added to another
+// group) or a server without the check refuses it session_account_unsafe.
+func TestSessionAccountCheckedAtEachStart(t *testing.T) {
+	unsafe := errcode.New(errcode.SystemAccountUnsafe).With(nil, SessionAccount+": it is a member of wheel")
+	for _, tc := range []struct {
+		name  string
+		check func(context.Context) error
+		code  string
+	}{
+		{"own group only", func(context.Context) error { return nil }, ""},
+		{"member of another group", func(context.Context) error { return unsafe }, CodeSessionAccountUnsafe},
+		{"no check configured", nil, CodeSessionAccountUnsafe},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			device := config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal}, SessionAccount: true}
+			c, s := serve(t, uint32(os.Getuid()), testConfig(t, device), withKeys(&testKeys{}),
+				func(s *Server) { s.CheckSessionAccount = tc.check })
+			ours, theirs, err := SocketPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ours.Close()
+			sess, err := c.Start(ctx(t), admitted(s, terminalRequest(SessionAccount)), theirs)
+			theirs.Close()
+			if tc.code == "" {
+				if err != nil {
+					t.Fatalf("Start with the account in shape = %v", err)
+				}
+				_ = sess.Close()
+				return
+			}
+			if got := CodeOf(err); got != tc.code {
+				t.Fatalf("Start = %v, want code %s", err, tc.code)
+			}
+		})
 	}
 }
 

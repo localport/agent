@@ -188,7 +188,7 @@ func TestRefreshKeysEndsInTheWatchedMaterial(t *testing.T) {
 	owner := new(int)
 	watchUntil(t, h, owner, ref, true, func(*identity.DeviceMaterial) bool { return true })
 	waitFor(t, "the key refresher to run", func() bool { return h.refresher(ref) != nil })
-	fetch := startedFetch(t, h, ref)
+	fetch := startedFetch(t, h, ref, 0)
 	m := watchUntil(t, h, owner, ref, true, func(m *identity.DeviceMaterial) bool {
 		return !m.Fetching && m.Fetched != nil && m.Fetched.Number >= fetch.Number
 	})
@@ -200,15 +200,16 @@ func TestRefreshKeysEndsInTheWatchedMaterial(t *testing.T) {
 	}
 }
 
-// startedFetch waits for ref's key refresher to run and returns the fetch a
-// RefreshKeys started.
-func startedFetch(t *testing.T, h *StoreHolder, ref identity.Ref) identity.FetchID {
+// startedFetch waits for ref's key refresher to run and returns the fetch
+// RefreshKeys started. Until then RefreshKeys answers the last ended fetch, so
+// after names that number and only a higher one is returned.
+func startedFetch(t *testing.T, h *StoreHolder, ref identity.Ref, after uint64) identity.FetchID {
 	t.Helper()
 	var fetch identity.FetchID
 	waitFor(t, "a key fetch to start", func() bool {
 		var err error
 		fetch, err = h.RefreshKeys(ref)
-		return err == nil && fetch.Number != 0
+		return err == nil && fetch.Number > after
 	})
 	return fetch
 }
@@ -224,7 +225,7 @@ func TestKeyFetchNumbersOutliveTheLifecycle(t *testing.T) {
 	api.holdKeys.Store(&hold)
 	owner := new(int)
 	watchUntil(t, h, owner, ref, true, func(*identity.DeviceMaterial) bool { return true })
-	first := startedFetch(t, h, ref)
+	first := startedFetch(t, h, ref, 0)
 	if first.Instance != h.instance {
 		t.Fatalf("fetch %+v, want the holder's instance %d", first, h.instance)
 	}
@@ -246,7 +247,7 @@ func TestKeyFetchNumbersOutliveTheLifecycle(t *testing.T) {
 	h.Unwatch(owner)
 	owner = new(int)
 	watchUntil(t, h, owner, ref, true, func(*identity.DeviceMaterial) bool { return true })
-	second := startedFetch(t, h, ref)
+	second := startedFetch(t, h, ref, first.Number)
 	if second.Number != first.Number+1 || second.Instance != first.Instance {
 		t.Fatalf("fetch after the lifecycle restart = %+v, want number %d", second, first.Number+1)
 	}
@@ -279,7 +280,7 @@ func TestAMaterialNamesNoFetchWhoseKeysItLacks(t *testing.T) {
 	before := watchUntil(t, h, owner, ref, true, func(m *identity.DeviceMaterial) bool {
 		return m.Pending != nil && m.Keys.Version >= 2
 	})
-	fetch := startedFetch(t, h, ref)
+	fetch := startedFetch(t, h, ref, 0)
 
 	read := make(chan *identity.DeviceMaterial, 1)
 	go func() {
@@ -389,17 +390,23 @@ func renewedHolder(t *testing.T) (*StoreHolder, identity.Ref, *fakeAPI, any, *id
 }
 
 // holdRenewal begins a renewal of m's current credential in h, which holds
-// the device's renewal lock until it is stored or abandoned.
+// the device's renewal lock until it is stored or abandoned. A watch sees a
+// stored renewal before StoreRenewal releases its lock, so a begin that finds
+// the lock still held is retried.
 func holdRenewal(t *testing.T, h *StoreHolder, m *identity.DeviceMaterial) (*x509.Certificate, []byte) {
 	t.Helper()
 	leaf, err := m.Current.Leaf()
 	if err != nil {
 		t.Fatal(err)
 	}
-	csr, err := h.BeginRenewal(leaf)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var csr []byte
+	waitFor(t, "the renewal lock to be free", func() bool {
+		csr, err = h.BeginRenewal(leaf)
+		if err != nil && !errors.Is(err, identity.ErrRenewalInProgress) {
+			t.Fatal(err)
+		}
+		return err == nil
+	})
 	return leaf, csr
 }
 

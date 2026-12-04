@@ -121,14 +121,16 @@ func (r *revocation) stopWatcherLocked() {
 	}
 }
 
-// watch re-reads Full Disk Access each interval until stop closes or ctx
-// ends, and ends every registered session at a denied reading. An unknown
-// reading is logged once and read again at the next tick.
+// watch re-reads Full Disk Access each interval until stop closes or ctx ends.
+// A denied reading ends every registered session, an unknown one is logged
+// once, and each change from the previous reading calls changed. A watcher
+// runs only for granted sessions, so the first previous reading is granted.
 func (r *revocation) watch(ctx context.Context, stop <-chan struct{}) {
 	defer r.watchers.Done()
 	ticks, stopTicks := r.ticker(RevocationInterval)
 	defer stopTicks()
 	loggedUnknown := false
+	last := FullDiskAccessGranted
 	for {
 		select {
 		case <-stop:
@@ -136,12 +138,15 @@ func (r *revocation) watch(ctx context.Context, stop <-chan struct{}) {
 		case <-ctx.Done():
 			return
 		case <-ticks:
-			switch r.read() {
-			case FullDiskAccessDenied:
+			reading := r.read()
+			if reading == FullDiskAccessDenied {
 				r.end()
-				if r.changed != nil {
-					r.changed()
-				}
+			}
+			if reading != last && r.changed != nil {
+				r.changed()
+			}
+			last = reading
+			switch reading {
 			case FullDiskAccessUnknown:
 				if !loggedUnknown {
 					loggedUnknown = true

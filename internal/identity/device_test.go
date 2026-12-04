@@ -380,8 +380,13 @@ func renewServerWith(t *testing.T, ca *testCA, oldKey *ecdsa.PrivateKey, overrid
 		if err != nil {
 			t.Fatal(err)
 		}
-		digest := RenewalDigest(csrBlock.Bytes, time.Now().Unix()/60, leaf.SerialNumber.Text(16))
-		if oldKey != nil && !ecdsa.VerifyASN1(&oldKey.PublicKey, digest, sig) {
+		// The proof was signed in this minute or, when a test held the request
+		// across a minute boundary, the previous one.
+		minute := time.Now().Unix() / 60
+		verifies := func(bucket int64) bool {
+			return ecdsa.VerifyASN1(&oldKey.PublicKey, RenewalDigest(csrBlock.Bytes, bucket, leaf.SerialNumber.Text(16)), sig)
+		}
+		if oldKey != nil && !verifies(minute) && !verifies(minute-1) {
 			t.Error("renewal proof does not verify with the old key")
 		}
 		certPEM := ca.signCSR(t, body.CSRPEM, time.Now().Add(-time.Minute), time.Now().Add(30*24*time.Hour))

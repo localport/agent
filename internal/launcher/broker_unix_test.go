@@ -224,15 +224,15 @@ func TestBrokerConnectServesProbeOnly(t *testing.T) {
 func TestBrokerPublishesToTheRunsStatusEndpoint(t *testing.T) {
 	h, _ := newStoreHolder(t)
 	b, s, _, _ := brokerServer(t, h, testConfig(t, config.LocalDevice{}), func(s *Server) {
-		s.BrokerStatus = true
-		s.AgentUID = 450
+		s.RunStatus = NewRunStatusDecision()
+		s.RunStatus.Publish(RunStatus{Serve: true, AgentUID: 450})
 		s.peerGroups = func(*net.UnixConn) (uint32, []uint32, error) { return 0, []uint32{0}, nil }
 	})
 	path := serveStatus(t, s)
 	c := b.Client()
 	pub, err := c.OpenStatus(context.Background())
 	if err != nil {
-		t.Fatalf("a brokered status publication on a launcher with BrokerStatus: %v", err)
+		t.Fatalf("a brokered status publication on a launcher that serves the endpoint: %v", err)
 	}
 	defer pub.Close()
 	must(t, WriteStatusFrame(pub, []byte(`{"v":1}`)))

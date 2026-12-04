@@ -229,6 +229,8 @@ const (
 	BinaryReplaced          Code = "AG180"
 	OtherInstall            Code = "AG181"
 	RootLoginNotAllowed     Code = "AG182"
+	LauncherPendingLimit    Code = "AG183"
+	RunStatusUnavailable    Code = "AG184"
 )
 
 // NewJoinCommand is the remedy for every lost or unusable device credential.
@@ -373,6 +375,8 @@ var registry = []Entry{
 	{BinaryReplaced, "Binary replaced by an upgrade", "an upgrade replaced the localport binary this process runs"},
 	{OtherInstall, "Device service owned by another install", "the device service belongs to another localport install on this machine (the deb or rpm package, or a binary install)"},
 	{RootLoginNotAllowed, "Root login without allow_root_login", "logins names root, which sessions may use only with --allow-root-login (allow_root_login: true)"},
+	{LauncherPendingLimit, "Session launcher connection limit", "the session launcher holds its limit of connections that have not sent their request; it refused another until one ends (within 5 s)"},
+	{RunStatusUnavailable, "Run status not published", "the session launcher of this root foreground run cannot serve the status endpoint, so localport status shows the config only for this run"},
 	{AccountMissing, "System account missing", "a localport system account does not exist; run sudo localport service install"},
 	{AccountNotChanged, "System account not changed", "a localport system account or group could not be created, looked up or inspected"},
 	{SystemNeedsRoot, "Needs root", "only root or an elevated Administrator changes the device config directory"},

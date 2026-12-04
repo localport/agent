@@ -1725,6 +1725,14 @@ certificate of another user is refused (`not_owner` in the log), and every
 certificate when the device certificate names no single owner (`no_owner`),
 as any certificate refusal: the client sees the userauth failure.
 
+Every launcher connection, on the socket, the pipe or through a broker
+`connect`, must send its request within 5 s; at most 256 connections wait for
+their request at once per launcher, and one past that is refused
+`pending_limit` at once (logged with AG183), which the agent treats as the
+launcher being unavailable. A session that runs as the session account is
+refused `session_account_unsafe` when that account fails its shape check
+(AG147, checked at each such start).
+
 A monitor connection opens on the launcher socket (Unix) or pipe (Windows)
 with a launcher request of kind `monitor`, under the same peer check as every
 launcher request (the agent account's uid, or the device service's SID). The
@@ -1889,16 +1897,23 @@ ends the broker.
 
 The status endpoint (`/run/localport/status.sock`, `/var/run/localport/status.sock`
 on macOS) belongs to the installed launcher whenever the device service is
-installed under the service manager, whether or not it runs. Then the run's
-launcher serves no endpoint, refuses a brokered `status` with
-`status_elsewhere`, and the child publishes to the installed launcher over
-its socket. With none installed (or no supported service manager), the run's
-launcher binds the endpoint at start as the installed one does (root and the
-status group, 0660, in a root:root 0755 directory), replacing a socket a
-crashed run left there (run.lock excludes a second run), takes the child's
-brokered `status` publication, and at its end removes the socket only while
-the path still holds the inode it bound. A failed install check leaves the
-endpoint unserved and logged; sessions are served either way. Each status
+installed under the service manager, whether or not it runs. The run's
+launcher decides this in the background while it already serves the broker,
+since the install check waits on the service manager; a brokered `status`
+waits for the decision up to 5 s and is refused `status_pending` past it,
+which the child retries. Installed: the run's launcher serves no endpoint,
+refuses a brokered `status` with `status_elsewhere`, and the child publishes
+to the installed launcher over its socket. With none installed (or no
+supported service manager), the run's launcher binds the endpoint as the
+installed one does (root and the status group, 0660, in a root:root 0755
+directory), replacing a socket a crashed run left there (run.lock excludes a
+second run), takes the child's brokered `status` publication, and at its end
+removes the socket only while the path still holds the inode it bound; a
+decision that ends after the run ended binds nothing. A failed decision (the
+status group, the agent account, the service manager query or the bind) is
+logged and refuses a brokered `status` with `status_unavailable`, the cause
+in the reply's messages; the child then stops publishing for the run and
+logs it with AG184. Sessions are served either way. Each status
 reader gets one reply: a 2-byte big-endian version (1), a 2-byte big-endian
 facts length, the facts as JSON (`probe`: PAM, macOS Full Disk Access,
 Windows S4U; `checked_at`; only to root and the agent account, length 0
@@ -1907,10 +1922,11 @@ on a Full Disk Access change and every 60 s; a read never probes. On
 Windows an elevated Administrator's foreground run creates the status pipe
 as its first instance (owner Administrators; SYSTEM and Administrators may
 create further instances, the device service only connect) and serves its
-own facts; when
-the device service already holds the pipe name, the run publishes to it
-through the pipe's publish operation, which accepts only SYSTEM,
-Administrators and the device service account.
+own facts, only while the device service is not installed; when it is
+installed, or another server already holds the pipe name (logged as a
+warning naming the pipe), the run publishes to that pipe through its publish
+operation, which accepts only SYSTEM, Administrators and the device service
+account.
 
 Any other request, or one with a descriptor attached, is refused
 `bad_request` and ends the broker. The child bounds each exchange at 5 s and

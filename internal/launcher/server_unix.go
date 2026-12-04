@@ -31,6 +31,10 @@ type Server struct {
 	// SessionAccount is the session account's name, the login of every
 	// session of a session_account device.
 	SessionAccount string
+	// CheckSessionAccount checks the session account's shape before each
+	// session-account session (service.CheckSessionAccount); a failure
+	// refuses it CodeSessionAccountUnsafe. Nil refuses every such session.
+	CheckSessionAccount func(context.Context) error
 	// LoadConfig reads the root-owned device config; called per request.
 	LoadConfig func() (*config.LocalConfig, error)
 	// HelperPath is the absolute path of the helper's executable:
@@ -63,13 +67,15 @@ type Server struct {
 	// neither, a KindMonitor request is refused CodeUnsupportedKind.
 	Holder *StoreHolder
 	Keys   KeyHolder
-	// BrokerStatus is set on a per-run launcher that serves the status
-	// endpoint itself (no launcher installed): a brokered KindStatus
-	// then publishes here. Unset, one is refused CodeStatusElsewhere.
-	BrokerStatus bool
-	Log          func(format string, args ...any)
+	// RunStatus is a per-run launcher's status endpoint decision, which may
+	// still be pending while the broker serves (brokeredStatusServed). With
+	// Serve its fields replace AgentUID, StatusGID and GroupMember for status
+	// readers. Nil refuses every brokered KindStatus CodeStatusElsewhere.
+	RunStatus *RunStatusDecision
+	Log       func(format string, args ...any)
 
 	slots   chan struct{}
+	pending pendingSlots
 	monitor *monitorService
 	wg      sync.WaitGroup
 	status  statusRelay
@@ -148,23 +154,36 @@ func (s *Server) serveStatusReader(conn *net.UnixConn) {
 		s.Log("launcher: status reader credentials: %v", err)
 		return
 	}
-	if uid != 0 && uid != s.AgentUID && !slices.Contains(gids, s.StatusGID) && !s.listedMember(uid, len(gids)) {
+	acc := s.statusAccess()
+	if uid != 0 && uid != acc.AgentUID && !slices.Contains(gids, acc.StatusGID) && !s.listedMember(acc, uid, len(gids)) {
 		s.Log("launcher: refused a status reader of uid %d: not root, the agent account or the status group", uid)
 		return
 	}
-	if err := s.status.writeTo(conn, uid == 0 || uid == s.AgentUID); err != nil {
+	if err := s.status.writeTo(conn, uid == 0 || uid == acc.AgentUID); err != nil {
 		s.Log("launcher: write the status reply: %v", err)
 	}
 }
 
-// listedMember asks GroupMember whether uid is in the status group, for a
-// peer credential of n groups that a platform limit may have cut short
+// statusAccess is who may read the status endpoint: a per-run launcher's
+// published decision when it serves the endpoint, else the Server fields.
+// ServeStatus runs on a per-run launcher only after a Serve decision.
+func (s *Server) statusAccess() RunStatus {
+	if s.RunStatus != nil {
+		if st, ok := s.RunStatus.decided(); ok && st.Serve {
+			return st
+		}
+	}
+	return RunStatus{AgentUID: s.AgentUID, StatusGID: s.StatusGID, GroupMember: s.GroupMember}
+}
+
+// listedMember asks acc's GroupMember whether uid is in the status group,
+// for a peer credential of n groups that a platform limit may have cut short
 // (peerGroupsMax). False when GroupMember is unset or fails, which is logged.
-func (s *Server) listedMember(uid uint32, n int) bool {
-	if s.GroupMember == nil || n < peerGroupsMax {
+func (s *Server) listedMember(acc RunStatus, uid uint32, n int) bool {
+	if acc.GroupMember == nil || n < peerGroupsMax {
 		return false
 	}
-	member, err := s.GroupMember(uid, s.StatusGID)
+	member, err := acc.GroupMember(uid, acc.StatusGID)
 	if err != nil {
 		s.Log("launcher: status reader group membership: %v", err)
 		return false
@@ -242,9 +261,13 @@ func (s *Server) Serve(ctx context.Context, ln *net.UnixListener) error {
 
 // readyStarts sets up what every helper start needs, for Serve (begin) and
 // the in-process ServeStarts alike: the helper slots and the identity of the
-// helper's executable, which run checks before each start.
+// helper's executable, which run checks before each start. A pending set
+// before serving is kept, as begin keeps a monitor.
 func (s *Server) readyStarts() {
 	s.slots = make(chan struct{}, maxHelpers)
+	if s.pending == nil {
+		s.pending = newPendingSlots()
+	}
 	s.helper = recordHelperFile(s.HelperPath)
 }
 
@@ -285,14 +308,21 @@ func (s *Server) handle(ctx context.Context, conn *net.UnixConn) {
 		s.Log("launcher: refused a connection from uid %d (pid %d): not the agent account", uid, pid)
 		return
 	}
-	s.serveRequest(ctx, conn, false)
+	if !s.pending.enter() {
+		s.Log("launcher: refused a connection: %v", pendingLimit())
+		s.refuse(conn, CodePendingLimit)
+		return
+	}
+	s.serveRequest(ctx, conn, false, s.pending.leave)
 }
 
 // serveRequest reads one request on conn, from a peer already trusted, and
 // answers it. A brokered connection (ServeBroker's KindConnect) takes the
-// session kinds, KindProbe and, on a launcher with BrokerStatus, KindStatus;
-// monitors have their own broker request. The caller closes conn.
-func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered bool) {
+// session kinds, KindProbe and KindStatus (brokeredStatusServed decides it);
+// monitors have their own broker request. read, when set, runs once the read
+// ends (request read, refused or timed out): it gives back the caller's
+// pending slot. The caller closes conn.
+func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered bool, read func()) {
 	var (
 		req     Request
 		channel *os.File
@@ -301,6 +331,9 @@ func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered 
 		req, channel, err = recvRequest(conn)
 		return err
 	})
+	if read != nil {
+		read()
+	}
 	if err != nil {
 		var r *RefusalError
 		if errors.As(err, &r) {
@@ -319,8 +352,7 @@ func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered 
 		s.refuse(conn, CodeUnsupportedKind)
 		return
 	}
-	if brokered && req.Kind == KindStatus && !s.BrokerStatus {
-		s.refuse(conn, CodeStatusElsewhere)
+	if brokered && req.Kind == KindStatus && !s.brokeredStatusServed(ctx, conn) {
 		return
 	}
 	// The channel is the passed descriptor.
@@ -370,6 +402,14 @@ func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered 
 		s.refuseWith(conn, CodeOf(err), fda)
 		return
 	}
+	if hreq.SessionAccount {
+		// At each start: the account can change while the launcher runs.
+		if err := s.checkSessionAccount(ctx); err != nil {
+			s.Log("launcher: refused %s for device %q as the session account: %v", req.Kind, req.Device, err)
+			s.refuseWith(conn, CodeSessionAccountUnsafe, fda)
+			return
+		}
+	}
 	select {
 	case s.slots <- struct{}{}:
 	default:
@@ -378,6 +418,44 @@ func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered 
 	}
 	defer func() { <-s.slots }()
 	s.run(ctx, conn, hreq, channel)
+}
+
+// brokeredStatusServed reports whether this launcher takes a brokered
+// KindStatus on conn; when not, it has answered conn: CodeStatusElsewhere
+// without a per-run decision or for an installed launcher,
+// CodeStatusUnavailable with the decided cause, CodeStatusPending while the
+// decision is pending past requestTimeout, and nothing once ctx ended (the
+// run is shutting down).
+func (s *Server) brokeredStatusServed(ctx context.Context, conn *net.UnixConn) bool {
+	if s.RunStatus == nil {
+		s.refuse(conn, CodeStatusElsewhere)
+		return false
+	}
+	st, ok := s.RunStatus.wait(ctx, requestTimeout)
+	switch {
+	case !ok && ctx.Err() != nil:
+		return false
+	case !ok:
+		s.refuse(conn, CodeStatusPending)
+		return false
+	case st.Serve:
+		return true
+	case st.Elsewhere:
+		s.refuse(conn, CodeStatusElsewhere)
+		return false
+	}
+	respond(conn, Response{Refused: &Refused{Code: CodeStatusUnavailable}, Messages: []string{st.Cause}})
+	return false
+}
+
+// errNoSessionAccountCheck refuses session-account sessions without a check.
+var errNoSessionAccountCheck = errors.New("launcher: no session account check configured")
+
+func (s *Server) checkSessionAccount(ctx context.Context) error {
+	if s.CheckSessionAccount == nil {
+		return errNoSessionAccountCheck
+	}
+	return s.CheckSessionAccount(ctx)
 }
 
 // readFullDiskAccess takes the reading for a request of a sessionKind where

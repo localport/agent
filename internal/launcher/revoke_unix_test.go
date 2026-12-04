@@ -111,6 +111,38 @@ func TestRevocationCloseJoinsAndOpenRestarts(t *testing.T) {
 	}
 }
 
+// Every change of the reading refreshes the status, a repeated reading does
+// not, so a grant restored after a denial shows without waiting for the
+// status refresh interval.
+func TestRevocationChangedOnEveryReadingChange(t *testing.T) {
+	ticks := newCountingTicks()
+	readings := make(chan string, 1)
+	r := newRevocation(func() string { return <-readings }, t.Logf)
+	r.ticker = ticks.ticker
+	r.end = func() {}
+	var mu sync.Mutex
+	changed := 0
+	r.changed = func() { mu.Lock(); changed++; mu.Unlock() }
+	ctx := t.Context()
+	r.open(ctx)
+	g := &grantedSession{control: devNull(t)}
+	r.add(ctx, g)
+	<-ticks.starts
+	// Each tick is taken only once the watcher finished the reading before
+	// it; close then joins the watcher after the last one.
+	for _, reading := range []string{FullDiskAccessGranted, FullDiskAccessDenied, FullDiskAccessGranted, FullDiskAccessGranted, FullDiskAccessUnknown, FullDiskAccessUnknown} {
+		ticks.ch <- time.Now()
+		readings <- reading
+	}
+	r.remove(g)
+	r.close()
+	mu.Lock()
+	defer mu.Unlock()
+	if changed != 3 {
+		t.Fatalf("changed called %d times for granted, denied, granted, granted, unknown, unknown; want 3", changed)
+	}
+}
+
 // An end whose control channel its run goroutine already closed is the normal
 // race of a revocation with a session's end and logs nothing.
 func TestRevocationEndOnClosedControlIsQuiet(t *testing.T) {

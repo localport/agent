@@ -29,7 +29,9 @@ func (p *InProcess) ServeStarts(s *Server) Client {
 		}
 		s.wg.Go(func() {
 			defer served.Close()
-			s.serveRequest(p.ctx, served, true)
+			// No pending slot: the only peer is this process's own Client,
+			// which sends its request as soon as it connects.
+			s.serveRequest(p.ctx, served, true, nil)
 		})
 		return conn, nil
 	}}

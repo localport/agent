@@ -40,6 +40,7 @@ type Server struct {
 	Log   func(format string, args ...any)
 
 	slots   chan struct{}
+	pending pendingSlots
 	status  statusRelay
 	monitor *monitorService
 	// clientSID and statusClient, when set, replace pipeClientSID and statusPipeClient.
@@ -222,6 +223,7 @@ func (s *Server) serveMonitor(ctx context.Context, conn *os.File) {
 // holding its own channel to the agent.
 func (s *Server) Serve(ctx context.Context, ln *PipeListener) error {
 	s.slots = make(chan struct{}, maxHelpers)
+	s.pending = newPendingSlots()
 	if s.monitor == nil {
 		s.monitor = serverMonitor(s.Keys, s.Holder, s.Log)
 	}
@@ -272,11 +274,17 @@ func (s *Server) handle(ctx context.Context, conn *os.File) {
 		s.Log("launcher: refused a connection from %s: not the device service", sid)
 		return
 	}
+	if !s.pending.enter() {
+		s.Log("launcher: refused a connection: %v", pendingLimit())
+		s.refuse(conn, CodePendingLimit)
+		return
+	}
 	var body []byte
 	err = readWithin(conn, requestTimeout, func() (err error) {
 		body, err = readBody(conn)
 		return err
 	})
+	s.pending.leave()
 	if err != nil {
 		return
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -66,6 +67,32 @@ func TestPublishRetriesThenSendsEachChange(t *testing.T) {
 	<-done
 	if _, err := launcherEnd.Read(make([]byte, 1)); err == nil {
 		t.Fatal("the publishing connection is still open after Publish returned")
+	}
+}
+
+// A run launcher that decided it serves no endpoint ends Publish after one
+// open, with one line quoting its cause; no retry can change that decision.
+func TestPublishStopsWhenTheRunHasNoEndpoint(t *testing.T) {
+	var opens atomic.Int32
+	open := func(context.Context) (io.ReadWriteCloser, error) {
+		opens.Add(1)
+		return nil, fmt.Errorf("%w: bind /run/localport/status.sock: permission denied", ErrEndpointUnavailable)
+	}
+	var lines []string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Publish(context.Background(), NewBoard(7), open, func(format string, args ...any) {
+			lines = append(lines, fmt.Sprintf(format, args...))
+		})
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Publish still retries after the run launcher decided it serves no endpoint")
+	}
+	if n := opens.Load(); n != 1 || len(lines) != 1 || !strings.Contains(lines[0], "permission denied") {
+		t.Fatalf("opens %d, logged %q; want one open and one line quoting the cause", n, lines)
 	}
 }
 

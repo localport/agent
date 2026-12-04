@@ -49,6 +49,10 @@ const (
 	// maxMonitors bounds the monitor connections one launcher serves at once:
 	// one per context and the agent's three DeviceLinks connections.
 	maxMonitors = maxContexts + 3
+	// maxPending bounds the launcher connections that have not sent their
+	// request yet (pendingSlots), across the agent socket or pipe and the
+	// broker: maxContexts, the most admitted contexts that can start at once.
+	maxPending = maxContexts
 	// contextIdleTimeout ends a context that is not admitted within it of its
 	// open, or of its hello reply's nonce (the prelude timeout).
 	contextIdleTimeout = 10 * time.Second

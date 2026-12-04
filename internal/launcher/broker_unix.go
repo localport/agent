@@ -104,16 +104,23 @@ func (s *Server) brokerMonitor(ctx context.Context, conn *net.UnixConn) error {
 }
 
 // brokerConnect opens one launcher connection, serves its request on its own
-// goroutine and sends its agent end on conn. A started helper keeps its
-// connection until it exits, so these goroutines are not waited for.
+// goroutine and sends its agent end on conn. Past maxPending connections
+// waiting for their request it answers CodePendingLimit instead, and the
+// broker keeps serving. A started helper keeps its connection until it
+// exits, so these goroutines are not waited for.
 func (s *Server) brokerConnect(ctx context.Context, conn *net.UnixConn) error {
+	if !s.pending.enter() {
+		s.Log("launcher: refused a brokered connection: %v", pendingLimit())
+		return sendMessage(conn, Response{Refused: &Refused{Code: CodePendingLimit}}, nil)
+	}
 	served, agent, err := s.brokerPair()
 	if err != nil {
+		s.pending.leave()
 		return err
 	}
 	s.wg.Go(func() {
 		defer served.Close()
-		s.serveRequest(ctx, served, true)
+		s.serveRequest(ctx, served, true, s.pending.leave)
 	})
 	return sendUntilReceived(conn, Response{Connected: true}, agent)
 }

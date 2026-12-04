@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"sync"
 	"syscall"
 
 	"github.com/localport/agent/internal/childproc"
@@ -157,8 +158,12 @@ func newServer(logger *log.Logger) (*launcher.Server, error) {
 	}
 	s := &launcher.Server{
 		SessionAccount: launcher.SessionAccount,
-		LoadConfig:     func() (*config.LocalConfig, error) { return config.LoadLocal(file) },
-		HelperPath:     exe,
+		CheckSessionAccount: func(ctx context.Context) error {
+			_, err := service.CheckSessionAccount(ctx)
+			return err
+		},
+		LoadConfig: func() (*config.LocalConfig, error) { return config.LoadLocal(file) },
+		HelperPath: exe,
 		Probe: func() launcher.Probe {
 			return launcher.Probe{PAM: sessionhelper.PAMAvailable(), FullDiskAccess: launcher.ReadFullDiskAccess()}
 		},
@@ -213,26 +218,11 @@ func runBrokerLauncher(logger *log.Logger) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	if statusLn := openRunStatus(s, logger); statusLn != nil {
-		statusCtx, endStatus := context.WithCancel(ctx)
-		served := make(chan struct{})
-		go func() {
-			defer close(served)
-			if err := s.ServeStatus(statusCtx, statusLn.UnixListener); err != nil {
-				logger.Printf("localport-session: status endpoint: %v", err)
-			}
-		}()
-		defer func() {
-			// Removed while the listener is open, so its inode is not reused.
-			if err := statusLn.remove(); err != nil {
-				logger.Printf("localport-session: remove %s: %v", launcher.StatusSocketPath, err)
-			}
-			endStatus()
-			<-served
-			_ = statusLn.Close()
-		}()
+	e := &runStatusEndpoint{s: s, logger: logger, path: launcher.StatusSocketPath, bind: bindRunStatus}
+	choose := func() launcher.RunStatus {
+		return chooseRunStatus(func() (bool, error) { return statusPathInstalled(service.Default()) }, logger)
 	}
-	if err := s.ServeBroker(ctx, sock); err != nil {
+	if err := serveRun(ctx, sock, e, choose); err != nil {
 		return err
 	}
 	// Only the broker's close is the run's end; the CLI parent reports any
@@ -243,40 +233,116 @@ func runBrokerLauncher(logger *log.Logger) error {
 	return nil
 }
 
-// openRunStatus readies s, a per-run launcher, to serve the status endpoint
-// when no installed launcher owns launcher.StatusSocketPath
-// (statusPathInstalled): it sets the agent account, the status group and
-// its membership check as runLauncher does, and BrokerStatus, so the run's
-// agent child publishes here. It returns nil when a launcher is installed,
-// so the child publishes there, or when the endpoint cannot be served,
-// which is logged; sessions are served either way.
-func openRunStatus(s *launcher.Server, logger *log.Logger) *runStatusSocket {
+// serveRun serves e's launcher's broker on sock until the broker closes or
+// ctx ends, while choose decides the status endpoint in the background (it
+// may wait on the service manager). The run's end cancels the context the
+// broker's requests wait on and then ends e; the decision is not joined.
+func serveRun(ctx context.Context, sock *os.File, e *runStatusEndpoint, choose func() launcher.RunStatus) error {
+	ctx, cancel := context.WithCancel(ctx)
+	e.s.RunStatus = launcher.NewRunStatusDecision()
+	go func() { e.decide(choose()) }()
+	err := e.s.ServeBroker(ctx, sock)
+	cancel()
+	e.end()
+	return err
+}
+
+// chooseRunStatus decides a per-run launcher's status endpoint without
+// binding it: Elsewhere when an installed launcher owns the path (installed,
+// statusPathInstalled), Serve with the agent account, the status group and
+// its membership check as runLauncher sets them, or the Cause it logged.
+func chooseRunStatus(installed func() (bool, error), logger *log.Logger) launcher.RunStatus {
+	unavailable := func(cause string) launcher.RunStatus {
+		logger.Printf("localport-session: status endpoint unavailable: %s", cause)
+		return launcher.RunStatus{Cause: cause}
+	}
 	statusGID, err := security.StatusGroupID()
 	if err != nil {
-		logger.Printf("localport-session: status endpoint unavailable: the status group %s: %v", security.StatusGroup, err)
-		return nil
+		return unavailable(fmt.Sprintf("the status group %s: %v", security.StatusGroup, err))
 	}
 	uid, _, err := sessionhelper.LookupIDs(agentAccount)
 	if err != nil {
-		logger.Printf("localport-session: status endpoint unavailable: the agent account %s: %v", agentAccount, err)
-		return nil
+		return unavailable(fmt.Sprintf("the agent account %s: %v", agentAccount, err))
 	}
-	installed, err := statusPathInstalled(service.Default())
+	in, err := installed()
 	if err != nil {
-		logger.Printf("localport-session: status endpoint unavailable: the service manager: %v", err)
-		return nil
+		return unavailable(fmt.Sprintf("the service manager: %v", err))
 	}
-	if installed {
+	if in {
 		logger.Printf("localport-session: the installed launcher owns %s; the run publishes its status there", launcher.StatusSocketPath)
-		return nil
+		return launcher.RunStatus{Elsewhere: true}
 	}
-	ln, err := bindRunStatus(launcher.StatusSocketPath, uint32(statusGID))
-	if err != nil {
-		logger.Printf("localport-session: status endpoint unavailable: %v", err)
-		return nil
+	return launcher.RunStatus{Serve: true, AgentUID: uid, StatusGID: uint32(statusGID), GroupMember: groupMember}
+}
+
+// runStatusEndpoint is the status endpoint of a per-run launcher s. decide
+// and end take mu, so a decision that comes after the run's end binds
+// nothing, and an end after a bind removes and closes it.
+type runStatusEndpoint struct {
+	s      *launcher.Server
+	logger *log.Logger
+	path   string
+	bind   func(path string, gid uint32) (*runStatusSocket, error)
+
+	mu        sync.Mutex
+	ended     bool
+	ln        *runStatusSocket
+	stopServe context.CancelFunc
+	served    chan struct{}
+}
+
+// decide binds the endpoint when st is Serve and the run has not ended,
+// publishes the outcome to s.RunStatus, and only then serves the listener,
+// so no reader is checked before the status fields are published.
+func (e *runStatusEndpoint) decide(st launcher.RunStatus) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.ended {
+		e.s.RunStatus.Publish(launcher.RunStatus{Cause: "the run ended"})
+		return
 	}
-	s.AgentUID, s.StatusGID, s.GroupMember, s.BrokerStatus = uid, uint32(statusGID), groupMember, true
-	return ln
+	if st.Serve {
+		ln, err := e.bind(e.path, st.StatusGID)
+		if err != nil {
+			cause := fmt.Sprintf("bind %s: %v", e.path, err)
+			e.logger.Printf("localport-session: status endpoint unavailable: %s", cause)
+			st = launcher.RunStatus{Cause: cause}
+		} else {
+			e.ln = ln
+		}
+	}
+	e.s.RunStatus.Publish(st)
+	if e.ln == nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	e.stopServe, e.served = cancel, make(chan struct{})
+	go func() {
+		defer close(e.served)
+		if err := e.s.ServeStatus(ctx, e.ln.UnixListener); err != nil {
+			e.logger.Printf("localport-session: status endpoint: %v", err)
+		}
+	}()
+}
+
+// end marks the run ended and, when decide bound the endpoint, removes the
+// socket file while the listener is still open (so its inode is not reused),
+// then stops serving and closes it. decide never sets the fields end reads
+// after ended is set.
+func (e *runStatusEndpoint) end() {
+	e.mu.Lock()
+	e.ended = true
+	ln := e.ln
+	e.mu.Unlock()
+	if ln == nil {
+		return
+	}
+	if err := ln.remove(); err != nil {
+		e.logger.Printf("localport-session: remove %s: %v", e.path, err)
+	}
+	e.stopServe()
+	<-e.served
+	_ = ln.Close()
 }
 
 func runLauncher(logger *log.Logger) error {
