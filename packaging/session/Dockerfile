@@ -14,7 +14,8 @@
 # Toolchain stages, each a signed builder image
 # (packaging/session/builder.Dockerfile) plus Go from the official image:
 #   glibc-el8   AlmaLinux 8: glibc 2.28 floor (RHEL/Rocky 8, Debian 10, Ubuntu 20.04), amd64 and arm64
-#   musl        Alpine 3.24: musl, with or without linux-pam (TAGS=pam or empty)
+#   musl        Alpine 3.24: musl; TAGS=pam builds the PAM binding (libpam
+#               loaded at run time), empty with STATIC=1 the static build
 # The 32-bit ARM glibc build uses the ARMv6 cross toolchain instead
 # (`make build-session-armv6`). session.yml verifies the builder image
 # signatures before it builds.

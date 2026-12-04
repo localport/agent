@@ -20,8 +20,8 @@ import (
 func TestRootHelperKeepsThePAMFileLimit(t *testing.T) {
 	login := rootLogin(t)
 	want := os.Getenv("LOCALPORT_TEST_NOFILE")
-	if !pamAvailable || want == "" {
-		testroot.Require(t, "a PAM build and LOCALPORT_TEST_NOFILE, the login's limits.conf nofile soft limit")
+	if !pamAvailable() || want == "" {
+		testroot.Require(t, "PAM loaded (a pam build on a host with libpam) and LOCALPORT_TEST_NOFILE, the login's limits.conf nofile soft limit")
 	}
 	out, _ := runRootTerminal(t, launcher.HelperRequest{Kind: launcher.KindTerminal, Login: login, Cols: 80, Rows: 24, Term: "xterm"},
 		"echo NOFILE=$(ulimit -n) END; exit 0\n")
@@ -44,8 +44,8 @@ func TestRootHelperUtmpHost(t *testing.T) {
 	}
 }
 
-// The helper closes the session's utmp record when the session ends: once
-// it exited, who no longer lists the session's terminal line.
+// The helper closes the session's utmp record when the session ends: after
+// it exits, who does not list the session's terminal line.
 func TestRootHelperClosesUtmpAtTheEnd(t *testing.T) {
 	login := rootLogin(t)
 	if _, err := os.Stat("/var/run/utmp"); err != nil {
@@ -58,11 +58,9 @@ func TestRootHelperClosesUtmpAtTheEnd(t *testing.T) {
 	if m == nil {
 		t.Fatalf("output %q: no utmp line for the session", out)
 	}
-	// A file argument: without one, GNU who hides records whose pid is dead,
-	// which would hide an unclosed record of the exited shell too. A copy,
-	// because a gnulib build with systemd reads logind sessions instead when
-	// the argument equals UTMP_FILE, and where /var/run is a real directory
-	// no other path names that file.
+	// who reads a copy of the file: without a file argument GNU who hides
+	// records of dead pids, an unclosed record included, and a gnulib build
+	// with systemd reads logind instead when the argument is UTMP_FILE itself.
 	records, err := os.ReadFile("/var/run/utmp")
 	if err != nil {
 		t.Fatal(err)

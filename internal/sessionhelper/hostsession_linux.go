@@ -74,6 +74,7 @@ __attribute__((constructor)) static void lp_enter_host_namespaces(void) {
 import "C"
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -93,6 +94,26 @@ func hostSessionEnvName() string { return C.GoString(C.lp_host_session_env_name(
 // selfExecutable names this binary for the helper's own re-executions;
 // startChild rewrites a command that runs it when hostProgram is set.
 func selfExecutable() (string, error) { return selfExePath, nil }
+
+// errNoHostBuild means the host has a PAM configuration and no build loads
+// there; the session is refused rather than run without the host's PAM.
+var errNoHostBuild = errors.New("no localport-session build loads on this host")
+
+// pickHostBuild returns the host's loader and the first of files it loads.
+func pickHostBuild(root string, files []*os.File) (loader string, build *os.File, err error) {
+	if loader, err = hostLoader(root); err != nil {
+		return "", nil, fmt.Errorf("%w: %w", errNoHostBuild, err)
+	}
+	var errs []error
+	for _, file := range files {
+		_, err := loadsOn(root, loader, file)
+		if err == nil {
+			return loader, file, nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", file.Name(), err))
+	}
+	return "", nil, fmt.Errorf("%w: %w", errNoHostBuild, errors.Join(errs...))
+}
 
 // execHostBuild replaces a host-mode helper, already in the host's mount
 // namespace, with the host build the host's loader loads with its libpam, on

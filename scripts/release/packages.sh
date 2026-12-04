@@ -14,8 +14,7 @@
 #   <out>/deb/*.deb             amd64, arm64, armhf, plus the keyring (all)
 #   <out>/rpm/*.rpm             x86_64, aarch64, plus the keyring and
 #                               localport-selinux (noarch)
-#   <out>/apk/<arch>/*.apk      localport and localport-pam: x86_64, aarch64,
-#                               armhf, armv7
+#   <out>/apk/<arch>/*.apk      localport: x86_64, aarch64, armhf, armv7
 #
 # Each package carries the localport-session build its target needs (see
 # packaging/nfpm/localport.yaml); the OpenWrt feed is built by
@@ -62,9 +61,7 @@ cd "$root"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-for f in localport.yaml localport-pam.yaml; do
-	sed "s|@APK_KEY_NAME@|$APK_KEY_NAME|" "packaging/nfpm/$f" >"$work/$f"
-done
+sed "s|@APK_KEY_NAME@|$APK_KEY_NAME|" packaging/nfpm/localport.yaml >"$work/localport.yaml"
 
 pkg() {
 	# pkg <config> <packager> <nfpm arch> <binary> <session binary> <target>
@@ -83,8 +80,7 @@ session() {
 rm -rf "$out/deb" "$out/rpm" "$out/apk"
 mkdir -p "$out/deb" "$out/rpm"
 
-# deb and rpm ship the glibc build with PAM; the 32-bit ARM one targets
-# ARMv6 hard float (Raspberry Pi OS).
+# deb and rpm ship the glibc build; the 32-bit ARM one targets ARMv6 hard float (Raspberry Pi OS).
 echo ">>> deb"
 for a in amd64:amd64 arm64:arm64 arm6:arm; do
 	bin="${a#*:}"
@@ -101,16 +97,13 @@ pkg packaging/nfpm/keyring.yaml rpm all "" "" "$out/rpm/"
 pkg packaging/nfpm/localport-selinux.yaml rpm all "" "" "$out/rpm/"
 
 # apk fetches <repository>/<arch>/<name>-<version>.apk. localport ships the
-# musl build without PAM; localport-pam replaces it with the musl PAM build
-# on hosts with linux-pam.
+# musl build, which uses PAM once linux-pam is installed.
 echo ">>> apk"
 for a in amd64:amd64:x86_64 arm64:arm64:aarch64 arm6:arm:armhf arm7:arm:armv7; do
 	IFS=: read -r nfpm_arch bin apk_arch <<<"$a"
 	mkdir -p "$out/apk/$apk_arch"
-	pkg "$work/localport.yaml" apk "$nfpm_arch" "$dist/localport-linux-$bin" "$(session "linux_${bin}_musl_nopam")" \
+	pkg "$work/localport.yaml" apk "$nfpm_arch" "$dist/localport-linux-$bin" "$(session "linux_${bin}_musl")" \
 		"$out/apk/$apk_arch/localport-$PKG_VERSION-r1.apk"
-	pkg "$work/localport-pam.yaml" apk "$nfpm_arch" "" "$(session "linux_${bin}_musl")" \
-		"$out/apk/$apk_arch/localport-pam-$PKG_VERSION-r1.apk"
 done
 
 (cd "$out" && find . -type f | sed 's|^\./|    |' | LC_ALL=C sort)

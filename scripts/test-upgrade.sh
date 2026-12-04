@@ -99,23 +99,19 @@ go_run "$GO_MUSL_IMAGE" '
 	for v in 1 2 3; do
 		ld="-s -w -X main.version=v0.0.$v"
 		CGO_ENABLED=1 go build -trimpath -tags pam -ldflags "$ld" -o /out/v$v/localport-session_musl ./cmd/localport-session
-		CGO_ENABLED=1 go build -trimpath -ldflags "$ld" -o /out/v$v/localport-session_musl_nopam ./cmd/localport-session
 	done'
 
 echo ">>> package"
 # shellcheck disable=SC2016
 go_run "$GO_GLIBC_IMAGE" '
-	for f in localport.yaml localport-pam.yaml; do
-		sed "s|@APK_KEY_NAME@|upgrade-check|" packaging/nfpm/$f >/out/$f
-	done
+	sed "s|@APK_KEY_NAME@|upgrade-check|" packaging/nfpm/localport.yaml >/out/localport.yaml
 	pkg() { NFPM_ARCH='"$arch"' PKG_VERSION=0.0.$1 BINARY="$2" SESSION_BINARY="$3" RPM_KEY_FILE= APK_KEY_FILE= \
 		/cache/gopath/bin/nfpm package --config "$4" --packager "$5" --target "$6" >/dev/null; }
 	for v in 1 2 3; do
 		d=/out/pkg/v$v; mkdir -p $d
 		pkg $v /out/v$v/localport /out/v$v/localport-session_glibc /out/localport.yaml deb $d/
 		pkg $v /out/v$v/localport /out/v$v/localport-session_glibc /out/localport.yaml rpm $d/
-		pkg $v /out/v$v/localport /out/v$v/localport-session_musl_nopam /out/localport.yaml apk $d/localport-0.0.$v-r1.apk
-		pkg $v "" /out/v$v/localport-session_musl /out/localport-pam.yaml apk $d/localport-pam-0.0.$v-r1.apk
+		pkg $v /out/v$v/localport /out/v$v/localport-session_musl /out/localport.yaml apk $d/localport-0.0.$v-r1.apk
 	done
 	chown -R "$HOST_IDS" /out'
 

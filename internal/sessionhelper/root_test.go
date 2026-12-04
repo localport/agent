@@ -27,6 +27,9 @@ import (
 // TestMain runs this test binary as the helper when started with the
 // launcher's helper argv.
 func TestMain(m *testing.M) {
+	// As in cmd/localport-session's main: TestLoadCheck needs the load check
+	// answered, TestRootHostModeSession the host loader's program adopted.
+	RunLoadCheck()
 	AdoptHostProgram()
 	if os.Getenv(fileLimitTestStage) != "" {
 		os.Exit(runFileLimitStage())
@@ -249,7 +252,7 @@ func TestRootHelperPTYOwnerAndOrigin(t *testing.T) {
 // runs it under `make test-root` with the packaged PAM file installed.
 func TestRootHelperRunsAPAMSession(t *testing.T) {
 	login := rootLogin(t)
-	if pamAvailable {
+	if pamAvailable() {
 		if _, err := os.Stat("/etc/pam.d/localport"); err != nil {
 			t.Fatalf("the PAM service file: %v", err)
 		}

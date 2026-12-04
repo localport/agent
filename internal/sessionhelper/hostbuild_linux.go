@@ -4,14 +4,17 @@ package sessionhelper
 
 import (
 	"bytes"
+	"context"
 	"debug/elf"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path"
-	"path/filepath"
-	"slices"
+	"strings"
+	"syscall"
+	"time"
 
 	"github.com/localport/agent/internal/hostmode"
 )
@@ -22,10 +25,6 @@ import (
 // different directories (some have the x86_64 glibc loader in /lib, no
 // /lib64), so the build's PT_INTERP path is not used. root is "/" in a helper
 // inside the host's mount namespace and /proc/1/root in the launcher.
-
-// errNoHostBuild means the host has a PAM configuration and no build loads
-// there; the session is refused rather than run without the host's PAM.
-var errNoHostBuild = errors.New("no localport-session build loads on this host")
 
 // hostLoaderPrograms are the host programs whose PT_INTERP names the host's
 // loader: PID 1's executable, else the POSIX shell.
@@ -63,8 +62,9 @@ func programInterpreter(root, name string) (string, error) {
 }
 
 // HostPAM reports whether sessions on the host at root run with PAM: it has
-// a PAM configuration and its loader loads one of the builds at paths. Read
-// failures are logged and count as no PAM.
+// a PAM configuration, and the first of the builds at paths its loader
+// loads also loads the host's libpam (as pickHostBuild picks that build).
+// Each failure is logged with its reason and counts as no PAM.
 func HostPAM(root string, paths []string, log func(string, ...any)) bool {
 	if !hostmode.HostHasPAM(root) {
 		return false
@@ -75,76 +75,123 @@ func HostPAM(root string, paths []string, log func(string, ...any)) bool {
 		return false
 	}
 	for _, p := range paths {
-		f, err := elf.Open(p)
+		f, err := os.Open(p)
 		if err != nil {
 			log("sessionhelper: host build %s: %v", p, err)
 			continue
 		}
-		err = loadableOn(f, root, loader)
+		pam, err := loadsOn(root, loader, f)
 		_ = f.Close()
 		if err == nil {
-			return true
+			if !pam {
+				log("sessionhelper: host build %s loads on this host without libpam", p)
+			}
+			return pam
 		}
+		log("sessionhelper: host build %s does not load on this host: %v", p, err)
 	}
 	return false
 }
 
-// pickHostBuild returns the host's loader and the first of files it loads.
-func pickHostBuild(root string, files []*os.File) (loader string, build *os.File, err error) {
-	if loader, err = hostLoader(root); err != nil {
-		return "", nil, fmt.Errorf("%w: %w", errNoHostBuild, err)
+// loadsOn reports whether the host's loader loads build and whether build then
+// loads libpam. build must name a loader of the same ABI: the same file name,
+// such as ld-linux-x86-64.so.2, in any directory. The result is not cached
+// because the host's libraries and loader cache can change between sessions.
+func loadsOn(root, loader string, build *os.File) (pam bool, err error) {
+	f, err := elf.NewFile(build)
+	if err != nil {
+		return false, err
 	}
-	var errs []error
-	for _, file := range files {
-		f, err := elf.NewFile(file)
-		if err == nil {
-			err = loadableOn(f, root, loader)
-		}
-		if err == nil {
-			return loader, file, nil
-		}
-		errs = append(errs, fmt.Errorf("%s: %w", file.Name(), err))
-	}
-	return "", nil, fmt.Errorf("%w: %w", errNoHostBuild, errors.Join(errs...))
-}
-
-// loadableOn checks what the host's loader at root checks before it runs f:
-// f is built for that loader (the same ABI loader name, such as
-// ld-linux-x86-64.so.2 or ld-musl-aarch64.so.1, in any directory), and every
-// library f needs is found in the loader's default search directories and
-// defines every symbol version f needs from it.
-func loadableOn(f *elf.File, root, loader string) error {
 	interp, err := interpreter(f)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if path.Base(interp) != path.Base(loader) {
-		return fmt.Errorf("built for %s, the host loader is %s", interp, loader)
+		return false, fmt.Errorf("built for %s, the host loader is %s", interp, loader)
 	}
-	libs, err := f.ImportedLibraries()
-	if err != nil {
-		return err
-	}
-	needs, err := f.DynamicVersionNeeds()
-	if err != nil && !errors.Is(err, elf.ErrNoSymbols) {
-		return err
-	}
-	dirs := librarySearchDirs(root, path.Dir(loader))
-	for _, lib := range libs {
-		p, err := findLibrary(root, dirs, lib)
-		if err != nil {
-			return err
-		}
-		i := slices.IndexFunc(needs, func(n elf.DynamicVersionNeed) bool { return n.Name == lib })
-		if i < 0 {
-			continue
-		}
-		if err := definesVersions(p, needs[i].Needs); err != nil {
-			return fmt.Errorf("%s: %w", lib, err)
-		}
-	}
-	return nil
+	return runLoadCheck(root, loader, build)
 }
+
+// LoadCheckMode is the argument that makes a build print its load-check marker
+// and exit before any other work.
+const LoadCheckMode = "load-check"
+
+// Markers a build prints in LoadCheckMode, the PAM one when it loaded libpam.
+const (
+	loadCheckMarker    = "localport-session load-check ok\n"
+	loadCheckPAMMarker = "localport-session load-check ok pam\n"
+)
+
+// loadCheckStderrMax bounds the loader's error output kept for the log.
+const loadCheckStderrMax = 1024
+
+// loadCheckTimeout bounds one load check so HostPAM's checks of at most two
+// builds fit the launcher's probe bound; tests replace it.
+var loadCheckTimeout = time.Second
+
+// RunLoadCheck runs first in every localport-session process; in LoadCheckMode
+// it prints the marker and exits 0.
+func RunLoadCheck() {
+	if len(os.Args) == 2 && os.Args[1] == LoadCheckMode {
+		marker := loadCheckMarker
+		if buildLoadsPAM() {
+			marker = loadCheckPAMMarker
+		}
+		_, _ = os.Stdout.WriteString(marker)
+		os.Exit(0)
+	}
+}
+
+// runLoadCheck runs build in LoadCheckMode through the host's loader, passed
+// as descriptor 3 as execHostBuild does. LD_BIND_NOW=1, the only variable set,
+// makes the loader bind every symbol before the build runs. Outside the
+// helper's own root the loader runs chrooted to root. The build loaded only if
+// it exits 0 with one marker on stdout within loadCheckTimeout.
+func runLoadCheck(root, loader string, build *os.File) (pam bool, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), loadCheckTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, loader, programPath(3), LoadCheckMode)
+	cmd.Env = []string{"LD_BIND_NOW=1"}
+	cmd.ExtraFiles = []*os.File{build}
+	stdout := &prefixWriter{max: len(loadCheckPAMMarker) + 1}
+	stderr := &prefixWriter{max: loadCheckStderrMax}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.WaitDelay = 100 * time.Millisecond
+	if root != "/" {
+		// The child changes into the new root after the chroot, so its
+		// working directory is never outside it.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Chroot: root}
+		cmd.Dir = "/"
+	}
+	err = cmd.Run()
+	switch out := stdout.String(); {
+	case ctx.Err() != nil:
+		return false, fmt.Errorf("the load check did not finish within %s", loadCheckTimeout)
+	case err != nil:
+		return false, fmt.Errorf("the host loader refused it (%w): %q", err, strings.TrimSpace(stderr.String()))
+	case out == loadCheckPAMMarker:
+		return true, nil
+	case out != loadCheckMarker:
+		return false, fmt.Errorf("the load check printed %q, not a load-check marker", out)
+	}
+	return false, nil
+}
+
+// prefixWriter keeps the first max bytes written to it and discards the
+// rest, so a chatty child never blocks on its pipe.
+type prefixWriter struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (w *prefixWriter) Write(p []byte) (int, error) {
+	if room := w.max - w.buf.Len(); room > 0 {
+		w.buf.Write(p[:min(room, len(p))])
+	}
+	return len(p), nil
+}
+
+func (w *prefixWriter) String() string { return w.buf.String() }
 
 // interpreter returns f's PT_INTERP path.
 func interpreter(f *elf.File) (string, error) {
@@ -159,49 +206,4 @@ func interpreter(f *elf.File) (string, error) {
 		return string(bytes.TrimRight(b, "\x00")), nil
 	}
 	return "", errors.New("not a dynamically linked executable")
-}
-
-// librarySearchDirs are the directories glibc and musl search by default:
-// the loader's own, /lib, /usr/lib, their 64-bit and multiarch forms.
-func librarySearchDirs(root, interpDir string) []string {
-	dirs := []string{interpDir, "/lib", "/usr/lib", "/lib64", "/usr/lib64", "/usr/local/lib"}
-	for _, base := range []string{"/lib", "/usr/lib"} {
-		hostBase, err := hostmode.Resolve(root, base)
-		if err != nil {
-			continue
-		}
-		matches, _ := filepath.Glob(filepath.Join(hostBase, "*-linux-*"))
-		for _, m := range matches {
-			dirs = append(dirs, path.Join(base, filepath.Base(m)))
-		}
-	}
-	return dirs
-}
-
-func findLibrary(root string, dirs []string, lib string) (string, error) {
-	for _, d := range dirs {
-		if p, err := hostmode.Resolve(root, path.Join(d, lib)); err == nil {
-			return p, nil
-		}
-	}
-	return "", fmt.Errorf("library %s not found", lib)
-}
-
-// definesVersions checks that the library at p defines every version in needs.
-func definesVersions(p string, needs []elf.DynamicVersionDep) error {
-	lib, err := elf.Open(p)
-	if err != nil {
-		return err
-	}
-	defer lib.Close()
-	defs, err := lib.DynamicVersions()
-	if err != nil && !errors.Is(err, elf.ErrNoSymbols) {
-		return err
-	}
-	for _, n := range needs {
-		if !slices.ContainsFunc(defs, func(d elf.DynamicVersion) bool { return d.Name == n.Dep }) {
-			return fmt.Errorf("version %s not defined", n.Dep)
-		}
-	}
-	return nil
 }

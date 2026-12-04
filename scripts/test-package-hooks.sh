@@ -44,7 +44,6 @@ prepare() {
 		-e "s|^device_dir=/etc/localport-device\$|device_dir=$work/device|" \
 		-e "s|^state_dir=/var/lib/localport\$|state_dir=$work/state|" \
 		-e "s|^log_dir=/var/log/localport\$|log_dir=$work/log|" \
-		-e "s|^apk_installed=/lib/apk/db/installed\$|apk_installed=$work/apk-installed|" \
 		-e "s|/usr/bin/localport|$stub|g" "$2" >"$work/$1"
 }
 
@@ -82,7 +81,6 @@ check() {
 prepare preinstall "$root/packaging/nfpm/preinstall.sh"
 prepare postinstall "$root/packaging/nfpm/postinstall.sh"
 prepare postupgrade "$root/packaging/nfpm/postupgrade.sh"
-prepare postupgrade-pam "$root/packaging/nfpm/postupgrade-pam.sh"
 prepare preremove "$root/packaging/nfpm/preremove.sh"
 prepare postremove "$root/packaging/nfpm/postremove.sh"
 openwrt postinst
@@ -96,16 +94,6 @@ check "rpm upgrade" 0 "service upgrade" postinstall 2
 check "apk install" 0 "" postinstall 1.2.0-r1
 check "no arguments" 0 "" postinstall
 check "apk post-upgrade" 0 "service upgrade" postupgrade 1.2.0-r1 1.1.0-r1
-# With localport-pam installed, apk upgrades both in one transaction:
-# localport's post-upgrade skips the step and localport-pam's runs it, so the
-# services restart once. A package whose name only starts with localport-pam
-# is not it.
-printf 'C:Q1x=\nP:localport\nV:1.1.0-r1\n\nC:Q1y=\nP:localport-pam\nV:1.1.0-r1\n' >"$work/apk-installed"
-check "apk post-upgrade of localport with localport-pam" 0 "" postupgrade 1.2.0-r1 1.1.0-r1
-check "apk post-upgrade of localport-pam" 0 "service upgrade" postupgrade-pam 1.2.0-r1 1.1.0-r1
-printf 'C:Q1x=\nP:localport\nV:1.1.0-r1\n\nC:Q1y=\nP:localport-pam-extra\nV:1.0-r0\n' >"$work/apk-installed"
-check "apk post-upgrade with another localport-pam* package" 0 "service upgrade" postupgrade 1.2.0-r1 1.1.0-r1
-rm -f "$work/apk-installed"
 check "deb remove" 0 "service uninstall" preremove remove
 check "deb upgrade prerm" 0 "" preremove upgrade 1.2.0
 check "deb failed-upgrade prerm" 0 "" preremove failed-upgrade 1.1.0
@@ -130,7 +118,6 @@ unset IPKG_INSTROOT
 write_stub 3
 check "deb upgrade, step fails" nonzero "service upgrade" postinstall configure 1.0.0
 check "apk post-upgrade, step fails" nonzero "service upgrade" postupgrade 1.2.0-r1 1.1.0-r1
-check "apk post-upgrade of localport-pam, step fails" nonzero "service upgrade" postupgrade-pam 1.2.0-r1 1.1.0-r1
 check "deb remove, uninstall fails" nonzero "service uninstall" preremove remove
 PKG_UPGRADE=1 check "opkg postinst, step fails" nonzero "service upgrade" openwrt-postinst
 
@@ -138,7 +125,6 @@ PKG_UPGRADE=1 check "opkg postinst, step fails" nonzero "service upgrade" openwr
 rm -f "$stub"
 check "deb upgrade without the binary" 0 "" postinstall configure 1.0.0
 check "apk post-upgrade without the binary" 0 "" postupgrade 1.2.0-r1 1.1.0-r1
-check "apk post-upgrade of localport-pam without the binary" 0 "" postupgrade-pam 1.2.0-r1 1.1.0-r1
 check "deb remove without the binary" 0 "" preremove remove
 
 # deb purge deletes what `service uninstall --purge` deletes (the device,

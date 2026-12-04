@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -34,6 +35,7 @@ func TestCurrentAccountPrefersTheAccountDatabase(t *testing.T) {
 		want   account
 	}{
 		{"directory user", []string{nss}, account{Name: "ldapuser", UID: uint32(uid), GID: 5000, Home: "/home/ldapuser", Shell: "/bin/zsh"}},
+		{"later getent path", []string{filepath.Join(dir, "missing"), nss}, account{Name: "ldapuser", UID: uint32(uid), GID: 5000, Home: "/home/ldapuser", Shell: "/bin/zsh"}},
 		{"no getent", []string{filepath.Join(dir, "missing")}, account{Name: "localuser", UID: uint32(uid), GID: 100, Home: "/home/localuser", Shell: "/bin/bash"}},
 		{"getent names none", []string{empty}, account{Name: "localuser", UID: uint32(uid), GID: 100, Home: "/home/localuser", Shell: "/bin/bash"}},
 	} {
@@ -48,6 +50,15 @@ func TestCurrentAccountPrefersTheAccountDatabase(t *testing.T) {
 	passwdPath = write("passwd-other", other, 0o644)
 	if a, err := currentAccount(); err == nil {
 		t.Errorf("no entry for uid %d: currentAccount = %+v, want an error", uid, a)
+	}
+}
+
+// getent is looked for where glibc, busybox and NixOS put it.
+func TestGetentPathsCoverTheSupportedDistributions(t *testing.T) {
+	for _, want := range []string{"/usr/bin/getent", "/bin/getent", "/run/current-system/sw/bin/getent"} {
+		if !slices.Contains(getentPaths, want) {
+			t.Errorf("getentPaths %q lacks %s", getentPaths, want)
+		}
 	}
 }
 

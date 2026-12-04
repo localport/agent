@@ -3,15 +3,94 @@
 package sessionhelper
 
 /*
-#cgo LDFLAGS: -lpam
+#cgo darwin LDFLAGS: -lpam
+#cgo linux LDFLAGS: -ldl
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <security/pam_appl.h>
 #include <grp.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <dlfcn.h>
+#endif
 
 #include <sys/resource.h>
+
+// lp_pam holds every libpam function the binding calls. On Linux
+// lp_pam_load fills it from libpam loaded at run time, so one build serves
+// hosts with and without libpam; macOS links libpam.
+static struct {
+	int (*start)(const char *, const char *, const struct pam_conv *, pam_handle_t **);
+	int (*set_item)(pam_handle_t *, int, const void *);
+	int (*acct_mgmt)(pam_handle_t *, int);
+	int (*setcred)(pam_handle_t *, int);
+	int (*open_session)(pam_handle_t *, int);
+	int (*close_session)(pam_handle_t *, int);
+	int (*end)(pam_handle_t *, int);
+	char **(*getenvlist)(pam_handle_t *);
+	const char *(*strerror)(pam_handle_t *, int);
+} lp_pam;
+
+// lp_pam_load fills lp_pam from soname, or writes the reason to err and
+// leaves lp_pam as it was. Every function must resolve: a partial table
+// would fail a session halfway through its PAM steps.
+static int lp_pam_load(const char *soname, char *err, size_t n) {
+#ifdef __APPLE__
+	(void)soname; (void)err; (void)n;
+	lp_pam.start = pam_start;
+	lp_pam.set_item = pam_set_item;
+	lp_pam.acct_mgmt = pam_acct_mgmt;
+	lp_pam.setcred = pam_setcred;
+	lp_pam.open_session = pam_open_session;
+	lp_pam.close_session = pam_close_session;
+	lp_pam.end = pam_end;
+	lp_pam.getenvlist = pam_getenvlist;
+	lp_pam.strerror = (const char *(*)(pam_handle_t *, int))pam_strerror;
+	return 0;
+#else
+	void *h = dlopen(soname, RTLD_NOW | RTLD_LOCAL);
+	if (h == NULL) {
+		const char *e = dlerror();
+		snprintf(err, n, "%s", e != NULL ? e : "dlopen failed");
+		return -1;
+	}
+	__typeof__(lp_pam) t;
+	struct { const char *name; void **slot; } syms[] = {
+		{"pam_start", (void **)&t.start},
+		{"pam_set_item", (void **)&t.set_item},
+		{"pam_acct_mgmt", (void **)&t.acct_mgmt},
+		{"pam_setcred", (void **)&t.setcred},
+		{"pam_open_session", (void **)&t.open_session},
+		{"pam_close_session", (void **)&t.close_session},
+		{"pam_end", (void **)&t.end},
+		{"pam_getenvlist", (void **)&t.getenvlist},
+		{"pam_strerror", (void **)&t.strerror},
+	};
+	for (size_t i = 0; i < sizeof(syms) / sizeof(syms[0]); i++) {
+		// dlsym searches only h and its dependencies (RTLD_LOCAL).
+		void *f = dlsym(h, syms[i].name);
+		if (f == NULL) {
+			snprintf(err, n, "%s has no %s", soname, syms[i].name);
+			dlclose(h);
+			return -1;
+		}
+		*syms[i].slot = f;
+	}
+	// The handle stays open for the process's life: the table points into it.
+	lp_pam = t;
+	return 0;
+#endif
+}
+
+static int lp_acct_mgmt(pam_handle_t *h) { return lp_pam.acct_mgmt(h, 0); }
+static int lp_setcred(pam_handle_t *h, int flags) { return lp_pam.setcred(h, flags); }
+static int lp_open_session(pam_handle_t *h) { return lp_pam.open_session(h, 0); }
+static int lp_close_session(pam_handle_t *h) { return lp_pam.close_session(h, 0); }
+static int lp_end(pam_handle_t *h, int status) { return lp_pam.end(h, status); }
+static char **lp_getenvlist(pam_handle_t *h) { return lp_pam.getenvlist(h); }
+static const char *lp_strerror(pam_handle_t *h, int rc) { return lp_pam.strerror(h, rc); }
 
 // lpPamMessage is pam_messages.go's collector of one module message.
 extern void lpPamMessage(uintptr_t collector, char *msg);
@@ -58,11 +137,11 @@ static int lp_conv(int n, const struct pam_message **msg, struct pam_response **
 // its own copy of the pam_conv struct (Linux-PAM and OpenPAM).
 static int lp_start(const char *service, const char *user, uintptr_t collector, pam_handle_t **h) {
 	struct pam_conv conv = { lp_conv, (void *)collector };
-	return pam_start(service, user, &conv, h);
+	return lp_pam.start(service, user, &conv, h);
 }
 
 static int lp_set_item(pam_handle_t *h, int item, const char *v) {
-	return pam_set_item(h, item, v);
+	return lp_pam.set_item(h, item, v);
 }
 
 static char *lp_env_at(char **env, int i) { return env[i]; }
@@ -73,12 +152,35 @@ import (
 	"errors"
 	"fmt"
 	"runtime/cgo"
+	"sync"
 	"syscall"
 	"unsafe"
 )
 
-// pamAvailable reports that this build opens a PAM session.
-const pamAvailable = true
+// pamSoname is the library loaded on Linux. Loading by soname resolves it as a
+// linked -lpam would, through the root-owned loader configuration.
+const pamSoname = "libpam.so.0"
+
+// pamLoad loads libpam once; nil means PAM is available. Tests replace it.
+var pamLoad = sync.OnceValue(func() error { return loadPAMFrom(pamSoname) })
+
+// loadPAMFrom fills the binding's function table from soname.
+func loadPAMFrom(soname string) error {
+	cs := C.CString(soname)
+	defer C.free(unsafe.Pointer(cs))
+	var buf [512]C.char
+	if C.lp_pam_load(cs, &buf[0], C.size_t(len(buf))) != 0 {
+		return fmt.Errorf("load %s: %s", soname, C.GoString(&buf[0]))
+	}
+	return nil
+}
+
+// pamAvailable reports whether this process opens PAM sessions: libpam
+// loaded and every function the binding calls resolved.
+func pamAvailable() bool { return pamLoad() == nil }
+
+// PAMLoadError is why this process opens no PAM sessions, nil when it does.
+func PAMLoadError() error { return pamLoad() }
 
 // pamSession is one PAM transaction. Its methods run on the helper's locked
 // OS thread: pam_loginuid writes /proc/self/loginuid and pam_selinux sets
@@ -120,7 +222,7 @@ func openPAM(service, login, tty, rhost string, gid uint32, msgs *pamMessages) (
 			return nil, err
 		}
 	}
-	switch rc := C.pam_acct_mgmt(p.h, 0); rc {
+	switch rc := C.lp_acct_mgmt(p.h); rc {
 	case C.PAM_SUCCESS:
 	case C.PAM_NEW_AUTHTOK_REQD, C.PAM_ACCT_EXPIRED, C.PAM_AUTH_ERR, C.PAM_PERM_DENIED, C.PAM_USER_UNKNOWN:
 		p.last = rc
@@ -135,13 +237,13 @@ func openPAM(service, login, tty, rhost string, gid uint32, msgs *pamMessages) (
 		p.end()
 		return nil, fmt.Errorf("initgroups: %w", errno)
 	}
-	if rc := C.pam_setcred(p.h, C.PAM_ESTABLISH_CRED); rc != C.PAM_SUCCESS {
+	if rc := C.lp_setcred(p.h, C.PAM_ESTABLISH_CRED); rc != C.PAM_SUCCESS {
 		p.last = rc
 		p.end()
 		return nil, fmt.Errorf("pam_setcred: %s", p.strerror(rc))
 	}
 	p.cred = true
-	if rc := C.pam_open_session(p.h, 0); rc != C.PAM_SUCCESS {
+	if rc := C.lp_open_session(p.h); rc != C.PAM_SUCCESS {
 		p.last = rc
 		p.end()
 		return nil, fmt.Errorf("pam_open_session: %s", p.strerror(rc))
@@ -162,7 +264,7 @@ func (p *pamSession) setItem(item C.int, v string) error {
 // env returns the environment the PAM modules set (pam_env, pam_systemd's
 // XDG_* and others), as KEY=VALUE.
 func (p *pamSession) env() []string {
-	list := C.pam_getenvlist(p.h)
+	list := C.lp_getenvlist(p.h)
 	if list == nil {
 		return nil
 	}
@@ -186,7 +288,7 @@ func (p *pamSession) close() {
 		return
 	}
 	if p.opened {
-		p.last = C.pam_close_session(p.h, 0)
+		p.last = C.lp_close_session(p.h)
 		p.opened = false
 	}
 	p.end()
@@ -197,24 +299,22 @@ func (p *pamSession) end() {
 		return
 	}
 	if p.cred {
-		_ = C.pam_setcred(p.h, C.PAM_DELETE_CRED)
+		_ = C.lp_setcred(p.h, C.PAM_DELETE_CRED)
 		p.cred = false
 	}
-	C.pam_end(p.h, p.last)
+	C.lp_end(p.h, p.last)
 	p.h = nil
 	p.collector.Delete()
 }
 
 func (p *pamSession) strerror(rc C.int) string {
-	return C.GoString(C.pam_strerror(p.h, rc))
+	return C.GoString(C.lp_strerror(p.h, rc))
 }
 
-// restoreStartFileLimit sets RLIMIT_NOFILE back to what it was when the
-// helper started, before the Go runtime raised its soft limit, and stops
-// os/exec from restoring the runtime's saved copy in children
-// (syscall.Setrlimit clears it). Called before openPAM, it makes every child
-// get exactly the limit pam_limits sets, or the start limit when it sets
-// none.
+// restoreStartFileLimit sets RLIMIT_NOFILE back to its value at helper start,
+// before the Go runtime raised the soft limit; syscall.Setrlimit also stops
+// os/exec restoring the runtime's copy in children. Called before openPAM, so
+// each child gets the limit pam_limits sets, or the start limit.
 func restoreStartFileLimit() error {
 	var cur, max C.ulonglong
 	if C.lp_get_start_nofile(&cur, &max) != 0 {
@@ -225,6 +325,3 @@ func restoreStartFileLimit() error {
 	}
 	return nil
 }
-
-// accountChecks is not used with PAM: the account stack decides.
-func accountChecks(account) error { return nil }

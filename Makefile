@@ -19,25 +19,23 @@ GO_BUILD = CGO_ENABLED=0 go build -trimpath -buildvcs=$(BUILDVCS) -ldflags "$(LD
 # Release platforms. linux/arm targets ARMv6 and also runs on ARMv7.
 PLATFORMS = linux/amd64 linux/arm64 linux/arm darwin/amd64 darwin/arm64 windows/amd64
 
-# localport-session links libpam through cgo, so it is built per platform, in
-# CI only (.github/workflows/session.yml): Linux in Docker
+# localport-session uses cgo (PAM, shadow, utmp), so it is built per platform,
+# in CI only (.github/workflows/session.yml): Linux in Docker
 # (packaging/session/Dockerfile, buildx with QEMU for non-native platforms),
 # 32-bit ARM glibc with the ARMv6 cross toolchain, darwin natively on macOS.
 # The agent stays static.
 # Docker entries: <docker platform>:<toolchain stage>:<build tags>:<name suffix>.
 # glibc builds need glibc 2.28 (amd64, arm64) or 2.36 (ARMv6); musl builds run
-# on Alpine (armhf is ARMv6); the build without tags has no PAM. A suffix
-# ending in _static is linked statically (the agent-host image's launcher and
-# namespace entry stub, packaging/host/Dockerfile).
+# on Alpine (armhf is ARMv6). A pam build loads libpam at run time, so it
+# serves hosts with and without libpam (packaging/session/check.sh). A suffix
+# ending in _static is linked statically, without PAM (the agent-host image's
+# launcher and namespace entry stub, packaging/host/Dockerfile).
 SESSION_LINUX = \
 	linux/amd64:glibc-el8:pam:linux_amd64 \
 	linux/arm64:glibc-el8:pam:linux_arm64 \
 	linux/amd64:musl:pam:linux_amd64_musl \
 	linux/arm64:musl:pam:linux_arm64_musl \
 	linux/arm/v6:musl:pam:linux_arm_musl \
-	linux/amd64:musl::linux_amd64_musl_nopam \
-	linux/arm64:musl::linux_arm64_musl_nopam \
-	linux/arm/v6:musl::linux_arm_musl_nopam \
 	linux/amd64:musl::linux_amd64_musl_static \
 	linux/arm64:musl::linux_arm64_musl_static \
 	linux/arm/v6:musl::linux_arm_musl_static
@@ -73,7 +71,7 @@ endif
 
 DIST = dist
 
-.PHONY: winres check-packaging check-build-context build build-all build-session-linux build-session-armv6 build-session-darwin build-darwin sign-darwin dist release-sign release-dryrun packages repo repo-apk clean test test-root test-host-mode test-package-hooks test-upgrade test-upgrade-darwin test-openwrt-upgrade test-openwrt-upgrade-clean test-container-upgrade vet-all smoke lint errwrapcheck fmt vet notices notices-check cargo-deny
+.PHONY: winres check-packaging check-build-context build build-all build-session-linux build-session-armv6 build-session-darwin build-darwin sign-darwin dist release-sign release-dryrun packages repo repo-apk clean test test-root test-host-mode test-package-hooks test-session-check test-upgrade test-upgrade-darwin test-openwrt-upgrade test-openwrt-upgrade-clean test-container-upgrade vet-all smoke lint errwrapcheck fmt vet notices notices-check cargo-deny
 
 build:
 	$(GO_BUILD) -o bin/localport ./cmd/localport
@@ -241,7 +239,7 @@ GO_MUSL_IMAGE = golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619
 DOCKER_HOST_PLATFORM := linux/$(shell uname -m | sed 's/^x86_64$$/amd64/; s/^aarch64$$/arm64/')
 HOST_MODE_TEST = sh packaging/nfpm/postinstall.sh; \
 	LOCALPORT_TEST_LOGIN=lptest LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -v -tags pam \
-		-run "^(TestRootHostModeSession|TestHostSession|TestHostBuildSelection|TestLoadableOnTheRealRoot)$$" ./internal/sessionhelper/
+		-run "^(TestRootHostModeSession|TestHostSession|TestHostBuildSelection|TestHostLoaderReadsPID1First|TestLoadCheckOnTheRealRoot|TestLoadCheck)$$" ./internal/sessionhelper/
 test-host-mode:
 	docker run --rm --platform $(DOCKER_HOST_PLATFORM) --privileged -v "$(CURDIR):/src" -w /src -e DEBIAN_FRONTEND=noninteractive $(GO_GLIBC_IMAGE) sh -euc '\
 		apt-get update -qq; apt-get install -qq -y --no-install-recommends libpam0g-dev >/dev/null; \
@@ -254,6 +252,11 @@ test-host-mode:
 test-package-hooks:
 	sh scripts/test-package-hooks.sh sh
 	docker run --rm --platform $(DOCKER_HOST_PLATFORM) -v "$(CURDIR):/src:ro" -w /src $(ALPINE_IMAGE) busybox ash scripts/test-package-hooks.sh "busybox ash"
+
+test-session-check:
+	docker run --rm --platform $(DOCKER_HOST_PLATFORM) -v "$(CURDIR):/src:ro" -w /src -e DEBIAN_FRONTEND=noninteractive $(GO_GLIBC_IMAGE) sh -euc '\
+		apt-get update -qq; apt-get install -qq -y --no-install-recommends libpam0g-dev >/dev/null; \
+		sh scripts/test-session-check.sh'
 
 # test-upgrade runs privileged containers; UPGRADE_TARGETS picks a subset.
 FEDORA_IMAGE = fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c

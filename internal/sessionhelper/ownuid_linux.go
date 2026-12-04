@@ -17,9 +17,10 @@ import (
 // accountLookupTimeout bounds the getent query for the running user.
 const accountLookupTimeout = 5 * time.Second
 
-// getentPaths are where glibc and busybox install getent; the helper runs
-// with an empty environment, so no PATH search applies.
-var getentPaths = []string{"/usr/bin/getent", "/bin/getent"}
+// getentPaths are where glibc and busybox install getent, and NixOS's system
+// profile link; the helper runs with an empty environment, so no PATH search
+// applies. The first that exists answers.
+var getentPaths = []string{"/usr/bin/getent", "/bin/getent", "/run/current-system/sw/bin/getent"}
 
 // passwdPath is read when getent is absent or finds no entry.
 var passwdPath = "/etc/passwd"

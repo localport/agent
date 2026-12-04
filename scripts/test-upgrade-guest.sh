@@ -83,7 +83,7 @@ try_release() {
 	deb:reinstall) DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall --no-install-recommends "/pkg/v$1/"localport_*.deb >/tmp/install.log 2>&1 || status=$? ;;
 	rpm:) dnf -y install "/pkg/v$1/"localport-*.rpm >/tmp/install.log 2>&1 || status=$? ;;
 	rpm:reinstall) dnf -y reinstall "/pkg/v$1/"localport-*.rpm >/tmp/install.log 2>&1 || status=$? ;;
-	apk:) apk add --allow-untrusted --no-network "/pkg/v$1/localport-0.0.$1-r1.apk" "/pkg/v$1/localport-pam-0.0.$1-r1.apk" >/tmp/install.log 2>&1 || status=$? ;;
+	apk:) apk add --allow-untrusted --no-network "/pkg/v$1/localport-0.0.$1-r1.apk" >/tmp/install.log 2>&1 || status=$? ;;
 	esac
 	return "$status"
 }
@@ -257,8 +257,7 @@ step_upgrade_running() {
 	runs_release localport-device /usr/bin/localport v0.0.2
 	runs_release localport-session /usr/bin/localport-session v0.0.2
 	if [ "$format" = apk ]; then
-		# localport-pam's hook restarts the launcher once both files are new;
-		# localport's own hook leaves it to that one.
+		# localport's post-upgrade restarts the launcher once.
 		sleep 1
 		[ "$(launcher_starts)" -eq $((starts + 1)) ] || fail "the launcher started $(($(launcher_starts) - starts)) times during the upgrade, not once"
 	fi
@@ -354,7 +353,7 @@ step_remove() {
 	case $format in
 	deb) DEBIAN_FRONTEND=noninteractive apt-get remove -qq -y localport >/dev/null ;;
 	rpm) dnf -q -y remove localport ;;
-	apk) apk del -q localport-pam localport ;;
+	apk) apk del -q localport ;;
 	esac
 	if [ "$manager" = systemd ]; then
 		no_units_left

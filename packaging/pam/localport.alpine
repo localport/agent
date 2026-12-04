@@ -1,6 +1,7 @@
 #%PAM-1.0
-# PAM service "localport" for Alpine Linux with linux-pam, installed as
-# /etc/pam.d/localport by the localport-pam package. localport-session runs
+# PAM service "localport" for Alpine Linux, installed as /etc/pam.d/localport
+# by the localport apk; it takes effect once linux-pam is installed and the
+# session launcher restarts (it loads libpam at start). localport-session runs
 # account, setcred and the session stack. The user is authenticated upstream
 # by a Localport certificate, so pam_authenticate is never called; the auth
 # rule is present for pam_setcred. The stack names modules directly, so it

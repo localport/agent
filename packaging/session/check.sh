@@ -3,7 +3,9 @@
 #
 #   packaging/session/check.sh <binary> <tags> [glibc floor] [arm arch]
 #
-# A build without the pam tag must not link libpam. With a glibc floor
+# No build may link libpam: a build with the pam tag loads it at run time
+# (dlopen), so one build serves hosts with and without libpam, and must
+# import dlopen; a build without the tag has no PAM binding. With a glibc floor
 # (for example 2.28), no symbol may need a newer GLIBC_ version. With an
 # ARM arch (for example v6), the ELF attribute Tag_CPU_arch must name it.
 # With STATIC=1 the build must have no program interpreter and no needed
@@ -24,9 +26,12 @@ die() { printf 'error: %s: %s\n' "$bin" "$*" >&2; exit 1; }
 # Captured first: a readelf failure inside an if pipeline would read as a pass.
 dynamic=$("$readelf" -d "$bin") || die "$readelf -d failed"
 
+if printf '%s\n' "$dynamic" | grep -q 'libpam'; then die "links libpam; the PAM binding loads it at run time"; fi
 case ",$tags," in
-*,pam,*) ;;
-*) if printf '%s\n' "$dynamic" | grep -q 'libpam'; then die "built without pam but links libpam"; fi ;;
+*,pam,*)
+	symbols=$("$objdump" -T "$bin") || die "$objdump -T failed"
+	if ! printf '%s\n' "$symbols" | grep -qw 'dlopen'; then die "built with pam but imports no dlopen"; fi
+	;;
 esac
 
 if [ "${STATIC-}" = 1 ]; then

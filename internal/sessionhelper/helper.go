@@ -8,9 +8,12 @@
 // login's shell, relays the PTY over the channel, and at the end closes the
 // PAM session and clears utmp.
 //
-// The caller runs Run on the main goroutine with the OS thread locked:
-// pam_loginuid and pam_selinux act on the calling thread, and the shell is
-// forked from it.
+// Run is called on the main goroutine with the OS thread locked: pam_loginuid
+// and pam_selinux act on the calling thread, and the shell is forked from it.
+//
+// RunOwnUID is the same relay without root: the CLI's `__session helper` mode
+// runs terminal, exec and sftp sessions as the running user. Their shared code
+// (session_unix.go, terminal.go, exec.go) needs no cgo, so the CLI links it.
 package sessionhelper
 
 import (
@@ -132,7 +135,7 @@ func Run(log func(string, ...any)) int {
 		shell, filesHome = "/bin/sh", "/"
 		err = checkNologin(a.UID, nologinPath)
 	} else {
-		err = accountChecks(a)
+		err = loginAccountChecks(a, accountChecks)
 	}
 	if err != nil {
 		noteNologin(msgs, err, nologinPath)
@@ -171,7 +174,7 @@ func Run(log func(string, ...any)) int {
 		return refuse(launcher.CodeInternal, err)
 	}
 	var pam *pamSession
-	if pamAvailable {
+	if pamAvailable() {
 		if err := restoreStartFileLimit(); err != nil {
 			closePTY()
 			return refuse(launcher.CodePAMFailed, err)
@@ -198,7 +201,7 @@ func Run(log func(string, ...any)) int {
 		env:  sessionEnv(a, shell, req.Term, loginDefsPath(a.UID), req.ClientAddr, pamEnv, req.Env),
 		dir:  workDir(a.Home),
 		// With PAM, initgroups then pam_setcred already set this process's groups.
-		cred: &syscall.Credential{Uid: a.UID, Gid: a.GID, Groups: a.Groups, NoSetGroups: pam != nil && pamAvailable},
+		cred: &syscall.Credential{Uid: a.UID, Gid: a.GID, Groups: a.Groups, NoSetGroups: pam != nil && pamAvailable()},
 	}
 	if req.Kind == launcher.KindSFTP {
 		// The file server is this binary run as the login, as sshd runs
@@ -493,6 +496,15 @@ func notAgentAccount(a account) error {
 		return fmt.Errorf("%s resolves to the agent account %s", a.Name, launcher.AgentAccount)
 	}
 	return nil
+}
+
+// loginAccountChecks runs check on a login's account unless PAM is loaded,
+// whose account stack decides instead (openPAM's pam_acct_mgmt).
+func loginAccountChecks(a account, check func(account) error) error {
+	if pamAvailable() {
+		return nil
+	}
+	return check(a)
 }
 
 // checkNologin refuses uid when the file at path exists and uid is not root,
