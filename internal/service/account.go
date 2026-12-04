@@ -102,6 +102,29 @@ func CheckAccount(ctx context.Context) (Account, error) {
 	return acct, nil
 }
 
+// CheckSessionAccount looks up the session account and checks its shape as
+// EnsureSessionAccount does, changing nothing: AccountMissing when it does
+// not exist, SystemAccountUnsafe naming the account when it can log in,
+// reaches other users' files or belongs to any group but its own. The
+// launcher calls it as root before each session-account session, so a
+// password it cannot check is an error.
+func CheckSessionAccount(ctx context.Context) (Account, error) {
+	return checkSessionAccount(ctx, execRun, hostAccounts{})
+}
+
+func checkSessionAccount(ctx context.Context, run runner, db accounts) (Account, error) {
+	acct, err := lookupAccount(db, SessionAccount)
+	if err != nil {
+		return Account{}, err
+	}
+	if err := checkShape(ctx, run, sessionAccount, acct); errors.Is(err, ErrPasswordUnchecked) {
+		return Account{}, errAccount.With(err, "read /etc/shadow")
+	} else if err != nil {
+		return Account{}, err
+	}
+	return acct, nil
+}
+
 // accounts reads the local account database; tests replace it.
 type accounts interface {
 	lookup(name string) (uid, gid int, found bool, err error)

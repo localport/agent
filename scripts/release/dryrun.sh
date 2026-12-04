@@ -48,18 +48,24 @@ make repo REPO_GPG_KEY_FILE="$keys/repo.asc"
 KEYS_DIR="$pub" make repo-apk APK_KEY_FILE="$keys/apk.rsa"
 scripts/release/repo-test.sh dist/repo "$pub"
 
+case "$(docker info -f '{{.Architecture}}')" in
+x86_64 | amd64) platform=linux/amd64 ;;
+aarch64 | arm64) platform=linux/arm64 ;;
+*) echo "unsupported Docker host architecture" >&2; exit 1 ;;
+esac
+
 echo ">>> container image"
 image="localport-dryrun:$$"
-docker buildx build --quiet --load -f packaging/Dockerfile -t "$image" dist >/dev/null
-docker run --rm "$image" version
+docker buildx build --quiet --load --platform "$platform" -f packaging/Dockerfile -t "$image" dist >/dev/null
+docker run --rm --platform "$platform" "$image" version
 docker rmi "$image" >/dev/null
 
 echo ">>> agent-host image"
-docker buildx build --quiet --load -f packaging/host/Dockerfile --build-context host=packaging/host -t "$image" dist >/dev/null
-docker run --rm "$image" version
+docker buildx build --quiet --load --platform "$platform" -f packaging/host/Dockerfile --build-context host=packaging/host -t "$image" dist >/dev/null
+docker run --rm --platform "$platform" "$image" version
 # The static launcher loads in the image: without arguments it prints its
 # usage and exits 2.
 rc=0
-docker run --rm --entrypoint /usr/bin/localport-session "$image" >/dev/null 2>&1 || rc=$?
+docker run --rm --platform "$platform" --entrypoint /usr/bin/localport-session "$image" >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] || { echo "agent-host image: localport-session exited $rc, want 2 (usage)" >&2; exit 1; }
 docker rmi "$image" >/dev/null

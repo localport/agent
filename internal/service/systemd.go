@@ -511,14 +511,13 @@ func (s systemd) MainPID(ctx context.Context) (int, error) {
 	return pid, nil
 }
 
-// Install writes the four units in tarball mode, enables the launcher
-// sockets and the agent, and (re)starts them. The launcher is restarted only
-// when it is running (try-restart), so an upgraded binary takes effect; its
-// sessions survive (KillMode=process). In package mode it writes nothing,
-// and refuses ErrOtherInstall first. It records the sockets' digest when
-// they started with this definition: `enable --now` leaves an active socket
-// on the one it started with, so then a differing record is removed and the
-// next Upgrade restarts the sockets.
+// Install writes the units (tarball mode only), then enables and (re)starts
+// the launcher sockets and the agent. Active sockets whose definition differs
+// from the recorded digest are stopped and started again, since
+// `enable --now` would leave them on the old one. A running launcher restarts
+// in place and its sessions survive (KillMode=process). While a launcher unit
+// is masked the sockets are not restarted, and a stale record is removed so
+// the next Upgrade restarts them.
 func (s systemd) Install(ctx context.Context, exe string) error {
 	if err := s.checkOwner(); err != nil {
 		return err
@@ -531,29 +530,74 @@ func (s systemd) Install(ctx context.Context, exe string) error {
 			return err
 		}
 	}
-	running, _, err := s.unitStates(ctx)
+	running, masked, err := s.unitStates(ctx)
 	if err != nil {
 		return err
 	}
-	if err := s.sequence(ctx,
-		[]string{"daemon-reload"},
-		[]string{"enable", "--now", SystemdLauncherSocket, SystemdStatusSocket},
-		[]string{"try-restart", SystemdLauncherService},
-		[]string{"enable", SystemdUnit},
-		// restart starts a stopped unit and restarts a running one, so a
-		// reinstall or an upgrade runs the new definition and binary.
-		[]string{"restart", SystemdUnit},
-	); err != nil {
+	if err := s.sequence(ctx, []string{"daemon-reload"}); err != nil {
+		return err
+	}
+	sockets := activeSockets(running)
+	launcherMasked := slices.ContainsFunc([]string{SystemdLauncherSocket, SystemdStatusSocket, SystemdLauncherService}, func(u string) bool { return masked[u] })
+	if len(sockets) > 0 && !launcherMasked {
+		digest, digestErr := s.socketDigest(ctx)
+		if digestErr == nil && digest == s.recordedSocketDigest() {
+			return s.sequence(ctx, installSteps()...)
+		}
+		var steps [][]string
+		if running[SystemdUnit] {
+			steps = append(steps, []string{"stop", SystemdUnit})
+		}
+		steps = append(steps,
+			append([]string{"stop"}, sockets...),
+			[]string{"enable", SystemdLauncherSocket, SystemdStatusSocket},
+			[]string{"start", SystemdLauncherSocket, SystemdStatusSocket, SystemdLauncherService},
+			[]string{"enable", SystemdUnit},
+			[]string{"start", SystemdUnit},
+		)
+		if err := s.sequence(ctx, steps...); err != nil {
+			return err
+		}
+		if digestErr != nil {
+			return digestErr
+		}
+		return s.recordSocketDigest(digest)
+	}
+	if err := s.sequence(ctx, installSteps()...); err != nil {
 		return err
 	}
 	digest, err := s.socketDigest(ctx)
 	if err != nil {
 		return err
 	}
-	if (running[SystemdLauncherSocket] || running[SystemdStatusSocket]) && digest != s.recordedSocketDigest() {
+	if len(sockets) > 0 && digest != s.recordedSocketDigest() {
 		return s.removeSocketDigest()
 	}
 	return s.recordSocketDigest(digest)
+}
+
+// installSteps start inactive launcher sockets, restart a running launcher
+// and (re)start the agent; an active socket keeps its definition.
+func installSteps() [][]string {
+	return [][]string{
+		{"enable", "--now", SystemdLauncherSocket, SystemdStatusSocket},
+		{"try-restart", SystemdLauncherService},
+		{"enable", SystemdUnit},
+		// restart starts a stopped unit and restarts a running one, so a
+		// reinstall or an upgrade runs the new definition and binary.
+		{"restart", SystemdUnit},
+	}
+}
+
+// activeSockets names the running launcher sockets, in a fixed order.
+func activeSockets(running map[string]bool) []string {
+	var sockets []string
+	for _, u := range []string{SystemdLauncherSocket, SystemdStatusSocket} {
+		if running[u] {
+			sockets = append(sockets, u)
+		}
+	}
+	return sockets
 }
 
 // socketDigestName is the record of the launcher sockets' digest in the
@@ -737,12 +781,7 @@ func (s systemd) Upgrade(ctx context.Context, exe string) error {
 // starting the launcher at most once. Stopping the sockets also stops the
 // service through Requires=.
 func launcherRestart(running map[string]bool, socketsUnchanged bool) [][]string {
-	var sockets []string
-	for _, u := range []string{SystemdLauncherSocket, SystemdStatusSocket} {
-		if running[u] {
-			sockets = append(sockets, u)
-		}
-	}
+	sockets := activeSockets(running)
 	service := running[SystemdLauncherService]
 	switch {
 	case socketsUnchanged || len(sockets) == 0:

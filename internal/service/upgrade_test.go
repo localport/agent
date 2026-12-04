@@ -193,20 +193,57 @@ func TestSystemdUpgradeRecordsNothingAfterAFailedRestart(t *testing.T) {
 	}
 }
 
-// Install records the sockets' digest only when they start with this
-// definition: with a socket already active (enable --now leaves it on the
-// definition it started with) a differing record is removed and an equal one
-// kept, so the next Upgrade restarts changed sockets.
-func TestSystemdInstallRecordsOnlyTheDefinitionTheSocketsRun(t *testing.T) {
+// Install applies a changed socket definition: with a launcher socket active
+// and its definition differing from the record or never recorded, the agent
+// and the active sockets stop, one start brings back both sockets and the
+// launcher, the agent starts, and the digest is recorded. With the record
+// equal, or no socket active, `enable --now` starts what is inactive and the
+// launcher only try-restarts. While a launcher unit is masked that sequence
+// runs, and a differing record beside an active socket is removed.
+func TestSystemdInstallAppliesChangedSockets(t *testing.T) {
 	unixInitOnly(t)
+	call := func(verb string, units ...string) string { return "systemctl " + verb + " " + strings.Join(units, " ") }
+	reload := "systemctl daemon-reload"
+	usual := []string{
+		call("enable", "--now", SystemdLauncherSocket, SystemdStatusSocket),
+		call("try-restart", SystemdLauncherService),
+		call("enable", SystemdUnit),
+		call("restart", SystemdUnit),
+	}
+	restartSockets := func(agentRan bool, stopped ...string) []string {
+		var calls []string
+		if agentRan {
+			calls = append(calls, call("stop", SystemdUnit))
+		}
+		return append(calls,
+			call("stop", stopped...),
+			call("enable", SystemdLauncherSocket, SystemdStatusSocket),
+			call("start", SystemdLauncherSocket, SystemdStatusSocket, SystemdLauncherService),
+			call("enable", SystemdUnit),
+			call("start", SystemdUnit))
+	}
+	join := func(parts ...[]string) []string { return slices.Concat(parts...) }
+	pre := []string{systemdStateQuery, reload}
+	cat := []string{systemdSocketCat}
 	for _, c := range []struct {
-		name, state, record, want string
+		name, state, record string
+		calls               []string
+		want                string
 	}{
-		{"inactive, no record", systemdShow("inactive", "inactive", "inactive", "inactive"), "", digestOf(socketText)},
-		{"inactive, other record", systemdShow("inactive", "inactive", "inactive", "inactive"), "old", digestOf(socketText)},
-		{"active, other record", systemdShow("active", "active", "inactive", "active"), "old", ""},
-		{"status socket active, no record", systemdShow("active", "inactive", "active", "inactive"), "", ""},
-		{"active, equal record", systemdShow("active", "active", "active", "active"), digestOf(socketText), digestOf(socketText)},
+		{"inactive, no record", systemdShow("inactive", "inactive", "inactive", "inactive"), "",
+			join(pre, usual, cat), digestOf(socketText)},
+		{"inactive, other record", systemdShow("inactive", "inactive", "inactive", "inactive"), "old",
+			join(pre, usual, cat), digestOf(socketText)},
+		{"active, other record", systemdShow("active", "active", "active", "active"), "old",
+			join(pre, cat, restartSockets(true, SystemdLauncherSocket, SystemdStatusSocket)), digestOf(socketText)},
+		{"status socket active, no record, agent stopped", systemdShow("inactive", "inactive", "active", "inactive"), "",
+			join(pre, cat, restartSockets(false, SystemdStatusSocket)), digestOf(socketText)},
+		{"active, equal record", systemdShow("active", "active", "active", "active"), digestOf(socketText),
+			join(pre, cat, usual), digestOf(socketText)},
+		{"one socket active, equal record", systemdShow("active", "active", "inactive", "active"), digestOf(socketText),
+			join(pre, cat, usual), digestOf(socketText)},
+		{"launcher masked, other record", systemdShow("active", "active", "active", "inactive", SystemdLauncherService), "old",
+			join(pre, usual, cat), ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := &recorder{out: map[string]string{systemdStateQuery: c.state, systemdSocketCat: socketText}}
@@ -219,10 +256,41 @@ func TestSystemdInstallRecordsOnlyTheDefinitionTheSocketsRun(t *testing.T) {
 			if err := s.Install(context.Background(), exe); err != nil {
 				t.Fatal(err)
 			}
+			if !slices.Equal(r.calls, c.calls) {
+				t.Fatalf("commands = %q\nwant %q", r.calls, c.calls)
+			}
 			if got := recordedDigest(t, s); got != c.want {
 				t.Fatalf("record = %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+// An Install that cannot read the socket digest beside an active socket
+// restarts the sockets as for a changed definition, starts the agent, then
+// reports the failure and records nothing.
+func TestSystemdInstallReportsAnUnreadableDigestAfterTheAgentStart(t *testing.T) {
+	unixInitOnly(t)
+	failure := errors.New("systemctl cat failed")
+	r := &recorder{
+		out:  map[string]string{systemdStateQuery: systemdShow("active", "active", "active", "active")},
+		fail: map[string]error{systemdSocketCat: failure},
+	}
+	s := newSystemd(t, r)
+	if err := s.recordSocketDigest("old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Install(context.Background(), exe); !errors.Is(err, failure) {
+		t.Fatalf("Install = %v, want the digest failure", err)
+	}
+	if last := r.calls[len(r.calls)-1]; last != "systemctl start "+SystemdUnit {
+		t.Fatalf("last command = %q, want the agent start; commands %q", last, r.calls)
+	}
+	if !slices.Contains(r.calls, "systemctl stop "+SystemdLauncherSocket+" "+SystemdStatusSocket) {
+		t.Fatalf("commands %q do not stop the active sockets", r.calls)
+	}
+	if got := recordedDigest(t, s); got != "old" {
+		t.Fatalf("record = %q, want the old one kept", got)
 	}
 }
 

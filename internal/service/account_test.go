@@ -70,6 +70,49 @@ func TestEnsureAccountRunsTheShapeCheck(t *testing.T) {
 	}
 }
 
+// CheckSessionAccount checks the session account with its own rule (no
+// group but its own), refuses what that check refuses, creates nothing, and
+// treats a password it could not check as a failure.
+func TestCheckSessionAccountRunsTheSessionRule(t *testing.T) {
+	prev := checkShape
+	t.Cleanup(func() { checkShape = prev })
+	run := func(context.Context, string, ...string) (string, error) {
+		t.Fatal("CheckSessionAccount ran a command")
+		return "", nil
+	}
+	db := &fakeAccounts{uid: 461, gid: 461, found: true}
+	unsafe := errcode.New(errcode.SystemAccountUnsafe).With(nil, SessionAccount+": it is a member of wheel")
+	for name, tc := range map[string]struct {
+		shape error
+		want  error
+	}{
+		"own group only":       {nil, nil},
+		"another group":        {unsafe, unsafe},
+		"password not checked": {ErrPasswordUnchecked, ErrPasswordUnchecked},
+	} {
+		var checked []systemAccount
+		checkShape = func(_ context.Context, _ runner, sa systemAccount, _ Account) error {
+			checked = append(checked, sa)
+			return tc.shape
+		}
+		acct, err := checkSessionAccount(context.Background(), run, db)
+		if len(checked) != 1 || checked[0] != sessionAccount {
+			t.Fatalf("%s: checked %v, want the session account's rule once", name, checked)
+		}
+		if tc.want == nil {
+			if err != nil || acct != (Account{UID: 461, GID: 461}) {
+				t.Errorf("%s: %v, %v", name, acct, err)
+			}
+			continue
+		}
+		if !errors.Is(err, tc.want) || acct != (Account{}) {
+			t.Errorf("%s: %v, %v; want %v and no ids", name, acct, err, tc.want)
+		}
+	}
+	_, err := checkSessionAccount(context.Background(), run, &fakeAccounts{})
+	wantCode(t, err, errcode.AccountMissing)
+}
+
 // seqAccounts answers each lookup from found in turn, repeating the last.
 type seqAccounts struct{ found []bool }
 

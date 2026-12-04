@@ -9,7 +9,9 @@
 #   install          install v1 (on systemd: the four units only in
 #                    /usr/lib/systemd/system, none enabled) and the device
 #                    service over a device entry with no credential, which the
-#                    service idles with; on systemd add an unmarked drop-in
+#                    service idles with; on systemd add an unmarked drop-in,
+#                    then a launcher socket drop-in that a second service
+#                    install applies (sockets restarted, launcher started once)
 #   enrol            instead of install: trust the CA at /dev-ca.pem, create
 #                    the login lptest and spend $UPGRADE_JOIN_TOKEN with
 #                    `localport up` on v1; prints the device's session host
@@ -262,6 +264,18 @@ step_install() {
 		printf '[Service]\nEnvironment=LOCALPORT_UPGRADE_TEST=1\n' >/etc/systemd/system/localport-device.service.d/x.conf
 		systemctl daemon-reload
 		window_close 0 "a drop-in and daemon-reload"
+		# A changed socket definition: service install restarts the active
+		# sockets onto it and starts the launcher once.
+		before=$(systemctl show -p ActiveEnterTimestampMonotonic --value localport-session.socket)
+		mkdir -p /etc/systemd/system/localport-session.socket.d
+		printf '[Socket]\nBacklog=128\n' >/etc/systemd/system/localport-session.socket.d/x.conf
+		systemctl daemon-reload
+		window_open
+		/usr/bin/localport service install
+		window_close 1 "service install over a changed socket definition"
+		after=$(systemctl show -p ActiveEnterTimestampMonotonic --value localport-session.socket)
+		[ "$after" != "$before" ] || fail "service install left localport-session.socket on its old definition"
+		active localport-session || fail "the launcher does not run after service install restarted its sockets"
 	fi
 }
 

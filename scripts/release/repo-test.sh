@@ -4,7 +4,7 @@
 #
 #   scripts/release/repo-test.sh <repo-dir> [<keys-dir>]
 #
-# Needs Docker. Images run on the host architecture.
+# Needs Docker. Images run on the Docker daemon's architecture.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -13,6 +13,12 @@ keys="$(cd "${2:-$root/release/keys}" && pwd)"
 
 apk_pub="$(cd "$keys" && ls ./*.rsa.pub)"
 apk_pub="${apk_pub#./}"
+
+case "$(docker info -f '{{.Architecture}}')" in
+x86_64 | amd64) platform=linux/amd64 ;;
+aarch64 | arm64) platform=linux/arm64 ;;
+*) echo "unsupported Docker host architecture" >&2; exit 1 ;;
+esac
 
 net="localport-repo-test-$$"
 server="localport-repo-$$"
@@ -23,7 +29,7 @@ cleanup() {
 trap cleanup EXIT
 
 docker network create "$net" >/dev/null
-docker run -d --name "$server" --network "$net" --network-alias pkg \
+docker run -d --platform "$platform" --name "$server" --network "$net" --network-alias pkg \
 	-v "$repo:/srv:ro" alpine:3.24 \
 	sh -c 'apk add -q --no-cache busybox-extras && exec httpd -f -p 80 -h /srv' >/dev/null
 for _ in $(seq 100); do
@@ -34,7 +40,7 @@ done
 client() {
 	# client <image> <script>
 	echo ">>> $1"
-	docker run --rm --network "$net" -v "$keys:/keys:ro" "$1" sh -euc "$2"
+	docker run --rm --platform "$platform" --network "$net" -v "$keys:/keys:ro" "$1" sh -euc "$2"
 }
 
 apt_setup='
