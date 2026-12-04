@@ -154,8 +154,7 @@ func TestUnixPeerHeldSocketsCountAgainstTheAcceptLimit(t *testing.T) {
 	}
 }
 
-// The agent acks each socket it takes, right after the message that carried
-// it.
+// The agent acks each passed socket right after the message that carried it.
 func TestForwardClientAcksAPassedSocket(t *testing.T) {
 	client := forwardPairPeer(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -202,7 +201,7 @@ func forwardPairPeer(t *testing.T) peerPair {
 	}
 	peer := &unixForwardPeer{conn: nc.(*net.UnixConn)}
 	done := make(chan error, 1)
-	go func() { done <- ServeForwards(peer, t.Logf) }()
+	go func() { done <- ServeForwards(peer, nil, t.Logf) }()
 	client, err := launcher.NewForwardClient(ours, t.Logf)
 	if err != nil {
 		t.Fatal(err)

@@ -91,6 +91,10 @@ func startOwnUIDFrom(t *testing.T, exe string, req launcher.HelperRequest, start
 	return ownUIDSession{reply: reply, channel: agentEnd}
 }
 
+// asRoot is the allow_root_login the own-uid session tests ask for, so they
+// also run as root (the Linux container); the uid 0 refusal has its own test.
+var asRoot = os.Geteuid() == 0
+
 func currentLogin(t *testing.T) *user.User {
 	t.Helper()
 	u, err := user.Current()
@@ -122,6 +126,21 @@ func TestOwnUIDHelperRefuses(t *testing.T) {
 	}
 }
 
+// An own-uid helper running as root refuses its own login, uid 0, unless the
+// device sets allow_root_login.
+func TestRootOwnUIDHelperRefusesRootWithoutAllowRootLogin(t *testing.T) {
+	rootLogin(t)
+	me := currentLogin(t).Username
+	s := startOwnUID(t, launcher.HelperRequest{Kind: launcher.KindExec, Login: me, Command: "true"})
+	if s.reply.Started || s.reply.Refused != launcher.CodeRootLoginNotAllowed {
+		t.Fatalf("reply %+v; want refused %s", s.reply, launcher.CodeRootLoginNotAllowed)
+	}
+	s = startOwnUID(t, launcher.HelperRequest{Kind: launcher.KindExec, Login: me, Command: "true", AllowRootLogin: true})
+	if !s.reply.Started {
+		t.Fatalf("with allow_root_login: reply %+v", s.reply)
+	}
+}
+
 // readUntilExit returns the output up to the exit frame and the exit code.
 func readUntilExit(t *testing.T, channel io.Reader) (string, int32) {
 	t.Helper()
@@ -146,7 +165,7 @@ func TestOwnUIDHelperTerminalAndExec(t *testing.T) {
 	const script = `echo "id=$(id -u) user=$USER home=$HOME"; exit 3`
 	want := "id=" + u.Uid + " user=" + u.Username + " home=" + u.HomeDir
 
-	term := startOwnUID(t, launcher.HelperRequest{Kind: launcher.KindTerminal, Login: u.Username, Cols: 80, Rows: 24, Term: "dumb"})
+	term := startOwnUID(t, launcher.HelperRequest{Kind: launcher.KindTerminal, Login: u.Username, Cols: 80, Rows: 24, Term: "dumb", AllowRootLogin: asRoot})
 	if !term.reply.Started {
 		t.Fatalf("terminal reply %+v", term.reply)
 	}
@@ -157,7 +176,7 @@ func TestOwnUIDHelperTerminalAndExec(t *testing.T) {
 		t.Fatalf("terminal output %q, code %d; want %q and 3", out, code, want)
 	}
 
-	exec := startOwnUID(t, launcher.HelperRequest{Kind: launcher.KindExec, Login: u.Username, Command: script})
+	exec := startOwnUID(t, launcher.HelperRequest{Kind: launcher.KindExec, Login: u.Username, Command: script, AllowRootLogin: asRoot})
 	if !exec.reply.Started {
 		t.Fatalf("exec reply %+v", exec.reply)
 	}
@@ -209,7 +228,7 @@ func TestOwnUIDHelperSFTP(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "in.txt"), []byte("hello"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s := startOwnUID(t, launcher.HelperRequest{Kind: launcher.KindSFTP, Login: u.Username, Root: root, FilesDownload: true, FilesUpload: true})
+	s := startOwnUID(t, launcher.HelperRequest{Kind: launcher.KindSFTP, Login: u.Username, Root: root, FilesDownload: true, FilesUpload: true, AllowRootLogin: asRoot})
 	if !s.reply.Started || !s.reply.Confined {
 		t.Fatalf("sftp reply %+v; want started and confined", s.reply)
 	}

@@ -181,3 +181,4 @@ for it to finish, then run it again); exit 1633, the machine is not running
 | AG179 | Host PAM service missing | Set `LOCALPORT_HOST_PAM_SERVICE` to a PAM service the host defines. Without it the image tries `localport`, `sshd` and `login`. |
 | AG180 | Binary replaced by an upgrade | A foreground run restarts after an upgrade, but the installed file was missing or not executable. Reinstall localport and start the run again. On macOS a session started during the upgrade is refused; retry once the run or the device service restarts. |
 | AG181 | Device service owned by another install | On systemd, the deb or rpm package and a binary install cannot both own the device service. Remove the other install as the message says, then retry. |
+| AG182 | Root login without allow_root_login | Sessions as root, or on Windows as an Administrator, need an opt-in. Add `--allow-root-login` to `up` or `set` (`allow_root_login: true` in `agent.yaml`), or name another login. |

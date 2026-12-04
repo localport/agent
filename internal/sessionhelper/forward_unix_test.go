@@ -16,11 +16,18 @@ import (
 	"time"
 
 	"github.com/localport/agent/internal/launcher"
+	"github.com/localport/agent/internal/ports"
 )
 
 // forwardPair runs the forward server on one end of a socketpair, as the
 // helper's child does on descriptor 3, and returns the agent's client.
 func forwardPair(t *testing.T) *launcher.ForwardClient {
+	t.Helper()
+	return forwardPairWith(t, nil)
+}
+
+// forwardPairWith is forwardPair with the server dialing under policy.
+func forwardPairWith(t *testing.T, policy ports.PermitOpen) *launcher.ForwardClient {
 	t.Helper()
 	ours, theirs, err := launcher.SocketPair()
 	if err != nil {
@@ -32,7 +39,7 @@ func forwardPair(t *testing.T) *launcher.ForwardClient {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- ServeForwardSocket(nc.(*net.UnixConn), t.Logf) }()
+	go func() { done <- ServeForwardSocket(nc.(*net.UnixConn), policy, t.Logf) }()
 	client, err := launcher.NewForwardClient(ours, t.Logf)
 	if err != nil {
 		t.Fatal(err)
@@ -45,6 +52,40 @@ func forwardPair(t *testing.T) *launcher.ForwardClient {
 		_ = nc.Close()
 	})
 	return client
+}
+
+// A dial permit_open refuses is answered prohibited before any connect: a
+// closed port outside the list reads prohibited, not connection_refused,
+// and the default policy refuses the metadata address without reaching it.
+func TestForwardServerDialHonoursPermitOpen(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	echo(t, ln)
+	port := uint16(ln.Addr().(*net.TCPAddr).Port)
+	policy, err := ports.ParsePermitOpen([]string{"127.0.0.1:" + strconv.Itoa(int(port))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantProhibited := func(client *launcher.ForwardClient, host string, port uint16) {
+		t.Helper()
+		_, err := client.Dial(ctx(t), launcher.FwdTCP, host, port, "")
+		var r *launcher.ForwardRefusal
+		if !errors.As(err, &r) || r.Code != launcher.FwdCodeProhibited {
+			t.Fatalf("dial %s:%d: %v, want prohibited", host, port, err)
+		}
+	}
+	listed := forwardPairWith(t, policy)
+	conn, err := listed.Dial(ctx(t), launcher.FwdTCP, "127.0.0.1", port, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, conn)
+	_ = conn.Close()
+	wantProhibited(listed, "127.0.0.1", port+1)
+	wantProhibited(forwardPair(t), "169.254.169.254", 80)
 }
 
 func ctx(t *testing.T) context.Context {
@@ -121,9 +162,8 @@ func TestForwardServerDialPassesSockets(t *testing.T) {
 
 // TestForwardServerConcurrentDials checks that dials issued at once reach
 // the server with increasing ids: an id sent out of order ends the server.
-// The target is a unix socket: 320 TCP dials would leave 320 TIME_WAIT
-// ports, which exhaust macOS's one global ephemeral range under parallel
-// test load.
+// The target is a unix socket: 320 TCP dials would leave 320 ports in
+// TIME_WAIT and exhaust macOS's single ephemeral range under parallel tests.
 func TestForwardServerConcurrentDials(t *testing.T) {
 	client := forwardPair(t)
 	path := filepath.Join(shortTempDir(t), "s")
@@ -156,9 +196,8 @@ func TestForwardServerConcurrentDials(t *testing.T) {
 
 // TestForwardServerConcurrentAccepts checks that connections accepted at
 // once by several listeners reach the client with increasing ids: an id
-// received out of order ends the client. The accepts stay within
-// maxForwardConns: past it an accept is closed at the limit, which
-// TestUnixPeerHeldSocketsCountAgainstTheAcceptLimit covers.
+// received out of order ends the client. The accepts stay within maxForwardConns,
+// whose limit TestUnixPeerHeldSocketsCountAgainstTheAcceptLimit covers.
 func TestForwardServerConcurrentAccepts(t *testing.T) {
 	client := forwardPair(t)
 	const listeners, perListener = 4, maxForwardConns / 4
@@ -276,8 +315,7 @@ func TestForwardServerUnixListenMaskAndExistingPath(t *testing.T) {
 	if perm := fi.Mode().Perm(); perm != 0o600 {
 		t.Fatalf("socket mode %o, want 600", perm)
 	}
-	// The same path again is refused path_exists, as OpenSSH refuses it with
-	// StreamLocalBindUnlink no.
+	// Refused path_exists, as OpenSSH with StreamLocalBindUnlink off.
 	_, _, err = client.Listen(ctx(t), launcher.FwdUnix, 0, false, path, func(a launcher.Accepted) { _ = a.Conn.Close() }, nil)
 	var r *launcher.ForwardRefusal
 	if !errors.As(err, &r) || r.Code != launcher.FwdCodePathExists {
@@ -320,7 +358,7 @@ func TestForwardServerEndClosesListeners(t *testing.T) {
 	nc, _ := net.FileConn(theirs)
 	_ = theirs.Close()
 	done := make(chan error, 1)
-	go func() { done <- ServeForwardSocket(nc.(*net.UnixConn), t.Logf) }()
+	go func() { done <- ServeForwardSocket(nc.(*net.UnixConn), nil, t.Logf) }()
 	client, _ := launcher.NewForwardClient(ours, t.Logf)
 	path := filepath.Join(shortTempDir(t), "e.sock")
 	closed := make(chan struct{})

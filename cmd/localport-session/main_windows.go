@@ -50,9 +50,10 @@ func main() {
 		}
 		os.Exit(0)
 	}
-	// The forward server runs as the login on the helper's pipes.
-	if len(os.Args) == 2 && os.Args[1] == sessionhelper.ForwardServerMode {
-		if err := sessionhelper.RunForwardServer(logger.Printf); err != nil {
+	// The forward server runs as the login on the helper's pipes, with the
+	// permit_open entries in sessionhelper.PermitOpenEnvVar.
+	if len(os.Args) >= 2 && os.Args[1] == sessionhelper.ForwardServerMode {
+		if err := sessionhelper.RunForwardServer(os.Args[2:], logger.Printf); err != nil {
 			logger.Printf("localport-session: forward: %v", err)
 			os.Exit(1)
 		}

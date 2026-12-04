@@ -55,6 +55,9 @@ func RunOwnUID(self []string, log func(string, ...any)) int {
 	if err := ownLogin(req, a); err != nil {
 		return refuse(launcher.CodeAccountRefused, err)
 	}
+	if a.UID == 0 && !req.AllowRootLogin {
+		return refuse(launcher.CodeRootLoginNotAllowed, fmt.Errorf("%s has uid 0 and the device does not set allow_root_login", a.Name))
+	}
 	shell := a.Shell
 	if shell == "" {
 		shell = "/bin/sh"

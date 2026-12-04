@@ -46,6 +46,10 @@ var ErrSessionWithoutLogins = errcode.New(errcode.SessionWithoutLogins)
 // ErrSessionAccountLogins refuses logins on a session_account device.
 var ErrSessionAccountLogins = errcode.New(errcode.SessionAccountLogins)
 
+// ErrRootLoginNotAllowed refuses logins naming root on a device without
+// allow_root_login (Linux and macOS).
+var ErrRootLoginNotAllowed = errcode.New(errcode.RootLoginNotAllowed)
+
 // ErrSessionAccountUnsupported refuses session_account on Windows, where
 // sessions log on as the login itself.
 var ErrSessionAccountUnsupported = errcode.New(errcode.SessionAccountUnsupported)
@@ -134,6 +138,12 @@ type LocalDevice struct {
 	// to no other group, for hosts with no usable login. Logins is then
 	// empty. Linux and macOS only.
 	SessionAccount bool
+	// PermitOpen limits the destinations of local forwarding sessions; nil
+	// is the default policy (ports.PermitOpen).
+	PermitOpen ports.PermitOpen
+	// AllowRootLogin lets sessions log on as uid 0 (Unix) or as a member of
+	// BUILTIN\Administrators (Windows); without it the helper refuses them.
+	AllowRootLogin bool
 	// Paused is set by `localport down`: the device service keeps the entry
 	// and holds no connection for it until `localport up` clears it.
 	Paused bool
@@ -210,6 +220,8 @@ type localDeviceFile struct {
 	RDP            string   `yaml:"rdp,omitempty"`
 	VNC            string   `yaml:"vnc,omitempty"`
 	SessionAccount bool     `yaml:"session_account,omitempty"`
+	PermitOpen     []string `yaml:"permit_open,omitempty"`
+	AllowRootLogin bool     `yaml:"allow_root_login,omitempty"`
 	Paused         bool     `yaml:"paused,omitempty"`
 }
 
@@ -292,6 +304,10 @@ func decodeLocal(raw []byte, goos string) (*LocalConfig, error) {
 		if err != nil {
 			return nil, errcode.InvalidConfigf("device %s: allow_ports: %w", ref, err)
 		}
+		permitOpen, err := ports.ParsePermitOpen(d.PermitOpen)
+		if err != nil {
+			return nil, errcode.InvalidConfigf("device %s: %w", ref, err)
+		}
 		enable := make([]Capability, len(d.Enable))
 		for j, c := range d.Enable {
 			enable[j] = Capability(c)
@@ -307,6 +323,8 @@ func decodeLocal(raw []byte, goos string) (*LocalConfig, error) {
 			RDP:            d.RDP,
 			VNC:            d.VNC,
 			SessionAccount: d.SessionAccount,
+			PermitOpen:     permitOpen,
+			AllowRootLogin: d.AllowRootLogin,
 			Paused:         d.Paused,
 		})
 	}
@@ -427,6 +445,8 @@ func (c *LocalConfig) marshal() ([]byte, error) {
 			RDP:            d.RDP,
 			VNC:            d.VNC,
 			SessionAccount: d.SessionAccount,
+			PermitOpen:     d.PermitOpen.Strings(),
+			AllowRootLogin: d.AllowRootLogin,
 			Paused:         d.Paused,
 		}
 	}
@@ -506,6 +526,9 @@ func (d LocalDevice) validateSettings(name, goos string) error {
 		if goos != "windows" && (l == agentaccount.Name || l == agentaccount.Session) {
 			return errcode.InvalidConfigf("%s: login %q is a localport system account", device, l)
 		}
+		if goos != "windows" && l == "root" && !d.AllowRootLogin {
+			return ErrRootLoginNotAllowed.With(nil, device)
+		}
 	}
 	for i, c := range d.Enable {
 		switch c {
@@ -566,7 +589,7 @@ func (d LocalDevice) Equal(o LocalDevice) bool {
 	return d.Identity == o.Identity && d.Host == o.Host && d.AllowPorts.String() == o.AllowPorts.String() &&
 		slices.Equal(d.Enable, o.Enable) && slices.Equal(d.Logins, o.Logins) &&
 		slices.Equal(d.PasswordLogins, o.PasswordLogins) && d.FilesRoot == o.FilesRoot && d.RDP == o.RDP && d.VNC == o.VNC && d.SessionAccount == o.SessionAccount &&
-		d.Paused == o.Paused
+		d.PermitOpen.String() == o.PermitOpen.String() && d.AllowRootLogin == o.AllowRootLogin && d.Paused == o.Paused
 }
 
 // UsesLogins reports whether d enables a session kind that runs as a login:

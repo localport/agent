@@ -70,6 +70,8 @@ const (
 	FwdCodeUnsupported       byte = 6
 	FwdCodeInvalid           byte = 7
 	FwdCodeLimit             byte = 8
+	// FwdCodeProhibited: the device's permit_open refuses the destination.
+	FwdCodeProhibited byte = 9
 )
 
 var fwdCodeNames = map[byte]string{
@@ -81,6 +83,7 @@ var fwdCodeNames = map[byte]string{
 	FwdCodeUnsupported:       "unsupported",
 	FwdCodeInvalid:           "invalid",
 	FwdCodeLimit:             "limit",
+	FwdCodeProhibited:        "prohibited",
 }
 
 // FwdCodeName is the wire name of a refusal code, "" for an unknown one.
@@ -89,7 +92,7 @@ func FwdCodeName(code byte) string { return fwdCodeNames[code] }
 // FwdMsg is one decoded forward message. Which fields a type uses:
 //
 //	dial      ID (even), Network, Host and Port (tcp, port 1-65535) or Path (unix)
-//	listen    ID (even), Network, Port (tcp, 0-65535) and IPv6 (bind ::1, else 127.0.0.1) or Path (unix)
+//	listen    ID (even), Network, Port (tcp, 0-65535) and IPv6 (::1, else 127.0.0.1) or Path (unix)
 //	close     ID
 //	ok        ID (even), Port (the bound port of a tcp listen, else 0)
 //	refused   ID (even), Code
@@ -246,8 +249,7 @@ func (fr *ForwardReader) Read() (FwdMsg, error) {
 	return parseForwardMsg(hdr[0], p)
 }
 
-// parseForwardMsg decodes one payload of type typ; every byte must belong to
-// a field.
+// parseForwardMsg decodes one payload of type typ, refusing any byte left over.
 func parseForwardMsg(typ byte, p []byte) (FwdMsg, error) {
 	m := FwdMsg{Type: typ}
 	u32 := func() (uint32, bool) {

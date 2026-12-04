@@ -52,8 +52,8 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 2 && os.Args[1] == ownUIDTestCommand {
 		os.Exit(runOwnUIDTestMode(os.Args[2:]))
 	}
-	if len(os.Args) == 2 && os.Args[1] == ForwardServerMode {
-		if err := RunForwardServer(log.New(os.Stderr, "", 0).Printf); err != nil {
+	if len(os.Args) >= 2 && os.Args[1] == ForwardServerMode {
+		if err := RunForwardServer(os.Args[2:], log.New(os.Stderr, "", 0).Printf); err != nil {
 			log.Print(err)
 			os.Exit(1)
 		}
@@ -99,7 +99,17 @@ func TestRootHelperForwardsAsTheLogin(t *testing.T) {
 	}
 	helperEnd.Close()
 	theirs.Close()
-	if err := launcher.WriteHelperRequest(ours, launcher.HelperRequest{Kind: launcher.KindForward, Login: login}); err != nil {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	echo(t, ln)
+	port := uint16(ln.Addr().(*net.TCPAddr).Port)
+	// The device's permit_open reaches the forward server: the listed
+	// destination connects, another port of the same host is prohibited.
+	req := launcher.HelperRequest{Kind: launcher.KindForward, Login: login, PermitOpen: []string{"127.0.0.1:" + strconv.Itoa(int(port))}}
+	if err := launcher.WriteHelperRequest(ours, req); err != nil {
 		t.Fatal(err)
 	}
 	reply, err := launcher.ReadHelperReply(ours, launcher.KindForward, nil)
@@ -111,18 +121,16 @@ func TestRootHelperForwardsAsTheLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	echo(t, ln)
-	conn, err := client.Dial(ctx(t), launcher.FwdTCP, "127.0.0.1", uint16(ln.Addr().(*net.TCPAddr).Port), "")
+	conn, err := client.Dial(ctx(t), launcher.FwdTCP, "127.0.0.1", port, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	roundTrip(t, conn)
 	_ = conn.Close()
+	var refusal *launcher.ForwardRefusal
+	if _, err := client.Dial(ctx(t), launcher.FwdTCP, "127.0.0.1", port+1, ""); !errors.As(err, &refusal) || refusal.Code != launcher.FwdCodeProhibited {
+		t.Fatalf("dial outside permit_open: %v, want prohibited", err)
+	}
 
 	path := filepath.Join(dir, "r.sock")
 	if _, _, err := client.Listen(ctx(t), launcher.FwdUnix, 0, false, path, func(a launcher.Accepted) { _ = a.Conn.Close() }, nil); err != nil {
@@ -406,6 +414,30 @@ func TestRootHelperRefusesTheAgentAccount(t *testing.T) {
 		if code := helperRefusal(t, req); code != launcher.CodeAccountRefused {
 			t.Errorf("%+v: refusal %q, want %q", req, code, launcher.CodeAccountRefused)
 		}
+	}
+}
+
+// A login of uid 0 is refused for every session kind unless the device sets
+// allow_root_login; with it, the refusal is not this one.
+func TestRootHelperRefusesRootWithoutAllowRootLogin(t *testing.T) {
+	rootLogin(t)
+	root, err := user.LookupId("0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range []launcher.HelperRequest{
+		{Kind: launcher.KindTerminal, Login: root.Username, Cols: 80, Rows: 24, Term: "xterm"},
+		{Kind: launcher.KindExec, Login: root.Username, Command: "true"},
+		{Kind: launcher.KindSFTP, Login: root.Username, FilesDownload: true},
+		{Kind: launcher.KindForward, Login: root.Username},
+	} {
+		if code := helperRefusal(t, req); code != launcher.CodeRootLoginNotAllowed {
+			t.Errorf("%s: refusal %q, want %q", req.Kind, code, launcher.CodeRootLoginNotAllowed)
+		}
+	}
+	allowed := launcher.HelperRequest{Kind: launcher.KindExec, Login: root.Username, Command: "true", AllowRootLogin: true}
+	if reply := helperReply(t, allowed); reply.Refused == launcher.CodeRootLoginNotAllowed {
+		t.Fatalf("with allow_root_login: refused %q", reply.Refused)
 	}
 }
 

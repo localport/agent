@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -80,8 +82,11 @@ func printStatusDevices(ctx context.Context, w io.Writer) error {
 		for i, c := range d.Enable {
 			enable[i] = string(c)
 		}
-		fmt.Fprintf(w, "device     %s\n  state    %s\n  enable   %s\n  logins   %s\n  session_account %t\n",
-			d.Identity, deviceState(doc, d), listOrNone(enable), listOrNone(d.Logins), d.SessionAccount)
+		fmt.Fprintf(w, "device     %s\n  state    %s\n  enable   %s\n  logins   %s\n  session_account %t\n  allow_root_login %t\n",
+			d.Identity, deviceState(doc, d), listOrNone(enable), listOrNone(d.Logins), d.SessionAccount, d.AllowRootLogin)
+		if slices.Contains(d.Enable, config.CapabilityForwarding) {
+			fmt.Fprintf(w, "  permit_open %s\n", cmp.Or(d.PermitOpen.String(), "default (all but link-local and cloud metadata addresses)"))
+		}
 		if len(d.PasswordLogins) > 0 {
 			fmt.Fprintf(w, "  password_logins %s\n", listOrNone(d.PasswordLogins))
 		}

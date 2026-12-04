@@ -32,7 +32,7 @@ type Agent struct {
 	// live counts running tunnel goroutines plus Apply calls in progress, so
 	// Run does not return while Apply swaps the last device.
 	live int
-	// done marks every tunnel ended; Apply then starts nothing.
+	// done is set when Run returns; Apply then refuses.
 	done bool
 	// exited holds, per running tunnel, a channel closed when its Run returns.
 	exited map[*tunnel.Tunnel]chan struct{}
@@ -219,6 +219,7 @@ func deviceOptions(device config.DeviceSpec) tunnel.Options {
 		Desktop:        device.Desktop,
 		SessionAuth:    device.SessionAuth,
 		SessionAccount: device.SessionAccount,
+		AllowRootLogin: device.AllowRootLogin,
 		FullDiskAccess: device.FullDiskAccess,
 		// A nil interface value leaves sessions off.
 		SessionHandler:   device.SessionHandler,

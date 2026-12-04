@@ -135,6 +135,71 @@ func (l login) local() bool {
 	return err == nil && strings.EqualFold(host, l.Domain)
 }
 
+// holdsAdministrators reports whether token's groups hold BUILTIN\
+// Administrators, enabled or deny-only: a UAC-filtered token keeps the SID
+// deny-only and links an elevated token.
+func holdsAdministrators(token windows.Token) (bool, error) {
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return false, fmt.Errorf("the Administrators SID: %w", err)
+	}
+	groups, err := token.GetTokenGroups()
+	if err != nil {
+		return false, fmt.Errorf("read the logon token's groups: %w", err)
+	}
+	for _, g := range groups.AllGroups() {
+		if g.Sid.Equals(admins) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// admitLogon resolves the session's login and its logon token, inherited
+// (the launcher's password logon token the request names) or else an S4U
+// logon, and applies the allow_root_login check to that token. The token it
+// returns is inherited or one it created, which the caller then closes; on a
+// refusal it closes a token it created and returns the refusal code.
+func admitLogon(req launcher.HelperRequest, inherited windows.Token) (login, windows.Token, string, error) {
+	l, err := parseLogin(req.Login)
+	if err != nil {
+		return login{}, 0, launcher.CodeAccountUnavailable, err
+	}
+	token := inherited
+	if token == 0 {
+		if token, err = s4uLogonToken(l); err != nil {
+			if errors.Is(err, errAccount) {
+				return login{}, 0, launcher.CodeAccountRefused, err
+			}
+			return login{}, 0, launcher.CodeInternal, err
+		}
+	}
+	if code, err := rootLoginRefusal(token, req.Login, req.AllowRootLogin); err != nil {
+		if token != inherited {
+			_ = token.Close()
+		}
+		return login{}, 0, code, err
+	}
+	return l, token, "", nil
+}
+
+// rootLoginRefusal is the allow_root_login check on a session's logon token:
+// unless allow is set, a token holding Administrators is refused with
+// CodeRootLoginNotAllowed. A nil error admits the token.
+func rootLoginRefusal(token windows.Token, login string, allow bool) (string, error) {
+	if allow {
+		return "", nil
+	}
+	admin, err := holdsAdministrators(token)
+	if err != nil {
+		return launcher.CodeInternal, err
+	}
+	if admin {
+		return launcher.CodeRootLoginNotAllowed, fmt.Errorf("%s is a member of Administrators and the device does not set allow_root_login", login)
+	}
+	return "", nil
+}
+
 // s4uLogonToken logs l on with S4U, without a password, and returns a
 // primary token. Local accounts go through MSV1_0, domain accounts through
 // Kerberos, as Win32-OpenSSH does. The token has no network credentials.

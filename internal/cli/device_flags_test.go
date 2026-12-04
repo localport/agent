@@ -158,6 +158,10 @@ func TestDesktopNeedsATarget(t *testing.T) {
 	if _, err := prepareDevice(fs, flags, root); !errors.Is(err, errNoDefaultLogin) || !strings.Contains(err.Error(), "re-enrol without them") {
 		t.Fatalf("terminal with no default login = %v, want errNoDefaultLogin with the re-enrol remedy", err)
 	}
+	fs, flags = parseDeviceFlags(t, "--enable", "terminal", "--logins", "root")
+	if _, err := prepareDevice(fs, flags, root); !errors.Is(err, config.ErrRootLoginNotAllowed) || !strings.Contains(err.Error(), "re-enrol without them") {
+		t.Fatalf("--logins root without --allow-root-login = %v, want ErrRootLoginNotAllowed with the re-enrol remedy", err)
+	}
 	fs, flags = parseDeviceFlags(t, "--enable", "desktop", "--vnc=10.0.0.5:5901")
 	d, err := prepareDevice(fs, flags, who)
 	if err != nil || d.VNC != "10.0.0.5:5901" {

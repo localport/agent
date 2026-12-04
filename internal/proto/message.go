@@ -5,7 +5,7 @@ import "fmt"
 // MaxMessageSize is the upper bound on a single framed message (1 MiB).
 const MaxMessageSize = 1 << 20
 
-// MessageType is the one-byte discriminator that identifies a control message.
+// MessageType is the type byte of a frame.
 type MessageType byte
 
 const (
@@ -104,10 +104,12 @@ type RegisterPayload struct {
 	// SessionAuth (pam, no_pam; on Windows s4u, s4u_domain_unreachable) and
 	// FullDiskAccess (granted, denied, unknown; omitted off macOS) are the
 	// session launcher's probe; SessionAccount is the device config's opt-in to
-	// run sessions as the session account. Display only: the control plane
-	// shows them and decides nothing on them.
+	// run sessions as the session account, AllowRootLogin its opt-in to root
+	// and Administrators logins. Display only: the control plane shows them
+	// and decides nothing on them.
 	SessionAuth    string `json:"session_auth,omitempty"`
 	SessionAccount bool   `json:"session_account,omitempty"`
+	AllowRootLogin bool   `json:"allow_root_login,omitempty"`
 	FullDiskAccess string `json:"full_disk_access,omitempty"`
 }
 
@@ -143,7 +145,7 @@ type RegisterAckPayload struct {
 	// next Register to reclaim the slot.
 	SessionID string `json:"session_id,omitempty"`
 
-	// Ports lists the device's allowed ports from the dashboard, with their version.
+	// PortsVersion and Ports are the device's allowed ports set in the dashboard.
 	PortsVersion uint64       `json:"ports_version,omitempty"`
 	Ports        []DevicePort `json:"ports,omitempty"`
 
@@ -224,10 +226,9 @@ type RedirectPayload struct {
 }
 
 // MuxBindPayload binds a multiplexed data connection to a session registered on
-// the control connection. It is authenticated separately and has the same
-// replay protection as Register. A tunnel sends its token, a device none: its
-// connection presents the client certificate its session registered with. The
-// session id is always required.
+// the control connection, with the same replay protection as Register. A tunnel
+// sends its token; a device sends none and presents the client certificate its
+// session registered with.
 type MuxBindPayload struct {
 	Token     string `json:"token,omitempty"`
 	SessionID string `json:"session_id"`

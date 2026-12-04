@@ -41,7 +41,7 @@ func forwardFixture(t *testing.T, edit func(*ServerConfig)) *sshFixture {
 func serveForwards(t *testing.T, l *fakeLauncher) {
 	l.forward = func(conn net.Conn) {
 		defer conn.Close()
-		_ = sessionhelper.ServeForwardSocket(conn.(*net.UnixConn), t.Logf)
+		_ = sessionhelper.ServeForwardSocket(conn.(*net.UnixConn), nil, t.Logf)
 	}
 }
 
@@ -141,6 +141,18 @@ func TestLocalForward(t *testing.T) {
 	var oce *ssh.OpenChannelError
 	if !errors.As(err, &oce) || oce.Reason != ssh.ConnectionFailed || oce.Message != "connection_refused" {
 		t.Fatalf("dial a closed port: %v", err)
+	}
+}
+
+// A destination the device's permit_open refuses (by default the metadata
+// address) answers the channel open administratively prohibited.
+func TestLocalForwardProhibitedByPermitOpen(t *testing.T) {
+	f := forwardFixture(t, nil)
+	client := f.connect(t, f.forwardOpts(true, false))
+	_, err := client.Dial("tcp", "169.254.169.254:80")
+	var oce *ssh.OpenChannelError
+	if !errors.As(err, &oce) || oce.Reason != ssh.Prohibited || oce.Message != "prohibited" {
+		t.Fatalf("dial the metadata address: %v, want prohibited", err)
 	}
 }
 

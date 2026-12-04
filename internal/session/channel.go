@@ -32,9 +32,12 @@ const (
 	// channel's file server started with.
 	CloseFilesNarrowed  = "files_narrowed"
 	CodeLoginNotAllowed = "login_not_allowed"
-	CodeKindDisabled    = "kind_disabled"
-	CodeAgentBusy       = "agent_busy"
-	CodeKindUnavailable = "kind_unavailable"
+	// CodeRootLoginNotAllowed: the login is root (uid 0) or a Windows
+	// Administrators member, and the device does not set allow_root_login.
+	CodeRootLoginNotAllowed = "root_login_not_allowed"
+	CodeKindDisabled        = "kind_disabled"
+	CodeAgentBusy           = "agent_busy"
+	CodeKindUnavailable     = "kind_unavailable"
 	// CodeFullDiskAccessRequired: on macOS the session needs Full Disk Access
 	// for Localport (launcher.CodeFullDiskAccessRequired).
 	CodeFullDiskAccessRequired = "full_disk_access_required"
@@ -438,6 +441,8 @@ func refusalReason(err error) string {
 	switch launcher.CodeOf(err) {
 	case launcher.CodeLoginNotEnabled, launcher.CodeAccountUnavailable, launcher.CodeAccountRefused:
 		return CodeLoginNotAllowed
+	case launcher.CodeRootLoginNotAllowed:
+		return CodeRootLoginNotAllowed
 	case launcher.CodeKindNotEnabled, launcher.CodeUnsupportedKind:
 		return CodeKindDisabled
 	case launcher.CodeBusy:

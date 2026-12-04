@@ -66,17 +66,17 @@ func filesServerCommand(token windows.Token, root string, access FilesAccess) (a
 }
 
 // environment is the login's environment block (CreateEnvironmentBlock) with
-// SSH_CLIENT and SSH_CONNECTION for clientAddr and the client's LANG and LC_*
-// variables set over it, as Win32-OpenSSH sets them, as a UTF-16 block ready
-// for CreateProcessAsUser with CREATE_UNICODE_ENVIRONMENT. Names compare
-// case-insensitively, as Windows compares them.
-func environment(token windows.Token, clientAddr string, client map[string]string) ([]uint16, error) {
+// SSH_CLIENT and SSH_CONNECTION for clientAddr, the client's LANG and LC_*,
+// and then extra (the forward server's permit_open) set over it, as
+// Win32-OpenSSH does. Names compare case-insensitively. The result is a UTF-16
+// block for CreateProcessAsUser with CREATE_UNICODE_ENVIRONMENT.
+func environment(token windows.Token, clientAddr string, client map[string]string, extra []string) ([]uint16, error) {
 	var block *uint16
 	if err := windows.CreateEnvironmentBlock(&block, token, false); err != nil {
 		return nil, fmt.Errorf("CreateEnvironmentBlock: %w", err)
 	}
 	defer func() { _ = windows.DestroyEnvironmentBlock(block) }()
-	return mergeEnvironment(environmentStrings(block), launcher.OriginEnv(clientAddr), client), nil
+	return mergeEnvironment(environmentStrings(block), launcher.OriginEnv(clientAddr), client, extra), nil
 }
 
 // environmentStrings splits a NUL-separated, double-NUL-terminated block.
@@ -92,16 +92,20 @@ func environmentStrings(block *uint16) []string {
 	}
 }
 
-// mergeEnvironment sets each origin KEY=VALUE (launcher.OriginEnv), then
-// each client variable, over env and encodes the block.
-func mergeEnvironment(env, origin []string, client map[string]string) []uint16 {
-	vars := make([][2]string, 0, len(origin)+len(client))
+// mergeEnvironment sets origin (launcher.OriginEnv), client and extra over
+// env, in that order, and encodes the block.
+func mergeEnvironment(env, origin []string, client map[string]string, extra []string) []uint16 {
+	vars := make([][2]string, 0, len(origin)+len(client)+len(extra))
 	for _, kv := range origin {
 		k, v, _ := strings.Cut(kv, "=")
 		vars = append(vars, [2]string{k, v})
 	}
 	for _, name := range slices.Sorted(maps.Keys(client)) {
 		vars = append(vars, [2]string{name, client[name]})
+	}
+	for _, kv := range extra {
+		k, v, _ := strings.Cut(kv, "=")
+		vars = append(vars, [2]string{k, v})
 	}
 	for _, nv := range vars {
 		name, value := nv[0], nv[1]

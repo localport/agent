@@ -59,22 +59,30 @@ type HelperRequest struct {
 	// files_root; empty serves the whole file system as the login, with
 	// relative paths starting at the login's home.
 	Root string `json:"root,omitempty"`
-	// FilesDownload and FilesUpload are an sftp session's access
-	// (Request.FilesDownload, Request.FilesUpload).
+	// FilesDownload and FilesUpload are an sftp session's access, as requested.
 	FilesDownload bool `json:"files_download,omitempty"`
 	FilesUpload   bool `json:"files_upload,omitempty"`
 	// SessionAccount runs the session as the session account (the
 	// session_account opt-in): Login is then that account's name, and the
 	// helper uses /bin/sh, since the account's own shell is nologin. Unix only.
 	SessionAccount bool `json:"session_account,omitempty"`
+	// PermitOpen is a forward session's destination policy, the device's
+	// permit_open in canonical form (ports.PermitOpen.Strings); empty is
+	// the default policy.
+	PermitOpen []string `json:"permit_open,omitempty"`
+	// AllowRootLogin is the device's allow_root_login. Without it the helper
+	// refuses (CodeRootLoginNotAllowed) a login of uid 0 or, on Windows, one
+	// whose token holds BUILTIN\Administrators.
+	AllowRootLogin bool `json:"allow_root_login,omitempty"`
 	// ClientAddr is the session client's `ip:port` (Request.ClientAddr),
 	// empty when unknown.
 	ClientAddr string `json:"client_addr,omitempty"`
-	// FullDiskAccess is the launcher's reading for this terminal, exec or sftp
-	// request (macOS), one of the FullDiskAccess states, empty where the
-	// platform has none. Unless granted, a shell starts as its own responsible
-	// process and a files session runs under the privacy guard; a granted
-	// session ends when the grant goes (HelperEnd from the launcher).
+	// FullDiskAccess is the launcher's reading for this terminal, exec, sftp
+	// or forward request (macOS), empty elsewhere. Unless granted, a shell
+	// starts as its own responsible process, a files session runs under the
+	// privacy guard and a forward server refuses unix socket paths the guard
+	// protects. A granted shell or files session ends when the grant goes
+	// (HelperEnd); a forward session does not.
 	FullDiskAccess string `json:"full_disk_access,omitempty"`
 	// Pipe is the session channel pipe the helper opens (Windows).
 	Pipe string `json:"pipe,omitempty"`
@@ -135,7 +143,10 @@ func authorize(load func() (*config.LocalConfig, error), sessionAccount string, 
 		return HelperRequest{}, Refusal(CodeKindNotEnabled)
 	}
 	h := HelperRequest{Kind: req.Kind, Login: req.Login, Cols: req.Cols, Rows: req.Rows, Term: req.Term, Command: req.Command,
-		Env: req.Env, ClientAddr: req.ClientAddr, Pipe: req.Pipe}
+		Env: req.Env, ClientAddr: req.ClientAddr, Pipe: req.Pipe, AllowRootLogin: d.AllowRootLogin}
+	if req.Kind == KindForward {
+		h.PermitOpen = d.PermitOpen.Strings()
+	}
 	if sessionKind(req.Kind) {
 		h.FullDiskAccess = fullDiskAccess
 	}

@@ -112,6 +112,10 @@ the control plane shows them and decides nothing on them.
 - `session_account`: `true` when the device config runs its sessions as the
   session account (`session_account` in `agent.yaml`); `logins` then names
   that account only.
+- `allow_root_login`: `true` when the device config allows sessions to log in
+  as root (uid 0) or, on Windows, as a member of BUILTIN\Administrators
+  (`allow_root_login` in `agent.yaml`). The agent enforces it; absent when
+  false.
 - `full_disk_access`: macOS only. `granted` or `denied` when the session
   launcher holds or lacks Full Disk Access, `unknown` when its check was
   inconclusive. It is the agent's latest launcher reading (start-up probe,
@@ -818,7 +822,9 @@ stream:
    are always served, and each refusal is a file event with result
    `permission_denied`. A shell or exec on an `ssh` connection is not
    restricted by it. A refusal fails the request, writes `localport: <code>` to
-   the channel's stderr (`login_not_allowed`, `kind_disabled`, `agent_busy`,
+   the channel's stderr (`login_not_allowed`, `root_login_not_allowed` for a
+   uid 0 login or, on Windows, a member of Administrators on a device without
+   `allow_root_login`, `kind_disabled`, `agent_busy`,
    `kind_unavailable`, `launcher_unavailable`, `recording_unavailable` for a
    Strict channel whose recording did not open, `full_disk_access_required` on
    macOS, below) and then closes the channel, so a client reads the reason to
@@ -879,7 +885,7 @@ stream:
 
    | Direction | Requests | Platforms |
    | --------- | -------- | --------- |
-   | local | channel `direct-tcpip`, any destination | all |
+   | local | channel `direct-tcpip`, a destination the device's `permit_open` allows (below) | all |
    | local | channel `direct-streamlocal@openssh.com`, an absolute path of at most 104 bytes | Linux, macOS |
    | remote | global `tcpip-forward`, `cancel-tcpip-forward`: bound on `127.0.0.1` (on `::1` when the client names `::1`) whatever address the client names; port 0 answers the bound port; each accepted connection opens a `forwarded-tcpip` channel | all |
    | remote | global `streamlocal-forward@openssh.com`, `cancel-streamlocal-forward@openssh.com`: socket created with mask 0177, an existing path refused; each accepted connection opens a `forwarded-streamlocal@openssh.com` channel | Linux, macOS |
@@ -887,7 +893,30 @@ stream:
    A local forward whose dial fails is refused `connect failed` with the
    helper's code (`connection_refused`, `unreachable`, `permission_denied`,
    `address_in_use`, `path_exists`, `unsupported`, `invalid`, `limit`) as its
-   message. One connection holds at most 32 forward channels (local and
+   message.
+
+   `permit_open` in the device's `agent.yaml` entry (`--permit-open` on `up`
+   and `set`, at most 64 entries) limits `direct-tcpip` destinations. Entries
+   are `host:port`, `host:lo-hi`, `CIDR:port`, `CIDR:lo-hi`, `*:port` and
+   `*:*` (an IPv6 address or CIDR in brackets). The session helper passes
+   them to the networking helper in its environment
+   (`LOCALPORT_PERMIT_OPEN`), never on its command line, which other local
+   accounts can read; a networking helper started without it serves
+   nothing. The networking helper checks
+   every address the destination resolves to, before each connect attempt:
+   an address or CIDR entry matches the address, a host name entry matches
+   the name the client sent, and `*` matches any. Without `permit_open`
+   every destination is allowed except link-local addresses
+   (169.254.0.0/16, fe80::/10, link-local multicast) and the cloud metadata
+   addresses fd00:ec2::254 and 100.100.100.200; with it, only its entries
+   are, and those addresses only through an address or CIDR entry holding
+   them, never through `*` or a host name, so a name that resolves to a
+   metadata address is refused. A refused destination answers the channel
+   `administratively prohibited` with the message `prohibited`, and the
+   helper logs the destination. `direct-streamlocal@openssh.com` paths are
+   not subject to it.
+
+   One connection holds at most 32 forward channels (local and
    forwarded together) and 8 remote listeners; the device's connections
    together hold at most 64 forward channels. Past a limit a channel is
    refused `resource shortage` and a listen is answered false. Session
@@ -1040,7 +1069,13 @@ stream:
      Erect Domain, Attach User, Channel Join, Send Data Request and
      Disconnect Provider Ultimatum; server to client Connect Response
      (first), Attach User Confirm, Channel Join Confirm, Send Data
-     Indication and Disconnect Provider Ultimatum. Fast-path PDUs (action 0,
+     Indication and Disconnect Provider Ultimatum. Every MCS PDU is decoded
+     to its exact aligned-PER size (T.125), and a byte left in the TPKT ends
+     the connection: Erect Domain is two integers of 1 to 4 bytes each,
+     Attach User 1 byte, Channel Join 5 bytes from the attached user's
+     initiator, Disconnect Provider Ultimatum 2 bytes, Attach User Confirm 2
+     bytes or 4 with its initiator, Channel Join Confirm 6 bytes or 8 with its
+     channel id. Fast-path PDUs (action 0,
      no security flags) are framed by their length and forwarded; they
      carry no channel data (2.2.8.1.2, 2.2.9.1.2).
    - Static channels: the Connect Initial's CS_NET (at most 31 channels) may

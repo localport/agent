@@ -117,6 +117,9 @@ func Run(log func(string, ...any)) int {
 	if err := notAgentAccount(a); err != nil {
 		return refuse(launcher.CodeAccountRefused, err)
 	}
+	if a.UID == 0 && !req.AllowRootLogin {
+		return refuse(launcher.CodeRootLoginNotAllowed, fmt.Errorf("%s has uid 0 and the device does not set allow_root_login", a.Name))
+	}
 	shell, filesHome := a.Shell, a.Home
 	if req.SessionAccount {
 		// The session account's shell is nologin and its password locked,
@@ -257,7 +260,7 @@ func Run(log func(string, ...any)) int {
 	if req.Kind == launcher.KindForward {
 		// The forward server takes the channel itself: it passes connected
 		// sockets to the agent as descriptors, so nothing is relayed here.
-		cmd, logDone, err := startForwardServer(channel, plan, req.Login, log)
+		cmd, logDone, err := startForwardServer(channel, plan, req.Login, req.PermitOpen, log)
 		if err != nil {
 			pam.close()
 			return refuse(launcher.CodeSpawnFailed, err)
@@ -284,10 +287,12 @@ func Run(log func(string, ...any)) int {
 }
 
 // startForwardServer starts the forward server as plan's user with channel on
-// its descriptor 3; the server dials and listens as that user and passes
-// each connected socket to the agent over channel. Its stderr is relayed to
-// log until logDone closes, which the caller waits for before cmd.Wait.
-func startForwardServer(channel *os.File, plan spawnPlan, login string, log func(string, ...any)) (cmd *exec.Cmd, logDone <-chan struct{}, err error) {
+// its descriptor 3 and the permit_open entries in its environment, set over
+// any variable of that name in the login's environment; the server
+// dials and listens as that user and passes each connected socket to the
+// agent over channel. Its stderr is relayed to log until logDone closes,
+// which the caller waits for before cmd.Wait.
+func startForwardServer(channel *os.File, plan spawnPlan, login string, permitOpen []string, log func(string, ...any)) (cmd *exec.Cmd, logDone <-chan struct{}, err error) {
 	exe, err := selfExecutable()
 	if err != nil {
 		return nil, nil, err
@@ -295,7 +300,7 @@ func startForwardServer(channel *os.File, plan spawnPlan, login string, log func
 	cmd = &exec.Cmd{
 		Path:        exe,
 		Args:        []string{"localport-session", ForwardServerMode},
-		Env:         plan.env,
+		Env:         forwardServerEnv(plan.env, permitOpen),
 		Dir:         plan.dir,
 		ExtraFiles:  []*os.File{channel},
 		SysProcAttr: &syscall.SysProcAttr{Setsid: true, Credential: plan.cred},

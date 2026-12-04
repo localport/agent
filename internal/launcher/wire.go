@@ -102,6 +102,9 @@ const (
 	// restarts on the new release (the device service's upgrade step, or a
 	// foreground run's re-exec), and a retry then succeeds.
 	CodeBinaryReplaced = "binary_replaced"
+	// CodeRootLoginNotAllowed refuses a root login on a device without
+	// allow_root_login: uid 0, or on Windows a token holding Administrators.
+	CodeRootLoginNotAllowed = "root_login_not_allowed"
 )
 
 // contextNameLen is the length of an admission's name (AdmitRequest): 16

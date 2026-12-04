@@ -17,8 +17,7 @@ import (
 	"github.com/localport/agent/internal/testroot"
 )
 
-// The shell runs a command in the Win32-OpenSSH form, and alone for a login
-// shell.
+// A command runs in the Win32-OpenSSH form; a login shell runs cmd.exe alone.
 func TestCommandLine(t *testing.T) {
 	shell := `C:\Windows\System32\cmd.exe`
 	if got := commandLine(shell, ""); got != `"C:\Windows\System32\cmd.exe"` {
@@ -39,8 +38,8 @@ func TestConsoleHostCommandLine(t *testing.T) {
 	}
 }
 
-// A resize is conhost's ResizeWindow signal: id 8, columns, rows, each a
-// little-endian u16.
+// A resize is conhost's ResizeWindow signal: id 8, columns and rows, each a
+// little-endian u16 (resizeMessage).
 func TestResizeMessage(t *testing.T) {
 	if got := resizeMessage(300, 0x0102); !bytes.Equal(got, []byte{8, 0, 0x2c, 0x01, 0x02, 0x01}) {
 		t.Fatalf("message % x", got)
@@ -59,7 +58,7 @@ func TestStartPipedRunsInTheJob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := mergeEnvironment(os.Environ(), nil, nil)
+	env := mergeEnvironment(os.Environ(), nil, nil, nil)
 	p, err := startPiped(token, shell, commandLine(shell, "ping -n 3 127.0.0.1 >nul"), env, false)
 	if err != nil {
 		testroot.Require(t, "CreateProcessAsUser with this process's token: "+err.Error())
@@ -77,7 +76,7 @@ func TestStartPipedRunsInTheJob(t *testing.T) {
 // are appended otherwise; the block round-trips through environmentStrings.
 func TestMergeEnvironment(t *testing.T) {
 	block := mergeEnvironment([]string{"Path=C:\\Windows", "lang=fr_FR", "USERNAME=alice"}, nil,
-		map[string]string{"LANG": "en_GB.UTF-8", "LC_TIME": "C"})
+		map[string]string{"LANG": "en_GB.UTF-8", "LC_TIME": "C"}, nil)
 	if block[len(block)-1] != 0 || block[len(block)-2] != 0 {
 		t.Fatal("the block is not double-NUL terminated")
 	}
@@ -87,14 +86,19 @@ func TestMergeEnvironment(t *testing.T) {
 		t.Fatalf("environment %q", got)
 	}
 	// The client's origin sets SSH_CLIENT and SSH_CONNECTION.
-	block = mergeEnvironment([]string{"USERNAME=alice"}, launcher.OriginEnv("[2001:db8::7]:5022"), nil)
+	block = mergeEnvironment([]string{"USERNAME=alice"}, launcher.OriginEnv("[2001:db8::7]:5022"), nil, nil)
 	if got := environmentStrings(&block[0]); !slices.Equal(got, []string{"USERNAME=alice",
 		"SSH_CLIENT=2001:db8::7 5022 22", "SSH_CONNECTION=2001:db8::7 5022 127.0.0.1 22"}) {
 		t.Fatalf("environment %q", got)
 	}
 	// Non-ASCII values survive the UTF-16 encoding.
-	block = mergeEnvironment(nil, nil, map[string]string{"LANG": "日本語"})
+	block = mergeEnvironment(nil, nil, map[string]string{"LANG": "日本語"}, nil)
 	if got := environmentStrings(&block[0]); !slices.Equal(got, []string{"LANG=日本語"}) {
+		t.Fatalf("environment %q", got)
+	}
+	// The helper's own entries go last, over a login variable of the name.
+	block = mergeEnvironment([]string{"localport_permit_open=*:*", "USERNAME=alice"}, nil, nil, []string{permitOpenVar([]string{"db.internal:5432", "*:443"})})
+	if got := environmentStrings(&block[0]); !slices.Equal(got, []string{"LOCALPORT_PERMIT_OPEN=db.internal:5432,*:443", "USERNAME=alice"}) {
 		t.Fatalf("environment %q", got)
 	}
 	if strings.ContainsRune(string(utf16.Decode(block)), 0xfffd) {

@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/identity"
+	"github.com/localport/agent/internal/ports"
 	"github.com/localport/agent/internal/sessioncert"
 )
 
@@ -483,6 +485,31 @@ func TestAuthorizeForwardRequests(t *testing.T) {
 		if CodeOf(r.Validate()) != CodeBadRequest {
 			t.Errorf("forward with %s: %v, want bad_request", name, r.Validate())
 		}
+	}
+}
+
+// The helper is told the device's allow_root_login on every request, and
+// its permit_open on a forward request only.
+func TestAuthorizeCarriesSessionPolicy(t *testing.T) {
+	permitted, err := ports.ParsePermitOpenFlag("db.internal:5432,*:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{LoadConfig: testConfig(t, config.LocalDevice{
+		Enable: []config.Capability{config.CapabilityTerminal, config.CapabilityForwarding}, Logins: []string{"pi"},
+		PermitOpen: permitted, AllowRootLogin: true})}
+	fwd := Request{V: Version, Kind: KindForward, Device: terminalRequest("pi").Device, Login: "pi", Context: testContextName}
+	h, err := s.authorize(fwd, "")
+	if err != nil || !h.AllowRootLogin || !slices.Equal(h.PermitOpen, []string{"db.internal:5432", "*:443"}) {
+		t.Fatalf("forward: authorize = %+v, %v", h, err)
+	}
+	h, err = s.authorize(terminalRequest("pi"), "")
+	if err != nil || !h.AllowRootLogin || h.PermitOpen != nil {
+		t.Fatalf("terminal: authorize = %+v, %v; want allow_root_login and no permit_open", h, err)
+	}
+	s = &Server{LoadConfig: testConfig(t, config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal}, Logins: []string{"pi"}})}
+	if h, err := s.authorize(terminalRequest("pi"), ""); err != nil || h.AllowRootLogin {
+		t.Fatalf("default: authorize = %+v, %v; want no allow_root_login", h, err)
 	}
 }
 

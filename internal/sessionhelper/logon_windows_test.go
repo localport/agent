@@ -5,10 +5,13 @@ package sessionhelper
 import (
 	"errors"
 	"os"
+	"os/exec"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows"
 
+	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/testroot"
 )
 
@@ -42,10 +45,81 @@ func TestRootPasswordLogon(t *testing.T) {
 	if !tu.User.Sid.Equals(want) {
 		t.Fatalf("token user %s, want %s", tu.User.Sid, want)
 	}
+	// CI's test account is a standard user.
+	if admin, err := holdsAdministrators(token); err != nil || admin {
+		t.Fatalf("holdsAdministrators(%s) = %v, %v; want false", name, admin, err)
+	}
+	if code, err := rootLoginRefusal(token, name, false); err != nil {
+		t.Fatalf("rootLoginRefusal(%s) = %s, %v; want the standard user admitted", name, code, err)
+	}
 
 	_, err = passwordLogonToken(l, []byte(password+"-wrong"))
 	if !errors.Is(err, errAccount) || !errors.Is(err, windows.ERROR_LOGON_FAILURE) {
 		t.Fatalf("wrong password = %v, want errAccount wrapping ERROR_LOGON_FAILURE", err)
+	}
+}
+
+// holdsAdministrators agrees with whoami on this process's token, whose
+// Administrators SID is enabled when elevated and deny-only when filtered.
+func TestHoldsAdministratorsMatchesWhoami(t *testing.T) {
+	out, err := exec.Command("whoami", "/groups", "/fo", "csv").Output()
+	if err != nil {
+		t.Fatalf("whoami: %v", err)
+	}
+	want := strings.Contains(string(out), `"S-1-5-32-544"`)
+	got, err := holdsAdministrators(windows.GetCurrentProcessToken())
+	if err != nil || got != want {
+		t.Fatalf("holdsAdministrators = %v, %v; whoami lists Administrators: %v", got, err, want)
+	}
+}
+
+// A password logon of LOCALPORT_TEST_ADMIN_LOGIN, a local member of
+// Administrators, gives the token the launcher hands the helper. UAC filters
+// it (Administrators deny-only, not elevated), yet the admission refuses it
+// root_login_not_allowed unless allow_root_login is set.
+func TestRootPasswordLogonOfAnAdministratorNeedsAllowRootLogin(t *testing.T) {
+	name, password := os.Getenv("LOCALPORT_TEST_ADMIN_LOGIN"), os.Getenv("LOCALPORT_TEST_ADMIN_PASSWORD")
+	if name == "" || password == "" {
+		testroot.Require(t, "set LOCALPORT_TEST_ADMIN_LOGIN and LOCALPORT_TEST_ADMIN_PASSWORD to a local Administrators account")
+	}
+	l, err := parseLogin(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := passwordLogonToken(l, []byte(password))
+	if err != nil {
+		t.Fatalf("password logon: %v", err)
+	}
+	defer token.Close()
+	req := launcher.HelperRequest{Kind: launcher.KindExec, Login: name, Command: "exit"}
+	if _, got, code, err := admitLogon(req, token); code != launcher.CodeRootLoginNotAllowed || err == nil || got != 0 {
+		t.Fatalf("an Administrators password logon (elevated %v): token %v, %q, %v; want refused %q", token.IsElevated(), got, code, err, launcher.CodeRootLoginNotAllowed)
+	}
+}
+
+// A session whose inherited logon token holds Administrators (a copy of this
+// elevated process's token; CI runs elevated) is refused
+// root_login_not_allowed without allow_root_login and admitted with it.
+func TestRootAdministratorsTokenNeedsAllowRootLogin(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		testroot.Require(t, "needs an elevated Administrator")
+	}
+	var own, token windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY, &own); err != nil {
+		t.Fatal(err)
+	}
+	defer own.Close()
+	if err := windows.DuplicateTokenEx(own, windows.TOKEN_ALL_ACCESS, nil, windows.SecurityImpersonation, windows.TokenPrimary, &token); err != nil {
+		t.Fatal(err)
+	}
+	defer token.Close()
+	req := launcher.HelperRequest{Kind: launcher.KindExec, Login: "admin", Command: "exit"}
+	if _, got, code, err := admitLogon(req, token); code != launcher.CodeRootLoginNotAllowed || err == nil || got != 0 {
+		t.Fatalf("without allow_root_login: token %v, %q, %v; want refused %q", got, code, err, launcher.CodeRootLoginNotAllowed)
+	}
+	req.AllowRootLogin = true
+	if _, got, code, err := admitLogon(req, token); err != nil || got != token {
+		t.Fatalf("with allow_root_login: token %v, %q, %v; want the inherited token admitted", got, code, err)
 	}
 }
 

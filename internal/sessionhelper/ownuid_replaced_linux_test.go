@@ -42,7 +42,7 @@ func TestOwnUIDFilesServerRunsTheHelpersImage(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "in.txt"), []byte("hello"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s := startOwnUIDFrom(t, bin, launcher.HelperRequest{Kind: launcher.KindSFTP, Login: currentLogin(t).Username, Root: root, FilesDownload: true}, replace)
+	s := startOwnUIDFrom(t, bin, launcher.HelperRequest{Kind: launcher.KindSFTP, Login: currentLogin(t).Username, Root: root, FilesDownload: true, AllowRootLogin: asRoot}, replace)
 	if !s.reply.Started {
 		t.Fatalf("sftp reply %+v; want started", s.reply)
 	}

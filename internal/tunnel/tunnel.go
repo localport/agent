@@ -231,10 +231,11 @@ type Options struct {
 	Capabilities []string
 	Logins       []string
 	Desktop      []string
-	// SessionAuth and SessionAccount are reported on Register for display
-	// only.
+	// SessionAuth, SessionAccount and AllowRootLogin are reported on Register
+	// for display only.
 	SessionAuth    string
 	SessionAccount bool
+	AllowRootLogin bool
 	// FullDiskAccess is reported on Register and by device_report, for
 	// display only; nil reports none.
 	FullDiskAccess *FullDiskAccessState
@@ -1728,10 +1729,8 @@ func jitter(max time.Duration) time.Duration {
 	return time.Duration(int(b[0])) * max / 256
 }
 
-// RegistrationError is returned by Run when the edge refuses the tunnel, or
-// when a device's credential lost its renewed certificate (Code AG001,
-// built locally). Callers can errors.As into it to inspect the limit type
-// and decide whether to retry.
+// RegistrationError is in Run's error when the edge refuses the tunnel, or
+// when a device's credential lost its renewed certificate (local code AG001).
 type RegistrationError struct {
 	// Message and Code are the edge's, sanitized by the proto parsers, or
 	// the local AG001 message and code.
@@ -1791,11 +1790,10 @@ func registrationErrorFrom(ack *proto.RegisterAckPayload) *RegistrationError {
 	}
 }
 
-// dialBudget returns the per-transport dial budget. An explicit configured
-// timeout is used verbatim. The default starts low so transport fallback
-// stays fast on healthy networks, then doubles with consecutive failures
-// (2s to 16s) so slow links (2G, satellite) can still complete a TLS
-// handshake. The winning dialer keeps the widened budget for data dials.
+// dialBudget returns the per-transport dial budget: the configured timeout,
+// else 2 s doubling per consecutive failure up to 16 s, so fallback stays
+// fast on healthy networks and slow links can still finish a TLS handshake.
+// The winning dialer keeps the widened budget for data dials.
 func dialBudget(configured time.Duration, attempt int) time.Duration {
 	if configured != 0 {
 		return configured
@@ -1854,6 +1852,7 @@ func (t *Tunnel) registerPayload(nonce string) *proto.RegisterPayload {
 		Desktop:         t.opts.Desktop,
 		SessionAuth:     t.opts.SessionAuth,
 		SessionAccount:  t.opts.SessionAccount,
+		AllowRootLogin:  t.opts.AllowRootLogin,
 		FullDiskAccess:  fda,
 	}
 }

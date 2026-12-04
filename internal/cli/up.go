@@ -84,7 +84,7 @@ func runUp(version string, args []string) (retErr error) {
 		if joinToken != "" {
 			return errcode.New(errcode.JoinTokenWithConfig)
 		}
-		if err := refuseBesideConfig(fs, *configPath, "enable", "logins", "files-root", "host", "allow-ports", "rdp", "vnc", "api", "wait", "foreground"); err != nil {
+		if err := refuseBesideConfig(fs, *configPath, "enable", "logins", "files-root", "host", "allow-ports", "permit-open", "allow-root-login", "rdp", "vnc", "api", "wait", "foreground"); err != nil {
 			return err
 		}
 		return runConfigFile(version, *configPath, *noUI, *noMux, *noInspect, *logRequests)
@@ -715,6 +715,12 @@ func printDeviceSettings(d config.LocalDevice) {
 	if d.FilesRoot != "" {
 		fmt.Fprintf(os.Stderr, "  files root %s\n", d.FilesRoot)
 	}
+	if slices.Contains(d.Enable, config.CapabilityForwarding) {
+		fmt.Fprintf(os.Stderr, "  forwards   %s\n", or(d.PermitOpen.String(), "any but link-local and cloud metadata addresses"))
+	}
+	if d.AllowRootLogin {
+		fmt.Fprintf(os.Stderr, "  root login allowed\n")
+	}
 	if d.RDP != "" {
 		fmt.Fprintf(os.Stderr, "  rdp        %s\n", d.RDP)
 	}
@@ -743,7 +749,7 @@ func prepareDevice(fs *flag.FlagSet, flags *deviceFlags, who invoker) (config.Lo
 	if err == nil {
 		err = d.ValidateSettings()
 	}
-	if errors.Is(err, config.ErrLoginsWithoutSession) || errors.Is(err, config.ErrDesktopWithoutTarget) || errors.Is(err, errNoDefaultLogin) {
+	if errors.Is(err, config.ErrLoginsWithoutSession) || errors.Is(err, config.ErrDesktopWithoutTarget) || errors.Is(err, errNoDefaultLogin) || errors.Is(err, config.ErrRootLoginNotAllowed) {
 		return d, errcode.WithRemedy(err, "before enrolment these flags are checked without the device's stored settings: re-enrol without them, then change them with localport set")
 	}
 	if err != nil {
@@ -808,7 +814,8 @@ func resumesDevices(args []string) bool {
 func usageUp(fs *flag.FlagSet) {
 	fmt.Fprintf(os.Stderr, `Usage: localport up <join-token> [--enable terminal,files,desktop] [--logins a,b]
                     [--files-root DIR] [--rdp[=HOST:PORT]] [--vnc[=HOST:PORT]]
-                    [--host HOST] [--allow-ports LIST] [--foreground]
+                    [--host HOST] [--allow-ports LIST] [--permit-open LIST]
+                    [--allow-root-login] [--foreground]
        localport up --config localport.yaml
        %[1]s up [<device> | --all]%[2]s
 

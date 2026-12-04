@@ -6,16 +6,58 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/localport/agent/internal/launcher"
+	"github.com/localport/agent/internal/ports"
 )
 
 // ForwardServerMode is the argument that runs the forward server: one SSH
 // connection's networking helper, started by the helper as the login.
 const ForwardServerMode = "forward-server"
+
+// PermitOpenEnvVar carries a forward server's permit_open entries from the
+// helper, comma-separated in canonical form; empty is the default policy.
+// The environment, unlike the command line, is readable only by the server's
+// own user and administrators.
+const PermitOpenEnvVar = "LOCALPORT_PERMIT_OPEN"
+
+// permitOpenVar is the PermitOpenEnvVar entry for permitOpen.
+func permitOpenVar(permitOpen []string) string {
+	return PermitOpenEnvVar + "=" + strings.Join(permitOpen, ",")
+}
+
+// forwardServerEnv is a copy of env with PermitOpenEnvVar set to permitOpen,
+// without any other entry of that name.
+func forwardServerEnv(env, permitOpen []string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if name, _, _ := strings.Cut(kv, "="); !strings.EqualFold(name, PermitOpenEnvVar) {
+			out = append(out, kv)
+		}
+	}
+	return append(out, permitOpenVar(permitOpen))
+}
+
+// forwardServerPolicy is the policy the helper gave this forward server in
+// PermitOpenEnvVar. The server takes no arguments, and an absent variable is
+// refused, so a server started without the helper's policy serves nothing.
+func forwardServerPolicy(args []string) (ports.PermitOpen, error) {
+	if len(args) != 0 {
+		return nil, fmt.Errorf("the forward server takes no arguments, got %d", len(args))
+	}
+	v, ok := os.LookupEnv(PermitOpenEnvVar)
+	if !ok {
+		return nil, fmt.Errorf("started without %s", PermitOpenEnvVar)
+	}
+	return ports.ParsePermitOpenFlag(v)
+}
 
 const (
 	// maxForwardListeners bounds the remote listeners of one connection.
@@ -40,20 +82,19 @@ type forwardPeer interface {
 	// a close of no listener (Windows streams), an ack or a close of no
 	// listener (Linux and macOS); an error ends the server.
 	deliver(m launcher.FwdMsg) error
-	// conns is the number of forwards the peer carries: Windows streams, or
-	// passed sockets not yet acked. The server's dial and accept limits
-	// count it.
+	// conns is the number of forwards the peer carries (Windows streams, or
+	// passed sockets not yet acked); the dial and accept limits count it.
 	conns() int
-	// closeAll ends every carried forward; a forward sent after it is ended
-	// at once.
+	// closeAll ends every carried forward and any forward sent after it.
 	closeAll()
 }
 
 // forwardServer is the state of ServeForwards.
 type forwardServer struct {
-	peer forwardPeer
-	log  func(string, ...any)
-	ctx  context.Context
+	peer   forwardPeer
+	policy ports.PermitOpen
+	log    func(string, ...any)
+	ctx    context.Context
 
 	mu          sync.Mutex
 	lastAgentID uint32
@@ -69,10 +110,10 @@ type forwardServer struct {
 // ServeForwards serves the agent's dial, listen and close requests on peer
 // until the channel ends or a message fails decoding. Every listener closes
 // (removing its socket file) and every dial in progress is cancelled before
-// it returns.
-func ServeForwards(peer forwardPeer, log func(string, ...any)) error {
+// it returns. policy limits the destinations of tcp dials (permit_open).
+func ServeForwards(peer forwardPeer, policy ports.PermitOpen, log func(string, ...any)) error {
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &forwardServer{peer: peer, log: log, ctx: ctx, nextAccepted: 1, listeners: map[uint32]net.Listener{}}
+	s := &forwardServer{peer: peer, policy: policy, log: log, ctx: ctx, nextAccepted: 1, listeners: map[uint32]net.Listener{}}
 	var wg sync.WaitGroup
 	defer func() {
 		cancel()
@@ -162,6 +203,9 @@ func (s *forwardServer) dial(m launcher.FwdMsg) {
 		return
 	}
 	d := net.Dialer{Timeout: forwardDialTimeout}
+	if network == "tcp" {
+		d.Control = func(_, address string, _ syscall.RawConn) error { return s.permit(m.Host, address) }
+	}
 	conn, err := d.DialContext(s.ctx, network, addr)
 	if err != nil {
 		s.log("forward: dial %s %q: %v", network, addr, err)
@@ -250,9 +294,24 @@ func (s *forwardServer) accept(id uint32, ln net.Listener) {
 	}
 }
 
+// errNotPermitted is a dial address the device's permit_open refuses.
+var errNotPermitted = errors.New("the device's permit_open does not allow this destination")
+
+// permit checks one resolved address of a dial to host against the policy,
+// before the connect.
+func (s *forwardServer) permit(host, address string) error {
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil || !s.policy.Allows(host, ap.Addr(), ap.Port()) {
+		return errNotPermitted
+	}
+	return nil
+}
+
 // dialErrorCode maps a dial failure to its refusal code.
 func dialErrorCode(err error) byte {
 	switch {
+	case errors.Is(err, errNotPermitted):
+		return launcher.FwdCodeProhibited
 	case errConnRefused(err):
 		return launcher.FwdCodeConnectionRefused
 	case errPermission(err):

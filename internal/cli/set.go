@@ -146,7 +146,8 @@ func lookupDevice(file config.LocalConfigFile, name string) (identity.Ref, error
 var runPinsChild = runAsAgentAccount
 
 // resetPins resets the pins of kinds for ref: as root on the system layout
-// in the set-pins agent child, which owns the store, otherwise in process.
+// in the set-pins agent child, which owns the agent state directory,
+// otherwise in process.
 func resetPins(file config.LocalConfigFile, who invoker, ref identity.Ref, kinds []string) error {
 	if needsAgentChild(file) {
 		return runPinsChild(append([]string{"set-pins", ref.String()}, kinds...), nil, os.Stdout)
@@ -212,6 +213,7 @@ func findDevice(devices []config.LocalDevice, name string) (int, error) {
 func usageSet(fs *flag.FlagSet) {
 	fmt.Fprint(os.Stderr, `Usage: localport set <device> [--enable LIST] [--logins LIST] [--files-root DIR]
                      [--rdp[=HOST:PORT]] [--vnc[=HOST:PORT]] [--host HOST] [--allow-ports LIST]
+                     [--permit-open LIST] [--allow-root-login[=false]]
                      [--rdp-reset-pin] [--vnc-reset-pin]
 
   Change what an enrolled device allows, in the local config. <device> is its

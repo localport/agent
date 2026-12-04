@@ -157,8 +157,9 @@ func (who invoker) defaultLogin() (string, error) {
 
 // deviceFlags are the capability flags `up` and `set` share.
 type deviceFlags struct {
-	enable, logins, passwordLogins, filesRoot, host, allowPorts *string
-	rdp, vnc                                                    string
+	enable, logins, passwordLogins, filesRoot, host, allowPorts, permitOpen *string
+	allowRootLogin                                                          *bool
+	rdp, vnc                                                                string
 }
 
 func addDeviceFlags(fs *flag.FlagSet) *deviceFlags {
@@ -170,6 +171,10 @@ func addDeviceFlags(fs *flag.FlagSet) *deviceFlags {
 		filesRoot:  fs.String("files-root", "", "top of the tree a files session sees (absolute, existing directory)"),
 		host:       fs.String("host", "", "where port traffic goes, for a device serving another machine (default: this machine)"),
 		allowPorts: fs.String("allow-ports", "", "limit which ports this device serves, e.g. 502,80,8000-8100"),
+		permitOpen: fs.String("permit-open", "",
+			"destinations local forwarding may reach (comma-separated host:port, CIDR:lo-hi, *:port or *:*; default: all but link-local and cloud metadata addresses)"),
+		allowRootLogin: fs.Bool("allow-root-login", false,
+			"let sessions log on as root (uid 0) or, on Windows, as a member of Administrators; --allow-root-login=false removes it"),
 	}
 	fs.Var(desktopFlag{target: &f.rdp, def: config.DefaultRDPTarget}, "rdp",
 		"RDP target for desktop sessions, --rdp or --rdp=HOST:PORT (default "+config.DefaultRDPTarget+"), --rdp=false removes it")
@@ -208,6 +213,16 @@ func (f *deviceFlags) apply(fs *flag.FlagSet, d *config.LocalDevice, who invoker
 			return errcode.InvalidArgf("--allow-ports: %w", err)
 		}
 		d.AllowPorts = allowed
+	}
+	if given["permit-open"] {
+		permitted, err := ports.ParsePermitOpenFlag(*f.permitOpen)
+		if err != nil {
+			return errcode.InvalidArgf("--permit-open: %w", err)
+		}
+		d.PermitOpen = permitted
+	}
+	if given["allow-root-login"] {
+		d.AllowRootLogin = *f.allowRootLogin
 	}
 	if given["files-root"] {
 		d.FilesRoot = strings.TrimSpace(*f.filesRoot)

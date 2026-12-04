@@ -15,7 +15,7 @@ import (
 	"github.com/localport/agent/internal/launcher"
 )
 
-// unixForwardSupported: Windows serves TCP forwards only.
+// unixForwardSupported is false: Windows serves TCP forwards only.
 const unixForwardSupported = false
 
 // forwardServerCommand is the forward server's command line: this binary in
@@ -29,11 +29,16 @@ func forwardServerCommand() (app, cmdLine string, err error) {
 
 // RunForwardServer is `localport-session forward-server`: it serves the
 // forward messages on standard input and output, which the helper relays to
-// the agent's session pipe, until standard input ends.
-func RunForwardServer(log func(string, ...any)) error {
+// the agent's session pipe, until standard input ends, dialing only what the
+// permit_open entries in PermitOpenEnvVar allow.
+func RunForwardServer(args []string, log func(string, ...any)) error {
+	policy, err := forwardServerPolicy(args)
+	if err != nil {
+		return err
+	}
 	p := &pipeForwardPeer{in: os.Stdin, out: os.Stdout}
 	p.mux = launcher.NewForwardMux(p.write)
-	return ServeForwards(p, log)
+	return ServeForwards(p, policy, log)
 }
 
 // pipeForwardPeer carries each forward as a launcher.ForwardStream: no

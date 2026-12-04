@@ -214,9 +214,11 @@ jobs:
         run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootPAMServices$' ./internal/service
       - run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_LOGIN=lptest LOCALPORT_TEST_SESSION_ACCOUNT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 make test-root
 
-  # The helper's password logon (LogonUser) for a real local account, created
-  # with a generated password. The full helper needs SYSTEM, which a runner
-  # step does not have.
+  # The helper's password logon (LogonUser) for real local accounts, a
+  # standard user and a member of Administrators, created with generated
+  # passwords, and the helper's allow_root_login admission on the
+  # Administrators and the elevated runner tokens. The full helper needs
+  # SYSTEM, which a runner step does not have.
   test-windows-logon:
     name: Password logon (windows-2025)
     runs-on: windows-2025
@@ -239,10 +241,17 @@ jobs:
           Write-Output "::add-mask::$pw"
           New-LocalUser -Name lptest -Password (ConvertTo-SecureString $pw -AsPlainText -Force) -PasswordNeverExpires | Out-Null
           "LOCALPORT_TEST_PASSWORD=$pw" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      - run: go test -count=1 -v -run '^TestRootPasswordLogon$' ./internal/sessionhelper/
+          [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+          $apw = [Convert]::ToBase64String($bytes) + 'aA1!'
+          Write-Output "::add-mask::$apw"
+          New-LocalUser -Name lptestadmin -Password (ConvertTo-SecureString $apw -AsPlainText -Force) -PasswordNeverExpires | Out-Null
+          Add-LocalGroupMember -SID 'S-1-5-32-544' -Member lptestadmin
+          "LOCALPORT_TEST_ADMIN_PASSWORD=$apw" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - run: go test -count=1 -v -run '^(TestRootPasswordLogon|TestRootPasswordLogonOfAnAdministratorNeedsAllowRootLogin|TestRootAdministratorsTokenNeedsAllowRootLogin)$' ./internal/sessionhelper/
         env:
           GOTOOLCHAIN: local
           LOCALPORT_TEST_LOGIN: lptest
+          LOCALPORT_TEST_ADMIN_LOGIN: lptestadmin
           LOCALPORT_REQUIRE_ROOT_TESTS: "1"
 
   selinux:

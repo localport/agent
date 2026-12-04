@@ -10,9 +10,10 @@ import (
 	"syscall"
 
 	"github.com/localport/agent/internal/launcher"
+	"github.com/localport/agent/internal/ports"
 )
 
-// unixForwardSupported: unix socket forwards are served on Linux and macOS.
+// unixForwardSupported is true: Linux and macOS serve unix socket forwards.
 const unixForwardSupported = true
 
 // forwardSocketMask is the forward server's umask: a remote unix socket
@@ -20,8 +21,13 @@ const unixForwardSupported = true
 const forwardSocketMask = 0o177
 
 // RunForwardServer is `localport-session forward-server`: it serves the
-// forward channel on descriptor 3 until the agent closes it.
-func RunForwardServer(log func(string, ...any)) error {
+// forward channel on descriptor 3 until the agent closes it, dialing only
+// what the permit_open entries in PermitOpenEnvVar allow.
+func RunForwardServer(args []string, log func(string, ...any)) error {
+	policy, err := forwardServerPolicy(args)
+	if err != nil {
+		return err
+	}
 	syscall.Umask(forwardSocketMask)
 	f := os.NewFile(3, "forward-channel")
 	if f == nil {
@@ -38,13 +44,13 @@ func RunForwardServer(log func(string, ...any)) error {
 		return errors.New("the forward channel is not a unix socket")
 	}
 	defer uc.Close()
-	return ServeForwardSocket(uc, log)
+	return ServeForwardSocket(uc, policy, log)
 }
 
 // ServeForwardSocket serves a forward channel socket as the current user;
 // the agent's end is a launcher.ForwardClient.
-func ServeForwardSocket(uc *net.UnixConn, log func(string, ...any)) error {
-	return ServeForwards(&unixForwardPeer{conn: uc}, log)
+func ServeForwardSocket(uc *net.UnixConn, policy ports.PermitOpen, log func(string, ...any)) error {
+	return ServeForwards(&unixForwardPeer{conn: uc}, policy, log)
 }
 
 // unixForwardPeer passes each connected socket to the agent as a descriptor;

@@ -59,12 +59,10 @@ func main() {
 	if os.Args[1] == sessionhelper.ShellExecMode {
 		os.Exit(sessionhelper.ShellExecMain(os.Args[2:]))
 	}
-	// The forward server runs as the login; the forward channel is descriptor 3.
+	// The forward server runs as the login; the forward channel is descriptor
+	// 3 and the permit_open entries are in sessionhelper.PermitOpenEnvVar.
 	if os.Args[1] == sessionhelper.ForwardServerMode {
-		if len(os.Args) != 2 {
-			os.Exit(2)
-		}
-		if err := sessionhelper.RunForwardServer(logger.Printf); err != nil {
+		if err := sessionhelper.RunForwardServer(os.Args[2:], logger.Printf); err != nil {
 			logger.Printf("localport-session: forward: %v", err)
 			os.Exit(1)
 		}

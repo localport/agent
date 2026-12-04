@@ -182,6 +182,14 @@ func testRootHostModeSession(t *testing.T, build string) {
 		startAs(t, launcher.HelperRequest{Kind: launcher.KindTerminal, Login: login, Cols: 80, Rows: 24, Term: "xterm"}, u.Uid, false)
 	})
 
+	// Without allow_root_login the host's root account is refused.
+	t.Run("root without allow_root_login", func(t *testing.T) {
+		_, reply := startAs(t, launcher.HelperRequest{Kind: launcher.KindTerminal, Login: "root", Cols: 80, Rows: 24, Term: "xterm"}, agentUID, false)
+		if reply.Refused != launcher.CodeRootLoginNotAllowed {
+			t.Fatalf("refusal %q, want %q", reply.Refused, launcher.CodeRootLoginNotAllowed)
+		}
+	})
+
 	t.Run("terminal", func(t *testing.T) {
 		channel, _ := start(t, launcher.HelperRequest{Kind: launcher.KindTerminal, Login: login, Cols: 80, Rows: 24, Term: "xterm"})
 		script := `echo WHO=$(id -un) END; if test -e ` + container + `/build; then echo VIEW=container; else echo VIEW=host; fi; exit 3` + "\n"

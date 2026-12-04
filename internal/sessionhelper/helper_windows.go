@@ -1,16 +1,16 @@
 //go:build windows
 
-// Package sessionhelper is `localport-session helper`: one SYSTEM process
-// per session that the launcher starts with its control channel on standard
-// input and output. It opens the agent's session channel pipe, logs the
-// login on (S4U, or LogonUser when the request carries a password), loads
-// the login's profile, and starts cmd.exe as the login with the login's
-// environment and the client's LANG and LC_* (exec_windows.go): a terminal,
-// or an exec with a terminal, under a headless console host run as the
-// login; an exec without one on pipes. Every process it starts is suspended,
-// put in a kill-on-close job, then resumed (spawnInJob). It relays the
-// session over the channel's frames. Every process of the session ends when
-// the job closes.
+// Package sessionhelper is `localport-session helper`: one SYSTEM process per
+// session, started by the launcher with its control channel on standard input
+// and output. It opens the agent's session channel pipe, takes the login's
+// token (the inherited password logon token the request names, else an S4U
+// logon of its own), loads the login's profile, and starts cmd.exe as the
+// login with the login's environment and the client's LANG and LC_*
+// (exec_windows.go). A terminal, or an exec with a terminal, runs under a
+// headless console host as the login; an exec without one runs on pipes. Every
+// process it starts is suspended, put in a kill-on-close job and resumed
+// (spawnInJob), so all of them end when the job closes. It relays the session
+// over the channel.
 package sessionhelper
 
 import (
@@ -47,10 +47,9 @@ func Run(log func(string, ...any)) int {
 		return 1
 	}
 	// The helper owns the inherited logon token from here, on every path.
-	var token windows.Token
-	if req.Token != 0 {
-		token = windows.Token(req.Token)
-		defer token.Close()
+	inherited := windows.Token(req.Token)
+	if inherited != 0 {
+		defer inherited.Close()
 	}
 	refuse := func(code string, err error) int {
 		log("sessionhelper: %s for %q: %v", code, req.Login, err)
@@ -75,17 +74,11 @@ func Run(log func(string, ...any)) int {
 	}
 	defer channel.Close()
 
-	l, err := parseLogin(req.Login)
+	l, token, code, err := admitLogon(req, inherited)
 	if err != nil {
-		return refuse(launcher.CodeAccountUnavailable, err)
+		return refuse(code, err)
 	}
-	if token == 0 {
-		if token, err = s4uLogonToken(l); err != nil {
-			if errors.Is(err, errAccount) {
-				return refuse(launcher.CodeAccountRefused, err)
-			}
-			return refuse(launcher.CodeInternal, err)
-		}
+	if token != inherited {
 		defer token.Close()
 	}
 	// A first logon or a roaming profile can take minutes to load: the
@@ -103,7 +96,11 @@ func Run(log func(string, ...any)) int {
 	if err != nil {
 		return refuse(launcher.CodeSpawnFailed, err)
 	}
-	env, err := environment(token, req.ClientAddr, req.Env)
+	var extra []string
+	if req.Kind == launcher.KindForward {
+		extra = []string{permitOpenVar(req.PermitOpen)}
+	}
+	env, err := environment(token, req.ClientAddr, req.Env, extra)
 	if err != nil {
 		return refuse(launcher.CodeSpawnFailed, err)
 	}

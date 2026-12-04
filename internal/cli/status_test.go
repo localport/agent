@@ -27,7 +27,7 @@ func TestStatusPrintsServiceAndDevices(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		launcher = "launcher   session logon state: see the device in the dashboard"
 	}
-	for _, want := range []string{"running, pid 42", "config     " + file.Path, "device     " + deviceRef("factory.gw-01").String(), "session_account false", launcher} {
+	for _, want := range []string{"running, pid 42", "config     " + file.Path, "device     " + deviceRef("factory.gw-01").String(), "session_account false", "allow_root_login false", launcher} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("status output lacks %q:\n%s", want, out.String())
 		}
