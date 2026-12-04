@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 
@@ -41,14 +42,36 @@ type Server struct {
 	slots   chan struct{}
 	status  statusRelay
 	monitor *monitorService
-	// clientSID is pipeClientSID; tests replace it.
-	clientSID func(*os.File) (*windows.SID, error)
+	// clientSID and statusClient, when set, replace pipeClientSID and statusPipeClient.
+	clientSID    func(*os.File) (*windows.SID, error)
+	statusClient func(*os.File) (pipeClient, error)
 }
 
-// ServeStatus serves the status document on ln, the status pipe, until ctx
-// ends. The pipe's DACL admits only SYSTEM and elevated Administrators; the
-// launcher reads nothing from a reader, so it does not impersonate one.
+// ServeStatus serves the status pipe ln until ctx ends, then closes the
+// publisher's connection and returns once every connection has finished.
+// A client whose pipe token is SYSTEM, an enabled Administrators member or the
+// device service (AgentSID) may read the reply with the facts, or publish;
+// anyone else is closed without a byte. The pipe's DACL admits the same set,
+// and this check holds if it is ever wider. Facts are taken at start and after
+// each RefreshProbe run, never by a read.
 func (s *Server) ServeStatus(ctx context.Context, ln *PipeListener) error {
+	ctx, cancel := context.WithCancel(ctx)
+	var conns sync.WaitGroup
+	facts := make(chan struct{})
+	if s.status.ticker == nil {
+		// Probe reports what RefreshProbe last checked; a tick of keepFacts's
+		// own would stamp that state with a later time than its check.
+		s.status.ticker = noTicks
+	}
+	go func() {
+		defer close(facts)
+		s.status.keepFacts(ctx, s.Probe)
+	}()
+	defer func() {
+		cancel()
+		conns.Wait()
+		<-facts
+	}()
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	defer stop()
 	var delay time.Duration
@@ -58,11 +81,11 @@ func (s *Server) ServeStatus(ctx context.Context, ln *PipeListener) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			return fmt.Errorf("launcher: accept a status reader: %w", err)
+			return fmt.Errorf("launcher: accept a status client: %w", err)
 		}
 		if err != nil {
 			delay = min(max(2*delay, 5*time.Millisecond), time.Second)
-			s.Log("launcher: accept a status reader: %v; retrying in %v", err, delay)
+			s.Log("launcher: accept a status client: %v; retrying in %v", err, delay)
 			select {
 			case <-time.After(delay):
 			case <-ctx.Done():
@@ -75,14 +98,82 @@ func (s *Server) ServeStatus(ctx context.Context, ln *PipeListener) error {
 			_ = conn.Close()
 			continue
 		}
-		go func() {
-			defer s.status.leaveReader()
-			defer conn.Close()
-			if err := s.status.writeTo(conn); err != nil {
-				s.Log("launcher: write the status document: %v", err)
-			}
-		}()
+		conns.Go(func() { s.serveStatusConn(ctx, conn) })
 	}
+}
+
+func noTicks(time.Duration) (<-chan time.Time, func()) { return nil, func() {} }
+
+// RefreshProbe runs refresh, which rechecks the state Probe reports (the S4U
+// check, which can block for seconds), at once and every FactsRefresh until
+// ctx ends. After each run ServeStatus takes its facts, so they carry the time
+// of that check; Probe stays a cheap read for the session pipe.
+func (s *Server) RefreshProbe(ctx context.Context, refresh func()) {
+	t := time.NewTicker(FactsRefresh)
+	defer t.Stop()
+	for {
+		refresh()
+		s.status.markStale()
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// serveStatusConn identifies one status pipe client, reads its operation
+// within requestTimeout and serves it. conn holds a reader slot until it is
+// known to be the publisher, which then holds the publisher slot instead.
+func (s *Server) serveStatusConn(ctx context.Context, conn *os.File) {
+	defer conn.Close()
+	reader := true
+	defer func() {
+		if reader {
+			s.status.leaveReader()
+		}
+	}()
+	identify := s.statusClient
+	if identify == nil {
+		identify = statusPipeClient
+	}
+	client, err := identify(conn)
+	if err != nil {
+		s.Log("launcher: status pipe client: %v", err)
+		return
+	}
+	if !s.statusPrivileged(client) {
+		s.Log("launcher: refused a status client %s: not SYSTEM, an Administrator or the device service", client.sid)
+		return
+	}
+	var op [1]byte
+	err = readWithin(conn, requestTimeout, func() error {
+		_, err := io.ReadFull(conn, op[:])
+		return err
+	})
+	if err != nil {
+		return
+	}
+	switch op[0] {
+	case statusOpRead:
+		if err := s.status.writeTo(conn, true); err != nil {
+			s.Log("launcher: write the status reply: %v", err)
+		}
+	case statusOpPublish:
+		reader = false
+		s.status.leaveReader()
+		stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		defer stop()
+		s.publish(conn)
+	default:
+		s.Log("launcher: refused status operation %#x from %s", op[0], client.sid)
+	}
+}
+
+// statusPrivileged reports whether c may read the facts and publish: SYSTEM,
+// a member of Administrators or the device service.
+func (s *Server) statusPrivileged(c pipeClient) bool {
+	return c.admin || c.sid.IsWellKnown(windows.WinLocalSystemSid) || c.sid.Equals(s.AgentSID)
 }
 
 // publish takes the publisher slot for conn, the device service's KindStatus
@@ -199,7 +290,8 @@ func (s *Server) handle(ctx context.Context, conn *os.File) {
 		return
 	}
 	if req.Kind == KindStatus {
-		s.publish(conn)
+		// Status is published on the status pipe (statusOpPublish).
+		s.refuse(conn, CodeUnsupportedKind)
 		return
 	}
 	if req.Kind == KindMonitor {

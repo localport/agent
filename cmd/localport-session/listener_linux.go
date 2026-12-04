@@ -5,13 +5,8 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"net"
 	"os"
-	"path/filepath"
-	"syscall"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/localport/agent/internal/launcher"
 )
@@ -70,45 +65,4 @@ func passedListener(fd int, name string) (*net.UnixListener, error) {
 		return nil, fmt.Errorf("the socket systemd passed (%s) is not a Unix socket", name)
 	}
 	return ul, nil
-}
-
-func bindSocket(path string, gid uint32) (*net.UnixListener, error) {
-	dir := filepath.Dir(path)
-	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
-		return nil, err
-	}
-	fi, err := os.Lstat(dir)
-	if err != nil {
-		return nil, err
-	}
-	st := fi.Sys().(*syscall.Stat_t)
-	if !fi.IsDir() || st.Uid != 0 {
-		return nil, fmt.Errorf("%s is not a root-owned directory", dir)
-	}
-	if err := os.Chown(dir, 0, 0); err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(dir, 0o755); err != nil {
-		return nil, err
-	}
-	// Only the launcher binds here; a leftover socket is from its last run.
-	if fi, err := os.Lstat(path); err == nil {
-		if fi.Mode()&fs.ModeSocket == 0 {
-			return nil, fmt.Errorf("%s exists and is not a socket", path)
-		}
-		if err := os.Remove(path); err != nil {
-			return nil, err
-		}
-	}
-	old := unix.Umask(0o117)
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
-	unix.Umask(old)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Chown(path, 0, int(gid)); err != nil {
-		ln.Close()
-		return nil, err
-	}
-	return ln, nil
 }

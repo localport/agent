@@ -161,12 +161,22 @@ func TestBoardNeverBlocksOnAStalledLauncher(t *testing.T) {
 func TestReadReportsNoDocument(t *testing.T) {
 	prev := readStatus
 	t.Cleanup(func() { readStatus = prev })
-	readStatus = func(context.Context) ([]byte, error) { return nil, nil }
+	readStatus = func(context.Context) (launcher.StatusReply, error) { return launcher.StatusReply{}, nil }
 	if _, err := Read(context.Background()); !errors.Is(err, ErrNoDocument) {
 		t.Fatalf("Read of an empty answer = %v, want ErrNoDocument", err)
 	}
-	readStatus = func(context.Context) ([]byte, error) { return []byte(`{"version":1,"pid":1,"devices":[],"x":1}`), nil }
-	if _, err := Read(context.Background()); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("Read of an unknown field = %v, want ErrInvalid", err)
+	facts := &launcher.StatusFacts{Probe: launcher.Probe{PAM: true}, CheckedAt: time.Now()}
+	readStatus = func(context.Context) (launcher.StatusReply, error) { return launcher.StatusReply{Facts: facts}, nil }
+	if _, err := Read(context.Background()); !errors.Is(err, ErrNoDocument) {
+		t.Fatalf("Read of facts without a document = %v, want ErrNoDocument", err)
+	}
+	if reply, err := ReadReply(context.Background()); err != nil || reply.Facts != facts || reply.Document != nil {
+		t.Fatalf("ReadReply of facts without a document = %+v, %v; want the facts only", reply, err)
+	}
+	readStatus = func(context.Context) (launcher.StatusReply, error) {
+		return launcher.StatusReply{Facts: facts, Document: []byte(`{"version":1,"pid":1,"devices":[],"x":1}`)}, nil
+	}
+	if reply, err := ReadReply(context.Background()); !errors.Is(err, ErrInvalid) || reply.Facts != facts {
+		t.Fatalf("ReadReply of an unknown field = %+v, %v; want ErrInvalid beside the facts", reply, err)
 	}
 }

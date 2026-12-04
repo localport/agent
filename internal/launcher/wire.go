@@ -55,14 +55,21 @@ const (
 	// KindForward starts one connection's networking helper: the forward server,
 	// run as the login, dials and listens for its port forwards (forwardwire.go).
 	KindForward = "forward"
-	// KindStatus opens the device service's status publication: after the
-	// launcher answers Publishing, the connection carries status frames
-	// (status.go) until it closes. It takes no helper slot.
+	// KindStatus opens the status publication of the process serving the
+	// devices (the device service, or a root foreground run's agent child):
+	// after the launcher answers Publishing, the connection carries status
+	// frames (status.go) until it closes. It takes no helper slot. Over a
+	// broker connection only a per-run launcher with Server.BrokerStatus
+	// takes it; another refuses CodeStatusElsewhere.
 	KindStatus = "status"
 	// KindConnect asks a per-run launcher's broker (Server.ServeBroker) for a
 	// fresh launcher connection, answered Connected with its agent end
 	// attached. Validate refuses it: no launcher socket takes it.
 	KindConnect = "connect"
+	// KindAck is the child's receipt of a descriptor a broker answer carried:
+	// the launcher keeps its copy of that descriptor until the receipt.
+	// Validate refuses it.
+	KindAck = "ack"
 )
 
 // Refusal codes. The agent maps each to a session error code.
@@ -105,6 +112,10 @@ const (
 	// CodeRootLoginNotAllowed refuses a root login on a device without
 	// allow_root_login: uid 0, or on Windows a token holding Administrators.
 	CodeRootLoginNotAllowed = "root_login_not_allowed"
+	// CodeStatusElsewhere refuses a brokered KindStatus when the run's
+	// launcher serves no status endpoint because a launcher is installed,
+	// which owns StatusSocketPath; the publisher goes there instead.
+	CodeStatusElsewhere = "status_elsewhere"
 )
 
 // contextNameLen is the length of an admission's name (AdmitRequest): 16

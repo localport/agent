@@ -61,7 +61,8 @@ func TestRootStatusConnectionReachesTheAgentAccount(t *testing.T) {
 			if err != nil {
 				return
 			}
-			_, _ = conn.Write([]byte("document"))
+			reply, _ := encodeStatusReply(nil, []byte("document"))
+			_, _ = conn.Write(reply)
 			conn.Close()
 		}
 	}()
@@ -139,13 +140,13 @@ func TestRootStatusHelper(t *testing.T) {
 		t.Skip("started by TestRootStatusConnectionReachesTheAgentAccount")
 	}
 	statusSocket = os.Getenv(statusPathEnv)
-	var raw []byte
+	var reply StatusReply
 	var err error
 	switch mode {
 	case "dial":
-		raw, err = ReadStatus(ctx(t))
+		reply, err = ReadStatus(ctx(t))
 	case "fd":
-		raw, err = ReadStatusFrom(os.NewFile(3, "status connection"))
+		reply, err = ReadStatusFrom(os.NewFile(3, "status connection"))
 	default:
 		t.Fatalf("unknown helper mode %q", mode)
 	}
@@ -155,6 +156,6 @@ func TestRootStatusHelper(t *testing.T) {
 	case err != nil:
 		fmt.Printf("result=error %v\n", err)
 	default:
-		fmt.Printf("result=%s\n", raw)
+		fmt.Printf("result=%s\n", reply.Document)
 	}
 }

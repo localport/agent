@@ -1855,9 +1855,42 @@ broker the child sends launcher requests of two kinds, one answer each:
 - `connect`: answered `connected` with the child's end of a fresh socketpair
   attached, on which the child sends one launcher request as on the
   launcher socket: a helper start (terminal, exec, sftp, forward), checked
-  against this launcher's own connection contexts, or `probe`. `status` and
-  `monitor` on it are refused `unsupported_kind`; no launcher socket accepts
-  `connect` (`bad_request`).
+  against this launcher's own connection contexts, `probe`, or `status`, the
+  run's status publication (below). `monitor` on it is refused
+  `unsupported_kind`; no launcher socket accepts `connect` (`bad_request`).
+
+After an answer that carries a descriptor the child sends one `ack`
+request on the broker, and the launcher keeps its own copy of that
+descriptor until the `ack` arrives (within 5 s). The macOS kernel's Unix
+socket garbage collector flushes the receive buffer of a socket whose only
+references are in flight, so a launcher that closed its copy at once could
+leave the child reading end of file on the connection it received. A missing `ack`, or any other request in its place,
+ends the broker.
+
+The status endpoint (`/run/localport/status.sock`, `/var/run/localport/status.sock`
+on macOS) belongs to the installed launcher whenever the device service is
+installed under the service manager, whether or not it runs. Then the run's
+launcher serves no endpoint, refuses a brokered `status` with
+`status_elsewhere`, and the child publishes to the installed launcher over
+its socket. With none installed (or no supported service manager), the run's
+launcher binds the endpoint at start as the installed one does (root and the
+status group, 0660, in a root:root 0755 directory), replacing a socket a
+crashed run left there (run.lock excludes a second run), takes the child's
+brokered `status` publication, and at its end removes the socket only while
+the path still holds the inode it bound. A failed install check leaves the
+endpoint unserved and logged; sessions are served either way. Each status
+reader gets one reply: a 2-byte big-endian version (1), a 2-byte big-endian
+facts length, the facts as JSON (`probe`: PAM, macOS Full Disk Access,
+Windows S4U; `checked_at`; only to root and the agent account, length 0
+otherwise), then the latest document. The launcher takes its facts at start,
+on a Full Disk Access change and every 60 s; a read never probes. On
+Windows an elevated Administrator's foreground run creates the status pipe
+as its first instance (owner Administrators; SYSTEM and Administrators may
+create further instances, the device service only connect) and serves its
+own facts; when
+the device service already holds the pipe name, the run publishes to it
+through the pipe's publish operation, which accepts only SYSTEM,
+Administrators and the device service account.
 
 Any other request, or one with a descriptor attached, is refused
 `bad_request` and ends the broker. The child bounds each exchange at 5 s and
@@ -1892,13 +1925,22 @@ runtime opens every `/proc/1/ns/*` descriptor, clears `PR_SET_DUMPABLE` and
 enters PID 1's mount, UTS and IPC namespaces. The helper then takes exactly
 that many build descriptors, finds the host's dynamic loader (the
 `PT_INTERP` of the host's PID 1 executable, else of `/bin/sh`), and runs the
-image's host-install build made for that loader (the same loader file name,
-in whatever directory the host keeps it) by invoking the loader with the
-build's descriptor as its program (ld.so(8) direct invocation). That build
+first of the image's host-install builds made for that loader (the same
+loader file name, in whatever directory the host keeps it) that the host's
+loader loads, by invoking the loader with the build's descriptor as its
+program (ld.so(8) direct invocation). A build loads when the loader, run with
+only `LD_BIND_NOW=1` in its environment so every symbol binds at load, runs
+it as `<loader> /proc/self/fd/N load-check` and the build prints the
+load-check marker and exits 0 within 1 s; the host's search path, cache and
+libraries decide. The marker also says whether the build loaded the host's
+`libpam.so.0` (every build loads libpam at run time and runs without PAM
+where it is absent). The launcher's `session_auth` probe runs the same check
+chrooted to `/proc/1/root` and answers `pam` only for a host with a PAM
+configuration whose build loaded libpam. That build
 serves the session as on a host install, with the host's NSS, PAM service,
 utmp and login shell; it keeps its own descriptor and re-executes itself
 through the same loader. A host with no dynamic loader or no matching build,
-a needed library or symbol version the host lacks, a malformed build count
+no build its loader loads, a malformed build count
 or a closed build descriptor, an invalid host PAM service name, or a failed
 exec of the loader refuses the start `host_login_unavailable`. The probe answers `pam` or
 `no_pam` for the host, so `session_auth` describes the host.
@@ -2340,7 +2382,9 @@ Each directory is walked from the state directory without following links and
 must be owned by the agent's user; `desktop_pins.json` is opened with
 `O_NOFOLLOW` (`FILE_FLAG_OPEN_REPARSE_POINT` on Windows) and must be
 owner-only. The agent takes no lock in the store to serve a device.
-`localport identity remove` and the removal of an unrecorded enrolment delete
+`localport identity remove` of a device first drops its entry from the
+invoker's local config and, as root, has the process serving the devices
+reload. It and the removal of an unrecorded enrolment then delete
 the device's state directory before its credential, so a refusal leaves both
 for a retry; a repeat enrolment of the same device deletes it once the new
 credential is saved, and only warns when that fails. `service uninstall

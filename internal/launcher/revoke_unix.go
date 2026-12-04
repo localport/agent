@@ -47,6 +47,9 @@ type revocation struct {
 	ticker func(time.Duration) (<-chan time.Time, func())
 	end    func()
 	log    func(string, ...any)
+	// changed, when set, hears each change of the reading, so the launcher's
+	// status facts are taken again.
+	changed func()
 
 	mu       sync.Mutex
 	sessions map[*grantedSession]struct{}
@@ -62,11 +65,6 @@ func newRevocation(read func() string, log func(string, ...any)) *revocation {
 	r := &revocation{read: read, log: log, ticker: realTicker, sessions: map[*grantedSession]struct{}{}}
 	r.end = r.endAll
 	return r
-}
-
-func realTicker(d time.Duration) (<-chan time.Time, func()) {
-	t := time.NewTicker(d)
-	return t.C, t.Stop
 }
 
 // open allows watchers under ctx and starts one for sessions still registered.
@@ -141,6 +139,9 @@ func (r *revocation) watch(ctx context.Context, stop <-chan struct{}) {
 			switch r.read() {
 			case FullDiskAccessDenied:
 				r.end()
+				if r.changed != nil {
+					r.changed()
+				}
 			case FullDiskAccessUnknown:
 				if !loggedUnknown {
 					loggedUnknown = true

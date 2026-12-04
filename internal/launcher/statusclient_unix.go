@@ -74,21 +74,22 @@ var statusTrustedIDs = func() (uid, gid uint32, err error) {
 	return 0, uint32(g), nil
 }
 
-// ReadStatus reads the status document from the launcher's status endpoint
-// after checking that root owns it: at most MaxStatusFrame bytes within
-// statusReadTimeout. Empty means the device service publishes none: it is
-// not running, or the launcher refused this account. ErrUnavailable means
-// the endpoint does not exist or does not answer, ErrStatusDenied that this
-// account may not reach it.
-func ReadStatus(ctx context.Context) ([]byte, error) {
+// ReadStatus reads the status reply from the launcher's status endpoint after
+// checkStatusSocket: at most MaxStatusReply bytes within statusReadTimeout. A
+// reply without a document means the device service publishes none; an empty
+// reply means the launcher refused this account.
+// ErrUnavailable means the endpoint does not exist or does not answer,
+// ErrStatusDenied that this account may not reach it, ErrStatusVersion that
+// a launcher of another release holds it.
+func ReadStatus(ctx context.Context) (StatusReply, error) {
 	ctx, cancel := context.WithTimeout(ctx, statusReadTimeout)
 	defer cancel()
 	conn, err := dialStatus(ctx)
 	if err != nil {
-		return nil, err
+		return StatusReply{}, err
 	}
 	defer conn.Close()
-	return readStatusDocument(conn)
+	return readStatusReply(conn)
 }
 
 // DialStatus opens the status endpoint as ReadStatus does and returns the
@@ -111,19 +112,19 @@ func DialStatus(ctx context.Context) (*os.File, error) {
 	return f, nil
 }
 
-// ReadStatusFrom reads the status document from a connection DialStatus
+// ReadStatusFrom reads the status reply from a connection DialStatus
 // opened, with ReadStatus's size and time limits, and closes f.
-func ReadStatusFrom(f *os.File) ([]byte, error) {
+func ReadStatusFrom(f *os.File) (StatusReply, error) {
 	conn, err := net.FileConn(f)
 	f.Close()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		return StatusReply{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	defer conn.Close()
 	if err := conn.SetDeadline(time.Now().Add(statusReadTimeout)); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		return StatusReply{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
-	return readStatusDocument(conn)
+	return readStatusReply(conn)
 }
 
 // dialStatus connects to the status endpoint after checkStatusSocket.
@@ -136,19 +137,6 @@ func dialStatus(ctx context.Context) (*net.UnixConn, error) {
 		return nil, ErrStatusDenied
 	}
 	return conn, err
-}
-
-// readStatusDocument reads one status document of at most MaxStatusFrame
-// bytes until the launcher closes the connection.
-func readStatusDocument(conn io.Reader) ([]byte, error) {
-	raw, err := io.ReadAll(io.LimitReader(conn, MaxStatusFrame+1))
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
-	}
-	if len(raw) > MaxStatusFrame {
-		return nil, fmt.Errorf("%w: over %d bytes", ErrStatusFrame, MaxStatusFrame)
-	}
-	return raw, nil
 }
 
 // checkStatusSocket refuses unless path is a socket (no link) owned by the

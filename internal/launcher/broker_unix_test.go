@@ -7,6 +7,8 @@ import (
 	"crypto"
 	"crypto/rand"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"sync"
 	"testing"
@@ -18,7 +20,7 @@ import (
 // brokerServer is a per-run launcher over h and load serving a broker until
 // the test ends; it returns the child's Broker, the Server, a cancel that
 // ends ServeBroker and a wait for its result.
-func brokerServer(t *testing.T, h *StoreHolder, load func() (*config.LocalConfig, error)) (*Broker, *Server, context.CancelFunc, func() error) {
+func brokerServer(t *testing.T, h *StoreHolder, load func() (*config.LocalConfig, error), opts ...func(*Server)) (*Broker, *Server, context.CancelFunc, func() error) {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
@@ -28,6 +30,9 @@ func brokerServer(t *testing.T, h *StoreHolder, load func() (*config.LocalConfig
 		SessionAccount: SessionAccount, LoadConfig: load, HelperPath: exe, Holder: h,
 		Probe: func() Probe { return Probe{PAM: true, FullDiskAccess: FullDiskAccessDenied} },
 		Log:   t.Logf,
+	}
+	for _, opt := range opts {
+		opt(s)
 	}
 	// Set before ServeBroker, which keeps it, so admitted can register
 	// admissions without racing the serving goroutine.
@@ -205,10 +210,41 @@ func TestBrokerConnectServesProbeOnly(t *testing.T) {
 	} else {
 		wantRefusal(t, "a monitor over a brokered connection", err, CodeUnsupportedKind)
 	}
-	if _, err := c.OpenStatus(context.Background()); err == nil {
+	if pub, err := c.OpenStatus(context.Background()); err == nil {
+		_ = pub.Close() // the server's relay ends only with it, and cleanup waits for it
 		t.Fatal("a status publication opened over a brokered launcher connection")
 	} else {
-		wantRefusal(t, "a status publication over a brokered connection", err, CodeUnsupportedKind)
+		wantRefusal(t, "a status publication over a brokered connection", err, CodeStatusElsewhere)
+	}
+}
+
+// A per-run launcher that serves the status endpoint takes the child's
+// publication over the broker and serves it, with its facts to root; a monitor
+// over a brokered connection stays refused.
+func TestBrokerPublishesToTheRunsStatusEndpoint(t *testing.T) {
+	h, _ := newStoreHolder(t)
+	b, s, _, _ := brokerServer(t, h, testConfig(t, config.LocalDevice{}), func(s *Server) {
+		s.BrokerStatus = true
+		s.AgentUID = 450
+		s.peerGroups = func(*net.UnixConn) (uint32, []uint32, error) { return 0, []uint32{0}, nil }
+	})
+	path := serveStatus(t, s)
+	c := b.Client()
+	pub, err := c.OpenStatus(context.Background())
+	if err != nil {
+		t.Fatalf("a brokered status publication on a launcher with BrokerStatus: %v", err)
+	}
+	defer pub.Close()
+	must(t, WriteStatusFrame(pub, []byte(`{"v":1}`)))
+	waitFrame(t, path, []byte(`{"v":1}`))
+	waitFacts(t, s)
+	if f := readReply(t, path).Facts; f == nil || !f.Probe.PAM {
+		t.Fatalf("root's reply facts %+v, want the launcher's probe", f)
+	}
+	if _, err := c.OpenMonitor(context.Background()); err == nil {
+		t.Fatal("a monitor opened over a brokered launcher connection")
+	} else {
+		wantRefusal(t, "a monitor over a brokered connection", err, CodeUnsupportedKind)
 	}
 }
 
@@ -270,5 +306,88 @@ func TestBrokerRefusesANonSocket(t *testing.T) {
 	defer w.Close()
 	if _, err := BrokerOn(r); !errors.Is(err, errNotBrokerSocket) {
 		t.Fatalf("BrokerOn(pipe) = %v, want errNotBrokerSocket", err)
+	}
+}
+
+// The launcher keeps its copy of a descriptor it sent until the child's
+// receipt: after the child closes the copy it received, the socket stays open
+// (its peer reads no EOF) until the receipt arrives, then closes.
+func TestBrokerHoldsADescriptorUntilItsReceipt(t *testing.T) {
+	parent, child, err := NewBrokerPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := unixConnOf(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	childConn, err := unixConnOf(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer childConn.Close()
+	agent, peerEnd, err := SocketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := unixConnOf(peerEnd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+
+	done := make(chan error, 1)
+	go func() { done <- sendUntilReceived(server, Response{Connected: true}, agent) }()
+	if _, fd, err := recvResponse(childConn); err != nil || fd == nil {
+		t.Fatalf("answer = %v, %v; want a descriptor", fd, err)
+	} else {
+		_ = fd.Close()
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("peer read before the receipt = %v, want a timeout (socket still held)", err)
+	}
+	if err := sendMessage(childConn, Request{V: Version, Kind: KindAck}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("sendUntilReceived = %v, want nil", err)
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("peer read after the receipt = %v, want EOF", err)
+	}
+}
+
+// Anything but a receipt after a brokered answer ends the broker as a bad request.
+func TestBrokerEndsOnABadReceipt(t *testing.T) {
+	for name, kind := range map[string]string{"another request": KindConnect, "probe": KindProbe} {
+		t.Run(name, func(t *testing.T) {
+			h, _ := newStoreHolder(t)
+			b, _, _, wait := brokerServer(t, h, testConfig(t, config.LocalDevice{}))
+			if err := sendMessage(b.conn, Request{V: Version, Kind: KindConnect}, nil); err != nil {
+				t.Fatal(err)
+			}
+			resp, fd, err := recvResponse(b.conn)
+			if err != nil || !resp.Connected || fd == nil {
+				t.Fatalf("connect answer = %+v, %v, %v; want connected with a descriptor", resp, fd, err)
+			}
+			_ = fd.Close()
+			if err := sendMessage(b.conn, Request{V: Version, Kind: kind}, nil); err != nil {
+				t.Fatal(err)
+			}
+			ended := make(chan error, 1)
+			go func() { ended <- wait() }()
+			select {
+			case err := <-ended:
+				var refusal *RefusalError
+				if !errors.As(err, &refusal) || refusal.Code != CodeBadRequest {
+					t.Fatalf("ServeBroker after a %s receipt = %v, want a %s refusal", kind, err, CodeBadRequest)
+				}
+			case <-time.After(requestTimeout):
+				t.Fatalf("ServeBroker still serves %v after a %s receipt", requestTimeout, kind)
+			}
+		})
 	}
 }

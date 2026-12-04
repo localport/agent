@@ -29,6 +29,7 @@ import (
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/logfile"
 	"github.com/localport/agent/internal/security"
+	"github.com/localport/agent/internal/service"
 	"github.com/localport/agent/internal/sessionhelper"
 )
 
@@ -41,6 +42,8 @@ func init() {
 }
 
 func main() {
+	// A host loader's load check (sessionhelper.LoadCheckMode) ends here.
+	sessionhelper.RunLoadCheck()
 	sessionhelper.AdoptHostProgram()
 	logger := log.New(os.Stderr, "", 0)
 	if len(os.Args) < 2 {
@@ -163,6 +166,9 @@ func newServer(logger *log.Logger) (*launcher.Server, error) {
 		Holder:         launcher.NewStoreHolder(store, logger.Printf),
 		Log:            logger.Printf,
 	}
+	if err := sessionhelper.PAMLoadError(); err != nil && !hostmode.Enabled() {
+		logger.Printf("launcher: sessions run without PAM: %v", err)
+	}
 	if hostmode.Enabled() {
 		// Sessions run as host accounts, so no request may name the
 		// container's session account. Each helper enters the host's
@@ -195,7 +201,8 @@ func newServer(logger *log.Logger) (*launcher.Server, error) {
 }
 
 // runBrokerLauncher is a per-run launcher: it serves the broker on brokerFD
-// until the agent child closes the other end or SIGTERM arrives.
+// until the agent child closes the other end or SIGTERM arrives, and serves
+// the status endpoint while no installed launcher owns it.
 func runBrokerLauncher(logger *log.Logger) error {
 	syscall.CloseOnExec(brokerFD)
 	sock := os.NewFile(brokerFD, "broker")
@@ -206,6 +213,25 @@ func runBrokerLauncher(logger *log.Logger) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	if statusLn := openRunStatus(s, logger); statusLn != nil {
+		statusCtx, endStatus := context.WithCancel(ctx)
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			if err := s.ServeStatus(statusCtx, statusLn.UnixListener); err != nil {
+				logger.Printf("localport-session: status endpoint: %v", err)
+			}
+		}()
+		defer func() {
+			// Removed while the listener is open, so its inode is not reused.
+			if err := statusLn.remove(); err != nil {
+				logger.Printf("localport-session: remove %s: %v", launcher.StatusSocketPath, err)
+			}
+			endStatus()
+			<-served
+			_ = statusLn.Close()
+		}()
+	}
 	if err := s.ServeBroker(ctx, sock); err != nil {
 		return err
 	}
@@ -215,6 +241,42 @@ func runBrokerLauncher(logger *log.Logger) error {
 		return errors.New("stopped by a signal while the run was serving")
 	}
 	return nil
+}
+
+// openRunStatus readies s, a per-run launcher, to serve the status endpoint
+// when no installed launcher owns launcher.StatusSocketPath
+// (statusPathInstalled): it sets the agent account, the status group and
+// its membership check as runLauncher does, and BrokerStatus, so the run's
+// agent child publishes here. It returns nil when a launcher is installed,
+// so the child publishes there, or when the endpoint cannot be served,
+// which is logged; sessions are served either way.
+func openRunStatus(s *launcher.Server, logger *log.Logger) *runStatusSocket {
+	statusGID, err := security.StatusGroupID()
+	if err != nil {
+		logger.Printf("localport-session: status endpoint unavailable: the status group %s: %v", security.StatusGroup, err)
+		return nil
+	}
+	uid, _, err := sessionhelper.LookupIDs(agentAccount)
+	if err != nil {
+		logger.Printf("localport-session: status endpoint unavailable: the agent account %s: %v", agentAccount, err)
+		return nil
+	}
+	installed, err := statusPathInstalled(service.Default())
+	if err != nil {
+		logger.Printf("localport-session: status endpoint unavailable: the service manager: %v", err)
+		return nil
+	}
+	if installed {
+		logger.Printf("localport-session: the installed launcher owns %s; the run publishes its status there", launcher.StatusSocketPath)
+		return nil
+	}
+	ln, err := bindRunStatus(launcher.StatusSocketPath, uint32(statusGID))
+	if err != nil {
+		logger.Printf("localport-session: status endpoint unavailable: %v", err)
+		return nil
+	}
+	s.AgentUID, s.StatusGID, s.GroupMember, s.BrokerStatus = uid, uint32(statusGID), groupMember, true
+	return ln
 }
 
 func runLauncher(logger *log.Logger) error {

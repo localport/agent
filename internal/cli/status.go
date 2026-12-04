@@ -73,7 +73,11 @@ func printStatusDevices(ctx context.Context, w io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(w, "config     %s\n", file.Path)
-	doc, docErr := readDocument(ctx)
+	reply, readErr := readReply(ctx)
+	doc, docErr := reply.Document, readErr
+	if docErr == nil && doc == nil {
+		docErr = status.ErrNoDocument
+	}
 	if docErr != nil && len(cfg.Devices) > 0 {
 		fmt.Fprintf(w, "states     %s; showing the config's\n", statusUnavailable(docErr))
 	}
@@ -95,18 +99,40 @@ func printStatusDevices(ctx context.Context, w io.Writer) error {
 		// Root or an elevated Administrator owns the system store.
 		printFingerprints(w, cfg.Devices)
 	}
-	if runtime.GOOS == "windows" {
-		// Only the device service may open the launcher pipe; the service
-		// reports the logon state, shown per device in the dashboard.
-		fmt.Fprintln(w, "launcher   session logon state: see the device in the dashboard")
-		return nil
-	}
-	probe := probeLauncher(ctx, nil, func(line string) { fmt.Fprintf(w, "launcher   %s\n", line) })
-	fmt.Fprintf(w, "launcher   session auth %s\n", valueOrUnknown(probe.sessionAuth))
-	if probe.fullDiskAccess != "" {
-		fmt.Fprintf(w, "launcher   full disk access %s\n", probe.fullDiskAccess)
-	}
+	printLauncherFacts(w, reply.Facts, readErr, time.Now())
 	return nil
+}
+
+// readReply is status.ReadReply; tests replace it.
+var readReply = status.ReadReply
+
+// printLauncherFacts prints the launcher's facts from its status reply with
+// their age at now; status never asks the launcher to probe. A fact the
+// launcher could not give prints unknown with the reason.
+func printLauncherFacts(w io.Writer, facts *launcher.StatusFacts, readErr error, now time.Time) {
+	var reason string
+	switch {
+	case readErr != nil && facts == nil:
+		reason = statusUnavailable(readErr)
+	case facts == nil:
+		reason = "the session launcher sent no facts to this account"
+	case facts.CheckedAt.IsZero():
+		reason = "the session launcher has not finished its first check"
+	}
+	if reason != "" {
+		fmt.Fprintf(w, "launcher   session auth unknown (%s)\n", reason)
+		return
+	}
+	age := fmt.Sprintf("checked %s ago", max(now.Sub(facts.CheckedAt), 0).Round(time.Second))
+	p := sessionProbeOf(facts.Probe)
+	auth := p.sessionAuth
+	if auth == "" {
+		auth = "unknown (the session launcher could not tell)"
+	}
+	fmt.Fprintf(w, "launcher   session auth %s (%s)\n", auth, age)
+	if p.fullDiskAccess != "" {
+		fmt.Fprintf(w, "launcher   full disk access %s (%s)\n", p.fullDiskAccess, age)
+	}
 }
 
 // printReportedDevices prints each device the service's status document
@@ -254,6 +280,8 @@ func statusUnavailable(err error) string {
 		return "the device service is not running, or this account may not read its status (" + statusReaders + ")"
 	case errors.Is(err, launcher.ErrStatusDenied):
 		return "this account may not read the device status (" + statusReaders + ")"
+	case errors.Is(err, launcher.ErrStatusVersion):
+		return "status unavailable: the running session launcher is from another localport release, as during an upgrade"
 	case errors.Is(err, launcher.ErrUnavailable):
 		return "status unavailable: the session launcher is not running"
 	}

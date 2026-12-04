@@ -8,6 +8,7 @@ import (
 	"crypto"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -289,6 +290,11 @@ func TestRelayedChildCustodyStartsThroughTheBroker(t *testing.T) {
 	if p, err := starts.Probe(context.Background()); err != nil || !p.PAM {
 		t.Fatalf("Probe through the child's custody = %+v, %v; want the run launcher's answer", p, err)
 	}
+	// The run launcher serves no status endpoint here, so the publication
+	// falls back to the installed launcher (brokeredStatus).
+	if home.custody.publishStatus == nil {
+		t.Fatal("the child's status goes straight to the installed launcher, not through the broker")
+	}
 	home.custody.close()
 	l.kill()
 	<-l.ended
@@ -425,6 +431,94 @@ func TestRootRunLauncherServesTheChildThroughTheBroker(t *testing.T) {
 	}
 	if _, err := os.Stat(launcher.SocketPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a launcher socket appeared at %s during the run (%v)", launcher.SocketPath, err)
+	}
+}
+
+// A root foreground run's own launcher serves the status endpoint when no
+// launcher is installed: it replaces a leftover socket nobody listens on, the
+// child's brokered publication reaches a reader there, the reply carries the
+// launcher's facts, and the socket is gone after the run.
+func TestRootRunLauncherServesTheStatusEndpoint(t *testing.T) {
+	if os.Getuid() != 0 {
+		testroot.Require(t, "needs root: the run's launcher runs as root")
+	}
+	if _, err := security.StatusGroupID(); err != nil {
+		testroot.Require(t, "needs the status group "+security.StatusGroup+" (packaging/nfpm/postinstall.sh creates it): "+err.Error())
+	}
+	if _, err := os.Stat(launcher.StatusSocketPath); !errors.Is(err, os.ErrNotExist) {
+		t.Skipf("something exists at %s (%v): the test needs a host without a status endpoint", launcher.StatusSocketPath, err)
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.MkdirAll(filepath.Dir(launcher.StatusSocketPath), 0o755))
+	stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: launcher.StatusSocketPath, Net: "unix"})
+	must(err)
+	stale.SetUnlinkOnClose(false)
+	must(stale.Close())
+	t.Cleanup(func() { _ = os.Remove(launcher.StatusSocketPath) })
+
+	bin := filepath.Join(t.TempDir(), "localport-session")
+	if out, err := exec.Command("go", "build", "-o", bin, "github.com/localport/agent/cmd/localport-session").CombinedOutput(); err != nil {
+		t.Fatalf("build localport-session: %v\n%s", err, out)
+	}
+	file := asRoot(t, &fakeManager{})
+	relayedRunSeams(t, file, nil)
+	runLauncherExecutable = func() (string, error) { return bin, nil }
+	startRunLauncher = execRunLauncher
+	var reply launcher.StatusReply
+	var childErr error
+	runAgentWith = func(_ []string, _ io.Reader, _ io.Writer, extra []*os.File, _ <-chan struct{}) error {
+		defer func() {
+			for _, f := range extra {
+				_ = f.Close()
+			}
+		}()
+		end, err := unix.Dup(int(extra[2].Fd()))
+		if err != nil {
+			childErr = err
+			return nil
+		}
+		defer func() {
+			_ = unix.Shutdown(end, unix.SHUT_RDWR)
+			_ = unix.Close(end)
+		}()
+		b, err := launcher.BrokerOn(extra[2])
+		if err != nil {
+			childErr = err
+			return nil
+		}
+		pub, err := b.Client().OpenStatus(context.Background())
+		if err != nil {
+			childErr = fmt.Errorf("brokered publication: %w", err)
+			return nil
+		}
+		defer pub.Close()
+		if childErr = launcher.WriteStatusFrame(pub, []byte(`{"x":1}`)); childErr != nil {
+			return nil
+		}
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			reply, err = launcher.ReadStatus(context.Background())
+			if err == nil && string(reply.Document) == `{"x":1}` && reply.Facts != nil && !reply.Facts.CheckedAt.IsZero() {
+				return nil
+			}
+			if time.Now().After(deadline) {
+				childErr = fmt.Errorf("status endpoint = %+v, %v; want the published document with facts", reply, err)
+				return nil
+			}
+		}
+	}
+	if err := runRunAsAgent([]string{"run"}, nil, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if childErr != nil {
+		t.Fatal(childErr)
+	}
+	if _, err := os.Lstat(launcher.StatusSocketPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the run left %s behind (%v)", launcher.StatusSocketPath, err)
 	}
 }
 

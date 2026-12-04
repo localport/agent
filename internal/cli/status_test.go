@@ -9,28 +9,81 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/service"
 	"github.com/localport/agent/internal/status"
 )
 
+// stubReply makes status read reply and err instead of the status endpoint.
+func stubReply(t *testing.T, reply status.Reply, err error) {
+	t.Helper()
+	saved := readReply
+	t.Cleanup(func() { readReply = saved })
+	readReply = func(context.Context) (status.Reply, error) { return reply, err }
+}
+
 func TestStatusPrintsServiceAndDevices(t *testing.T) {
 	file := asRoot(t, &fakeManager{installed: true, mainPID: 42})
 	writeDevices(t, file)
+	p := launcher.Probe{PAM: true, FullDiskAccess: launcher.FullDiskAccessGranted, S4U: launcher.S4ULocal}
+	stubReply(t, status.Reply{
+		Document: &status.Document{Version: status.Version, Devices: []status.Device{{Identity: deviceRef("factory.gw-01").Identity, State: status.StateRunning}}},
+		Facts:    &launcher.StatusFacts{Probe: p, CheckedAt: time.Now().Add(-12 * time.Second)},
+	}, nil)
 	var out bytes.Buffer
 	if err := printStatus(context.Background(), &out); err != nil {
 		t.Fatalf("status = %v", err)
 	}
-	launcher := "launcher   session auth"
-	if runtime.GOOS == "windows" {
-		launcher = "launcher   session logon state: see the device in the dashboard"
+	auth := map[string]string{"windows": "s4u"}[runtime.GOOS]
+	if auth == "" {
+		auth = "pam"
 	}
-	for _, want := range []string{"running, pid 42", "config     " + file.Path, "device     " + deviceRef("factory.gw-01").String(), "session_account false", "allow_root_login false", launcher} {
+	for _, want := range []string{"running, pid 42", "config     " + file.Path, "device     " + deviceRef("factory.gw-01").String(), "  state    running", "session_account false", "allow_root_login false", "launcher   session auth " + auth + " (checked 12s ago)"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("status output lacks %q:\n%s", want, out.String())
 		}
+	}
+}
+
+// status prints the facts the launcher sent with their age and asks it for
+// no probe; a fact it could not give is unknown with the reason.
+func TestStatusPrintsTheLaunchersFacts(t *testing.T) {
+	saved := probe
+	t.Cleanup(func() { probe = saved })
+	probe = func(context.Context) (launcher.Probe, error) {
+		t.Error("status probed the launcher")
+		return launcher.Probe{}, nil
+	}
+	now := time.Now()
+	checked := &launcher.StatusFacts{Probe: launcher.Probe{PAM: false, FullDiskAccess: launcher.FullDiskAccessDenied, S4U: launcher.S4UDomainUnreachable}, CheckedAt: now.Add(-90 * time.Second)}
+	known := map[string]string{
+		"linux":   "launcher   session auth no_pam (checked 1m30s ago)\n",
+		"darwin":  "launcher   session auth no_pam (checked 1m30s ago)\nlauncher   full disk access denied (checked 1m30s ago)\n",
+		"windows": "launcher   session auth s4u_domain_unreachable (checked 1m30s ago)\n",
+	}[runtime.GOOS]
+	for _, c := range []struct {
+		name  string
+		facts *launcher.StatusFacts
+		err   error
+		want  string
+	}{
+		{"checked", checked, nil, known},
+		{"first check running", &launcher.StatusFacts{}, nil, "launcher   session auth unknown (the session launcher has not finished its first check)\n"},
+		{"no facts for this account", nil, nil, "launcher   session auth unknown (the session launcher sent no facts to this account)\n"},
+		{"launcher of another release", nil, launcher.ErrStatusVersion, "launcher   session auth unknown (status unavailable: the running session launcher is from another localport release, as during an upgrade)\n"},
+		{"no launcher", nil, fmt.Errorf("%w: dial", launcher.ErrUnavailable), "launcher   session auth unknown (status unavailable: the session launcher is not running)\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var out bytes.Buffer
+			printLauncherFacts(&out, c.facts, c.err, now)
+			if out.String() != c.want {
+				t.Fatalf("printed\n%q\nwant\n%q", out.String(), c.want)
+			}
+		})
 	}
 }
 

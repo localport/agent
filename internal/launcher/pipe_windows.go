@@ -80,10 +80,9 @@ type PipeListener struct {
 	closed bool
 	first  bool
 	// next is the instance waiting for the next client. Accept creates it
-	// before returning a connection, so the name does not lapse between
-	// clients unless that creation fails. A process that takes a lapsed
-	// name only denies service: the agent refuses a pipe not owned by
-	// SYSTEM.
+	// before returning a connection, so the name lapses between clients only
+	// when that creation fails. A process that takes a lapsed name can only
+	// deny service, since the agent refuses a pipe SYSTEM does not own.
 	next windows.Handle
 }
 
@@ -97,7 +96,7 @@ func ListenPipe(agent *windows.SID) (*PipeListener, error) {
 	}
 	l := &PipeListener{
 		name:  PipePath,
-		sddl:  fmt.Sprintf("O:SYD:P(A;;GA;;;SY)(A;;%s;;;%s)", pipeClientAccess, agent),
+		sddl:  sessionPipeSDDL(agent),
 		first: true,
 		stop:  stop,
 	}
@@ -109,37 +108,79 @@ func ListenPipe(agent *windows.SID) (*PipeListener, error) {
 	return l, nil
 }
 
+// sessionPipeSDDL is the session pipe's descriptor: owner SYSTEM, SYSTEM
+// full access and agent, the device service, pipeClientAccess.
+func sessionPipeSDDL(agent *windows.SID) string {
+	return fmt.Sprintf("O:SYD:P(A;;GA;;;SY)(A;;%s;;;%s)", pipeClientAccess, agent)
+}
+
 // StatusPipePath is the status endpoint. Only Administrators and SYSTEM can
 // create a pipe under ProtectedPrefix\Administrators, so no other account can
 // hold the name first.
 const StatusPipePath = `\\.\pipe\ProtectedPrefix\Administrators\Localport\device-status`
 
-// statusReadAccess is what the status pipe grants Administrators:
-// FILE_READ_DATA, FILE_READ_ATTRIBUTES, READ_CONTROL and SYNCHRONIZE. It
-// leaves out FILE_CREATE_PIPE_INSTANCE and every write right.
-const statusReadAccess = 0x120081
+// The status pipe operations: the client sends one of these bytes right
+// after it connects. A reader then gets one status reply; a publisher gets a
+// Response (Publishing or Refused) and then sends status frames.
+const (
+	statusOpRead    byte = 'r'
+	statusOpPublish byte = 'p'
+)
 
-// ListenStatusPipe creates the status pipe owned by SYSTEM with a protected
-// DACL: SYSTEM full access (the launcher creates each further instance) and
-// Administrators statusReadAccess. An unelevated administrator's filtered
-// token is denied.
-func ListenStatusPipe() (*PipeListener, error) {
+// ErrStatusPipeTaken is the status pipe name already held, by the installed
+// launcher or another foreground run.
+var ErrStatusPipeTaken = errors.New("another process serves the status pipe")
+
+// serviceStatusPipeSDDL is the installed launcher's status pipe descriptor:
+// owner SYSTEM, a protected DACL granting SYSTEM full access (the only grant
+// with FILE_CREATE_PIPE_INSTANCE; the launcher runs as SYSTEM), and
+// Administrators and the device service pipeClientAccess. An unelevated
+// administrator's filtered token holds Administrators deny-only and is denied.
+func serviceStatusPipeSDDL(service *windows.SID) string {
+	return fmt.Sprintf("O:SYD:P(A;;GA;;;SY)(A;;%s;;;BA)(A;;%s;;;%s)", pipeClientAccess, pipeClientAccess, service)
+}
+
+// runStatusPipeSDDL is the status pipe descriptor of an Administrator's
+// foreground run: owner Administrators (an elevated token other than SYSTEM
+// cannot name SYSTEM its owner), SYSTEM and Administrators full access so the
+// run can create each further instance, as with controlPipeSDDL, and the
+// device service pipeClientAccess.
+func runStatusPipeSDDL(service *windows.SID) string {
+	return fmt.Sprintf("O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;%s;;;%s)", pipeClientAccess, service)
+}
+
+// ListenStatusPipe creates the installed launcher's status pipe, owned by
+// SYSTEM; service is the device service's SID.
+func ListenStatusPipe(service *windows.SID) (*PipeListener, error) {
+	return listenStatusPipe(serviceStatusPipeSDDL(service))
+}
+
+// ListenRunStatusPipe creates the status pipe for an Administrator's
+// foreground run (runStatusPipeSDDL). The first instance fails when the name
+// exists, returned as ErrStatusPipeTaken.
+func ListenRunStatusPipe(service *windows.SID) (*PipeListener, error) {
+	l, err := listenStatusPipe(runStatusPipeSDDL(service))
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_PIPE_BUSY) {
+		return nil, ErrStatusPipeTaken
+	}
+	return l, err
+}
+
+func listenStatusPipe(sddl string) (*PipeListener, error) {
 	stop, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		return nil, err
 	}
-	l := &PipeListener{
-		name:  StatusPipePath,
-		sddl:  fmt.Sprintf("O:SYD:P(A;;GA;;;SY)(A;;0x%x;;;BA)", statusReadAccess),
-		first: true,
-		stop:  stop,
-	}
+	l := &PipeListener{name: statusPipeName, sddl: sddl, first: true, stop: stop}
 	if err := l.prepare(); err != nil {
 		_ = windows.CloseHandle(stop)
 		return nil, err
 	}
 	return l, nil
 }
+
+// statusPipeName is StatusPipePath; tests point it at their own pipe.
+var statusPipeName = StatusPipePath
 
 // prepare creates the waiting instance when there is none.
 func (l *PipeListener) prepare() error {
@@ -261,13 +302,14 @@ func (l *PipeListener) Close() error {
 	return l.closeErr
 }
 
-// pipeClientSID returns the user SID of the client connected to conn,
-// read by impersonating it at the level it allowed (identification).
-func pipeClientSID(conn *os.File) (*windows.SID, error) {
+// withPipeClientToken calls read with the token of the client connected to
+// conn, opened by impersonating it at the level it allowed (identification).
+// The token is closed when read returns.
+func withPipeClientToken(conn *os.File, read func(windows.Token) error) error {
 	runtime.LockOSThread()
 	if r, _, e := procImpersonateNamedPipeClient.Call(conn.Fd()); r == 0 {
 		runtime.UnlockOSThread()
-		return nil, fmt.Errorf("impersonate the pipe client: %w", e)
+		return fmt.Errorf("impersonate the pipe client: %w", e)
 	}
 	var tok windows.Token
 	openErr := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY, true, &tok)
@@ -277,18 +319,68 @@ func pipeClientSID(conn *os.File) (*windows.SID, error) {
 		if openErr == nil {
 			_ = tok.Close()
 		}
-		return nil, fmt.Errorf("revert the pipe client impersonation: %w", err)
+		return fmt.Errorf("revert the pipe client impersonation: %w", err)
 	}
 	runtime.UnlockOSThread()
 	if openErr != nil {
-		return nil, fmt.Errorf("read the pipe client token: %w", openErr)
+		return fmt.Errorf("read the pipe client token: %w", openErr)
 	}
 	defer tok.Close()
-	u, err := tok.GetTokenUser()
-	if err != nil {
-		return nil, fmt.Errorf("read the pipe client token: %w", err)
+	if err := read(tok); err != nil {
+		return fmt.Errorf("read the pipe client token: %w", err)
 	}
-	return u.User.Sid.Copy()
+	return nil
+}
+
+// pipeClientSID returns the user SID of the client connected to conn.
+func pipeClientSID(conn *os.File) (*windows.SID, error) {
+	var sid *windows.SID
+	err := withPipeClientToken(conn, func(tok windows.Token) error {
+		u, err := tok.GetTokenUser()
+		if err == nil {
+			sid, err = u.User.Sid.Copy()
+		}
+		return err
+	})
+	return sid, err
+}
+
+// pipeClient is who a status pipe client is: its user SID and whether its
+// token holds Administrators enabled.
+type pipeClient struct {
+	sid   *windows.SID
+	admin bool
+}
+
+// statusPipeClient reads the user SID and the Administrators membership of
+// the client connected to conn. A deny-only Administrators group, as in a
+// UAC-filtered token, is not membership.
+func statusPipeClient(conn *os.File) (pipeClient, error) {
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return pipeClient{}, fmt.Errorf("the Administrators SID: %w", err)
+	}
+	var c pipeClient
+	err = withPipeClientToken(conn, func(tok windows.Token) error {
+		u, err := tok.GetTokenUser()
+		if err != nil {
+			return err
+		}
+		if c.sid, err = u.User.Sid.Copy(); err != nil {
+			return err
+		}
+		groups, err := tok.GetTokenGroups()
+		if err != nil {
+			return err
+		}
+		for _, g := range groups.AllGroups() {
+			if g.Sid.Equals(admins) && g.Attributes&windows.SE_GROUP_ENABLED != 0 && g.Attributes&windows.SE_GROUP_USE_FOR_DENY_ONLY == 0 {
+				c.admin = true
+			}
+		}
+		return nil
+	})
+	return c, err
 }
 
 // pipeOwner returns the owner SID of the pipe h is connected to. The owner

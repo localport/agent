@@ -1,7 +1,10 @@
 package launcher
 
 import (
+	"bytes"
+	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,20 +13,35 @@ import (
 	"time"
 )
 
-// The status relay: the device service opens one KindStatus connection and
-// sends status frames on it, each a 4-byte big-endian length and an opaque
-// document of at most MaxStatusFrame bytes. The launcher keeps only the
-// latest frame, never parses it, and writes it whole to each status reader,
-// then closes. The frame is dropped when the publishing connection closes,
-// so a stopped device service reads as no document.
+// The status relay. The publisher (the device service, or a root foreground
+// run's agent child) opens one publication: a KindStatus connection on the
+// launcher socket or through the broker on Unix, statusOpPublish on the status
+// pipe on Windows. It sends status frames, each a 4-byte big-endian length and
+// an opaque document of at most MaxStatusFrame bytes. The launcher keeps only
+// the latest, never parses it and drops it when the publication closes, so a
+// stopped device service reads as no document.
+//
+// Each status reader gets one reply, then the launcher closes: a 2-byte
+// big-endian StatusReplyVersion, a 2-byte big-endian facts length, the facts
+// as JSON (StatusFacts; length 0 for a reader without the right to them), then
+// the latest document to the end (nothing when none was published).
 const (
 	// MaxStatusFrame bounds one status document, on the wire, in the
 	// launcher and in a reader.
 	MaxStatusFrame = 64 << 10
+	// StatusReplyVersion is the reply layout written and accepted.
+	StatusReplyVersion = 1
+	// MaxStatusReply bounds one reply: its header, facts and document.
+	MaxStatusReply = statusReplyHeader + maxStatusFacts + MaxStatusFrame
+	// FactsRefresh is how often the launcher takes its facts again.
+	FactsRefresh = time.Minute
+
+	statusReplyHeader = 4
+	maxStatusFacts    = 1 << 10
 	// maxStatusReaders bounds the status readers served at once; an excess
 	// connection is closed at accept.
 	maxStatusReaders = 8
-	// statusWriteTimeout bounds the write of one document to a reader.
+	// statusWriteTimeout bounds the write of one reply to a reader.
 	statusWriteTimeout = 2 * time.Second
 )
 
@@ -31,13 +49,154 @@ const (
 // MaxStatusFrame; the publisher is disconnected.
 var ErrStatusFrame = errors.New("status frame size out of range")
 
-// statusRelay holds the publisher slot and the latest frame.
+// ErrStatusVersion is a status reply of another StatusReplyVersion: the
+// launcher holding the endpoint is of another release, as during an upgrade.
+var ErrStatusVersion = errors.New("the session launcher is of another version")
+
+// errStatusReply is a reply this version cannot read.
+var errStatusReply = errors.New("malformed status reply")
+
+// StatusFacts is what the launcher last found about itself: its Probe and
+// when it took it. A zero CheckedAt means its first probe has not finished.
+type StatusFacts struct {
+	Probe     Probe     `json:"probe"`
+	CheckedAt time.Time `json:"checked_at"`
+}
+
+// StatusReply is one status reply. Facts is nil for a reader without the
+// right to them; Document is nil when the launcher holds none.
+type StatusReply struct {
+	Facts    *StatusFacts
+	Document []byte
+}
+
+// encodeStatusReply lays out one reply; facts nil sends none.
+func encodeStatusReply(facts *StatusFacts, doc []byte) ([]byte, error) {
+	var raw []byte
+	if facts != nil {
+		var err error
+		if raw, err = json.Marshal(facts); err != nil {
+			return nil, err
+		}
+		if len(raw) > maxStatusFacts {
+			return nil, fmt.Errorf("status facts of %d bytes, over %d", len(raw), maxStatusFacts)
+		}
+	}
+	buf := make([]byte, statusReplyHeader, statusReplyHeader+len(raw)+len(doc))
+	binary.BigEndian.PutUint16(buf, StatusReplyVersion)
+	binary.BigEndian.PutUint16(buf[2:], uint16(len(raw)))
+	return append(append(buf, raw...), doc...), nil
+}
+
+// decodeStatusReply reads one whole reply. No bytes at all is a reader the
+// launcher refused: an empty reply.
+func decodeStatusReply(raw []byte) (StatusReply, error) {
+	if len(raw) == 0 {
+		return StatusReply{}, nil
+	}
+	if len(raw) < 2 {
+		return StatusReply{}, fmt.Errorf("%w: %d bytes", errStatusReply, len(raw))
+	}
+	if v := binary.BigEndian.Uint16(raw); v != StatusReplyVersion {
+		return StatusReply{}, fmt.Errorf("%w: reply version %d, this agent reads %d", ErrStatusVersion, v, StatusReplyVersion)
+	}
+	if len(raw) < statusReplyHeader {
+		return StatusReply{}, fmt.Errorf("%w: %d bytes", errStatusReply, len(raw))
+	}
+	n := int(binary.BigEndian.Uint16(raw[2:]))
+	rest := raw[statusReplyHeader:]
+	if n > maxStatusFacts || n > len(rest) || len(rest)-n > MaxStatusFrame {
+		return StatusReply{}, fmt.Errorf("%w: facts of %d bytes in %d", errStatusReply, n, len(rest))
+	}
+	var reply StatusReply
+	if n > 0 {
+		dec := json.NewDecoder(bytes.NewReader(rest[:n]))
+		dec.DisallowUnknownFields()
+		var facts StatusFacts
+		if err := dec.Decode(&facts); err != nil {
+			return StatusReply{}, fmt.Errorf("%w: facts: %v", errStatusReply, err)
+		}
+		reply.Facts = &facts
+	}
+	if doc := rest[n:]; len(doc) > 0 {
+		reply.Document = doc
+	}
+	return reply, nil
+}
+
+// statusRelay holds the publisher slot, the latest frame and the facts.
 type statusRelay struct {
 	mu        sync.Mutex
 	publisher bool
 	latest    []byte
+	facts     StatusFacts
+	// stale, buffered by one, asks keepFacts to probe again before the next
+	// tick; made by staleC.
+	stale chan struct{}
+	// ticker returns the refresh ticks and their stop, and now the time a
+	// probe finished; tests replace both.
+	ticker func(time.Duration) (<-chan time.Time, func())
+	now    func() time.Time
 
 	readers atomic.Int32
+}
+
+func (r *statusRelay) staleC() chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stale == nil {
+		r.stale = make(chan struct{}, 1)
+	}
+	return r.stale
+}
+
+// markStale asks keepFacts for a probe now; it never blocks.
+func (r *statusRelay) markStale() {
+	select {
+	case r.staleC() <- struct{}{}:
+	default:
+	}
+}
+
+// currentFacts returns the facts last taken.
+func (r *statusRelay) currentFacts() StatusFacts {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.facts
+}
+
+func realTicker(d time.Duration) (<-chan time.Time, func()) {
+	t := time.NewTicker(d)
+	return t.C, t.Stop
+}
+
+// keepFacts takes the facts with probe at once, again each FactsRefresh and
+// whenever markStale asks, until ctx ends. Readers only ever read what it
+// stored, so a slow probe never delays a reply.
+func (r *statusRelay) keepFacts(ctx context.Context, probe func() Probe) {
+	ticker, now := r.ticker, r.now
+	if ticker == nil {
+		ticker = realTicker
+	}
+	if now == nil {
+		now = time.Now
+	}
+	ticks, stop := ticker(FactsRefresh)
+	defer stop()
+	stale := r.staleC()
+	for {
+		p := probe()
+		at := now()
+		r.mu.Lock()
+		r.facts = StatusFacts{Probe: p, CheckedAt: at}
+		r.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks:
+		case <-stale:
+		}
+	}
 }
 
 // claim takes the one publisher slot; false while another publisher is open.
@@ -95,21 +254,39 @@ func (r *statusRelay) enterReader() bool {
 
 func (r *statusRelay) leaveReader() { r.readers.Add(-1) }
 
-// writeTo writes the latest frame to an authorized reader under
-// statusWriteTimeout; nothing when no publisher is connected.
+// writeTo writes one reply to an authorized reader under statusWriteTimeout:
+// the facts when withFacts, and the latest frame.
 func (r *statusRelay) writeTo(conn interface {
 	io.Writer
 	SetWriteDeadline(time.Time) error
-}) error {
-	frame := r.frame()
-	if frame == nil {
-		return nil
+}, withFacts bool) error {
+	var facts *StatusFacts
+	if withFacts {
+		f := r.currentFacts()
+		facts = &f
+	}
+	reply, err := encodeStatusReply(facts, r.frame())
+	if err != nil {
+		return err
 	}
 	if err := conn.SetWriteDeadline(time.Now().Add(statusWriteTimeout)); err != nil {
 		return err
 	}
-	_, err := conn.Write(frame)
+	_, err = conn.Write(reply)
 	return err
+}
+
+// readStatusReply reads one reply until the launcher closes the connection,
+// refusing one over MaxStatusReply.
+func readStatusReply(conn io.Reader) (StatusReply, error) {
+	raw, err := io.ReadAll(io.LimitReader(conn, MaxStatusReply+1))
+	if err != nil {
+		return StatusReply{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	if len(raw) > MaxStatusReply {
+		return StatusReply{}, fmt.Errorf("%w: over %d bytes", ErrStatusFrame, MaxStatusReply)
+	}
+	return decodeStatusReply(raw)
 }
 
 // WriteStatusFrame sends one status document on a publishing connection.

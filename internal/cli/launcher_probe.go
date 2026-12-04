@@ -39,6 +39,11 @@ func probeLauncher(ctx context.Context, l session.Launcher, logEvent func(string
 		logEvent(fmt.Sprintf("session: the session launcher did not answer its probe: %v", err))
 		return sessionProbe{}
 	}
+	return sessionProbeOf(p)
+}
+
+// sessionProbeOf is what p says about this OS's sessions.
+func sessionProbeOf(p launcher.Probe) sessionProbe {
 	// Windows logs on by S4U; the dashboard shows when a joined device found
 	// no domain controller, so domain logins fail.
 	if runtime.GOOS == "windows" {

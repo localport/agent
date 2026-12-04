@@ -63,7 +63,11 @@ type Server struct {
 	// neither, a KindMonitor request is refused CodeUnsupportedKind.
 	Holder *StoreHolder
 	Keys   KeyHolder
-	Log    func(format string, args ...any)
+	// BrokerStatus is set on a per-run launcher that serves the status
+	// endpoint itself (no launcher installed): a brokered KindStatus
+	// then publishes here. Unset, one is refused CodeStatusElsewhere.
+	BrokerStatus bool
+	Log          func(format string, args ...any)
 
 	slots   chan struct{}
 	monitor *monitorService
@@ -79,11 +83,23 @@ type Server struct {
 	helper helperFile
 }
 
-// ServeStatus serves the status document on ln until ctx ends: to root, the
+// ServeStatus serves the status reply on ln until ctx ends: to root, the
 // agent account and members of the status group, by the kernel's record of
-// the peer; anyone else is closed without a byte. The socket's mode admits
-// the same set; this check holds if the mode is ever wider.
+// the peer; anyone else is closed without a byte. Only root and the agent
+// account get the launcher's facts, which it keeps current meanwhile
+// (keepFacts over Probe). The socket's mode admits the same set; this check
+// holds if the mode is ever wider.
 func (s *Server) ServeStatus(ctx context.Context, ln *net.UnixListener) error {
+	ctx, cancel := context.WithCancel(ctx)
+	facts := make(chan struct{})
+	go func() {
+		defer close(facts)
+		s.status.keepFacts(ctx, s.Probe)
+	}()
+	defer func() {
+		cancel()
+		<-facts
+	}()
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	defer stop()
 	var delay time.Duration
@@ -136,8 +152,8 @@ func (s *Server) serveStatusReader(conn *net.UnixConn) {
 		s.Log("launcher: refused a status reader of uid %d: not root, the agent account or the status group", uid)
 		return
 	}
-	if err := s.status.writeTo(conn); err != nil {
-		s.Log("launcher: write the status document: %v", err)
+	if err := s.status.writeTo(conn, uid == 0 || uid == s.AgentUID); err != nil {
+		s.Log("launcher: write the status reply: %v", err)
 	}
 }
 
@@ -243,6 +259,7 @@ func (s *Server) begin(ctx context.Context) (end func()) {
 	}
 	if s.FullDiskAccess != nil && s.revoke == nil {
 		s.revoke = newRevocation(s.FullDiskAccess, s.Log)
+		s.revoke.changed = s.status.markStale
 	}
 	if s.revoke != nil {
 		s.revoke.open(ctx)
@@ -273,9 +290,8 @@ func (s *Server) handle(ctx context.Context, conn *net.UnixConn) {
 
 // serveRequest reads one request on conn, from a peer already trusted, and
 // answers it. A brokered connection (ServeBroker's KindConnect) takes the
-// session kinds and KindProbe only: status stays on the installed launcher's
-// status socket and monitors have their own broker request. The caller
-// closes conn.
+// session kinds, KindProbe and, on a launcher with BrokerStatus, KindStatus;
+// monitors have their own broker request. The caller closes conn.
 func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered bool) {
 	var (
 		req     Request
@@ -299,8 +315,12 @@ func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered 
 		s.refuse(conn, CodeOf(err))
 		return
 	}
-	if brokered && (req.Kind == KindStatus || req.Kind == KindMonitor) {
+	if brokered && req.Kind == KindMonitor {
 		s.refuse(conn, CodeUnsupportedKind)
+		return
+	}
+	if brokered && req.Kind == KindStatus && !s.BrokerStatus {
+		s.refuse(conn, CodeStatusElsewhere)
 		return
 	}
 	// The channel is the passed descriptor.

@@ -125,6 +125,11 @@ func runEnrolledDevices(ctx context.Context, version string, who invoker, asServ
 	// service then accepts Stop, which ends the wait through ctx.
 	running()
 	if !who.privileged {
+		_, release, err := holdRunLock(ctx, file, "localport run", asService)
+		if err != nil {
+			return err
+		}
+		defer func() { retErr = errors.Join(retErr, release()) }()
 		cfg, err := config.LoadLocal(file)
 		if err != nil {
 			return err
@@ -194,9 +199,6 @@ var openRunControl = func(run *runStop) (reloads reloadSource, stop func(), err 
 // lost: a foreground run answers `starting` only before this point, and the
 // service's SIGHUP never takes its default exit.
 func serveHeldDevices(ctx context.Context, version string, who invoker, file config.LocalConfigFile, asService, noUI, noMux bool, reloads reloadSource) error {
-	board := status.NewBoard(os.Getpid())
-	stopPublishing := startPublishing(ctx, board)
-	defer stopPublishing()
 	if reloads == nil {
 		reloads = notifyReload
 	}
@@ -212,6 +214,13 @@ func serveHeldDevices(ctx context.Context, version string, who invoker, file con
 		return err
 	}
 	defer home.custody.close()
+	// Starts after the custody, which carries a run's broker; the publisher
+	// and the run's status endpoint stop before run.lock is released.
+	stopEndpoint := serveRunStatus(asService)
+	defer stopEndpoint()
+	board := status.NewBoard(os.Getpid())
+	stopPublishing := startPublishing(ctx, board, home.custody.statusOpener())
+	defer stopPublishing()
 	load := func() ([]config.LocalDevice, error) {
 		cfg, err := config.LoadLocal(file)
 		if err != nil {
@@ -246,6 +255,9 @@ type deviceCustody struct {
 	// through the broker, for the agent child of a root foreground run; nil
 	// means the installed launcher.
 	starts session.Launcher
+	// publishStatus publishes through the run's own launcher; nil means the
+	// installed launcher's (openStatus).
+	publishStatus status.Opener
 	// ownerOnly is set when starts runs sessions as this process's user
 	// (serveOwnSessions): the devices then admit terminal, ssh and files
 	// certificates only from their owner.
@@ -312,6 +324,7 @@ func (who invoker) withCustody(asService bool) (deviceHome, error) {
 		}
 		home.custody = newDeviceCustody(open, nil)
 		home.custody.starts = starts
+		home.custody.publishStatus = brokeredStatus(starts)
 		return home, nil
 	}
 	home.custody = openDeviceCustody(home, who.privileged && (who.goos != "windows" || asService))
@@ -347,14 +360,38 @@ var listenControl = launcher.ListenControl
 // openStatus publishes to the installed launcher; tests replace it.
 var openStatus status.Opener = launcher.DefaultClient().OpenStatus
 
-// startPublishing runs status.Publish for board and returns a function that
-// stops it and waits until its connection is closed.
-func startPublishing(ctx context.Context, board *status.Board) (stop func()) {
+// statusOpener is how c's run publishes its status: through the run's own
+// launcher when the custody has one that may serve it (publishStatus), else
+// to the installed launcher (openStatus).
+func (c *deviceCustody) statusOpener() status.Opener {
+	if c.publishStatus != nil {
+		return c.publishStatus
+	}
+	return openStatus
+}
+
+// brokeredStatus publishes through broker, the run's own launcher, which
+// serves the status endpoint when no launcher is installed; one that
+// refuses CodeStatusElsewhere leaves it to the installed launcher, to which
+// this then publishes (openStatus).
+func brokeredStatus(broker launcher.Client) status.Opener {
+	return func(ctx context.Context) (io.ReadWriteCloser, error) {
+		conn, err := broker.OpenStatus(ctx)
+		if launcher.CodeOf(err) == launcher.CodeStatusElsewhere {
+			return openStatus(ctx)
+		}
+		return conn, err
+	}
+}
+
+// startPublishing runs status.Publish for board over open and returns a
+// function that stops it and waits until its connection is closed.
+func startPublishing(ctx context.Context, board *status.Board, open status.Opener) (stop func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		status.Publish(ctx, board, openStatus, logEventf)
+		status.Publish(ctx, board, open, logEventf)
 	}()
 	return func() {
 		cancel()

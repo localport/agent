@@ -120,19 +120,42 @@ func sleep(ctx context.Context, d time.Duration) bool {
 // not running, or this account may not read the status endpoint.
 var ErrNoDocument = errors.New("no status document")
 
-// Read reads and decodes the status document from the launcher's status
-// endpoint. Errors wrap launcher.ErrUnavailable (launcher not running),
-// launcher.ErrStatusUntrusted, launcher.ErrStatusDenied,
-// launcher.ErrStatusFrame, ErrNoDocument or ErrInvalid.
+// Reply is one reading of the launcher's status endpoint: the decoded
+// document, nil when the launcher holds none, and the launcher's facts, nil
+// for a reader without the right to them.
+type Reply struct {
+	Document *Document
+	Facts    *launcher.StatusFacts
+}
+
+// ReadReply reads the status endpoint and decodes its document. Errors wrap
+// ErrInvalid or one of launcher's ErrUnavailable (launcher not running),
+// ErrStatusUntrusted, ErrStatusDenied, ErrStatusVersion and ErrStatusFrame.
+// With ErrInvalid the facts are still returned.
+func ReadReply(ctx context.Context) (Reply, error) {
+	r, err := readStatus(ctx)
+	if err != nil {
+		return Reply{}, err
+	}
+	reply := Reply{Facts: r.Facts}
+	if r.Document != nil {
+		if reply.Document, err = Decode(r.Document); err != nil {
+			return reply, err
+		}
+	}
+	return reply, nil
+}
+
+// Read is ReadReply's document; ErrNoDocument when the launcher holds none.
 func Read(ctx context.Context) (*Document, error) {
-	raw, err := readStatus(ctx)
+	reply, err := ReadReply(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) == 0 {
+	if reply.Document == nil {
 		return nil, ErrNoDocument
 	}
-	return Decode(raw)
+	return reply.Document, nil
 }
 
 // readStatus is launcher.ReadStatus; tests replace it.

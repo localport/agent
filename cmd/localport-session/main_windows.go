@@ -16,7 +16,6 @@ import (
 	"os"
 	"strconv"
 	"sync/atomic"
-	"time"
 
 	"golang.org/x/sys/windows"
 
@@ -94,9 +93,6 @@ func (stdio) Read(p []byte) (int, error)  { return os.Stdin.Read(p) }
 func (stdio) Write(p []byte) (int, error) { return os.Stdout.Write(p) }
 func (stdio) Close() error                { return os.Stdout.Close() }
 
-// s4uRefresh is how often the launcher re-checks the domain.
-const s4uRefresh = time.Minute
-
 func isLocalSystem() bool {
 	u, err := windows.GetCurrentProcessToken().GetTokenUser()
 	return err == nil && u.User.Sid.IsWellKnown(windows.WinLocalSystemSid)
@@ -125,21 +121,9 @@ func runLauncher(ctx context.Context, running func(), logger *log.Logger) error 
 	}
 	// Domain controller discovery can block for seconds, and the agent
 	// probes before every session, so the probe answers from a value kept
-	// fresh in the background.
+	// fresh in the background (RefreshProbe).
 	var s4u atomic.Value
 	s4u.Store(launcher.S4UUnknown)
-	go func() {
-		t := time.NewTicker(s4uRefresh)
-		defer t.Stop()
-		for {
-			s4u.Store(sessionhelper.S4UAvailability())
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-			}
-		}
-	}()
 	s := &launcher.Server{
 		AgentSID:   agent,
 		LoadConfig: func() (*config.LocalConfig, error) { return config.LoadLocal(file) },
@@ -151,9 +135,10 @@ func runLauncher(ctx context.Context, running func(), logger *log.Logger) error 
 		Logon:  sessionhelper.PasswordLogon,
 		Log:    logger.Printf,
 	}
+	go s.RefreshProbe(ctx, func() { s4u.Store(sessionhelper.S4UAvailability()) })
 	// The status endpoint never stops the launcher: a failure is logged and
 	// session requests keep being served.
-	if statusLn, err := launcher.ListenStatusPipe(); err != nil {
+	if statusLn, err := launcher.ListenStatusPipe(agent); err != nil {
 		logger.Printf("localport-session: status endpoint %s: %v", launcher.StatusPipePath, err)
 	} else {
 		go func() {

@@ -61,11 +61,21 @@ func readRaw(t *testing.T, path string) []byte {
 	return raw
 }
 
+// readReply is readRaw decoded.
+func readReply(t *testing.T, path string) StatusReply {
+	t.Helper()
+	reply, err := decodeStatusReply(readRaw(t, path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reply
+}
+
 func waitFrame(t *testing.T, path string, want []byte) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		got := readRaw(t, path)
+		got := readReply(t, path).Document
 		if bytes.Equal(got, want) {
 			return
 		}
@@ -149,35 +159,148 @@ func TestStatusPublisherMustBeTheAgent(t *testing.T) {
 	}
 }
 
-// Root, the agent account and members of the status group read the
-// document; anyone else, a member of the agent group included, is closed
-// without a byte.
+// testProbe is the Probe of the status tests' servers.
+func testProbe() Probe { return Probe{PAM: true, FullDiskAccess: FullDiskAccessGranted} }
+
+// waitFacts waits until s has taken its first facts.
+func waitFacts(t *testing.T, s *Server) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); s.status.currentFacts().CheckedAt.IsZero(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the launcher never took its facts")
+		}
+	}
+}
+
+// Root, the agent account and status group members read the document; only
+// root and the agent account get the launcher's facts. Anyone else, an agent
+// group member included, is closed without a byte.
 func TestStatusReaderAuthorization(t *testing.T) {
 	const agentUID, agentGID, statusGID = 450, 450, 452
 	for _, c := range []struct {
-		name  string
-		uid   uint32
-		gids  []uint32
-		reads bool
+		name         string
+		uid          uint32
+		gids         []uint32
+		reads, facts bool
 	}{
-		{"root", 0, []uint32{0}, true},
+		{"root", 0, []uint32{0}, true, true},
 		// Outside the status group, so only the uid admits it.
-		{"agent account", agentUID, []uint32{20}, true},
-		{"status group member", 501, []uint32{20, statusGID}, true},
-		{"agent group member", 501, []uint32{20, agentGID}, false},
-		{"other account", 501, []uint32{20, 12}, false},
+		{"agent account", agentUID, []uint32{20}, true, true},
+		{"status group member", 501, []uint32{20, statusGID}, true, false},
+		{"agent group member", 501, []uint32{20, agentGID}, false, false},
+		{"other account", 501, []uint32{20, 12}, false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			s := &Server{AgentUID: agentUID, StatusGID: statusGID, Log: t.Logf}
+			s := &Server{AgentUID: agentUID, StatusGID: statusGID, Probe: testProbe, Log: t.Logf}
 			s.peerGroups = func(*net.UnixConn) (uint32, []uint32, error) { return c.uid, c.gids, nil }
 			s.status.claim()
 			s.status.set([]byte("doc"))
 			path := serveStatus(t, s)
-			got := readRaw(t, path)
-			if want := c.reads; (len(got) > 0) != want {
-				t.Fatalf("read %q, want a document: %v", got, want)
+			waitFacts(t, s)
+			raw := readRaw(t, path)
+			if (len(raw) > 0) != c.reads {
+				t.Fatalf("read %q, want a reply: %v", raw, c.reads)
+			}
+			reply, err := decodeStatusReply(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.reads && string(reply.Document) != "doc" {
+				t.Fatalf("document %q, want doc", reply.Document)
+			}
+			if (reply.Facts != nil) != c.facts {
+				t.Fatalf("facts %+v, want facts: %v", reply.Facts, c.facts)
+			}
+			if c.facts && (reply.Facts.Probe != testProbe() || reply.Facts.CheckedAt.IsZero()) {
+				t.Fatalf("facts %+v, want the probe with its time", reply.Facts)
 			}
 		})
+	}
+}
+
+// An authorized reader gets the facts while no document is published.
+func TestStatusReplyFactsWithoutADocument(t *testing.T) {
+	s := &Server{AgentUID: 450, StatusGID: 452, Probe: testProbe, Log: t.Logf}
+	s.peerGroups = func(*net.UnixConn) (uint32, []uint32, error) { return 0, []uint32{0}, nil }
+	path := serveStatus(t, s)
+	waitFacts(t, s)
+	reply := readReply(t, path)
+	if reply.Document != nil || reply.Facts == nil || reply.Facts.Probe != testProbe() {
+		t.Fatalf("reply %+v, want the facts and no document", reply)
+	}
+}
+
+// The facts are taken at start, on each refresh tick and when marked stale,
+// never by a read.
+func TestStatusFactsRefresh(t *testing.T) {
+	var probes atomic.Int32
+	ticks := make(chan time.Time)
+	s := &Server{AgentUID: 450, StatusGID: 452, Log: t.Logf, Probe: func() Probe {
+		probes.Add(1)
+		return testProbe()
+	}}
+	s.peerGroups = func(*net.UnixConn) (uint32, []uint32, error) { return 0, []uint32{0}, nil }
+	s.status.ticker = func(d time.Duration) (<-chan time.Time, func()) {
+		if d != FactsRefresh {
+			t.Errorf("refresh interval %v, want %v", d, FactsRefresh)
+		}
+		return ticks, func() {}
+	}
+	var clock atomic.Int64
+	s.status.now = func() time.Time { return time.Unix(clock.Add(1), 0) }
+	path := serveStatus(t, s)
+	waitProbes := func(want int32) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); probes.Load() < want || s.status.currentFacts().CheckedAt.Unix() < int64(want); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%d probes, want %d", probes.Load(), want)
+			}
+		}
+	}
+	waitProbes(1)
+	for range 3 {
+		if got := readReply(t, path).Facts.CheckedAt; !got.Equal(time.Unix(1, 0)) {
+			t.Fatalf("a read got facts of %v, want those of the first probe", got)
+		}
+	}
+	if n := probes.Load(); n != 1 {
+		t.Fatalf("%d probes after three reads, want 1", n)
+	}
+	ticks <- time.Now()
+	waitProbes(2)
+	s.status.markStale()
+	waitProbes(3)
+	if got := readReply(t, path).Facts.CheckedAt; !got.Equal(time.Unix(3, 0)) {
+		t.Fatalf("facts of %v after the stale mark, want %v", got, time.Unix(3, 0))
+	}
+}
+
+// A reply of another version is ErrStatusVersion; a truncated or oversized
+// one is refused; an empty one is a refused reader's.
+func TestDecodeStatusReply(t *testing.T) {
+	facts := &StatusFacts{Probe: testProbe(), CheckedAt: time.Unix(7, 0).UTC()}
+	raw, err := encodeStatusReply(facts, []byte("doc"))
+	must(t, err)
+	reply, err := decodeStatusReply(raw)
+	if err != nil || string(reply.Document) != "doc" || *reply.Facts != *facts {
+		t.Fatalf("round trip = %+v, %v", reply, err)
+	}
+	other := bytes.Clone(raw)
+	other[1] = StatusReplyVersion + 1
+	if _, err := decodeStatusReply(other); !errors.Is(err, ErrStatusVersion) {
+		t.Fatalf("another version = %v, want ErrStatusVersion", err)
+	}
+	if _, err := decodeStatusReply(raw[:3]); err == nil {
+		t.Fatal("a truncated header was accepted")
+	}
+	if _, err := decodeStatusReply(raw[:statusReplyHeader+2]); err == nil {
+		t.Fatal("truncated facts were accepted")
+	}
+	if reply, err := decodeStatusReply(nil); err != nil || reply.Facts != nil || reply.Document != nil {
+		t.Fatalf("empty reply = %+v, %v; want nothing", reply, err)
+	}
+	if _, err := encodeStatusReply(&StatusFacts{Probe: Probe{FullDiskAccess: string(make([]byte, maxStatusFacts))}}, nil); err == nil {
+		t.Fatal("facts over the cap were encoded")
 	}
 }
 
@@ -205,7 +328,7 @@ func TestStatusReaderBeyondTheCredentialGroups(t *testing.T) {
 				t.Skip("this platform's credential lists every group")
 			}
 			var asked atomic.Bool
-			s := &Server{AgentUID: agentUID, StatusGID: agentGID, Log: t.Logf,
+			s := &Server{AgentUID: agentUID, StatusGID: agentGID, Probe: testProbe, Log: t.Logf,
 				GroupMember: func(uid, gid uint32) (bool, error) {
 					asked.Store(true)
 					return uid == 501 && gid == agentGID && c.member, nil
@@ -241,12 +364,12 @@ func TestStatusReaderCap(t *testing.T) {
 // A reader over the cap is closed at accept without a byte, though it is
 // authorized and a document is held.
 func TestStatusReaderCapAtAccept(t *testing.T) {
-	s := &Server{AgentUID: 450, StatusGID: 450, Log: t.Logf}
+	s := &Server{AgentUID: 450, StatusGID: 450, Probe: testProbe, Log: t.Logf}
 	s.peerGroups = func(*net.UnixConn) (uint32, []uint32, error) { return 0, []uint32{0}, nil }
 	s.status.claim()
 	s.status.set([]byte("doc"))
 	path := serveStatus(t, s)
-	if got := readRaw(t, path); string(got) != "doc" {
+	if got := readReply(t, path).Document; string(got) != "doc" {
 		t.Fatalf("under the cap read %q, want doc", got)
 	}
 	// The first reader's slot is released after its connection closes; set
@@ -271,7 +394,7 @@ func TestStatusWriteDeadline(t *testing.T) {
 	defer client.Close()
 	done := make(chan error, 1)
 	start := time.Now()
-	go func() { done <- r.writeTo(server) }()
+	go func() { done <- r.writeTo(server, true) }()
 	select {
 	case err := <-done:
 		if err == nil || time.Since(start) < statusWriteTimeout {
@@ -307,10 +430,10 @@ func TestReadStatusRefusesAnOversizedAnswer(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		_, _ = conn.Write(make([]byte, MaxStatusFrame+1))
+		_, _ = conn.Write(make([]byte, MaxStatusReply+1))
 	}()
 	if _, err := ReadStatus(ctx(t)); !errors.Is(err, ErrStatusFrame) {
-		t.Fatalf("ReadStatus of %d bytes = %v, want ErrStatusFrame", MaxStatusFrame+1, err)
+		t.Fatalf("ReadStatus of %d bytes = %v, want ErrStatusFrame", MaxStatusReply+1, err)
 	}
 }
 
@@ -496,25 +619,35 @@ func TestDialStatusHandsTheDocumentOver(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root connects to any socket")
 	}
-	path := fakeStatusEndpoint(t, []byte("document"))
+	answer, err := encodeStatusReply(nil, []byte("document"))
+	must(t, err)
+	path := fakeStatusEndpoint(t, answer)
 	f, err := DialStatus(ctx(t))
 	must(t, err)
 	must(t, os.Chmod(path, 0))
 	if _, err := ReadStatus(ctx(t)); !errors.Is(err, ErrStatusDenied) {
 		t.Fatalf("a new reader after the mode changed: %v, want ErrStatusDenied", err)
 	}
-	raw, err := ReadStatusFrom(f)
-	if err != nil || string(raw) != "document" {
-		t.Fatalf("ReadStatusFrom = %q, %v; want the document", raw, err)
+	reply, err := ReadStatusFrom(f)
+	if err != nil || string(reply.Document) != "document" {
+		t.Fatalf("ReadStatusFrom = %+v, %v; want the document", reply, err)
 	}
 }
 
 // ReadStatusFrom keeps ReadStatus's size limit.
 func TestReadStatusFromRefusesAnOversizedAnswer(t *testing.T) {
-	fakeStatusEndpoint(t, make([]byte, MaxStatusFrame+1))
+	fakeStatusEndpoint(t, make([]byte, MaxStatusReply+1))
 	f, err := DialStatus(ctx(t))
 	must(t, err)
 	if _, err := ReadStatusFrom(f); !errors.Is(err, ErrStatusFrame) {
-		t.Fatalf("ReadStatusFrom of %d bytes = %v, want ErrStatusFrame", MaxStatusFrame+1, err)
+		t.Fatalf("ReadStatusFrom of %d bytes = %v, want ErrStatusFrame", MaxStatusReply+1, err)
+	}
+}
+
+// ReadStatus reports a reply of another version as ErrStatusVersion.
+func TestReadStatusRefusesAnotherVersion(t *testing.T) {
+	fakeStatusEndpoint(t, []byte{0, StatusReplyVersion + 1, 0, 0})
+	if _, err := ReadStatus(ctx(t)); !errors.Is(err, ErrStatusVersion) {
+		t.Fatalf("ReadStatus of another version = %v, want ErrStatusVersion", err)
 	}
 }
