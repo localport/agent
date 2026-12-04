@@ -1,8 +1,9 @@
 # Common
 bin/
 dist/
-# `go build ./cmd/localport` output
+# `go build ./cmd/localport` and `go build ./cmd/localport-session` output
 /localport
+/localport-session
 .DS_Store
 *.env
 

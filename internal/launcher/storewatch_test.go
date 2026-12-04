@@ -295,6 +295,39 @@ func TestAnEmptyWatchEndsTheOwnersWatch(t *testing.T) {
 	}
 }
 
+// Over a served connection, an empty watch answers at once and ends the
+// connection's earlier watch while the connection stays open.
+func TestAnEmptyWatchOverTheWireEndsTheConnectionsWatch(t *testing.T) {
+	h, keys := newStoreHolder(t)
+	ref := anyKey(keys).Ref
+	served := ServeInProcess(h, t.Logf)
+	t.Cleanup(served.Close)
+	m, err := served.Open(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	// No version: the material differs, so the watch answers at once and the
+	// connection is free for the next request.
+	if _, err := m.Watch([]WatchedDevice{{Device: ref.String()}}); err != nil {
+		t.Fatal(err)
+	}
+	if lifecycles(h) != 1 {
+		t.Fatal("no lifecycle for the watched device")
+	}
+	start := time.Now()
+	changes, err := m.Watch(nil)
+	if err != nil || len(changes) != 0 || time.Since(start) > time.Second {
+		t.Fatalf("empty watch = %v, %v after %v; want an empty answer at once", changes, err, time.Since(start))
+	}
+	if lifecycles(h) != 0 {
+		t.Fatal("the lifecycle runs after an empty watch on an open connection")
+	}
+	if _, err := m.Material(ref); err != nil {
+		t.Fatalf("Material after the empty watch = %v: the connection did not stay", err)
+	}
+}
+
 // A watch past the caps is refused bad_input and the connection stays.
 func TestMonitorRefusesAMalformedWatch(t *testing.T) {
 	m, _, k := storeMonitor(t)

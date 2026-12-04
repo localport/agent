@@ -15,13 +15,14 @@ import (
 )
 
 // The open file limit pam_limits sets for the login reaches its shell.
-// LOCALPORT_TEST_NOFILE is the soft limit /etc/security/limits.conf gives
-// LOCALPORT_TEST_LOGIN; CI writes both.
+// LOCALPORT_TEST_NOFILE is the nofile soft limit a pam_limits file
+// (/etc/security/limits.conf or limits.d) gives LOCALPORT_TEST_LOGIN; the
+// CI test-root job writes limits.d/lptest.conf and sets the variable.
 func TestRootHelperKeepsThePAMFileLimit(t *testing.T) {
 	login := rootLogin(t)
 	want := os.Getenv("LOCALPORT_TEST_NOFILE")
 	if !pamAvailable() || want == "" {
-		testroot.Require(t, "PAM loaded (a pam build on a host with libpam) and LOCALPORT_TEST_NOFILE, the login's limits.conf nofile soft limit")
+		testroot.Require(t, "PAM loaded (a pam build on a host with libpam) and LOCALPORT_TEST_NOFILE, the login's pam_limits nofile soft limit")
 	}
 	out, _ := runRootTerminal(t, launcher.HelperRequest{Kind: launcher.KindTerminal, Login: login, Cols: 80, Rows: 24, Term: "xterm"},
 		"echo NOFILE=$(ulimit -n) END; exit 0\n")

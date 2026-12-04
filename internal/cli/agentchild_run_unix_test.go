@@ -434,6 +434,91 @@ func TestRootRunLauncherServesTheChildThroughTheBroker(t *testing.T) {
 	}
 }
 
+// A root foreground run whose own launcher is stopped by SIGTERM while the
+// child serves stops the child, and the run ends RunLauncherStopped: only the
+// broker's close is a clean end of the run's launcher.
+func TestRootRunLauncherStoppedBySignalEndsTheRun(t *testing.T) {
+	if os.Getuid() != 0 {
+		testroot.Require(t, "needs root: the run's launcher runs as root")
+	}
+	if _, err := os.Stat(launcher.SocketPath); !errors.Is(err, os.ErrNotExist) {
+		t.Skipf("a launcher socket exists at %s (%v): the test needs a host without one", launcher.SocketPath, err)
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "localport-session")
+	if out, err := exec.Command("go", "build", "-o", bin, "github.com/localport/agent/cmd/localport-session").CombinedOutput(); err != nil {
+		t.Fatalf("build localport-session: %v\n%s", err, out)
+	}
+	// The wrapper hands the launcher's pid to the test; exec keeps the pid and
+	// descriptor 3. The paths are absolute since hostmode.Environ() gives the
+	// launcher no PATH.
+	pidFile := filepath.Join(dir, "launcher.pid")
+	wrapper := filepath.Join(dir, "launcher.sh")
+	script := fmt.Sprintf("#!/bin/sh\necho $$ > '%s'\nexec '%s' \"$@\"\n", pidFile, bin)
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := asRoot(t, &fakeManager{})
+	relayedRunSeams(t, file, nil)
+	runLauncherExecutable = func() (string, error) { return wrapper, nil }
+	startRunLauncher = execRunLauncher
+	var childErr error
+	stopped := false
+	runAgentWith = func(_ []string, _ io.Reader, _ io.Writer, extra []*os.File, stop <-chan struct{}) error {
+		defer func() {
+			for _, f := range extra {
+				_ = f.Close()
+			}
+		}()
+		b, err := launcher.BrokerOn(extra[2])
+		if err != nil {
+			childErr = err
+			return nil
+		}
+		// An answered probe means ServeBroker runs, so the launcher's signal
+		// handler is in place and SIGTERM is its signal end, not a default kill.
+		if _, err := b.Client().Probe(context.Background()); err != nil {
+			childErr = fmt.Errorf("probe through the run's launcher: %w", err)
+			return nil
+		}
+		pid, err := readPID(pidFile)
+		if err != nil {
+			childErr = err
+			return nil
+		}
+		if err := unix.Kill(pid, unix.SIGTERM); err != nil {
+			childErr = fmt.Errorf("SIGTERM to the launcher %d: %w", pid, err)
+			return nil
+		}
+		select {
+		case <-stop:
+			stopped = true
+		case <-time.After(5 * time.Second):
+		}
+		return nil
+	}
+	err := runRunAsAgent([]string{"run"}, nil, io.Discard)
+	if childErr != nil {
+		t.Fatal(childErr)
+	}
+	if !stopped || !errors.Is(err, errcode.New(errcode.RunLauncherStopped)) {
+		t.Fatalf("run whose launcher got SIGTERM: child stopped %v, err %v; want stopped and AG172", stopped, err)
+	}
+}
+
+// readPID reads the pid a launcher wrapper wrote to path.
+func readPID(path string) (int, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	var pid int
+	if _, err := fmt.Sscanf(string(b), "%d", &pid); err != nil || pid <= 0 {
+		return 0, fmt.Errorf("launcher pid file %s holds %q", path, b)
+	}
+	return pid, nil
+}
+
 // A root foreground run's own launcher serves the status endpoint when no
 // launcher is installed: it replaces a leftover socket nobody listens on, the
 // child's brokered publication reaches a reader there, the reply carries the
