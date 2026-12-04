@@ -130,7 +130,11 @@ func (s *runStop) runsFrom(installed launcher.FileID) bool {
 		return false
 	}
 	now, err := launcher.StatFileID(s.exe)
-	return err == nil && now == installed
+	if err != nil {
+		logEventf("upgrade: request ignored: %v", err)
+		return false
+	}
+	return now == installed
 }
 
 // decide ends signal recording and returns runErr unless an upgrade trigger

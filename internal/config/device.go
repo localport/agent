@@ -501,10 +501,10 @@ func (d LocalDevice) validate(goos string) error {
 }
 
 // ValidateSettings applies the per-device rules other than the identity, for
-// this machine's operating system: what `up` checks before it spends a
-// join token. Refusals wrap ErrInvalidLocalConfig.
-func (d LocalDevice) ValidateSettings() error {
-	if err := d.validateSettings("this device", runtime.GOOS); err != nil {
+// the operating system goos (runtime.GOOS outside tests): what `up` checks
+// before it spends a join token. Refusals wrap ErrInvalidLocalConfig.
+func (d LocalDevice) ValidateSettings(goos string) error {
+	if err := d.validateSettings("this device", goos); err != nil {
 		return invalidLocal(err)
 	}
 	return nil

@@ -27,7 +27,7 @@ func TestErrorTextAndVerbose(t *testing.T) {
 	app := New("1.2.3", "abc123", "2026-04-13")
 	err := errcode.New(errcode.NoTransport).With(&url.Error{Op: "Get", URL: "https://edge.localport.dev/v1/x", Err: errors.New("eof")}, "")
 	text := app.ErrorText(err)
-	if strings.Contains(text, "/v1/x") || !strings.Contains(text, "[AG071]") || !strings.Contains(text, "--verbose") {
+	if strings.Contains(text, "/v1/x") || !strings.Contains(text, "[AG071]") || !strings.Contains(text, "`localport --verbose <command>`") {
 		t.Fatalf("ErrorText = %q", text)
 	}
 	verbose = true

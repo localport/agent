@@ -342,7 +342,7 @@ func TestSessionAccountRefusedInHostMode(t *testing.T) {
 	if !errors.Is(err, ErrSessionAccountHostMode) || !errors.Is(err, ErrInvalidLocalConfig) {
 		t.Fatalf("host mode: err = %v, want %s", err, errcode.SessionAccountHostMode)
 	}
-	if err := (LocalDevice{Enable: []Capability{CapabilityTerminal}, SessionAccount: true}).ValidateSettings(); !errors.Is(err, ErrSessionAccountHostMode) {
+	if err := (LocalDevice{Enable: []Capability{CapabilityTerminal}, SessionAccount: true}).ValidateSettings("linux"); !errors.Is(err, ErrSessionAccountHostMode) {
 		t.Fatalf("ValidateSettings in host mode = %v, want %s", err, errcode.SessionAccountHostMode)
 	}
 	if _, err := parseLocal([]byte(logins), "linux"); err != nil {

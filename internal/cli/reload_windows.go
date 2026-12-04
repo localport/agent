@@ -6,7 +6,6 @@ import (
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/service"
-	"github.com/localport/agent/internal/session"
 )
 
 // reloadSignals delivers each SERVICE_CONTROL_PARAMCHANGE the device service
@@ -21,6 +20,6 @@ func inheritedRunLock(config.LocalConfigFile) (func() error, error) {
 	return nil, service.ErrUnsupported
 }
 
-func inheritedBroker() (launcher.MonitorOpener, session.Launcher, error) {
-	return nil, nil, service.ErrUnsupported
+func inheritedBroker() (launcher.MonitorOpener, launcher.Client, error) {
+	return nil, launcher.Client{}, service.ErrUnsupported
 }

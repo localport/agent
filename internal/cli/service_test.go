@@ -325,8 +325,12 @@ func TestServiceCommandsNeedRoot(t *testing.T) {
 	asRoot(t, m)
 	privilegedProcess = func() bool { return false }
 	for _, sub := range []string{"install", "upgrade", "uninstall"} {
-		if err := runService([]string{sub}); err == nil || !strings.Contains(err.Error(), "sudo") {
-			t.Errorf("non-root service %s = %v, want a refusal naming sudo", sub, err)
+		want := config.ErrSystemNotRoot
+		if sub == "upgrade" && runtime.GOOS == "windows" {
+			want = service.ErrUnsupported // the installer owns upgrades there
+		}
+		if err := runService([]string{sub}); !errors.Is(err, want) {
+			t.Errorf("non-root service %s = %v, want %v", sub, err, want)
 		}
 	}
 	if m.installs+m.uninstalls+len(m.upgrades) != 0 {

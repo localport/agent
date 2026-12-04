@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -125,6 +126,23 @@ func runStopFrom(t *testing.T) (*runStop, launcher.FileID) {
 	run.exe, run.exeErr = exe, nil
 	t.Cleanup(run.close)
 	return run, id
+}
+
+// A run whose executable path cannot be read answers that it runs from another
+// file and logs why.
+func TestRunsFromLogsAnUnreadableExecutable(t *testing.T) {
+	run, id := runStopFrom(t)
+	if err := os.Remove(run.exe); err != nil {
+		t.Fatal(err)
+	}
+	var got bool
+	out := captureStderr(t, func() { got = run.runsFrom(id) })
+	if got {
+		t.Fatal("runsFrom = true for a removed executable")
+	}
+	if !strings.Contains(out, "upgrade: request ignored: ") || !strings.Contains(out, filepath.Base(run.exe)) {
+		t.Fatalf("log = %q, want the ignored request with its cause", out)
+	}
 }
 
 // The control endpoint's upgrade request naming the run's own file is

@@ -207,6 +207,14 @@ func runUp(version string, args []string) (retErr error) {
 				return err
 			}
 			defer stop()
+		} else if !who.privileged {
+			// An unprivileged up serves the user config's devices in this
+			// process, so it holds that config's run.lock from before the spend.
+			_, release, err := holdRunLock(context.Background(), file, "up", false)
+			if err != nil {
+				return err
+			}
+			defer func() { retErr = errors.Join(retErr, release()) }()
 		}
 	}
 	// serveAfterUp serves the devices once up is through, unless the service
@@ -747,7 +755,7 @@ func prepareDevice(fs *flag.FlagSet, flags *deviceFlags, who invoker) (config.Lo
 	var d config.LocalDevice
 	err := flags.apply(fs, &d, who)
 	if err == nil {
-		err = d.ValidateSettings()
+		err = d.ValidateSettings(who.goos)
 	}
 	if errors.Is(err, config.ErrLoginsWithoutSession) || errors.Is(err, config.ErrDesktopWithoutTarget) || errors.Is(err, errNoDefaultLogin) || errors.Is(err, config.ErrRootLoginNotAllowed) {
 		return d, errcode.WithRemedy(err, "before enrolment these flags are checked without the device's stored settings: re-enrol without them, then change them with localport set")

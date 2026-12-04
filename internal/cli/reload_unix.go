@@ -10,7 +10,6 @@ import (
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/launcher"
-	"github.com/localport/agent/internal/session"
 )
 
 // reloadSignals delivers SIGHUP, which the service managers send on reload.
@@ -31,10 +30,10 @@ var (
 
 // inheritedBroker opens the broker to the run's own launcher that root
 // passed; any other descriptor is AgentChildOnly.
-func inheritedBroker() (launcher.MonitorOpener, session.Launcher, error) {
+func inheritedBroker() (launcher.MonitorOpener, launcher.Client, error) {
 	b, err := launcher.BrokerOn(inheritedDescriptor(monitorBrokerFD, "monitor broker"))
 	if err != nil {
-		return nil, nil, errcode.New(errcode.AgentChildOnly).With(err, "monitor broker")
+		return nil, launcher.Client{}, errcode.New(errcode.AgentChildOnly).With(err, "monitor broker")
 	}
 	return b.Open, b.Client(), nil
 }

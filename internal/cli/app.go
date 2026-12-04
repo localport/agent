@@ -46,7 +46,7 @@ func (a *App) ErrorText(err error) string {
 	}
 	text, hidden := errcode.Render(err)
 	if hidden {
-		text += "\n  run the command again with --verbose for the cause"
+		text += "\n  run it again as `localport --verbose <command>` for the cause"
 	}
 	return text
 }

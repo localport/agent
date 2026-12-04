@@ -6,11 +6,13 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"text/tabwriter"
 	"time"
 
+	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
@@ -171,7 +173,8 @@ func runIdentityRemove(args []string) error {
 		return errcode.InvalidArgf("identity remove: name exactly one credential")
 	}
 
-	home, err := currentInvoker(false).deviceHome()
+	who := currentInvoker(false)
+	home, err := who.deviceHome()
 	if err != nil {
 		return err
 	}
@@ -185,13 +188,108 @@ func runIdentityRemove(args []string) error {
 	dir := store.Dir(ref)
 	ctx, cancel := signalContext(nil)
 	defer cancel()
-	if err := removeIdentity(ctx, home, ref); err != nil {
+	if ref.Kind == identity.KindDevice {
+		err = removeDeviceIdentity(ctx, who, home, ref)
+	} else {
+		err = removeIdentity(ctx, home, ref)
+	}
+	if err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "  removed %s\n", ref)
 	fmt.Fprintf(os.Stderr, "  deleted %s\n", dir)
 	fmt.Fprintf(os.Stderr, "\n  the certificate is still valid until it is revoked in the dashboard\n")
 	return nil
+}
+
+// removeDeviceIdentity removes device ref from this machine: its entry in the
+// invoker's local config, then its state directory and credential
+// (removeIdentity). For a privileged invoker the config change is applied
+// first, as down applies one (applyConfig), so a running server never writes
+// into a removed state directory; the command then survives the end of a
+// terminal session the reload closes, as down does. An unprivileged run has
+// no control endpoint, so the command refuses while a run holds the user
+// config's run.lock, and holds that lock itself until it finishes so no run
+// starts meanwhile. Once the entry is gone, a failure names the command that
+// finishes the removal.
+func removeDeviceIdentity(ctx context.Context, who invoker, home deviceHome, ref identity.Ref) (retErr error) {
+	file, err := who.localConfigFile()
+	if err != nil {
+		return err
+	}
+	if who.privileged {
+		ignoreHangup()
+		defer func() { logOutcome([]string{"identity", "remove", ref.String()}, retErr, true) }()
+	} else {
+		_, release, err := config.LockRunFile(ctx, file, 0)
+		if errors.Is(err, config.ErrRunLocked) {
+			return errcode.WithRemedy(err, runServesConfig(file)+": stop it, then run localport identity remove "+ref.String()+" again")
+		}
+		if err != nil {
+			return err
+		}
+		defer func() { retErr = errors.Join(retErr, release()) }()
+	}
+	dropped, err := dropDeviceEntry(file, ref)
+	if err != nil {
+		return err
+	}
+	finish := func(err error) error {
+		command := "localport"
+		if who.privileged {
+			command = elevatedLocalport()
+		}
+		return errcode.WithRemedy(err, fmt.Sprintf("%s is not in %s; once that change is applied, delete its credential with: %s identity remove %s", ref, file.Path, command, ref))
+	}
+	if dropped {
+		fmt.Fprintf(os.Stderr, "  removed %s from %s\n", ref, file.Path)
+		if who.privileged {
+			if _, err := applyConfig(false); err != nil {
+				return finish(err)
+			}
+		}
+	}
+	if err := removeIdentity(ctx, home, ref); err != nil {
+		if dropped {
+			return finish(err)
+		}
+		return err
+	}
+	return nil
+}
+
+// runServesConfig names the process holding file's run.lock.
+func runServesConfig(file config.LocalConfigFile) string {
+	if pid, err := config.RunLockHolder(file); err == nil && pid != 0 {
+		return fmt.Sprintf("a localport run (pid %d) serves the devices of %s", pid, file.Path)
+	}
+	return "a localport run serves the devices of " + file.Path
+}
+
+// writeLocalConfig is config.WriteLocal; tests replace it.
+var writeLocalConfig = config.WriteLocal
+
+// dropDeviceEntry removes ref's entry from file under the config lock and
+// reports whether it had one. A missing config has none.
+func dropDeviceEntry(file config.LocalConfigFile, ref identity.Ref) (bool, error) {
+	unlock, err := config.LockLocal(file)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	local, err := loadLocalOrEmpty(file)
+	if err != nil {
+		return false, err
+	}
+	i := slices.IndexFunc(local.Devices, func(d config.LocalDevice) bool { return d.Identity == ref })
+	if i < 0 {
+		return false, nil
+	}
+	local.Devices = slices.Delete(local.Devices, i, i+1)
+	if err := writeLocalConfig(file, local, identity.Ref{}); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // removeIdentity deletes ref's credential and, for a device, its state

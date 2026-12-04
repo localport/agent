@@ -320,7 +320,9 @@ func (a sessionApp) copyTree(src, dst string) error {
 }
 
 // copyFile copies src to dst, created owner-only until own runs. A src that
-// is not the walked file is refused: a non-root user may own the bundle.
+// is not the walked file, or that is not a regular file once opened, is
+// refused: a non-root user may own the bundle, and a filesystem such as
+// overlayfs can give a FIFO made at a removed file's path the same inode.
 func copyFile(src, dst string, walked fs.FileInfo) error {
 	in, err := openBundleFile(src)
 	if err != nil {
@@ -331,7 +333,7 @@ func copyFile(src, dst string, walked fs.FileInfo) error {
 	if err != nil {
 		return errDefinition.With(err, "read "+src)
 	}
-	if !os.SameFile(got, walked) {
+	if !got.Mode().IsRegular() || !os.SameFile(got, walked) {
 		return errAppInvalid.With(nil, src+" changed while it was copied")
 	}
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
