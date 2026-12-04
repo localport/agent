@@ -504,6 +504,78 @@ func TestRDPClientAsksNoCompression(t *testing.T) {
 	}
 }
 
+// mcsTPKT wraps one MCS PDU in a TPKT and an X.224 Data TPDU with EOT.
+func mcsTPKT(mcs ...byte) []byte {
+	n := tpktHeaderLen + x224DataHeaderLen + len(mcs)
+	return append([]byte{0x03, 0x00, byte(n >> 8), byte(n), 0x02, 0xf0, x224EOT}, mcs...)
+}
+
+// Each MCS PDU the filter forwards whole is decoded to its exact size: a
+// trailing byte, a wrong size or a Channel Join from another initiator ends
+// the connection before the other side sees the PDU. after is how many
+// recorded base steps run first: 2 ends at the Connect Response, 5 at the
+// Attach User Confirm (user 1002).
+func TestRDPFilterMCSExactSizes(t *testing.T) {
+	cliprdrData := func(r *rdpRun) []byte {
+		pdu := r.svc(rdpClient, rdpCliprdr, []byte{0x02, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0}, 0)
+		return pdu[tpktHeaderLen+x224DataHeaderLen:]
+	}
+	for name, tc := range map[string]struct {
+		after int
+		from  rdpSide
+		mcs   []byte
+		glue  func(*rdpRun) []byte
+		ok    bool
+	}{
+		"erect domain":                          {after: 2, from: rdpClient, mcs: []byte{0x04, 0x01, 0x00, 0x01, 0x00}, ok: true},
+		"erect domain two-byte ints":            {after: 2, from: rdpClient, mcs: []byte{0x04, 0x02, 0x00, 0x01, 0x01, 0x00}, ok: true},
+		"erect domain trailing byte":            {after: 2, from: rdpClient, mcs: []byte{0x04, 0x01, 0x00, 0x01, 0x00, 0x00}},
+		"erect domain short":                    {after: 2, from: rdpClient, mcs: []byte{0x04, 0x01, 0x00, 0x02, 0x00}},
+		"erect domain empty integer":            {after: 2, from: rdpClient, mcs: []byte{0x04, 0x00, 0x01, 0x00}},
+		"erect domain glued cliprdr":            {after: 2, from: rdpClient, mcs: []byte{0x04, 0x01, 0x00, 0x01, 0x00}, glue: cliprdrData},
+		"attach user request":                   {after: 2, from: rdpClient, mcs: []byte{0x28}, ok: true},
+		"attach user request trailing":          {after: 2, from: rdpClient, mcs: []byte{0x28, 0x00}},
+		"channel join request":                  {after: 5, from: rdpClient, mcs: []byte{0x38, 0x00, 0x01, 0x03, 0xeb}, ok: true},
+		"channel join request trailing":         {after: 5, from: rdpClient, mcs: []byte{0x38, 0x00, 0x01, 0x03, 0xeb, 0x00}},
+		"channel join request short":            {after: 5, from: rdpClient, mcs: []byte{0x38, 0x00, 0x01, 0x03}},
+		"channel join other initiator":          {after: 5, from: rdpClient, mcs: []byte{0x38, 0x00, 0x07, 0x03, 0xeb}},
+		"channel join before attach":            {after: 2, from: rdpClient, mcs: []byte{0x38, 0x00, 0x01, 0x03, 0xeb}},
+		"client ultimatum":                      {after: 5, from: rdpClient, mcs: []byte{0x21, 0x80}, ok: true},
+		"client ultimatum trailing":             {after: 5, from: rdpClient, mcs: []byte{0x21, 0x80, 0x00}},
+		"server ultimatum":                      {after: 5, from: rdpServer, mcs: []byte{0x21, 0x80}, ok: true},
+		"server ultimatum trailing":             {after: 5, from: rdpServer, mcs: []byte{0x21, 0x80, 0x00}},
+		"attach user confirm refused":           {after: 4, from: rdpServer, mcs: []byte{0x2c, 0x20}, ok: true},
+		"attach user confirm refused trailing":  {after: 4, from: rdpServer, mcs: []byte{0x2c, 0x20, 0x00}},
+		"attach user confirm trailing":          {after: 4, from: rdpServer, mcs: []byte{0x2e, 0x00, 0x00, 0x01, 0x00}},
+		"channel join confirm":                  {after: 5, from: rdpServer, mcs: []byte{0x3e, 0x00, 0x00, 0x01, 0x03, 0xeb, 0x03, 0xeb}, ok: true},
+		"channel join confirm refused":          {after: 5, from: rdpServer, mcs: []byte{0x3c, 0x20, 0x00, 0x01, 0x03, 0xeb}, ok: true},
+		"channel join confirm trailing":         {after: 5, from: rdpServer, mcs: []byte{0x3e, 0x00, 0x00, 0x01, 0x03, 0xeb, 0x03, 0xeb, 0x00}},
+		"channel join confirm short":            {after: 5, from: rdpServer, mcs: []byte{0x3e, 0x00, 0x00, 0x01, 0x03, 0xeb}},
+		"channel join confirm refused trailing": {after: 5, from: rdpServer, mcs: []byte{0x3c, 0x20, 0x00, 0x01, 0x03, 0xeb, 0x00}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRDPRun(t, rdpProtocolSSL, sessioncert.ClipboardAccess{Copy: true})
+			for _, s := range rdpTranscript(t, "base")[:tc.after] {
+				r.pass(s.from, s.pdu)
+			}
+			mcs := tc.mcs
+			if tc.glue != nil {
+				mcs = append(bytes.Clone(mcs), tc.glue(r)...)
+			}
+			pdu := mcsTPKT(mcs...)
+			if tc.ok {
+				r.pass(tc.from, pdu)
+				return
+			}
+			r.send(tc.from, pdu)
+			r.wantEnd(CloseDesktopProtocolViolation)
+			if got := r.got[tc.from.other()].next(1); len(got) != 0 {
+				t.Fatalf("the %s got %x", tc.from.other().name(), got)
+			}
+		})
+	}
+}
+
 // Send Data on a channel the server did not assign, or from another
 // initiator, ends the connection.
 func TestRDPFilterUnknownChannel(t *testing.T) {

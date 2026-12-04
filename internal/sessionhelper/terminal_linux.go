@@ -2,38 +2,41 @@ package sessionhelper
 
 import (
 	"errors"
+	"fmt"
 
 	"golang.org/x/sys/unix"
 )
 
+// sessionLeader is a process held for the end path's SIGKILL by its pidfd,
+// fd. release closes fd.
+type sessionLeader struct {
+	pid int
+	fd  int
+}
+
+// pidfdOpen is unix.PidfdOpen; tests replace it.
+var pidfdOpen = unix.PidfdOpen
+
 // holdLeader holds the session leader pid as a pidfd, so a reused pid is
-// never signalled. A kernel without pidfd_open (before 5.3) gives ENOSYS:
-// the leader is then held by its bare pid. ESRCH means it is gone.
+// never signalled. ESRCH means the leader is gone; ENOSYS (pidfd_open needs
+// Linux 5.3) leaves it unheld, without the delayed SIGKILL.
 func holdLeader(pid int) (*sessionLeader, error) {
-	fd, err := unix.PidfdOpen(pid, 0)
+	fd, err := pidfdOpen(pid, 0)
 	switch {
-	case err == nil:
-		return &sessionLeader{pid: pid, pidfd: fd}, nil
 	case errors.Is(err, unix.ENOSYS):
-		return &sessionLeader{pid: pid, pidfd: -1}, nil
+		return nil, fmt.Errorf("pidfd_open is unavailable, so the leader gets no delayed SIGKILL: %w", err)
+	case err != nil:
+		return nil, err
 	}
-	return nil, err
+	return &sessionLeader{pid: pid, fd: fd}, nil
 }
 
 func (l *sessionLeader) signal(sig unix.Signal) error {
-	if l.pidfd >= 0 {
-		return unix.PidfdSendSignal(l.pidfd, sig, nil, 0)
-	}
-	return unix.Kill(l.pid, sig)
+	return unix.PidfdSendSignal(l.fd, sig, nil, 0)
 }
 
-func (l *sessionLeader) release() {
-	if l.pidfd >= 0 {
-		_ = unix.Close(l.pidfd)
-	}
-}
+func (l *sessionLeader) release() { _ = unix.Close(l.fd) }
 
-// hangupSession does nothing on Linux: the master's Close hangs up the
-// slave, and the kernel sends SIGHUP to the session leader and the
-// foreground group.
+// hangupSession does nothing on Linux: closing the master hangs up the slave,
+// and the kernel sends SIGHUP to the session leader and foreground group.
 func hangupSession(int, *sessionLeader) {}

@@ -2,16 +2,54 @@ package sessionhelper
 
 import "golang.org/x/sys/unix"
 
-// holdLeader holds the session leader by pid: macOS has no pidfd, so the pid
-// may be reused between the end decision and the SIGKILL, at most
-// terminalKillDelay later.
-func holdLeader(pid int) (*sessionLeader, error) {
-	return &sessionLeader{pid: pid, pidfd: -1}, nil
+// sessionLeader is a process held for the end path's SIGKILL: fd is a kqueue
+// watching its exit (release closes it), and exited latches once it fired.
+type sessionLeader struct {
+	pid    int
+	fd     int
+	exited bool
 }
 
-func (l *sessionLeader) signal(sig unix.Signal) error { return unix.Kill(l.pid, sig) }
+// killPid is unix.Kill; tests replace it.
+var killPid = unix.Kill
 
-func (l *sessionLeader) release() {}
+// holdLeader holds the session leader by pid with a kqueue EVFILT_PROC
+// NOTE_EXIT watch registered now, so a pid is signalled only while the watch
+// reports it alive, never after reuse. ESRCH means the leader is gone.
+func holdLeader(pid int) (*sessionLeader, error) {
+	kq, err := unix.Kqueue()
+	if err != nil {
+		return nil, err
+	}
+	unix.CloseOnExec(kq)
+	var ev unix.Kevent_t
+	unix.SetKevent(&ev, pid, unix.EVFILT_PROC, unix.EV_ADD|unix.EV_ONESHOT)
+	ev.Fflags = unix.NOTE_EXIT
+	if _, err := unix.Kevent(kq, []unix.Kevent_t{ev}, nil, nil); err != nil {
+		_ = unix.Close(kq)
+		return nil, err
+	}
+	return &sessionLeader{pid: pid, fd: kq}, nil
+}
+
+// signal, called with procMu held, sends sig unless the exit watch fired; a
+// failed poll sends nothing.
+func (l *sessionLeader) signal(sig unix.Signal) error {
+	if !l.exited {
+		events := make([]unix.Kevent_t, 1)
+		n, err := unix.Kevent(l.fd, nil, events, &unix.Timespec{})
+		if err != nil {
+			return err
+		}
+		l.exited = n > 0
+	}
+	if l.exited {
+		return unix.ESRCH
+	}
+	return killPid(l.pid, sig)
+}
+
+func (l *sessionLeader) release() { _ = unix.Close(l.fd) }
 
 // hangupSession sends the SIGHUP of a terminal hangup to the foreground group
 // and the session leader. The revoke runs before the master's real close

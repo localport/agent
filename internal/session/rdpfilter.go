@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 )
 
-// CloseDesktopChannelRefused: an rdp client asked for a static virtual
+// CloseDesktopChannelRefused means an rdp client asked for a static virtual
 // channel the agent does not allow (MS-RDPBCGR 2.2.1.3.4 CS_NET).
 const CloseDesktopChannelRefused = "desktop_channel_refused"
 
@@ -145,8 +145,7 @@ func (s *rdpSink) flush() error {
 	return nil
 }
 
-// rdpFrame is one PDU a decision sends: an encoded static channel message
-// for side to.
+// rdpFrame is a static channel message a decision sends to the side to.
 type rdpFrame struct {
 	to      rdpSide
 	channel rdpChannel
@@ -155,18 +154,16 @@ type rdpFrame struct {
 }
 
 // rdpFilter frames an rdp connection after the gateway: the CredSSP exchange
-// the target's protocol selection calls for, then every slow-path and
-// fast-path PDU in both directions on one goroutine each. It allows only the
-// static channels the web client uses, reads the negotiated chunk size,
-// filters cliprdr per the connection's current clipboard directions and
+// the selected protocol needs, then every slow-path and fast-path PDU, one
+// goroutine per direction. It allows only the static channels the web client
+// uses, filters cliprdr by the connection's current clipboard access, and
 // drdynvc to the dynamic channels the web client opens.
 //
-// The pumps share mu, which guards every field below it. A decision on that
-// state takes mu, then the sinks it writes in the order toTarget, toClient,
-// releases mu and writes, so PDUs reach each sink in decision order. While a
-// decision waits for a sink that the other pump is writing, it holds mu, so
-// the other pump's next decision waits for that write too; a forward without
-// a decision takes only its sink.
+// mu guards every field below it. A decision takes mu, then the sinks it
+// writes in the order toTarget, toClient, then releases mu and writes, so PDUs
+// reach each sink in decision order. A decision waiting on a sink the other
+// pump is writing holds mu, so the other pump's next decision waits too; a
+// forward without a decision takes only its sink.
 type rdpFilter struct {
 	c        *conn
 	protocol uint32
@@ -249,8 +246,7 @@ func (f *rdpFilter) pumpToClient() string {
 	return f.end(f.newPump(rdpServer).run())
 }
 
-// rdpPump is one direction: PDUs from side, forwarded to the other side.
-// Only its goroutine uses it.
+// rdpPump forwards one direction's PDUs; only its goroutine uses it.
 type rdpPump struct {
 	f    *rdpFilter
 	from rdpSide
@@ -529,8 +525,7 @@ func (p *rdpPump) fastPath() error {
 	return p.forward(p.buf[:n])
 }
 
-// slowPath frames one TPKT carrying an X.224 Data TPDU with EOT set and
-// one MCS PDU.
+// slowPath frames one TPKT: an X.224 Data TPDU with EOT and one MCS PDU.
 func (p *rdpPump) slowPath() error {
 	if err := p.read(0, tpktHeaderLen); err != nil {
 		return err
@@ -563,19 +558,62 @@ func (p *rdpPump) slowPath() error {
 		if err := p.attachUserConfirm(mcs); err != nil {
 			return err
 		}
-	case choice == mcsDisconnectUltimatum,
-		p.from == rdpClient && (choice == mcsErectDomainRequest || choice == mcsAttachUserRequest || choice == mcsChannelJoinRequest),
-		p.from == rdpServer && choice == mcsChannelJoinConfirm:
+	case p.from == rdpClient && choice == mcsChannelJoinRequest && low == 0:
+		if err := p.channelJoinRequest(mcs); err != nil {
+			return err
+		}
+	case choice == mcsDisconnectUltimatum && len(mcs) == 2,
+		p.from == rdpClient && choice == mcsAttachUserRequest && low == 0 && len(mcs) == 1,
+		p.from == rdpClient && choice == mcsErectDomainRequest && low == 0 && erectDomainRequest(mcs[1:]),
+		p.from == rdpServer && choice == mcsChannelJoinConfirm && len(mcs) == channelJoinConfirmLen(mcs[0]):
 	default:
-		return rdpViolation("%s MCS PDU %#x", p.from.name(), mcs[0])
+		return rdpViolation("%s MCS PDU %#x of %d bytes", p.from.name(), mcs[0], len(mcs))
 	}
 	return p.forward(pdu)
 }
 
-// connectInitial checks the client's MCS Connect Initial (T.125, BER) and
-// its GCC Conference Create Request (T.124, PER; MS-RDPBCGR 2.2.1.3) and
-// refuses a static channel the agent does not allow before it reaches the
-// target.
+// erectDomainRequest reports whether b is exactly the subHeight and
+// subInterval of an Erect Domain Request: two aligned PER unconstrained
+// integers of 1 to 4 bytes each.
+func erectDomainRequest(b []byte) bool {
+	for range 2 {
+		n, rest, err := perLength(b)
+		if err != nil || n < 1 || n > 4 || len(rest) < n {
+			return false
+		}
+		b = rest[n:]
+	}
+	return len(b) == 0
+}
+
+// channelJoinConfirmLen is the exact length of a Channel Join Confirm whose
+// first byte is first: choice, the channelId presence bit and the result
+// in 2 bytes, then initiator and requested, then channelId when present.
+func channelJoinConfirmLen(first byte) int {
+	if first&0x02 != 0 {
+		return 8
+	}
+	return 6
+}
+
+// channelJoinRequest checks a 5-byte Channel Join Request from the attached user.
+func (p *rdpPump) channelJoinRequest(mcs []byte) error {
+	if len(mcs) != 5 {
+		return rdpViolation("client MCS Channel Join Request of %d bytes", len(mcs))
+	}
+	initiator := binary.BigEndian.Uint16(mcs[1:])
+	p.f.mu.Lock()
+	user := p.f.user
+	p.f.mu.Unlock()
+	if user == 0 || initiator+mcsUserIDBase != user {
+		return rdpViolation("client Channel Join from initiator %d", initiator)
+	}
+	return nil
+}
+
+// connectInitial checks the client's MCS Connect Initial (T.125, BER) and its
+// GCC Conference Create Request (T.124, PER; MS-RDPBCGR 2.2.1.3), and refuses
+// any static channel the agent does not allow before it reaches the target.
 func (p *rdpPump) connectInitial(pdu, mcs []byte) error {
 	ci, rest, err := berElement(mcs, 0x7f, 0x65)
 	if err != nil || len(rest) != 0 {
@@ -643,8 +681,7 @@ func gccClientData(b []byte) ([]byte, error) {
 	return b, nil
 }
 
-// gccServerData returns the server data blocks of a GCC Conference Create
-// Response.
+// gccServerData returns the server data blocks of a GCC Conference Create Response.
 func gccServerData(b []byte) ([]byte, error) {
 	bad := rdpViolation("malformed GCC Conference Create Response")
 	if !bytes.HasPrefix(b, gccObjectID) {
@@ -669,8 +706,7 @@ func gccServerData(b []byte) ([]byte, error) {
 	return b, nil
 }
 
-// gccBlocks calls each for every TS_UD_HEADER block of b with its type and
-// body.
+// gccBlocks calls each with the type and body of every TS_UD_HEADER block in b.
 func gccBlocks(b []byte, each func(typ uint16, body []byte) error) error {
 	for len(b) > 0 {
 		if len(b) < 4 {
@@ -826,8 +862,12 @@ func (p *rdpPump) connectResponse(pdu, mcs []byte) error {
 
 // attachUserConfirm records the user channel the server assigned.
 func (p *rdpPump) attachUserConfirm(mcs []byte) error {
-	// The initiator is present only on success (T.125 AttachUserConfirm).
+	// The initiator is present only on success (T.125 AttachUserConfirm):
+	// 2 bytes without it, 4 with it.
 	if mcs[0]&0x02 == 0 {
+		if len(mcs) != 2 {
+			return rdpViolation("malformed MCS Attach User Confirm")
+		}
 		return nil
 	}
 	if len(mcs) != 4 {
@@ -1088,9 +1128,9 @@ func (c rdpChannel) name() string {
 	return "drdynvc"
 }
 
-// decide runs the channel's filter on one whole message from side, or on a
-// Format Data Response of discarded data bytes discarded past its bound, and
-// sends what it decides, holding mu until it holds the sink locks it writes.
+// decide runs the channel's filter on a whole message, or on a Format Data
+// Response whose data was discarded past its bound, and writes the result. It
+// holds mu until it holds the sink locks it writes.
 func (f *rdpFilter) decide(from rdpSide, ch rdpChannel, msg []byte, discarded int, flags uint32) error {
 	f.mu.Lock()
 	var frames []rdpFrame

@@ -130,13 +130,6 @@ type terminal struct {
 	log   func(format string, args ...any)
 }
 
-// sessionLeader is a process held for the end path's SIGKILL: by pidfd on
-// Linux, by pid (pidfd -1) on macOS and on Linux without pidfd_open.
-type sessionLeader struct {
-	pid   int
-	pidfd int
-}
-
 // newExitWatch creates a session child's exit watch; tests replace it before
 // the session starts.
 var newExitWatch = childproc.NewWatcher
