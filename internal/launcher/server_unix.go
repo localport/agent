@@ -261,10 +261,12 @@ func (s *Server) Serve(ctx context.Context, ln *net.UnixListener) error {
 
 // readyStarts sets up what every helper start needs, for Serve (begin) and
 // the in-process ServeStarts alike: the helper slots and the identity of the
-// helper's executable, which run checks before each start. A pending set
-// before serving is kept, as begin keeps a monitor.
+// helper's executable, which run checks before each start. Helper and pending
+// slots set before serving are kept, as begin keeps a monitor.
 func (s *Server) readyStarts() {
-	s.slots = make(chan struct{}, maxHelpers)
+	if s.slots == nil {
+		s.slots = make(chan struct{}, maxHelpers)
+	}
 	if s.pending == nil {
 		s.pending = newPendingSlots()
 	}
@@ -402,14 +404,6 @@ func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered 
 		s.refuseWith(conn, CodeOf(err), fda)
 		return
 	}
-	if hreq.SessionAccount {
-		// At each start: the account can change while the launcher runs.
-		if err := s.checkSessionAccount(ctx); err != nil {
-			s.Log("launcher: refused %s for device %q as the session account: %v", req.Kind, req.Device, err)
-			s.refuseWith(conn, CodeSessionAccountUnsafe, fda)
-			return
-		}
-	}
 	select {
 	case s.slots <- struct{}{}:
 	default:
@@ -417,6 +411,15 @@ func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered 
 		return
 	}
 	defer func() { <-s.slots }()
+	if hreq.SessionAccount {
+		// Checked at each start, since the account can change while the
+		// launcher runs, and inside the helper slot to bound the checks.
+		if err := s.checkSessionAccount(ctx); err != nil {
+			s.Log("launcher: refused %s for device %q as the session account: %v", req.Kind, req.Device, err)
+			s.refuseWith(conn, CodeSessionAccountUnsafe, fda)
+			return
+		}
+	}
 	s.run(ctx, conn, hreq, channel)
 }
 

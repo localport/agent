@@ -20,6 +20,18 @@ import (
 // the child's launcher client.
 func brokerTo(t *testing.T, st *launcher.RunStatus) launcher.Client {
 	t.Helper()
+	if st == nil {
+		return brokerWith(t, nil)
+	}
+	d := launcher.NewRunStatusDecision()
+	d.Publish(*st)
+	return brokerWith(t, d)
+}
+
+// brokerWith is brokerTo with the run's status decision d as given: nil for
+// none, or one not yet published.
+func brokerWith(t *testing.T, d *launcher.RunStatusDecision) launcher.Client {
+	t.Helper()
 	parent, child, err := launcher.NewBrokerPair()
 	if err != nil {
 		t.Fatal(err)
@@ -28,10 +40,7 @@ func brokerTo(t *testing.T, st *launcher.RunStatus) launcher.Client {
 		LoadConfig: func() (*config.LocalConfig, error) { return &config.LocalConfig{}, nil },
 		Probe:      func() launcher.Probe { return launcher.Probe{PAM: true} },
 		Log:        t.Logf,
-	}
-	if st != nil {
-		s.RunStatus = launcher.NewRunStatusDecision()
-		s.RunStatus.Publish(*st)
+		RunStatus:  d,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -82,6 +91,18 @@ func TestBrokeredStatusPublishesWhereTheEndpointIs(t *testing.T) {
 	}
 	if n := installed.Load(); n != 2 {
 		t.Fatalf("the installed launcher was asked %d times, want 2", n)
+	}
+}
+
+// A run launcher whose status decision is not made within the request
+// timeout refuses CodeStatusPending; the opener's error matches
+// status.ErrEndpointPending, which the publisher retries with its own log
+// line, and the installed launcher is not asked.
+func TestBrokeredStatusMarksAPendingDecision(t *testing.T) {
+	t.Parallel()
+	_, err := brokeredStatus(brokerWith(t, launcher.NewRunStatusDecision()))(context.Background())
+	if !errors.Is(err, status.ErrEndpointPending) || launcher.CodeOf(err) != launcher.CodeStatusPending {
+		t.Fatalf("publish while the run launcher's decision is pending = %v, want ErrEndpointPending around %s", err, launcher.CodeStatusPending)
 	}
 }
 

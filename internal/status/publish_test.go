@@ -130,6 +130,40 @@ func TestPublishLogsAnOutageOnce(t *testing.T) {
 	}
 }
 
+// A pending status decision is retried like an outage, logged once by its
+// own line rather than as an unreachable launcher.
+func TestPublishLogsAPendingDecisionAsSuch(t *testing.T) {
+	b := NewBoard(7)
+	ours, launcherEnd := net.Pipe()
+	defer launcherEnd.Close()
+	var opens atomic.Int32
+	open := func(context.Context) (io.ReadWriteCloser, error) {
+		if opens.Add(1) <= 2 {
+			return nil, errors.Join(ErrEndpointPending, launcher.Refusal(launcher.CodeStatusPending))
+		}
+		return ours, nil
+	}
+	logged := make(chan string, 8)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Publish(ctx, b, open, func(format string, args ...any) { logged <- fmt.Sprintf(format, args...) })
+	}()
+	_ = launcherEnd.SetDeadline(time.Now().Add(10 * time.Second))
+	readFrame(t, launcherEnd)
+	cancel()
+	<-done
+	close(logged)
+	var lines []string
+	for line := range logged {
+		lines = append(lines, line)
+	}
+	if len(lines) != 2 || !strings.Contains(lines[0], "has not decided") || strings.Contains(lines[0], "cannot reach") {
+		t.Fatalf("logged %q over two pending opens and a success, want the pending line once and the outage end", lines)
+	}
+}
+
 // A launcher that closes the connection (a restart) gets the document again
 // on a new connection without any board change.
 func TestPublishReconnectsWhenTheLauncherCloses(t *testing.T) {

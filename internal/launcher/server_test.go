@@ -459,6 +459,30 @@ func TestSessionAccountCheckedAtEachStart(t *testing.T) {
 	}
 }
 
+// The session account check runs inside a helper slot: with every slot held,
+// a session-account start is refused busy without running the check, so
+// concurrent requests cannot run more checks than there are slots.
+func TestSessionAccountCheckRunsInsideAHelperSlot(t *testing.T) {
+	var checks atomic.Int32
+	full := make(chan struct{}, 1)
+	full <- struct{}{}
+	device := config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal}, SessionAccount: true}
+	c, s := serve(t, uint32(os.Getuid()), testConfig(t, device), withKeys(&testKeys{}), func(s *Server) {
+		s.slots = full
+		s.CheckSessionAccount = func(context.Context) error { checks.Add(1); return nil }
+	})
+	ours, theirs, err := SocketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ours.Close()
+	_, err = c.Start(ctx(t), admitted(s, terminalRequest(SessionAccount)), theirs)
+	theirs.Close()
+	if CodeOf(err) != CodeBusy || checks.Load() != 0 {
+		t.Fatalf("Start with every helper slot held = %v after %d checks, want %s and no check", err, checks.Load(), CodeBusy)
+	}
+}
+
 // A file session needs files enabled, not terminal, and is confined to the
 // device's files_root; a terminal session needs terminal.
 func TestAuthorizeFileSessions(t *testing.T) {

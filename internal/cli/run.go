@@ -370,18 +370,18 @@ func (c *deviceCustody) statusOpener() status.Opener {
 	return openStatus
 }
 
-// brokeredStatus publishes through broker, the run's own launcher, which
-// serves the status endpoint when no launcher is installed; one that
-// refuses CodeStatusElsewhere leaves it to the installed launcher, to which
-// this then publishes (openStatus). CodeStatusUnavailable, the launcher's
-// decision that it cannot serve the endpoint, is RunStatusUnavailable around
-// status.ErrEndpointUnavailable, with the launcher's cause.
+// brokeredStatus publishes through broker, the run's own launcher. A refusal
+// with CodeStatusElsewhere falls back to the installed launcher;
+// CodeStatusPending matches status.ErrEndpointPending; CodeStatusUnavailable
+// is RunStatusUnavailable, matching status.ErrEndpointUnavailable.
 func brokeredStatus(broker launcher.Client) status.Opener {
 	return func(ctx context.Context) (io.ReadWriteCloser, error) {
 		conn, err := broker.OpenStatus(ctx)
 		switch launcher.CodeOf(err) {
 		case launcher.CodeStatusElsewhere:
 			return openStatus(ctx)
+		case launcher.CodeStatusPending:
+			return nil, errors.Join(status.ErrEndpointPending, err)
 		case launcher.CodeStatusUnavailable:
 			var r *launcher.RefusalError
 			errors.As(err, &r)
