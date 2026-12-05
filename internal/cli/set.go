@@ -167,7 +167,7 @@ func resetDesktopPins(who invoker, ref identity.Ref, kinds []string) error {
 	if err != nil {
 		return err
 	}
-	pins, err := state.DesktopPins(ref)
+	pins, err := state.ResetPins(ref)
 	if err != nil {
 		return err
 	}

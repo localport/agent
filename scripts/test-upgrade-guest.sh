@@ -365,13 +365,21 @@ step_override() {
 	window_close 0 "systemctl mask of the agent"
 }
 
+# run_status_served: `localport status` answers with the run's own status
+# document, not the config's fallback (the per-run launcher binds the status
+# path when no installed service owns it).
+run_status_served() {
+	out=$(/usr/bin/localport status 2>&1) && ! printf '%s\n' "$out" | grep -qF "showing the config's"
+}
+
 # start_foreground BINARY: starts `BINARY run --system` in the background and
-# waits until it serves, `localport status` answering; sets fg to its pid.
+# waits until it serves, `localport status` answering with the run's status
+# document; sets fg to its pid.
 start_foreground() {
 	"$1" run --system </dev/null >/tmp/foreground.log 2>&1 &
 	fg=$!
 	i=0
-	until /usr/bin/localport status >/dev/null 2>&1; do
+	until run_status_served; do
 		kill -0 "$fg" 2>/dev/null || { cat /tmp/foreground.log >&2; fail "$1 run --system exited"; }
 		i=$((i + 1))
 		[ "$i" -lt 60 ] || { cat /tmp/foreground.log >&2; fail "$1 run --system does not answer status"; }
@@ -394,7 +402,7 @@ foreground_runs() {
 		sleep 0.5
 	done
 	"$1" version | grep -qF "$2" || fail "$1 is not $2: $("$1" version)"
-	/usr/bin/localport status >/dev/null || { cat /tmp/foreground.log >&2; fail "status fails after the foreground run restarted"; }
+	run_status_served || { cat /tmp/foreground.log >&2; fail "status does not show the run's document after the foreground run restarted: $out"; }
 }
 
 step_foreground() {

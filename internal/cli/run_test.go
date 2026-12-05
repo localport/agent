@@ -88,6 +88,10 @@ func storePendingRenewal(t *testing.T, store *identity.Store, ref identity.Ref, 
 	writeDeviceCredential(t, store, ref, region, 0x2b, "pending.json", "2a")
 }
 
+// testEnrolment is the enrolment value of the device credentials tests write
+// by hand: sixteen zero bytes.
+const testEnrolment = "AAAAAAAAAAAAAAAAAAAAAA"
+
 // writeDeviceCredential writes a self-signed device certificate with serial,
 // its key, and their metadata as metaFile; renewedFrom marks a pending renewal.
 func writeDeviceCredential(t *testing.T, store *identity.Store, ref identity.Ref, region string, serial int64, metaFile, renewedFrom string) {
@@ -118,6 +122,9 @@ func writeDeviceCredential(t *testing.T, store *identity.Store, ref identity.Ref
 		Cert: "cert-" + hex + ".pem", Source: identity.SourceToken, APIURL: "https://api.localport.io",
 		Serial: hex, NotAfter: notAfter, UpdatedAt: time.Now().UTC(), RenewedFrom: renewedFrom,
 		Device: &identity.DeviceInfo{Host: "gw-01-factory.eu.localport.dev", Region: region},
+	}
+	if ref.Kind == identity.KindDevice {
+		meta.Enrolment = testEnrolment
 	}
 	raw, err := json.Marshal(meta)
 	if err != nil {

@@ -230,13 +230,18 @@ const untrustedControlRemedy = "the foreground run's control endpoint must belon
 // left to apply the change when it starts. It prints what it did and returns
 // the run that applies the change now.
 func applyConfig(start bool) (applyTarget, error) {
-	switch err := requestReload(context.Background()); {
+	// A foreground run that holds run.lock but has not bound its control
+	// endpoint yet is waited for (askStartingRun), so a stopped service is
+	// not started beside it.
+	switch err := askStartingRun(context.Background(), requestReload); {
 	case err == nil:
 		fmt.Fprintf(os.Stderr, "  reloaded the foreground run\n")
 		return appliedByForegroundRun, nil
 	case errors.Is(err, launcher.ErrRunStarting):
 		fmt.Fprintf(os.Stderr, "  saved; the foreground run applies it when it starts\n")
 		return appliedNowhere, nil
+	case errors.Is(err, errStartingRunCheck):
+		return appliedNowhere, err
 	case errors.Is(err, launcher.ErrControlUntrusted):
 		return appliedNowhere, errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(err, "ask the foreground run to reload"),
 			untrustedControlRemedy)

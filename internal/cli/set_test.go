@@ -107,13 +107,22 @@ func TestReloadProbesTheLauncherAgain(t *testing.T) {
 // desktopPinTargets are the targets the reset tests pin, by kind.
 var desktopPinTargets = map[string]string{"rdp": "127.0.0.1:3389", "vnc": "127.0.0.1:5900"}
 
+// claimedPins claims ref's state directory in state for testEnrolment, as the
+// run serving the device does, and returns its pin store.
+func claimedPins(state *identity.AgentState, ref identity.Ref) (*identity.DesktopPins, error) {
+	if _, err := state.ClaimIdentityDir(context.Background(), ref, testEnrolment, session.SessionsLockFile); err != nil {
+		return nil, err
+	}
+	return state.DesktopPins(ref)
+}
+
 // The set-pins child forgets the named kind's key in the system store and
 // keeps the other kind's; a bad ref or kind is refused.
 func TestSetPinsChildResetsThePin(t *testing.T) {
 	file := asRoot(t, &fakeManager{installed: true})
 	writeDevices(t, file)
 	ref := deviceRef("factory.gw-01")
-	pins, err := systemTestState(t, file).DesktopPins(ref)
+	pins, err := claimedPins(systemTestState(t, file), ref)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +198,7 @@ func TestSetResetsTheDesktopKeyPin(t *testing.T) {
 			file := asRoot(t, m)
 			writeDevices(t, file)
 			ref := deviceRef("factory.gw-01")
-			pins, err := systemTestState(t, file).DesktopPins(ref)
+			pins, err := claimedPins(systemTestState(t, file), ref)
 			if err != nil {
 				t.Fatal(err)
 			}

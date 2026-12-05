@@ -544,6 +544,15 @@ var devicesRunning func()
 // agent at the same point.
 var runnerServing func(*deviceRunner, *agent.Agent)
 
+// startedEnrolment is the enrolment (identity.Meta.Enrolment) of the
+// material device was last seen with, "" before any.
+func startedEnrolment(device *identity.HeldDevice) string {
+	if m := device.Latest(); m != nil {
+		return m.Current.Meta.Enrolment
+	}
+	return ""
+}
+
 // deviceSpec builds the runtime spec of one enrolled device from its local
 // config entry, its credential in its holder and the launcher probe.
 func deviceSpec(device *identity.HeldDevice, d config.LocalDevice, probe sessionProbe, logEvent func(string)) (spec config.DeviceSpec, err error) {
@@ -636,6 +645,13 @@ func deviceSessions(home deviceHome, device *identity.HeldDevice, spec *config.D
 		lock, err = session.LockSessions(lockDir)
 	}
 	if err != nil {
+		return nil, err
+	}
+	// Claimed under the sessions lock for the enrolment deviceSpec read: a
+	// directory of another enrolment is reset, so a re-enrolled device never
+	// serves the previous enrolment's pins.
+	if _, err := home.state.ClaimIdentityDir(context.Background(), ref, startedEnrolment(device), session.SessionsLockFile); err != nil {
+		_ = lock.Close()
 		return nil, err
 	}
 	// A device ref always has a pin store; without one every desktop

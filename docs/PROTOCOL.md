@@ -2248,7 +2248,8 @@ of backups and configuration management.
                       serial, not_after, the cert and key file names, and
                       renew_after only when the credential renews; a
                       consumer credential adds signing_root, its pinned team
-                      signing root (see "Team signing root")
+                      signing root (see "Team signing root"); a device
+                      credential adds device and enrolment
   ticket_keys.json    device only: { version, signing_root, keys: [{ kid,
                       public_key }], revoked_kids, recording_key,
                       receipt_keys: [{ kid, public_key }] }, the verified team
@@ -2307,7 +2308,9 @@ renewal carries the source forward unchanged.
 
 `meta.json` is validated on read and on write. A record naming an unknown kind
 or source, missing an expiry, or pairing a non-renewing source with a renewal
-deadline is refused at the store.
+deadline is refused at the store, as is a device record without a valid
+`enrolment` (16 bytes, unpadded base64url) or another kind's record carrying
+one.
 
 **The path and every identity field are read from the certificate, never from
 the response body.** One machine may hold credentials for several teams, and
@@ -2422,6 +2425,8 @@ recordings/                      the recording spool (see "Delivery and spool")
                                  and `set --rdp-reset-pin`, `--vnc-reset-pin`)
   .sessions.lock                 held by the one process that serves the device's
                                  sessions
+  enrolment                      device only: the credential's `enrolment` the
+                                 directory's contents belong to, written last
 ```
 
 Each directory is walked from the state directory without following links and
@@ -2432,8 +2437,14 @@ owner-only. The agent takes no lock in the store to serve a device.
 invoker's local config and, as root, has the process serving the devices
 reload. It and the removal of an unrecorded enrolment then delete
 the device's state directory before its credential, so a refusal leaves both
-for a retry; a repeat enrolment of the same device deletes it once the new
-credential is saved, and only warns when that fails. `service uninstall
+for a retry. A repeat enrolment of the same device deletes nothing: the new
+credential carries a new `enrolment`, and the process that serves the device,
+holding its sessions lock, resets a directory whose `enrolment` file names
+another enrolment, or none, before it serves sessions (every entry but the two
+lock files; the `enrolment` file is written last). A running process that
+sees the new enrolment ends the device's sessions (`config_changed`) and
+starts it again; pins of the previous enrolment are never read or written
+after the reset. `service uninstall
 --purge` empties the state
 directory and, on Linux and macOS with the identity directory removed, removes
 it.
@@ -2491,7 +2502,8 @@ spends a single-use join token `lpj_<52 lowercase base32>_<pin>` at
 credential. The pin travels inside the token, whose stored hash binds it. A token outside that grammar is refused before any request. A device identity is `<tunnelIdentifier>.<prefix>`; each half
 follows the component grammar above, and the credential lives in
 `<team>/device-<tunnelIdentifier>.<prefix>/`. Its `meta.json` adds `device`:
-the device host and its region. The enrolment and renewal answers carry
+the device host and its region, and `enrolment`: 16 random bytes, unpadded
+base64url, drawn when the enrolment is saved and kept by every renewal. The enrolment and renewal answers carry
 `key_set` (a signed `localport key-set v1` document), `signing_root` and
 `root_chain` (see "Team signing root"). At enrolment the root must be the
 token's pin or chain from it, else the credential is refused (AG169) and

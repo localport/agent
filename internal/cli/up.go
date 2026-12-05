@@ -338,11 +338,13 @@ func foregroundRunServes(file config.LocalConfigFile) (bool, error) {
 	if !errors.Is(err, config.ErrRunLocked) {
 		return false, err
 	}
-	switch err := requestStatus(context.Background()); {
+	switch err := askStartingRun(context.Background(), requestStatus); {
 	case err == nil, errors.Is(err, launcher.ErrRunStarting):
 		return true, nil
 	case errors.Is(err, launcher.ErrNoForegroundRun):
 		return false, nil
+	case errors.Is(err, errStartingRunCheck):
+		return false, err
 	case errors.Is(err, launcher.ErrControlUntrusted):
 		return false, errcode.WithRemedy(errcode.New(errcode.ControlEndpointFailed).With(err, "reach the foreground run"),
 			untrustedControlRemedy)
@@ -462,24 +464,126 @@ func refuseManualRun(file config.LocalConfigFile, m service.Manager) error {
 	if !errors.Is(err, config.ErrRunLocked) {
 		return err
 	}
-	holder, holderErr := config.RunLockHolder(file)
-	if holderErr != nil {
-		return errors.Join(err, holderErr)
+	holder, byService, checkErr := runLockHolderIsService(file, m)
+	if checkErr != nil {
+		return errors.Join(err, checkErr)
 	}
-	installed, instErr := m.Installed()
-	if instErr != nil {
-		return errors.Join(err, instErr)
+	if byService {
+		return nil
 	}
-	if installed {
-		mainPID, pidErr := m.MainPID(context.Background())
-		if pidErr != nil {
-			return errors.Join(err, pidErr)
+	return errcode.WithRemedy(err, fmt.Sprintf("process %d holds it, not the device service %s\n  stop the localport run or up --foreground serving the devices, or retry in a few seconds if the service is restarting", holder, m.Name()))
+}
+
+// runLockHolderIsService reports run.lock's recorded holder and whether it is
+// the main process of our installed device service m. Call it only while
+// another process holds run.lock. A service of another install is not ours.
+func runLockHolderIsService(file config.LocalConfigFile, m service.Manager) (holder int, byService bool, err error) {
+	installed, err := m.Installed()
+	if errors.Is(err, service.ErrOtherInstall) || errors.Is(err, service.ErrForeignUnit) {
+		err = nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if !installed {
+		holder, err = config.RunLockHolder(file)
+		return holder, false, err
+	}
+	return runLockHolderIsMainPID(file, m)
+}
+
+// runLockHolderIsMainPID reports run.lock's recorded holder and whether it is
+// the main process of the installed device service m. Call it only while
+// another process holds run.lock.
+func runLockHolderIsMainPID(file config.LocalConfigFile, m service.Manager) (holder int, byService bool, err error) {
+	if holder, err = config.RunLockHolder(file); err != nil {
+		return 0, false, err
+	}
+	mainPID, err := m.MainPID(context.Background())
+	if err != nil {
+		return holder, false, err
+	}
+	return holder, holder != 0 && holder == mainPID, nil
+}
+
+// startingRunWait bounds how long a command waits for a foreground run that
+// holds run.lock but whose control endpoint does not answer yet: the run
+// takes run.lock just before it binds the endpoint. Tests shorten it.
+var startingRunWait = 5 * time.Second
+
+// startingRunRetry is the first delay between control requests to a
+// starting run; it doubles up to startingRunRetryMax.
+const (
+	startingRunRetry    = 20 * time.Millisecond
+	startingRunRetryMax = time.Second
+)
+
+// askStartingRun sends a control request to the root foreground run with ask.
+// When ask answers ErrNoForegroundRun while run.lock is held by a process
+// other than the running device service, that holder is a foreground run
+// between taking run.lock and binding its control endpoint, or a service
+// the manager is starting or stopping: ask is repeated with backoff for at
+// most startingRunWait, until it answers otherwise, run.lock is free or
+// held by the service, or the bound passes. It returns ask's last result, or
+// errStartingRunCheck wrapping the error that ended the wait, which is
+// neither no foreground run nor a failure of the run.
+func askStartingRun(ctx context.Context, ask func(context.Context) error) error {
+	err := ask(ctx)
+	if !errors.Is(err, launcher.ErrNoForegroundRun) {
+		return err
+	}
+	file, fileErr := systemLocalConfig()
+	if fileErr != nil {
+		return fmt.Errorf("%w: %w", errStartingRunCheck, fileErr)
+	}
+	deadline := time.Now().Add(startingRunWait)
+	for delay := startingRunRetry; ; delay = min(2*delay, startingRunRetryMax) {
+		starting, checkErr := runLockHeldByOther(file)
+		if checkErr != nil {
+			return fmt.Errorf("%w: %w", errStartingRunCheck, checkErr)
 		}
-		if holder != 0 && holder == mainPID {
-			return nil
+		left := time.Until(deadline)
+		if !starting || left <= 0 {
+			return err
+		}
+		timer := time.NewTimer(min(delay, left))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("%w: %w", errStartingRunCheck, ctx.Err())
+		case <-timer.C:
+		}
+		if err = ask(ctx); !errors.Is(err, launcher.ErrNoForegroundRun) {
+			return err
 		}
 	}
-	return errcode.WithRemedy(err, fmt.Sprintf("held by process %d, which is not the running device service %s\n  stop a localport run or up --foreground serving the devices; when the service is starting, stopping or restarting, retry in a few seconds", holder, m.Name()))
+}
+
+// errStartingRunCheck is askStartingRun's wait ending before it could tell
+// whether a starting foreground run holds run.lock: reading the config, the
+// lock, its holder or the service manager failed, or ctx ended.
+var errStartingRunCheck = errors.New("check whether a foreground run is starting")
+
+// runLockHeldByOther reports whether run.lock of file is held by a process
+// that is not the running device service. It only tries run.lock and
+// releases it at once.
+func runLockHeldByOther(file config.LocalConfigFile) (bool, error) {
+	release, err := config.LockRun(file, 0)
+	if err == nil {
+		return false, release()
+	}
+	if !errors.Is(err, config.ErrRunLocked) {
+		return false, err
+	}
+	m, err := newServiceManager()
+	if errors.Is(err, service.ErrUnsupported) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	_, byService, err := runLockHolderIsService(file, m)
+	return !byService, err
 }
 
 // serviceRunLockWait is how long `run --service` waits for run.lock before it
@@ -494,17 +598,17 @@ const standbyRetry = time.Hour
 // runLockedRemedy follows a refusal because another process serves the devices.
 const runLockedRemedy = "another localport run or up --foreground serves them"
 
-// holdRunLock takes run.lock for a privileged run or up --foreground. With
-// asService (run --service) it stands by for the lock (holdServiceRunLock);
-// any other caller is refused while the lock is held, naming the device
-// service when ours is installed. The caller holds the lock until it exits
-// and calls release. lock is the locked file, passed by some callers to the
-// agent-account child serving the devices (runHeldAsAgent).
+// holdRunLock takes run.lock for a process that serves a config's devices.
+// With asService (run --service) it stands by for the lock; any other caller
+// is refused while the lock is held, naming the device service when it holds
+// it. The caller holds the lock until it exits and calls release; lock is
+// passed to the agent-account child that serves the devices.
 func holdRunLock(ctx context.Context, file config.LocalConfigFile, command string, asService bool) (lock *os.File, release func() error, err error) {
 	if asService {
 		return holdServiceRunLock(ctx, file)
 	}
-	lock, release, err = config.LockRunFile(ctx, file, 0)
+	// The short wait outlasts another command's one-shot try of run.lock.
+	lock, release, err = config.LockRunFile(ctx, file, runLockProbeWait)
 	if err == nil || !errors.Is(err, config.ErrRunLocked) {
 		return lock, release, err
 	}
@@ -513,7 +617,7 @@ func holdRunLock(ctx context.Context, file config.LocalConfigFile, command strin
 		return nil, nil, errors.Join(err, instErr)
 	}
 	if installed {
-		byService, checkErr := serviceHoldsRunLock(file, m)
+		_, byService, checkErr := runLockHolderIsMainPID(file, m)
 		if checkErr != nil {
 			return nil, nil, errors.Join(err, checkErr)
 		}
@@ -524,16 +628,9 @@ func holdRunLock(ctx context.Context, file config.LocalConfigFile, command strin
 	return nil, nil, errcode.WithRemedy(err, runLockedRemedy)
 }
 
-// serviceHoldsRunLock reports whether the running device service is the
-// recorded run.lock holder, not one standing by beside a foreground run.
-func serviceHoldsRunLock(file config.LocalConfigFile, m service.Manager) (bool, error) {
-	holder, err := config.RunLockHolder(file)
-	if err != nil || holder == 0 {
-		return false, err
-	}
-	mainPID, err := m.MainPID(context.Background())
-	return err == nil && mainPID == holder, err
-}
+// runLockProbeWait is how long a run that does not stand by waits for
+// run.lock before it is refused. Tests shorten it.
+var runLockProbeWait = time.Second
 
 // holdServiceRunLock takes run.lock for run --service. It waits up to
 // serviceRunLockWait for a restart's previous process to exit; a lock still

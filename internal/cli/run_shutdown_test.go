@@ -59,7 +59,8 @@ func storeDevice(t *testing.T, store *identity.Store, ref identity.Ref, apiURL s
 		Identity: ref.Identity, Team: ref.Team, Kind: identity.KindDevice, SpiffeID: spiffe.String(),
 		Key: identity.KeyRef{Backing: identity.BackingFile, File: "key.pem"}, Cert: "cert.pem",
 		Source: identity.SourceToken, APIURL: apiURL, Serial: "07", NotAfter: tmpl.NotAfter, UpdatedAt: time.Now(),
-		Device: &identity.DeviceInfo{Host: "gw-01.example.test", Region: "eu"},
+		Device:    &identity.DeviceInfo{Host: "gw-01.example.test", Region: "eu"},
+		Enrolment: testEnrolment,
 	})
 	if err != nil {
 		t.Fatal(err)
