@@ -719,6 +719,39 @@ func TestLaunchdUninstall(t *testing.T) {
 	}
 }
 
+// launchd serves the status path while the launcher's plist is ours, with or
+// without the agent's plist; the per-run launcher decides from
+// StatusPathOwned whether to bind it.
+func TestLaunchdStatusPathOwnedByTheLauncherPlist(t *testing.T) {
+	unixInitOnly(t)
+	for _, tc := range []struct {
+		name   string
+		remove string
+		want   bool
+	}{
+		{"launcher plist alone", LaunchdLabel, true},
+		{"agent plist alone", LaunchdLauncherLabel, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &recorder{fail: notLoaded(LaunchdLabel, LaunchdLauncherLabel)}
+			l := newLaunchd(t, r)
+			if err := l.Install(context.Background(), testAppExe(t)); err != nil {
+				t.Fatal(err)
+			}
+			for _, j := range l.jobs() {
+				if j.label == tc.remove {
+					if err := os.Remove(j.plist); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if got, err := l.StatusPathOwned(); err != nil || got != tc.want {
+				t.Fatalf("StatusPathOwned = %v, %v, want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
 // Whatever a partial removal left (the launcher bundle, the launcher plist)
 // is still uninstalled; a second Uninstall finds nothing. A socket at the
 // launcher's paths is removed only when the launcher job was there (its plist

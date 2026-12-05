@@ -112,3 +112,30 @@ func TestProcdMainPID(t *testing.T) {
 		t.Error("MainPID accepted output that is not JSON")
 	}
 }
+
+// An uninstall whose launcher stop fails leaves the launcher script; the
+// launcher still owns the status path and a second uninstall removes it.
+func TestProcdUninstallFinishesAPartialRemoval(t *testing.T) {
+	r := &recorder{}
+	p := newProcd(t, r)
+	if err := p.Install(context.Background(), exe); err != nil {
+		t.Fatal(err)
+	}
+	failed := &CommandError{ExitCode: 1, Err: errors.New("exit status 1")}
+	r.fail = map[string]error{p.script(ProcdLauncherService) + " stop": failed}
+	if err := p.Uninstall(context.Background()); !errors.Is(err, failed) {
+		t.Fatalf("Uninstall with a failing launcher stop = %v, want the failure", err)
+	}
+	if owned, err := p.StatusPathOwned(); err != nil || !owned {
+		t.Fatalf("StatusPathOwned after a partial uninstall = %v, %v, want true", owned, err)
+	}
+	r.fail = nil
+	if err := p.Uninstall(context.Background()); err != nil {
+		t.Fatalf("second Uninstall = %v", err)
+	}
+	for _, s := range p.paths() {
+		if _, err := os.Stat(s); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s still there: %v", s, err)
+		}
+	}
+}

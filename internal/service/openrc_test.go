@@ -182,3 +182,34 @@ func TestOpenRCMainPID(t *testing.T) {
 		t.Errorf("status exit 1: MainPID = %v, want the failure", err)
 	}
 }
+
+// An uninstall whose launcher stop fails leaves the launcher script; the
+// launcher still owns the status path and a second uninstall removes it.
+func TestOpenRCUninstallFinishesAPartialRemoval(t *testing.T) {
+	unixInitOnly(t)
+	r := &recorder{}
+	o := newOpenRC(t, r)
+	if err := os.Mkdir(o.initDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Install(context.Background(), exe); err != nil {
+		t.Fatal(err)
+	}
+	failed := &CommandError{ExitCode: 1, Err: errors.New("exit status 1")}
+	r.fail = map[string]error{"rc-service " + OpenRCLauncherService + " stop": failed}
+	if err := o.Uninstall(context.Background()); !errors.Is(err, failed) {
+		t.Fatalf("Uninstall with a failing launcher stop = %v, want the failure", err)
+	}
+	if owned, err := o.StatusPathOwned(); err != nil || !owned {
+		t.Fatalf("StatusPathOwned after a partial uninstall = %v, %v, want true", owned, err)
+	}
+	r.fail = nil
+	if err := o.Uninstall(context.Background()); err != nil {
+		t.Fatalf("second Uninstall = %v", err)
+	}
+	for _, p := range o.paths() {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s still there: %v", p, err)
+		}
+	}
+}

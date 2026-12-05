@@ -136,6 +136,12 @@ func (l launchd) Check() ([]string, error) {
 
 func (l launchd) Installed() (bool, error) { return owned(l.plistPath, plistMarker) }
 
+// StatusPathOwned reports whether the launcher's plist is ours: launchd
+// binds the status socket for that job.
+func (l launchd) StatusPathOwned() (bool, error) {
+	return owned(l.jobs()[0].plist, plistMarker)
+}
+
 // Install installs the launcher bundle beside exe, writes both plists and
 // boots each daemon out and in again, the launcher first so the agent's first
 // session finds its socket.
@@ -273,17 +279,16 @@ func (l launchd) Uninstall(ctx context.Context) error {
 		return err
 	}
 	installed := l.app.installed()
-	// launcherJob: launchd binds the sockets only for the launcher job, so
-	// they are its leftovers only when its plist or its loaded job was there;
-	// otherwise a foreground run's per-run launcher may serve the status path.
-	launcherJob := false
+	launcherJob, err := l.StatusPathOwned()
+	if err != nil {
+		return err
+	}
 	for _, j := range l.jobs() {
 		exists, err := owned(j.plist, plistMarker)
 		if err != nil {
 			return err
 		}
 		installed = installed || exists
-		launcherJob = launcherJob || j.label == LaunchdLauncherLabel && exists
 	}
 	for _, p := range pamServicePaths(l.pamDir) {
 		exists, err := owned(p, scriptMarker)

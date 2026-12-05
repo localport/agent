@@ -16,22 +16,20 @@ import (
 	"github.com/localport/agent/internal/service"
 )
 
-// statusPathInstalled reports whether an installed launcher owns the status
-// socket path: the device service is installed under the service manager m
-// (systemd socket unit, launchd io.localport.session, OpenRC or procd
-// launcher), whether or not it answers now. A host with no supported
-// service manager (mErr ErrUnsupported) has none. Without one, a socket at
-// the path is a crashed run's leftover, since run.lock excludes a second
-// run. No connect decides it: macOS answers a full backlog with
-// ECONNREFUSED, the same as a dead socket.
-func statusPathInstalled(m service.Manager, mErr error) (bool, error) {
+// statusPathOwned reports whether an installed launcher owns the status
+// socket path: the service manager m serves it, whether or not it answers
+// now. A host with no supported service manager has none, and a socket there
+// is a crashed run's leftover, since run.lock excludes a second run. No
+// connect decides it: macOS answers a full backlog with ECONNREFUSED, as it
+// does for a dead socket.
+func statusPathOwned(m service.Manager, mErr error) (bool, error) {
 	if errors.Is(mErr, service.ErrUnsupported) {
 		return false, nil
 	}
 	if mErr != nil {
 		return false, mErr
 	}
-	return m.Installed()
+	return m.StatusPathOwned()
 }
 
 // bindSocket binds a root-owned socket at path with group gid and mode 0660
@@ -90,7 +88,7 @@ type runStatusSocket struct {
 
 // bindRunStatus binds the status endpoint at path with group gid for a
 // per-run launcher, replacing a leftover socket. The caller has checked that
-// no installed launcher owns path (statusPathInstalled).
+// no installed launcher owns path (statusPathOwned).
 func bindRunStatus(path string, gid uint32) (*runStatusSocket, error) {
 	ln, err := bindSocket(path, gid)
 	if err != nil {

@@ -88,11 +88,13 @@ func upgradeForegroundRun() error {
 	if err != nil {
 		return errcode.New(errcode.ExecutableUnknown).With(err, "")
 	}
-	err = requestUpgrade(context.Background(), exe)
+	err = askStartingRun(context.Background(), func(ctx context.Context) error { return requestUpgrade(ctx, exe) })
 	switch {
 	case err == nil:
 		fmt.Fprintf(os.Stderr, "  asked the foreground run to restart on the upgraded binary\n")
 	case errors.Is(err, launcher.ErrNoForegroundRun):
+	case errors.Is(err, errStartingRunCheck):
+		fmt.Fprintf(os.Stderr, "  warning: %v; a foreground run starting now runs the release it started from until it is restarted\n", err)
 	case errors.Is(err, launcher.ErrRunStarting):
 		fmt.Fprintf(os.Stderr, "  the foreground run is starting; it runs the release it started from until it is restarted\n")
 	case errors.Is(err, launcher.ErrOtherBinary):
@@ -270,19 +272,16 @@ func uninstallService(who invoker, purge bool) error {
 	return purgeSystemDevices(who, m, runLockWait)
 }
 
-// purgeSystemDevices deletes the machine-wide local config, the device
-// credentials of the system store and the recording spool; machine and
-// sign-in credentials in the same store stay. It refuses while a device
-// service carrying the marker is still installed or, on Windows, marked for
-// deletion (m is nil without a supported service manager), and while
-// another process holds run.lock after runLockWait. It holds run.lock, then
-// the config's lock, through the deletion, so no run serves and no set or
-// up writes meanwhile. On Windows it also deletes both services' crash
-// directories (service.CrashRoot), which only a purge removes; the services
-// are gone by then, so nothing writes there. The config lock (LockPath),
-// run.lock and the directory stay, so a concurrent command never locks an unlinked config
-// lock; the store's credential lock files go under its store lock
-// (identity.Store.PurgeDevices). A missing directory is left missing.
+// purgeSystemDevices deletes the machine-wide local config, the system store's
+// device credentials and the agent state; machine and sign-in credentials
+// stay. On Windows it also deletes the services' crash directories. It refuses
+// while the device service is installed (m is nil without a supported service
+// manager) and while run.lock is still held after runLockWait.
+//
+// The caller holds the service-definition lock, so no setup step writes the
+// records it removes. It takes run.lock, so no run serves, then the config
+// lock, so no set or up writes. Both lock files and the directory stay, so a
+// concurrent command never locks an unlinked file.
 func purgeSystemDevices(who invoker, m service.Manager, runLockWait time.Duration) (retErr error) {
 	file, err := who.localConfigFile()
 	if err != nil {
@@ -301,9 +300,16 @@ func purgeSystemDevices(who invoker, m service.Manager, runLockWait time.Duratio
 		return errStoreNotPurged.With(err, "inspect "+dir)
 	}
 	if m != nil {
+		// A launcher definition left by a failed uninstall counts; the
+		// remedy's uninstall removes it.
 		installed, err := m.Installed()
 		if err != nil {
 			return err
+		}
+		if !installed {
+			if installed, err = m.StatusPathOwned(); err != nil {
+				return err
+			}
 		}
 		if installed {
 			return errServiceInstalled.With(nil, m.Name()+"; remove it and the devices together "+elevatedCommand("service uninstall --purge"))

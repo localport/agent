@@ -42,6 +42,11 @@ func (p procd) Check() ([]string, error) { return nil, checkOwned(scriptMarker, 
 
 func (p procd) Installed() (bool, error) { return owned(p.script(ProcdService), scriptMarker) }
 
+// StatusPathOwned reports whether the launcher's script is ours.
+func (p procd) StatusPathOwned() (bool, error) {
+	return owned(p.script(ProcdLauncherService), scriptMarker)
+}
+
 // procdList is the part of `ubus call service list` this package reads.
 type procdList map[string]struct {
 	Instances map[string]struct {
@@ -172,11 +177,13 @@ func (p procd) Reload(ctx context.Context) error {
 }
 
 // Uninstall stops and disables both services and deletes their scripts.
+// Whichever script a partial install or removal left is removed too;
+// ErrNotInstalled only when neither is there.
 func (p procd) Uninstall(ctx context.Context) error {
 	if err := checkOwned(scriptMarker, p.paths()...); err != nil {
 		return err
 	}
-	exists, err := owned(p.script(ProcdService), scriptMarker)
+	exists, err := anyOwned(scriptMarker, p.paths()...)
 	if err != nil {
 		return err
 	}
@@ -185,7 +192,11 @@ func (p procd) Uninstall(ctx context.Context) error {
 	}
 	for _, name := range []string{ProcdService, ProcdLauncherService} {
 		script := p.script(name)
-		if exists, _ := owned(script, scriptMarker); exists {
+		exists, err := owned(script, scriptMarker)
+		if err != nil {
+			return err
+		}
+		if exists {
 			for _, action := range []string{"stop", "disable"} {
 				if _, err := p.run(ctx, script, action); err != nil {
 					return err

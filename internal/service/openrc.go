@@ -63,6 +63,11 @@ func (o openrc) Check() ([]string, error) { return nil, checkOwned(scriptMarker,
 
 func (o openrc) Installed() (bool, error) { return owned(o.script(OpenRCService), scriptMarker) }
 
+// StatusPathOwned reports whether the launcher's script is ours.
+func (o openrc) StatusPathOwned() (bool, error) {
+	return owned(o.script(OpenRCLauncherService), scriptMarker)
+}
+
 // MainPID returns the agent pid supervise-daemon records, 0 when not started.
 func (o openrc) MainPID(ctx context.Context) (int, error) {
 	if _, err := o.run(ctx, o.rcService, OpenRCService, "status"); err != nil {
@@ -208,12 +213,13 @@ func (o openrc) Reload(ctx context.Context) error {
 }
 
 // Uninstall stops both services, removes them from every runlevel and
-// deletes their scripts.
+// deletes their scripts. Whichever script a partial install or removal left
+// is removed too; ErrNotInstalled only when neither is there.
 func (o openrc) Uninstall(ctx context.Context) error {
 	if err := checkOwned(scriptMarker, o.paths()...); err != nil {
 		return err
 	}
-	exists, err := owned(o.script(OpenRCService), scriptMarker)
+	exists, err := anyOwned(scriptMarker, o.paths()...)
 	if err != nil {
 		return err
 	}
@@ -221,6 +227,13 @@ func (o openrc) Uninstall(ctx context.Context) error {
 		return ErrNotInstalled
 	}
 	for _, name := range []string{OpenRCService, OpenRCLauncherService} {
+		exists, err := owned(o.script(name), scriptMarker)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
 		if _, err := o.run(ctx, o.rcService, name, "stop"); err != nil {
 			return err
 		}

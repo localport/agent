@@ -186,6 +186,10 @@ func (c scm) Check() ([]string, error) {
 	return nil, nil
 }
 
+// StatusPathOwned is false: Windows serves no Unix status socket, and a
+// run's status pipe decides its owner by its first-instance flag.
+func (c scm) StatusPathOwned() (bool, error) { return false, nil }
+
 // Installed returns true with ErrMarkedForDelete for a deleted service that
 // a handle still holds.
 func (c scm) Installed() (bool, error) {

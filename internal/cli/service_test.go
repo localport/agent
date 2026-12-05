@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,7 +29,7 @@ import (
 type fakeManager struct {
 	checkErr, installErr, uninstallErr error
 	installedErr, upgradeErr           error
-	installed                          bool
+	installed, statusOwned             bool
 	mainPID                            int
 	installs, uninstalls, reloads      int
 	restarts                           int
@@ -46,8 +47,9 @@ func (f *fakeManager) Installed() (bool, error) {
 	}
 	return f.installed, f.installedErr
 }
-func (f *fakeManager) Restart(context.Context) error { f.restarts++; return nil }
-func (f *fakeManager) Reload(context.Context) error  { f.reloads++; return nil }
+func (f *fakeManager) StatusPathOwned() (bool, error) { return f.statusOwned, nil }
+func (f *fakeManager) Restart(context.Context) error  { f.restarts++; return nil }
+func (f *fakeManager) Reload(context.Context) error   { f.reloads++; return nil }
 func (f *fakeManager) MainPID(context.Context) (int, error) {
 	return f.mainPID, nil
 }
@@ -87,6 +89,8 @@ func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 		func(p func(context.Context) error) func() { return func() { requestStatus = p } }(requestStatus),
 		func(p func(context.Context, string) error) func() { return func() { requestUpgrade = p } }(requestUpgrade),
 		func(p func(string) string) func() { return func() { systemStateDir = p } }(systemStateDir),
+		func(d time.Duration) func() { return func() { startingRunWait = d } }(startingRunWait),
+		func(d time.Duration) func() { return func() { runLockProbeWait = d } }(runLockProbeWait),
 	}
 	t.Cleanup(func() {
 		for _, r := range restore {
@@ -100,6 +104,9 @@ func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 	checkedSessionLauncher = func(exe string) (string, error) { return service.SessionExecutable(exe), nil }
 	ignoreHangup = func() {}
 	systemLog = func(bool, string) {}
+	// A holder that never answers is waited for this long, not seconds.
+	startingRunWait = 150 * time.Millisecond
+	runLockProbeWait = 0
 	// No foreground run serves the devices unless a test says so; the real
 	// endpoint of the machine running the tests is never reached.
 	requestReload = func(context.Context) error { return launcher.ErrNoForegroundRun }
@@ -127,13 +134,15 @@ func fakeEnrol(t *testing.T, ref identity.Ref) *int {
 var upArgs = []string{"lpj_x", "--api", "https://127.0.0.1:1", "--wait", "0"}
 
 // holdRun holds file's run.lock until the test ends, as another localport run would.
-func holdRun(t *testing.T, file config.LocalConfigFile) {
+func holdRun(t *testing.T, file config.LocalConfigFile) (release func()) {
 	t.Helper()
-	release, err := config.LockRun(file, 0)
+	unlock, err := config.LockRun(file, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = release() })
+	release = sync.OnceFunc(func() { _ = unlock() })
+	t.Cleanup(release)
+	return release
 }
 
 // The service usage and AG043 name the five managers service.Default picks
@@ -252,10 +261,17 @@ func TestUpBesideAForegroundRunEnrolsIntoIt(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			m := &fakeManager{}
 			file := asRoot(t, m)
-			holdRun(t, file)
+			endRun := holdRun(t, file)
 			statuses, reloads := 0, 0
 			requestStatus = func(context.Context) error { statuses++; return c.status }
-			requestReload = func(context.Context) error { reloads++; return c.reload }
+			requestReload = func(context.Context) error {
+				reloads++
+				if c.reload == launcher.ErrNoForegroundRun {
+					// A run that is gone has released run.lock.
+					endRun()
+				}
+				return c.reload
+			}
 			calls := fakeEnrol(t, deviceRef("factory.gw-01"))
 			if c.enrol != nil {
 				enrolDevice = func(*identity.Client, context.Context, string, time.Duration, identity.RetryNotice) (*identity.Material, error) {
@@ -275,6 +291,148 @@ func TestUpBesideAForegroundRunEnrolsIntoIt(t *testing.T) {
 				t.Fatalf("config after up = %v, %v; want recorded %v", cfg, loadErr, c.wantRecorded)
 			}
 		})
+	}
+}
+
+// A root foreground run holds run.lock a moment before its control endpoint
+// answers. up arriving in that moment, with run.lock's holder not the
+// device service, asks again and enrols into the run once it answers.
+func TestUpBesideAStartingForegroundRunJoinsIt(t *testing.T) {
+	m := &fakeManager{}
+	file := asRoot(t, m)
+	holdRun(t, file)
+	statuses, reloads := 0, 0
+	requestStatus = func(context.Context) error {
+		statuses++
+		if statuses == 1 {
+			return launcher.ErrNoForegroundRun
+		}
+		return nil
+	}
+	requestReload = func(context.Context) error { reloads++; return nil }
+	calls := fakeEnrol(t, deviceRef("factory.gw-01"))
+	if err := runUp("test", upArgs); err != nil {
+		t.Fatalf("up = %v, want enrolment into the starting run", err)
+	}
+	if *calls != 1 || m.installs != 0 || statuses != 2 || reloads != 1 {
+		t.Fatalf("enrolments %d, installs %d, status requests %d, reload requests %d; want 1, 0, 2, 1", *calls, m.installs, statuses, reloads)
+	}
+}
+
+// The starting-run wait asks again only while run.lock is held by a process
+// that is not the running device service, and gives up at startingRunWait:
+// up then refuses as before; with the service as the holder nothing is
+// asked twice. applyConfig beside a starting run reloads it once it answers
+// and never starts the stopped service beside it; the upgrade step asks a
+// starting run to restart once it answers. A check of run.lock's holder that
+// fails is errStartingRunCheck, never no foreground run: up and applyConfig
+// return it without the foreground run's remedy, and the upgrade step warns
+// and goes on.
+func TestStartingRunWait(t *testing.T) {
+	t.Run("upgrade beside a starting run", func(t *testing.T) {
+		holdRun(t, asRoot(t, &fakeManager{}))
+		upgrades := 0
+		requestUpgrade = func(context.Context, string) error {
+			upgrades++
+			if upgrades == 1 {
+				return launcher.ErrNoForegroundRun
+			}
+			return nil
+		}
+		if err := upgradeForegroundRun(); err != nil || upgrades != 2 {
+			t.Fatalf("upgradeForegroundRun = %v after %d requests, want the run asked again and restarted", err, upgrades)
+		}
+	})
+	t.Run("holder check fails", func(t *testing.T) {
+		file := asRoot(t, &fakeManager{})
+		holdRun(t, file)
+		checkFailed := errors.New("service manager unreachable")
+		newServiceManager = func() (service.Manager, error) { return nil, checkFailed }
+		err := askStartingRun(context.Background(), requestStatus)
+		if !errors.Is(err, checkFailed) || !errors.Is(err, errStartingRunCheck) || errors.Is(err, launcher.ErrNoForegroundRun) {
+			t.Fatalf("askStartingRun with a failed holder check = %v, want errStartingRunCheck with the check's error", err)
+		}
+		runRemedy := errcode.New(errcode.ControlEndpointFailed)
+		if _, err := foregroundRunServes(file); !errors.Is(err, checkFailed) || errors.Is(err, runRemedy) {
+			t.Fatalf("foregroundRunServes = %v, want the check's error without AG160", err)
+		}
+		if _, err := applyConfig(false); !errors.Is(err, checkFailed) || errors.Is(err, errcode.New(errcode.SettingsNotApplied)) {
+			t.Fatalf("applyConfig = %v, want the check's error without AG116", err)
+		}
+		if err := upgradeForegroundRun(); err != nil {
+			t.Fatalf("upgradeForegroundRun = %v, want a warning and no failure", err)
+		}
+	})
+	t.Run("never answers", func(t *testing.T) {
+		m := &fakeManager{}
+		file := asRoot(t, m)
+		holdRun(t, file)
+		statuses := 0
+		requestStatus = func(context.Context) error { statuses++; return launcher.ErrNoForegroundRun }
+		calls := fakeEnrol(t, deviceRef("factory.gw-01"))
+		if err := runUp("test", upArgs); !errors.Is(err, config.ErrRunLocked) {
+			t.Fatalf("up = %v, want ErrRunLocked after the wait", err)
+		}
+		if statuses < 2 || *calls != 0 {
+			t.Fatalf("status requests %d, enrolments %d; want a repeated request and no spend", statuses, *calls)
+		}
+	})
+	t.Run("held by the service", func(t *testing.T) {
+		m := &fakeManager{installed: true, mainPID: os.Getpid()}
+		holdRun(t, asRoot(t, m))
+		statuses := 0
+		requestStatus = func(context.Context) error { statuses++; return launcher.ErrNoForegroundRun }
+		if err := askStartingRun(context.Background(), requestStatus); !errors.Is(err, launcher.ErrNoForegroundRun) || statuses != 1 {
+			t.Fatalf("askStartingRun beside the service = %v after %d requests, want one ErrNoForegroundRun", err, statuses)
+		}
+	})
+	t.Run("applyConfig beside a starting run", func(t *testing.T) {
+		m := &fakeManager{installed: true}
+		file := asRoot(t, m)
+		holdRun(t, file)
+		reloads := 0
+		requestReload = func(context.Context) error {
+			reloads++
+			if reloads == 1 {
+				return launcher.ErrNoForegroundRun
+			}
+			return nil
+		}
+		target, err := applyConfig(true)
+		if err != nil || target != appliedByForegroundRun || reloads != 2 || m.restarts != 0 {
+			t.Fatalf("applyConfig = %v, %v after %d reloads, %d restarts; want the run reloaded and no service start", target, err, reloads, m.restarts)
+		}
+	})
+}
+
+// The state directory of a device a foreground run serves is the run's while
+// it serves: up re-enrolling that device into the run leaves it in place.
+func TestUpReenrolIntoAForegroundRunKeepsTheServedState(t *testing.T) {
+	m := &fakeManager{}
+	file := asRoot(t, m)
+	holdRun(t, file)
+	requestStatus = func(context.Context) error { return nil }
+	requestReload = func(context.Context) error { return nil }
+	ref := deviceRef("factory.gw-01")
+	fakeEnrol(t, ref)
+	dir := systemStateDir(file.Base)
+	state, err := identity.NewAgentState(dir, dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	served, err := state.EnsureIdentityDir(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := filepath.Join(served, "desktop_pins.json")
+	if err := os.WriteFile(pins, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runUp("test", upArgs); err != nil {
+		t.Fatalf("up = %v", err)
+	}
+	if _, err := os.Stat(pins); err != nil {
+		t.Fatalf("the served device's state after up into the run: %v, want it in place", err)
 	}
 }
 
@@ -586,9 +744,8 @@ func TestPurgeDeletesTheConfigDeviceCredentialsAndRecordingSpoolOnly(t *testing.
 	}
 }
 
-// --purge refuses while a device service carrying the marker is still
-// installed or marked for deletion, and while another process holds
-// run.lock; each keeps the devices.
+// --purge keeps the devices and refuses while our device service is installed
+// or marked for deletion, our launcher definition is left, or run.lock is held.
 func TestPurgeRefusals(t *testing.T) {
 	for _, c := range []struct {
 		name    string
@@ -598,6 +755,7 @@ func TestPurgeRefusals(t *testing.T) {
 	}{
 		{name: "service still installed", m: fakeManager{installed: true}, want: errServiceInstalled},
 		{name: "service marked for deletion", m: fakeManager{installed: true, installedErr: service.ErrMarkedForDelete}, want: service.ErrMarkedForDelete},
+		{name: "launcher definition left", m: fakeManager{statusOwned: true, uninstallErr: service.ErrNotInstalled}, want: errServiceInstalled},
 		{name: "run.lock held", m: fakeManager{uninstallErr: service.ErrNotInstalled}, holdRun: true, want: config.ErrRunLocked},
 	} {
 		t.Run(c.name, func(t *testing.T) {

@@ -264,7 +264,7 @@ func runBrokerLauncher(logger *log.Logger) error {
 	defer stop()
 	e := &runStatusEndpoint{s: s, logger: logger, path: launcher.StatusSocketPath, bind: bindRunStatus}
 	choose := func() launcher.RunStatus {
-		return chooseRunStatus(func() (bool, error) { return statusPathInstalled(service.Default()) }, logger)
+		return chooseRunStatus(func() (bool, error) { return statusPathOwned(service.Default()) }, logger)
 	}
 	if err := serveRun(ctx, sock, e, choose); err != nil {
 		return err
@@ -293,7 +293,7 @@ func serveRun(ctx context.Context, sock *os.File, e *runStatusEndpoint, choose f
 
 // chooseRunStatus decides a per-run launcher's status endpoint without
 // binding it: Elsewhere when an installed launcher owns the path (installed,
-// statusPathInstalled), Serve with the agent account, the status group and
+// statusPathOwned), Serve with the agent account, the status group and
 // its membership check as runLauncher sets them, or the Cause it logged.
 func chooseRunStatus(installed func() (bool, error), logger *log.Logger) launcher.RunStatus {
 	unavailable := func(cause string) launcher.RunStatus {

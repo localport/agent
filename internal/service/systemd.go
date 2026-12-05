@@ -270,13 +270,8 @@ func (s systemd) checkOwner() error {
 	if !s.pkg {
 		return nil
 	}
-	path, binary, err := s.tarballService()
-	if err != nil {
+	if err := s.checkNoBinaryInstall(); err != nil {
 		return err
-	}
-	if path != "" {
-		return errcode.WithRemedy(ErrOtherInstall.With(nil, fmt.Sprintf("the deb or rpm package is installed, and %s runs %s", path, binary)),
-			fmt.Sprintf("remove one install: run sudo %s service uninstall, or remove the localport package", binary))
 	}
 	exe, err := s.executable()
 	if err != nil {
@@ -285,6 +280,20 @@ func (s systemd) checkOwner() error {
 	if exe != PackageExecutable {
 		return errcode.WithRemedy(ErrOtherInstall.With(nil, fmt.Sprintf("the deb or rpm package installed the device service, which runs %s, not %s", PackageExecutable, exe)),
 			"use "+PackageExecutable+", or remove the localport package before installing the service from another binary")
+	}
+	return nil
+}
+
+// checkNoBinaryInstall returns ErrOtherInstall in package mode when a binary
+// install's device service exists beside the package's units.
+func (s systemd) checkNoBinaryInstall() error {
+	path, binary, err := s.tarballService()
+	if err != nil {
+		return err
+	}
+	if path != "" {
+		return errcode.WithRemedy(ErrOtherInstall.With(nil, fmt.Sprintf("the deb or rpm package is installed, and %s runs %s", path, binary)),
+			fmt.Sprintf("remove one install: run sudo %s service uninstall, or remove the localport package", binary))
 	}
 	return nil
 }
@@ -415,6 +424,19 @@ func (s systemd) Installed() (bool, error) {
 		return dir != "", err
 	}
 	if err := s.checkOwner(); err != nil {
+		return false, err
+	}
+	return s.enabledOrRunning(context.Background())
+}
+
+// StatusPathOwned is Installed without the running-binary check: the package's
+// session launcher and other installs' binaries read the service state too.
+func (s systemd) StatusPathOwned() (bool, error) {
+	if !s.pkg {
+		dir, err := s.tarballDir()
+		return dir != "", err
+	}
+	if err := s.checkNoBinaryInstall(); err != nil {
 		return false, err
 	}
 	return s.enabledOrRunning(context.Background())

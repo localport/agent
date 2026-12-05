@@ -36,14 +36,14 @@ func staleSocket(t *testing.T, path string) {
 	}
 }
 
-// installManager is a service manager whose only answer is Installed.
+// installManager is a service manager whose only answer is StatusPathOwned.
 type installManager struct {
 	service.Manager
 	installed bool
 	err       error
 }
 
-func (m installManager) Installed() (bool, error) { return m.installed, m.err }
+func (m installManager) StatusPathOwned() (bool, error) { return m.installed, m.err }
 
 // The status path is the installed launcher's whenever the device service is
 // installed, answering or not; with no supported service manager nobody owns
@@ -63,9 +63,9 @@ func TestStatusPathInstalled(t *testing.T) {
 		{name: "install check fails", m: installManager{err: service.ErrOtherInstall}, wantErr: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := statusPathInstalled(c.m, c.mErr)
+			got, err := statusPathOwned(c.m, c.mErr)
 			if got != c.want || (err != nil) != c.wantErr {
-				t.Fatalf("statusPathInstalled = %v, %v; want %v, error %v", got, err, c.want, c.wantErr)
+				t.Fatalf("statusPathOwned = %v, %v; want %v, error %v", got, err, c.want, c.wantErr)
 			}
 		})
 	}

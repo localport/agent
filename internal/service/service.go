@@ -68,6 +68,13 @@ type Manager interface {
 	Check() (dropIns []string, err error)
 	// Installed reports whether a definition recording ManagedBy exists.
 	Installed() (bool, error)
+	// StatusPathOwned reports whether the service manager serves the status
+	// socket path: the launcher's definition is ours (systemd: as Installed,
+	// without refusing the package's own binaries). A foreground run's
+	// per-run launcher binds the path only when it is not; uninstall removes
+	// the manager's leftover sockets only when it is. Windows reports the
+	// launcher service, which only the purge gate reads.
+	StatusPathOwned() (bool, error)
 	// MainPID is the process ID of the service's main process while the
 	// manager reports it running, and 0 otherwise: stopped, not installed,
 	// or in a transient state (starting, stopping, waiting to restart).
@@ -259,6 +266,17 @@ func CheckedSessionExecutable(exe string) (string, error) {
 		return "", err
 	}
 	return real, nil
+}
+
+// anyOwned reports whether any of paths is a definition recording marker.
+func anyOwned(marker string, paths ...string) (bool, error) {
+	for _, p := range paths {
+		exists, err := owned(p, marker)
+		if err != nil || exists {
+			return exists, err
+		}
+	}
+	return false, nil
 }
 
 // owned reports whether path exists, refusing one without the line marker.

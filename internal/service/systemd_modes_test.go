@@ -571,6 +571,33 @@ func TestSystemdPackageInstalled(t *testing.T) {
 	}
 }
 
+// The session launcher decides its status socket from StatusPathOwned,
+// which in package mode reads the service state from any binary, the
+// package's /usr/bin/localport-session included; only a binary install's
+// units beside the package refuse it. Installed still refuses a binary that
+// is not the package's.
+func TestSystemdPackageStatusPathFromTheSessionLauncher(t *testing.T) {
+	unixInitOnly(t)
+	for _, exe := range []string{SessionExecutable(PackageExecutable), "/usr/local/bin/localport-session"} {
+		t.Run(exe, func(t *testing.T) {
+			r := &recorder{out: map[string]string{systemdStateQuery: systemdShow("active", "active", "active", "inactive")}}
+			s := newPackageSystemd(t, r)
+			s.executable = func() (string, error) { return exe, nil }
+			if got, err := s.StatusPathOwned(); err != nil || !got {
+				t.Fatalf("StatusPathOwned from %s = %v, %v, want true", exe, got, err)
+			}
+			if _, err := s.Installed(); !errors.Is(err, ErrOtherInstall) {
+				t.Fatalf("Installed from %s = %v, want ErrOtherInstall", exe, err)
+			}
+		})
+	}
+	s := newPackageSystemd(t, &recorder{})
+	writeMarkedUnits(t, s.dirs.local, "/usr/local/bin/localport")
+	if _, err := s.StatusPathOwned(); !errors.Is(err, ErrOtherInstall) {
+		t.Fatalf("StatusPathOwned beside a binary install = %v, want ErrOtherInstall", err)
+	}
+}
+
 // Uninstall removes the enablement links a mask leaves (only symlinks named
 // after our units in *.wants and *.requires directories) and keeps the mask
 // and every other file in /etc.
