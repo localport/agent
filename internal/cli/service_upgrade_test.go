@@ -65,9 +65,19 @@ func TestServiceUpgradeUpgradesThenAsksTheForegroundRun(t *testing.T) {
 			t.Fatalf("upgrade: upgrades %v, foreground asked %d; want one upgrade then one request", m.upgrades, *asked)
 		}
 	}
-	countUpgradeRequests(t, launcher.ErrControlUntrusted)
-	if err := runService([]string{"upgrade"}); !errors.Is(err, errcode.New(errcode.ControlEndpointFailed)) {
-		t.Fatalf("upgrade with an untrusted control endpoint = %v, want ControlEndpointFailed", err)
+	for _, tc := range []struct {
+		answer error
+		remedy string
+	}{
+		{launcher.ErrControlUntrusted, untrustedControlRemedy},
+		{launcher.ErrControlRefused, "stop the foreground run and start it again"},
+	} {
+		countUpgradeRequests(t, tc.answer)
+		err := runService([]string{"upgrade"})
+		var remedy *errcode.Remedy
+		if !errors.Is(err, errcode.New(errcode.ControlEndpointFailed)) || !errors.As(err, &remedy) || remedy.Text != tc.remedy {
+			t.Fatalf("upgrade with foreground answer %v = %v, want ControlEndpointFailed with remedy %q", tc.answer, err, tc.remedy)
+		}
 	}
 }
 

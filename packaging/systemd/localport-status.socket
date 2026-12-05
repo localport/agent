@@ -13,6 +13,8 @@ SocketUser=root
 SocketGroup=localport-status
 SocketMode=0660
 DirectoryMode=0755
+# A stopped socket leaves no file behind (uninstall, upgrade restart).
+RemoveOnStop=yes
 Service=localport-session.service
 
 [Install]

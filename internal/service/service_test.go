@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -166,6 +167,21 @@ func TestSystemdUnits(t *testing.T) {
 }
 
 var updateGolden = flag.Bool("update", false, "rewrite packaging/systemd from the generator")
+
+// Both socket units have systemd remove their socket file on stop, so an
+// uninstall or an upgrade's restart leaves no stale socket in /run/localport.
+func TestSystemdSocketsAreRemovedOnStop(t *testing.T) {
+	unixInitOnly(t)
+	units, err := systemdUnits(systemdVendorDir, PackageExecutable, SessionExecutable(PackageExecutable))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{SystemdLauncherSocket, SystemdStatusSocket} {
+		if !bytes.Contains(units[name], []byte("\nRemoveOnStop=yes\n")) {
+			t.Errorf("%s has no RemoveOnStop=yes:\n%s", name, units[name])
+		}
+	}
+}
 
 // packaging/systemd holds the generator's output for the package binaries, the
 // four units the deb and rpm ship. CI scores the agent unit with systemd-analyze security.
@@ -358,12 +374,43 @@ func TestSystemdInstallRefusesAForeignLauncherUnitFirst(t *testing.T) {
 	}
 }
 
+// shortSocketPaths names sockets in a short temporary directory: a Unix
+// socket path is limited to 104 bytes on macOS, which t.TempDir can exceed.
+func shortSocketPaths(t *testing.T, names ...string) []string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "lps-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	paths := make([]string, len(names))
+	for i, n := range names {
+		paths[i] = filepath.Join(dir, n)
+	}
+	return paths
+}
+
+// leaveSocket binds a Unix socket at path and closes it without unlinking,
+// as launchd leaves a job's socket after bootout.
+func leaveSocket(t *testing.T, path string) {
+	t.Helper()
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.SetUnlinkOnClose(false)
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func newLaunchd(t *testing.T, r *recorder) launchd {
 	dir := t.TempDir()
 	return launchd{
 		plistPath:   filepath.Join(dir, LaunchdLabel+".plist"),
 		logDir:      filepath.Join(dir, "log"),
 		pamDir:      t.TempDir(),
+		sockets:     shortSocketPaths(t, "session.sock", "status.sock"),
 		account:     func() (Account, error) { return Account{UID: os.Getuid(), GID: os.Getgid()}, nil },
 		statusGroup: func() (int, error) { return 402, nil },
 		run:         r.run,
@@ -640,8 +687,20 @@ func TestLaunchdUninstall(t *testing.T) {
 	}
 	r.calls = nil
 	r.next = map[string][]error{printCmd(LaunchdLabel): {nil}, printCmd(LaunchdLauncherLabel): {nil}}
+	// The sockets launchd bound for the launcher job, which it leaves on
+	// bootout; a file of another kind at a socket path stays.
+	leaveSocket(t, l.sockets[0])
+	if err := os.WriteFile(l.sockets[1], nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := l.Uninstall(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Lstat(l.sockets[0]); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the launcher socket %s is still there: %v", l.sockets[0], err)
+	}
+	if _, err := os.Lstat(l.sockets[1]); err != nil {
+		t.Fatalf("a regular file at a socket path was removed: %v", err)
 	}
 	want := []string{
 		printCmd(LaunchdLauncherLabel), launchctlPath + " bootout " + target(LaunchdLauncherLabel), printCmd(LaunchdLauncherLabel),
@@ -661,12 +720,17 @@ func TestLaunchdUninstall(t *testing.T) {
 }
 
 // Whatever a partial removal left (the launcher bundle, the launcher plist)
-// is still uninstalled; a second Uninstall finds nothing.
+// is still uninstalled; a second Uninstall finds nothing. A socket at the
+// launcher's paths is removed only when the launcher job was there (its plist
+// or its loaded job): without it, a foreground run's per-run launcher may
+// serve the status path.
 func TestLaunchdUninstallRemovesWhatIsLeft(t *testing.T) {
 	unixInitOnly(t)
 	for _, tc := range []struct {
-		name   string
-		remove func(l launchd) error
+		name       string
+		remove     func(l launchd) error
+		loaded     bool
+		socketKept bool
 	}{
 		{"bundle without the plists", func(l launchd) error {
 			for _, j := range l.jobs() {
@@ -675,13 +739,21 @@ func TestLaunchdUninstallRemovesWhatIsLeft(t *testing.T) {
 				}
 			}
 			return nil
-		}},
+		}, false, true},
+		{"launcher job loaded without its plist", func(l launchd) error {
+			for _, j := range l.jobs() {
+				if err := os.Remove(j.plist); err != nil {
+					return err
+				}
+			}
+			return nil
+		}, true, false},
 		{"launcher plist alone", func(l launchd) error {
 			if err := os.Remove(l.plistPath); err != nil {
 				return err
 			}
 			return os.RemoveAll(filepath.Dir(l.app.path))
-		}},
+		}, false, false},
 		{"PAM services alone", func(l launchd) error {
 			for _, j := range l.jobs() {
 				if err := os.Remove(j.plist); err != nil {
@@ -689,7 +761,7 @@ func TestLaunchdUninstallRemovesWhatIsLeft(t *testing.T) {
 				}
 			}
 			return os.RemoveAll(filepath.Dir(l.app.path))
-		}},
+		}, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &recorder{fail: notLoaded(LaunchdLabel, LaunchdLauncherLabel)}
@@ -704,8 +776,15 @@ func TestLaunchdUninstallRemovesWhatIsLeft(t *testing.T) {
 			if err := tc.remove(l); err != nil {
 				t.Fatal(err)
 			}
+			leaveSocket(t, l.sockets[1])
+			if tc.loaded {
+				r.next = map[string][]error{printCmd(LaunchdLauncherLabel): {nil}}
+			}
 			if err := l.Uninstall(context.Background()); err != nil {
 				t.Fatalf("Uninstall = %v", err)
+			}
+			if _, err := os.Lstat(l.sockets[1]); (err == nil) != tc.socketKept {
+				t.Fatalf("status socket after Uninstall: %v; want kept %v", err, tc.socketKept)
 			}
 			for _, p := range append(l.plists(), pamServicePaths(l.pamDir)...) {
 				if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
@@ -809,7 +888,7 @@ func TestLaunchdBootoutWaitIsBounded(t *testing.T) {
 	l := newLaunchd(t, r)
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	if err := l.bootoutIfLoaded(ctx, LaunchdLabel); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := l.bootoutIfLoaded(ctx, LaunchdLabel); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("bootout that never finishes = %v, want a deadline error", err)
 	}
 }

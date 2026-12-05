@@ -5,10 +5,13 @@ package cli
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/localport/agent/internal/service"
 )
 
 // Two writers of the service definitions never hold the lock together: a
@@ -55,5 +58,38 @@ func TestServiceDefinitionLockSerializesWriters(t *testing.T) {
 	none()
 	if _, err := os.Lstat(filepath.Join(dir, "missing")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("the lock created the missing device directory")
+	}
+}
+
+// `service uninstall --purge` holds the service-definition lock through the
+// purge, so no setup step writes a setup record (the PAM service digest, the
+// launcher socket digest) while the purge removes the records.
+func TestPurgeHoldsTheServiceDefinitionLock(t *testing.T) {
+	m := &fakeManager{uninstallErr: service.ErrNotInstalled}
+	file := asRoot(t, m)
+	writeDevices(t, file)
+	prevDir, prevWait := serviceLockDir, serviceConfigLockWait
+	t.Cleanup(func() { serviceLockDir, serviceConfigLockWait = prevDir, prevWait })
+	serviceLockDir = func() (string, error) { return file.Base, nil }
+	var purgeChecks int
+	m.onInstalled = func() {
+		purgeChecks++
+		serviceConfigLockWait = 0
+		unlock, err := lockServiceDefinitions(context.Background())
+		if err == nil {
+			unlock()
+			t.Error("a setup step took the service-definition lock during the purge")
+		} else if !errors.Is(err, errServiceConfigBusy) {
+			t.Errorf("setup step during the purge = %v, want AG091", err)
+		}
+	}
+	if err := runService([]string{"uninstall", "--purge"}); err != nil {
+		t.Fatal(err)
+	}
+	if purgeChecks == 0 {
+		t.Fatal("the purge never checked the service")
+	}
+	if _, err := os.Lstat(file.Path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("config after purge: %v, want it deleted", err)
 	}
 }

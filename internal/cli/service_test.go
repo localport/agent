@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -32,13 +33,19 @@ type fakeManager struct {
 	installs, uninstalls, reloads      int
 	restarts                           int
 	// upgrades records the executable of each Upgrade.
-	upgrades []string
+	upgrades    []string
+	onInstalled func()
 }
 
-func (f *fakeManager) Name() string                  { return "localport-device.service" }
-func (f *fakeManager) StopCommand() string           { return "systemctl stop localport-device.service" }
-func (f *fakeManager) Check() ([]string, error)      { return nil, f.checkErr }
-func (f *fakeManager) Installed() (bool, error)      { return f.installed, f.installedErr }
+func (f *fakeManager) Name() string             { return "localport-device.service" }
+func (f *fakeManager) StopCommand() string      { return "systemctl stop localport-device.service" }
+func (f *fakeManager) Check() ([]string, error) { return nil, f.checkErr }
+func (f *fakeManager) Installed() (bool, error) {
+	if f.onInstalled != nil {
+		f.onInstalled()
+	}
+	return f.installed, f.installedErr
+}
 func (f *fakeManager) Restart(context.Context) error { f.restarts++; return nil }
 func (f *fakeManager) Reload(context.Context) error  { f.reloads++; return nil }
 func (f *fakeManager) MainPID(context.Context) (int, error) {
@@ -77,6 +84,7 @@ func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 		func(p func()) func() { return func() { ignoreHangup = p } }(ignoreHangup),
 		func(p func(bool, string)) func() { return func() { systemLog = p } }(systemLog),
 		func(p func(context.Context) error) func() { return func() { requestReload = p } }(requestReload),
+		func(p func(context.Context) error) func() { return func() { requestStatus = p } }(requestStatus),
 		func(p func(context.Context, string) error) func() { return func() { requestUpgrade = p } }(requestUpgrade),
 		func(p func(string) string) func() { return func() { systemStateDir = p } }(systemStateDir),
 	}
@@ -95,6 +103,7 @@ func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 	// No foreground run serves the devices unless a test says so; the real
 	// endpoint of the machine running the tests is never reached.
 	requestReload = func(context.Context) error { return launcher.ErrNoForegroundRun }
+	requestStatus = func(context.Context) error { return launcher.ErrNoForegroundRun }
 	requestUpgrade = func(context.Context, string) error { return launcher.ErrNoForegroundRun }
 	// The machine's own state directory (/var/lib/localport) is never used.
 	systemStateDir = func(deviceDir string) string { return filepath.Join(deviceDir, "state") }
@@ -215,6 +224,57 @@ func TestUpBesideTheRunningServiceInstalls(t *testing.T) {
 	}
 	if *calls != 1 || m.installs != 1 {
 		t.Fatalf("enrolments %d, installs %d, want 1 and 1", *calls, m.installs)
+	}
+}
+
+// Beside a root foreground run whose control endpoint answers, up enrols into
+// that run: it spends the token, records the device, reloads the run and
+// installs no service. A refused token sends no reload. A run that ends before
+// the reload leaves the device recorded for its next start; an untrusted,
+// refusing or failing control endpoint refuses before the spend.
+func TestUpBesideAForegroundRunEnrolsIntoIt(t *testing.T) {
+	refusedToken := errors.New("join token refused")
+	for _, c := range []struct {
+		name                  string
+		status, reload, enrol error
+		wantErr               error
+		wantCalls, wantReload int
+		wantRecorded          bool
+	}{
+		{name: "run answers", wantCalls: 1, wantReload: 1, wantRecorded: true},
+		{name: "run still starting", status: launcher.ErrRunStarting, reload: launcher.ErrRunStarting, wantCalls: 1, wantReload: 1, wantRecorded: true},
+		{name: "run gone before the reload", reload: launcher.ErrNoForegroundRun, wantCalls: 1, wantReload: 1, wantRecorded: true},
+		{name: "token refused", enrol: refusedToken, wantErr: refusedToken, wantCalls: 1},
+		{name: "untrusted control endpoint", status: launcher.ErrControlUntrusted, wantErr: errcode.New(errcode.ControlEndpointFailed)},
+		{name: "run refuses the request", status: launcher.ErrControlRefused, wantErr: errcode.New(errcode.ControlEndpointFailed)},
+		{name: "control endpoint fails", status: io.ErrUnexpectedEOF, wantErr: errcode.New(errcode.ControlEndpointFailed)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := &fakeManager{}
+			file := asRoot(t, m)
+			holdRun(t, file)
+			statuses, reloads := 0, 0
+			requestStatus = func(context.Context) error { statuses++; return c.status }
+			requestReload = func(context.Context) error { reloads++; return c.reload }
+			calls := fakeEnrol(t, deviceRef("factory.gw-01"))
+			if c.enrol != nil {
+				enrolDevice = func(*identity.Client, context.Context, string, time.Duration, identity.RetryNotice) (*identity.Material, error) {
+					*calls++
+					return nil, c.enrol
+				}
+			}
+			err := runUp("test", upArgs)
+			if c.wantErr == nil && err != nil || c.wantErr != nil && !errors.Is(err, c.wantErr) {
+				t.Fatalf("up = %v, want %v", err, c.wantErr)
+			}
+			if *calls != c.wantCalls || m.installs != 0 || statuses != 1 || reloads != c.wantReload {
+				t.Fatalf("enrolments %d, installs %d, status requests %d, reload requests %d; want %d, 0, 1, %d", *calls, m.installs, statuses, reloads, c.wantCalls, c.wantReload)
+			}
+			cfg, loadErr := loadLocalOrEmpty(file)
+			if loadErr != nil || (len(cfg.Devices) == 1) != c.wantRecorded {
+				t.Fatalf("config after up = %v, %v; want recorded %v", cfg, loadErr, c.wantRecorded)
+			}
+		})
 	}
 }
 

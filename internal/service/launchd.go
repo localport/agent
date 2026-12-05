@@ -65,6 +65,9 @@ type launchd struct {
 	logDir string
 	// pamDir receives darwinPAMServices; /etc/pam.d outside tests.
 	pamDir string
+	// sockets are the launcher job's socket paths, which launchd leaves on
+	// bootout: launcher.DarwinSocketPath and DarwinStatusSocketPath.
+	sockets []string
 	// account resolves the agent account's ids (LookupAccount).
 	account func() (Account, error)
 	// statusGroup resolves the status group's gid (security.StatusGroupID).
@@ -147,7 +150,7 @@ func (l launchd) Install(ctx context.Context, exe string) error {
 	for _, j := range l.jobs() {
 		// A loaded daemon keeps its old definition until it is booted out
 		// and bootstrapped again.
-		if err := l.bootoutIfLoaded(ctx, j.label); err != nil {
+		if _, err := l.bootoutIfLoaded(ctx, j.label); err != nil {
 			return err
 		}
 		// enable clears a disabled override, which would make bootstrap fail.
@@ -211,8 +214,8 @@ func (l launchd) write(ctx context.Context, exe string, defs launchdDefinitions)
 }
 
 // Upgrade stops, swaps and starts: it reads which daemons launchd has
-// loaded, boots them out (the agent first), installs the bundle, PAM services
-// and plists for exe, then bootstraps only the daemons that were loaded (the
+// loaded, boots them out (the agent first), installs the bundle and plists
+// for exe, then bootstraps only the daemons that were loaded (the
 // launcher first). Nothing runs while the files change, so no launcher
 // starts a helper from a bundle being replaced. A daemon that was not loaded
 // stays unloaded.
@@ -230,7 +233,7 @@ func (l launchd) Upgrade(ctx context.Context, exe string) error {
 	jobs := l.jobs()
 	for _, j := range slices.Backward(jobs) {
 		if loaded[j.label] {
-			if err := l.bootoutIfLoaded(ctx, j.label); err != nil {
+			if _, err := l.bootoutIfLoaded(ctx, j.label); err != nil {
 				return err
 			}
 		}
@@ -262,17 +265,25 @@ func (l launchd) Reload(ctx context.Context) error {
 // Uninstall boots both daemons out and removes their plists, the PAM
 // services and the launcher bundle. Whichever of them a partial install or
 // removal left is removed too; ErrNotInstalled only when none is there.
+// The sockets launchd leaves on bootout are removed only when the launcher's
+// plist or loaded job was there; otherwise a foreground run's own launcher
+// may be serving the status path.
 func (l launchd) Uninstall(ctx context.Context) error {
 	if err := l.checkOwnedFiles(); err != nil {
 		return err
 	}
 	installed := l.app.installed()
-	for _, p := range l.plists() {
-		exists, err := owned(p, plistMarker)
+	// launcherJob: launchd binds the sockets only for the launcher job, so
+	// they are its leftovers only when its plist or its loaded job was there;
+	// otherwise a foreground run's per-run launcher may serve the status path.
+	launcherJob := false
+	for _, j := range l.jobs() {
+		exists, err := owned(j.plist, plistMarker)
 		if err != nil {
 			return err
 		}
 		installed = installed || exists
+		launcherJob = launcherJob || j.label == LaunchdLauncherLabel && exists
 	}
 	for _, p := range pamServicePaths(l.pamDir) {
 		exists, err := owned(p, scriptMarker)
@@ -285,9 +296,11 @@ func (l launchd) Uninstall(ctx context.Context) error {
 		return ErrNotInstalled
 	}
 	for _, j := range l.jobs() {
-		if err := l.bootoutIfLoaded(ctx, j.label); err != nil {
+		wasLoaded, err := l.bootoutIfLoaded(ctx, j.label)
+		if err != nil {
 			return err
 		}
+		launcherJob = launcherJob || j.label == LaunchdLauncherLabel && wasLoaded
 		if err := removeOwned(j.plist, plistMarker); err != nil && !errors.Is(err, ErrNotInstalled) {
 			return err
 		}
@@ -297,7 +310,34 @@ func (l launchd) Uninstall(ctx context.Context) error {
 			return err
 		}
 	}
+	if launcherJob {
+		if err := removeSockets(l.sockets); err != nil {
+			return err
+		}
+	}
 	return l.app.uninstall()
+}
+
+// removeSockets removes each path that is a socket, as launchd leaves the
+// ones it bound for a job it boots out. Anything else at a path (a file, a
+// link) is not one launchd made and stays.
+func removeSockets(paths []string) error {
+	for _, p := range paths {
+		fi, err := os.Lstat(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return errDefinition.With(err, "inspect "+p)
+		}
+		if fi.Mode().Type() != fs.ModeSocket {
+			continue
+		}
+		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return errDefinition.With(err, "remove "+p)
+		}
+	}
+	return nil
 }
 
 // MainPID returns the agent's pid from launchctl print, 0 when launchd does
@@ -353,29 +393,29 @@ func launchdNotFound(err error) bool {
 	return errors.As(err, &cmdErr) && cmdErr.ExitCode == launchctlNotFound
 }
 
-// bootoutIfLoaded boots label out when launchd has it loaded and waits, at
-// most bootoutWait, until launchd no longer knows it.
-func (l launchd) bootoutIfLoaded(ctx context.Context, label string) error {
+// bootoutIfLoaded boots out a loaded label and waits up to bootoutWait for
+// launchd to unload it. wasLoaded reports whether it was loaded.
+func (l launchd) bootoutIfLoaded(ctx context.Context, label string) (wasLoaded bool, err error) {
 	loaded, err := l.loaded(ctx, label)
 	if err != nil || !loaded {
-		return err
+		return false, err
 	}
 	if _, err := l.run(ctx, launchctlPath, "bootout", target(label)); err != nil {
-		return err
+		return true, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, bootoutWait)
 	defer cancel()
 	for {
 		loaded, err := l.loaded(ctx, label)
 		if err != nil {
-			return errManager.With(err, "wait for launchd to unload "+label)
+			return true, errManager.With(err, "wait for launchd to unload "+label)
 		}
 		if !loaded {
-			return nil
+			return true, nil
 		}
 		select {
 		case <-ctx.Done():
-			return errManager.With(ctx.Err(), "wait for launchd to unload "+label)
+			return true, errManager.With(ctx.Err(), "wait for launchd to unload "+label)
 		case <-time.After(bootoutPoll):
 		}
 	}

@@ -1046,6 +1046,8 @@ SocketMode=0660
 # The directory systemd creates is root:root; the socket's mode and group
 # are the access control.
 DirectoryMode=0755
+# A stopped socket leaves no file behind (uninstall, upgrade restart).
+RemoveOnStop=yes
 
 [Install]
 WantedBy=sockets.target
@@ -1065,6 +1067,8 @@ SocketUser=root
 SocketGroup=%[3]s
 SocketMode=0660
 DirectoryMode=0755
+# A stopped socket leaves no file behind (uninstall, upgrade restart).
+RemoveOnStop=yes
 Service=%[4]s
 
 [Install]

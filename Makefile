@@ -272,7 +272,10 @@ PAM_ABSENT_TEST = rm /etc/pam.d/localport; \
 	mount --bind /etc/pam.d /etc/pam.d; mount -o remount,bind,ro /etc/pam.d; \
 	LOCALPORT_TEST_PAM_READONLY=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=120s -tags pam \
 		-run "^TestRootSetupStepWarnsOnAReadOnlyPAMDirectory$$" ./internal/cli/; \
-	umount /etc/pam.d
+	umount /etc/pam.d; \
+	LOCALPORT_TEST_PAM_RUN=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=120s -tags pam \
+		-run "^TestRootRunWritesTheMissingPAMService$$" ./internal/cli/; \
+	test -f /etc/pam.d/localport
 PAM_SETUP_TEST = printf "lptest soft nofile $(PAM_TEST_NOFILE)\nlptest hard nofile 8198\n" > /etc/security/limits.d/lptest.conf; \
 	LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=120s -tags pam \
 		-run "^TestRootSystemLayoutWritesThePAMService$$" ./internal/cli/; \

@@ -457,6 +457,9 @@ step_remove() {
 			[ ! -e "$f" ] || fail "$f is left after removal"
 		done
 	fi
+	for s in /run/localport/session.sock /run/localport/status.sock; do
+		[ ! -S "$s" ] || fail "$s is left after removal"
+	done
 	[ -f "$device_dir/agent.yaml" ] || fail "removal deleted the device config; only a purge may"
 	if [ "$format" = deb ]; then
 		window_open

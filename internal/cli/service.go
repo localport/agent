@@ -97,6 +97,8 @@ func upgradeForegroundRun() error {
 		fmt.Fprintf(os.Stderr, "  the foreground run is starting; it runs the release it started from until it is restarted\n")
 	case errors.Is(err, launcher.ErrOtherBinary):
 		fmt.Fprintf(os.Stderr, "  the foreground run runs another copy; not restarted\n")
+	case errors.Is(err, launcher.ErrControlUntrusted):
+		return errcode.WithRemedy(errcode.New(errcode.ControlEndpointFailed).With(err, "ask the foreground run to restart"), untrustedControlRemedy)
 	default:
 		return errcode.WithRemedy(errcode.New(errcode.ControlEndpointFailed).With(err, "ask the foreground run to restart"),
 			"stop the foreground run and start it again")
@@ -222,24 +224,26 @@ func keptOverrides(m service.Manager) ([]string, error) {
 
 func uninstallService(who invoker, purge bool) error {
 	m, err := newServiceManager()
+	if err != nil && !errors.Is(err, service.ErrUnsupported) {
+		return err
+	}
+	// Setup steps write their records under this lock, so --purge removes
+	// them in the same critical section as the definitions.
+	unlock, lockErr := lockServiceDefinitions(context.Background())
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlock()
 	runLockWait := time.Duration(0)
 	switch {
 	case errors.Is(err, service.ErrUnsupported):
 		fmt.Fprintf(os.Stderr, "  %s\n", userText(err))
-	case err != nil:
-		return err
 	default:
-		unlock, lockErr := lockServiceDefinitions(context.Background())
-		if lockErr != nil {
-			return lockErr
-		}
 		kept, err := keptOverrides(m)
 		if err != nil {
-			unlock()
 			return err
 		}
 		err = m.Uninstall(context.Background())
-		unlock()
 		switch {
 		case errors.Is(err, service.ErrNotInstalled):
 			fmt.Fprintf(os.Stderr, "  %s\n", userText(err))
