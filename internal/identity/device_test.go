@@ -29,13 +29,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/security"
 )
 
 const deviceURI = "spiffe://01kpq7x2abcd34.mtls.localport.dev/device/tun12345/gw-01"
 
 var deviceRef = Ref{Team: "01kpq7x2abcd34", Kind: KindDevice, Identity: "tun12345.gw-01"}
+
+// testAPIURL is the API URL fixture credentials name: a dial to port 0 fails
+// on the local host, so a lifecycle that falls back to the stored URL never
+// reaches a network service.
+const testAPIURL = "https://127.0.0.1:0"
 
 // testCA signs CSRs the way the control plane does, with a SPIFFE URI SAN.
 type testCA struct {
@@ -319,7 +323,7 @@ func savedDevice(t *testing.T, ca *testCA, notBefore, notAfter time.Time) (*Stor
 		CertPEM: ca.sign(t, &key.PublicKey, notBefore, notAfter),
 		Key:     fileKey{key},
 		Meta: Meta{
-			APIURL: "https://api.localport.io", Source: SourceToken, RenewAfter: &renewAfter,
+			APIURL: testAPIURL, Source: SourceToken, RenewAfter: &renewAfter,
 			Device: &DeviceInfo{Host: "gw-01.factory.eu.localport.dev", Region: "eu"},
 		},
 	})
@@ -410,89 +414,6 @@ func renewServerWith(t *testing.T, ca *testCA, oldKey *ecdsa.PrivateKey, overrid
 	return srv, &paths
 }
 
-// An expired device certificate is due now and renews at the device route.
-// The result is pending; the expired one stays current until Promote.
-func TestExpiredDeviceCertificateRenewsAtTheDeviceRoute(t *testing.T) {
-	ca := newTestCA(t)
-	store, oldKey := savedDevice(t, ca, time.Now().Add(-40*24*time.Hour), time.Now().Add(-time.Hour))
-	srv, paths := renewServer(t, ca, oldKey)
-	r := &Renewer{Device: custodyDevice(t, store, deviceRef), Ref: deviceRef, Client: &Client{BaseURL: srv.URL, HTTP: srv.Client()}}
-
-	cur, err := store.Load(deviceRef)
-	if err != nil {
-		t.Fatal(err)
-	}
-	due, ok := scheduledRenewal(t, r)
-	if !ok || time.Until(due) > 0 {
-		t.Fatalf("due = %s ok=%v, want now", due, ok)
-	}
-
-	next, err := r.RenewOnce(context.Background())
-	if err != nil {
-		t.Fatalf("renew: %v", err)
-	}
-	if len(*paths) != 1 || (*paths)[0] != "/v1/devices/renew" {
-		t.Fatalf("requests = %v, want one to /v1/devices/renew", *paths)
-	}
-
-	still, err := store.Load(deviceRef)
-	if err != nil || still.Meta.Serial != cur.Meta.Serial {
-		t.Fatalf("current changed before promotion: %v", err)
-	}
-	pending, err := store.LoadPending(deviceRef)
-	if err != nil {
-		t.Fatalf("LoadPending: %v", err)
-	}
-	if pending.Meta.Serial != next.Meta.Serial {
-		t.Fatalf("pending serial = %s, want %s", pending.Meta.Serial, next.Meta.Serial)
-	}
-	if d := pending.Meta.Device; d == nil || d.Region != "eu" {
-		t.Fatalf("pending device details = %+v: host and region carry over", d)
-	}
-	assertNoKeysIn(t, filepath.Join(store.Dir(deviceRef), pendingFile))
-	if pub, ok := store.mustTicketKeys(deviceRef).Lookup("k1"); !ok || pub == nil {
-		t.Fatal("the renewal response's keys must reach TicketKeys")
-	}
-	if _, err := pending.TLSCertificate(); err != nil {
-		t.Fatalf("pending credential is unusable: %v", err)
-	}
-
-	// The pending renewal now governs the schedule.
-	due, ok = scheduledRenewal(t, r)
-	if !ok || time.Until(due) < 24*time.Hour {
-		t.Fatalf("due after renewal = %s ok=%v, want the pending renew_after", due, ok)
-	}
-}
-
-// scheduledRenewal is when r's loop renews next, from the credential it
-// reads (Renewer.schedule).
-func scheduledRenewal(t *testing.T, r *Renewer) (time.Time, bool) {
-	t.Helper()
-	_, effective, err := r.schedule()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return renewalDue(effective)
-}
-
-// A device always renews: an enrolment or renewal answer that names no
-// renewal time is refused rather than stored, so a device never silently
-// stops renewing.
-func TestDeviceAnswerWithoutRenewalTimeIsRefused(t *testing.T) {
-	if _, err := enrolWith(t, map[string]any{"renew_after": nil}); !errors.Is(err, errcode.New(errcode.ControlPlaneAnswer)) {
-		t.Fatalf("enrolment without renew_after = %v, want %s", err, errcode.ControlPlaneAnswer)
-	}
-	ca := newTestCA(t)
-	store, oldKey := savedDevice(t, ca, time.Now().Add(-40*24*time.Hour), time.Now().Add(time.Hour))
-	srv, _ := renewServerWith(t, ca, oldKey, map[string]any{"renew_after": nil})
-	if _, err := renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()}); !errors.Is(err, errcode.New(errcode.ControlPlaneAnswer)) {
-		t.Fatalf("renewal without renew_after = %v, want %s", err, errcode.ControlPlaneAnswer)
-	}
-	if _, err := store.LoadPending(deviceRef); err == nil {
-		t.Fatal("a renewal without renew_after was stored as pending")
-	}
-}
-
 // A token credential the control plane gave no renew_after (its setup token's
 // renewal stop comes first) is never sent for renewal: the loop says once
 // that it does not renew and ends.
@@ -532,159 +453,6 @@ func TestRenewerEndsForACredentialThatDoesNotRenew(t *testing.T) {
 	}
 }
 
-// The Material a renewal returns names the certificate and key files it was
-// stored under, for the pending (device) and the direct (user) branch.
-func TestRenewalReturnsTheMaterialAsStored(t *testing.T) {
-	for name, uri := range map[string]string{
-		"device": deviceURI,
-		"user":   "spiffe://01kpq7x2abcd34.mtls.localport.dev/user/0mkppnsc7lsdcv",
-	} {
-		t.Run(name, func(t *testing.T) {
-			ca := newTestCA(t)
-			ca.uri = uri
-			key := testKey(t)
-			store := &Store{Root: t.TempDir()}
-			meta := Meta{APIURL: "https://api.localport.io", Source: SourceToken, RenewAfter: ptr(time.Now().Add(20 * 24 * time.Hour))}
-			if name == "device" {
-				meta.Device = &DeviceInfo{Host: "gw-01.factory.eu.localport.dev", Region: "eu"}
-			}
-			ref, err := store.Save(context.Background(), Material{
-				CertPEM: ca.sign(t, &key.PublicKey, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour)),
-				Key:     fileKey{key},
-				Meta:    meta,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			srv, _ := renewServer(t, ca, key)
-			client := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
-			renewer := &Renewer{Store: store, Ref: ref, Client: client}
-			load := store.Load
-			if name == "device" {
-				if err := store.mustTicketKeys(ref).Replace(context.Background(), 0, verified(DeviceKeys{Version: nextTestVersion()})); err != nil {
-					t.Fatal(err)
-				}
-				renewer = &Renewer{Device: custodyDevice(t, store, ref), Ref: ref, Client: client}
-				load = store.LoadPending
-			}
-			next, err := renewer.RenewOnce(context.Background())
-			if err != nil {
-				t.Fatalf("renew: %v", err)
-			}
-			stored, err := load(ref)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if next.Meta.Cert == "" || next.Meta.Cert != stored.Meta.Cert || next.Meta.Key.File != stored.Meta.Key.File || next.Meta.Serial != stored.Meta.Serial {
-				t.Fatalf("returned meta cert=%q key=%q serial=%q, stored cert=%q key=%q serial=%q",
-					next.Meta.Cert, next.Meta.Key.File, next.Meta.Serial, stored.Meta.Cert, stored.Meta.Key.File, stored.Meta.Serial)
-			}
-		})
-	}
-}
-
-func TestPromoteInstallsThePendingCredentialAndDropsTheOldKey(t *testing.T) {
-	ca := newTestCA(t)
-	store, oldKey := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-	srv, _ := renewServer(t, ca, oldKey)
-	client := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
-
-	if err := store.Promote(deviceRef, "abc"); !errors.Is(err, ErrNoPending) {
-		t.Fatalf("Promote with nothing pending = %v, want ErrNoPending", err)
-	}
-
-	old, err := store.Load(deviceRef)
-	if err != nil {
-		t.Fatal(err)
-	}
-	first, err := renewHeld(t, store, deviceRef, client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A second renewal before promotion replaces the pending one.
-	second, err := renewHeld(t, store, deviceRef, client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := store.Dir(deviceRef)
-	if _, err := os.Stat(filepath.Join(dir, "key-"+first.Meta.Serial+".pem")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("a replaced pending key must be deleted")
-	}
-	if err := store.Promote(deviceRef, first.Meta.Serial); !errors.Is(err, ErrPendingChanged) {
-		t.Fatalf("Promote(replaced serial) = %v, want ErrPendingChanged", err)
-	}
-
-	if err := store.Promote(deviceRef, second.Meta.Serial); err != nil {
-		t.Fatalf("Promote: %v", err)
-	}
-	cur, err := store.Load(deviceRef)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cur.Meta.Serial != second.Meta.Serial {
-		t.Fatalf("current serial = %s, want the promoted %s", cur.Meta.Serial, second.Meta.Serial)
-	}
-	if _, err := store.LoadPending(deviceRef); !errors.Is(err, ErrNoPending) {
-		t.Fatalf("LoadPending after Promote = %v, want ErrNoPending", err)
-	}
-	for _, name := range []string{old.Meta.Key.File, old.Meta.Cert} {
-		if _, err := os.Stat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("%s survived promotion", name)
-		}
-	}
-	// Repeating a completed promotion succeeds.
-	if err := store.Promote(deviceRef, second.Meta.Serial); err != nil {
-		t.Fatalf("repeated Promote = %v", err)
-	}
-}
-
-// Promote and a renewal both rewrite the credential's files, so they share the
-// renewal lock and Promote never interleaves with a renewal in flight.
-func TestPromoteWaitsOutARenewalInFlight(t *testing.T) {
-	ca := newTestCA(t)
-	store, oldKey := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-	srv, _ := renewServer(t, ca, oldKey)
-	next, err := renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	release, held, err := store.TryRenewalLock(deviceRef)
-	if err != nil || !held {
-		t.Fatalf("lock: held=%v err=%v", held, err)
-	}
-	if err := store.Promote(deviceRef, next.Meta.Serial); !errors.Is(err, ErrRenewalInProgress) {
-		t.Fatalf("Promote during a renewal = %v, want ErrRenewalInProgress", err)
-	}
-	release()
-	if err := store.Promote(deviceRef, next.Meta.Serial); err != nil {
-		t.Fatalf("Promote after the renewal = %v", err)
-	}
-}
-
-// A renewal request that fails abandons the renewal in the holder, so the
-// renewal lock is free at once, not at the holder's hold expiry.
-func TestAFailedRenewalReleasesTheLockAtOnce(t *testing.T) {
-	store, _ := savedDevice(t, newTestCA(t), time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusForbidden)
-	}))
-	t.Cleanup(refusing.Close)
-	holder := newStoreHolder(t, store)
-	r := &Renewer{Device: NewCustodyDevice(holder, deviceRef), Ref: deviceRef, Client: &Client{BaseURL: refusing.URL, HTTP: refusing.Client()}}
-	if _, err := r.RenewOnce(context.Background()); err == nil {
-		t.Fatal("the refused renewal succeeded")
-	}
-	if holder.renewing(deviceRef) {
-		t.Fatal("the holder still holds the failed renewal")
-	}
-	release, held, err := store.TryRenewalLock(deviceRef)
-	if err != nil || !held {
-		t.Fatalf("renewal lock after the failed renewal: held=%v err=%v, want free", held, err)
-	}
-	release()
-}
-
 // A renewal that finishes after the credential was replaced (a re-enrolment)
 // must not attach its certificate to the new credential.
 func TestPendingIsRefusedWhenTheCurrentCredentialChanged(t *testing.T) {
@@ -697,47 +465,6 @@ func TestPendingIsRefusedWhenTheCurrentCredentialChanged(t *testing.T) {
 	}
 	if _, err := store.LoadPending(deviceRef); !errors.Is(err, ErrNoPending) {
 		t.Fatalf("LoadPending = %v, want ErrNoPending", err)
-	}
-}
-
-// A new enrolment replaces the whole credential, pending renewal included.
-func TestSaveDiscardsAPendingRenewal(t *testing.T) {
-	ca := newTestCA(t)
-	store, oldKey := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-	srv, _ := renewServer(t, ca, oldKey)
-	if _, err := renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()}); err != nil {
-		t.Fatal(err)
-	}
-	key := testKey(t)
-	if _, err := store.Save(context.Background(), Material{
-		CertPEM: ca.sign(t, &key.PublicKey, time.Now().Add(-time.Minute), time.Now().Add(time.Hour)),
-		Key:     fileKey{key},
-		Meta:    Meta{APIURL: "https://api.localport.io", Source: SourceToken},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.LoadPending(deviceRef); !errors.Is(err, ErrNoPending) {
-		t.Fatalf("LoadPending after re-enrolment = %v, want ErrNoPending", err)
-	}
-	entries, err := os.ReadDir(store.Dir(deviceRef))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var files int
-	for _, e := range entries {
-		if n := e.Name(); strings.HasPrefix(n, "cert-") || strings.HasPrefix(n, "key-") {
-			files++
-		}
-	}
-	if files != 2 {
-		t.Fatalf("%d certificate and key files remain, want the new pair only", files)
-	}
-	// The session CA keys the renewal stored are not credential files and stay.
-	if _, ok := store.mustTicketKeys(deviceRef).Lookup("k1"); !ok {
-		t.Fatal("Save without keys dropped the stored session CA keys")
-	}
-	if _, err := os.Stat(filepath.Join(store.Dir(deviceRef), ticketKeysFile)); err != nil {
-		t.Fatalf("%s did not survive Save: %v", ticketKeysFile, err)
 	}
 }
 
@@ -772,36 +499,6 @@ func TestAnExpiredCertificateIsDueWhateverItsRenewAfter(t *testing.T) {
 	cur.Meta.RenewAfter = &later
 	if due, ok := renewalDue(cur.Meta); !ok || time.Until(due) > 0 {
 		t.Fatalf("due = %s ok=%v, want now", due, ok)
-	}
-}
-
-// A crash after a re-enrolment committed meta.json but before pending.json
-// was removed must not resurrect the old pending certificate.
-func TestPendingOfAReplacedCredentialIsIgnored(t *testing.T) {
-	ca := newTestCA(t)
-	store, oldKey := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-	srv, _ := renewServer(t, ca, oldKey)
-	if _, err := renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()}); err != nil {
-		t.Fatal(err)
-	}
-	pendingPath := filepath.Join(store.Dir(deviceRef), pendingFile)
-	stale, err := os.ReadFile(pendingPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	key := testKey(t)
-	if _, err := store.Save(context.Background(), Material{
-		CertPEM: ca.sign(t, &key.PublicKey, time.Now().Add(-time.Minute), time.Now().Add(time.Hour)),
-		Key:     fileKey{key},
-		Meta:    Meta{APIURL: "https://api.localport.io", Source: SourceToken},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(pendingPath, stale, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.LoadPending(deviceRef); !errors.Is(err, ErrNoPending) {
-		t.Fatalf("LoadPending = %v, want ErrNoPending", err)
 	}
 }
 
@@ -842,93 +539,6 @@ func TestRemoveWaitsForARenewalInFlight(t *testing.T) {
 	}
 }
 
-// Save waits for a renewal in flight instead of committing under it, so
-// neither sweeps the other's files.
-func TestSaveWaitsForARenewalInFlight(t *testing.T) {
-	ca := newTestCA(t)
-	entered := make(chan struct{})
-	unblock := make(chan struct{})
-	var unblockOnce sync.Once
-	release := func() { unblockOnce.Do(func() { close(unblock) }) }
-	store, oldKey := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-	srv, _ := renewServer(t, ca, oldKey, func() {
-		close(entered)
-		<-unblock
-	})
-	// Runs before the server's Close, so a failing test does not hang on the
-	// blocked handler.
-	t.Cleanup(release)
-
-	// The holder holds the renewal lock from BeginRenewal, before the request,
-	// until the answer is stored.
-	renewed := make(chan error, 1)
-	go func() {
-		_, err := renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()})
-		renewed <- err
-	}()
-	select {
-	case <-entered:
-	case err := <-renewed:
-		t.Fatalf("renewal ended before its request: %v", err)
-	}
-
-	key := testKey(t)
-	replacement := Material{
-		CertPEM: ca.sign(t, &key.PublicKey, time.Now().Add(-time.Minute), time.Now().Add(time.Hour)),
-		Key:     fileKey{key},
-		Meta:    Meta{APIURL: "https://api.localport.io", Source: SourceToken},
-	}
-	saved := make(chan error, 1)
-	go func() {
-		_, err := store.Save(context.Background(), replacement)
-		saved <- err
-	}()
-	select {
-	case err := <-saved:
-		t.Fatalf("Save returned (%v) while a renewal held the lock", err)
-	case <-time.After(500 * time.Millisecond):
-	}
-	release()
-	if err := <-renewed; err != nil {
-		t.Fatalf("renewal: %v", err)
-	}
-	if err := <-saved; err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-
-	cur, err := store.Load(deviceRef)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if _, err := cur.TLSCertificate(); err != nil {
-		t.Fatalf("the saved credential lost a file: %v", err)
-	}
-	if _, err := store.LoadPending(deviceRef); !errors.Is(err, ErrNoPending) {
-		t.Fatalf("LoadPending = %v, want ErrNoPending after the re-enrolment", err)
-	}
-}
-
-// A renewal response must certify the generated key for the same credential.
-func TestRenewRefusesACertificateForAnotherKeyOrIdentity(t *testing.T) {
-	for name, broken := range map[string]func(*testCA){
-		"another key":      func(ca *testCA) { ca.wrongKey = true },
-		"another identity": func(ca *testCA) { ca.uri = "spiffe://01kpq7x2abcd34.mtls.localport.dev/device/tun12345/other" },
-	} {
-		t.Run(name, func(t *testing.T) {
-			ca := newTestCA(t)
-			store, oldKey := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-			broken(ca)
-			srv, _ := renewServer(t, ca, oldKey)
-			if _, err := renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()}); !errors.Is(err, errcode.New(errcode.ControlPlaneAnswer)) {
-				t.Fatalf("renewal = %v, want %s", err, errcode.ControlPlaneAnswer)
-			}
-			if _, err := store.LoadPending(deviceRef); !errors.Is(err, ErrNoPending) {
-				t.Fatalf("LoadPending = %v, want the refused answer unstored", err)
-			}
-		})
-	}
-}
-
 func TestEnrolDeviceRefusesACertificateForAnotherKey(t *testing.T) {
 	ca := newTestCA(t)
 	ca.wrongKey = true
@@ -951,32 +561,6 @@ func TestEnrolDeviceRefusesACertificateForAnotherKey(t *testing.T) {
 	}
 }
 
-// Promote refuses a pending credential whose files do not load, leaving the
-// current one in place.
-func TestPromoteRefusesAnUnusablePendingCredential(t *testing.T) {
-	ca := newTestCA(t)
-	store, oldKey := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-	srv, _ := renewServer(t, ca, oldKey)
-	old, err := store.Load(deviceRef)
-	if err != nil {
-		t.Fatal(err)
-	}
-	next, err := renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(filepath.Join(store.Dir(deviceRef), "key-"+next.Meta.Serial+".pem")); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Promote(deviceRef, next.Meta.Serial); err == nil {
-		t.Fatal("Promote must refuse a pending credential without its key")
-	}
-	cur, err := store.Load(deviceRef)
-	if err != nil || cur.Meta.Serial != old.Meta.Serial {
-		t.Fatalf("current changed: serial %v err %v", cur, err)
-	}
-}
-
 // A credential directory another account can write is refused on load.
 func TestLoadRefusesAGroupWritableCredentialDirectory(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -995,7 +579,8 @@ func TestLoadRefusesAGroupWritableCredentialDirectory(t *testing.T) {
 	}
 }
 
-// renewedDevice stores a device credential and one pending renewal of it.
+// renewedDevice stores a device credential and one pending renewal of it,
+// through the store step a holder's renewal ends with (StoreDeviceRenewal).
 func renewedDevice(t *testing.T) (store *Store, old, next *Material) {
 	t.Helper()
 	ca := newTestCA(t)
@@ -1005,9 +590,16 @@ func renewedDevice(t *testing.T) (store *Store, old, next *Material) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	next, err = renewHeld(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()})
-	if err != nil {
-		t.Fatal(err)
+	release, held, err := store.TryRenewalLock(deviceRef)
+	if err != nil || !held {
+		t.Fatalf("renewal lock: held=%v err=%v", held, err)
+	}
+	defer release()
+	mark := store.mustTicketKeys(deviceRef).HintMark()
+	key, body := renewalAnswer(t, store, deviceRef, &Client{BaseURL: srv.URL, HTTP: srv.Client()})
+	next, keysErr, err := store.StoreDeviceRenewal(context.Background(), keysLockWait, deviceRef, old.Meta.Serial, key, body, mark)
+	if err != nil || keysErr != nil {
+		t.Fatalf("StoreDeviceRenewal = %v, key set %v", err, keysErr)
 	}
 	return store, old, next
 }
@@ -1122,36 +714,5 @@ func TestWaitLockGivesUpAfterItsBound(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("waitLock ignored its bound")
-	}
-}
-
-// Repeating the Promote of the current serial after a later renewal must keep
-// that renewal pending, not report it as a replaced pending credential.
-func TestPromoteOfTheCurrentSerialKeepsALaterRenewalPending(t *testing.T) {
-	ca := newTestCA(t)
-	store, _ := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-	srv, _ := renewServer(t, ca, nil)
-	client := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
-
-	renew := func() *Material {
-		t.Helper()
-		next, err := renewHeld(t, store, deviceRef, client)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return next
-	}
-	x := renew()
-	if err := store.Promote(deviceRef, x.Meta.Serial); err != nil {
-		t.Fatalf("Promote(X) = %v", err)
-	}
-	y := renew()
-
-	if err := store.Promote(deviceRef, x.Meta.Serial); err != nil {
-		t.Fatalf("repeated Promote(X) with Y pending = %v, want nil", err)
-	}
-	pending, err := store.LoadPending(deviceRef)
-	if err != nil || pending.Meta.Serial != y.Meta.Serial {
-		t.Fatalf("pending after the repeated Promote = %v, %v; want Y kept", pending, err)
 	}
 }

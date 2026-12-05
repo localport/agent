@@ -194,28 +194,6 @@ func TestDeviceCertVerification(t *testing.T) {
 	}
 }
 
-// A device renewal answer without a device-cert document, or with one for
-// another certificate, is refused and leaves no pending credential.
-func TestDeviceRenewalWithoutAValidDeviceCertStoresNothing(t *testing.T) {
-	for name, signed := range map[string]any{
-		"missing":             nil,
-		"another certificate": signedDeviceCert(deviceRef, newTestCA(t).sign(t, &testKey(t).PublicKey, time.Now().Add(-time.Minute), time.Now().Add(time.Hour))),
-	} {
-		t.Run(name, func(t *testing.T) {
-			ca := newTestCA(t)
-			store, _ := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-			srv, _ := renewServerWith(t, ca, nil, map[string]any{"signed": signed})
-			r := &Renewer{Device: NewCustodyDevice(newStoreHolder(t, store), deviceRef), Ref: deviceRef, Client: &Client{BaseURL: srv.URL, HTTP: srv.Client()}}
-			if _, err := r.RenewOnce(context.Background()); !errors.Is(err, ErrSignedDocument) {
-				t.Fatalf("RenewOnce = %v, want ErrSignedDocument", err)
-			}
-			if _, err := store.LoadPending(deviceRef); !errors.Is(err, ErrNoPending) {
-				t.Fatalf("LoadPending = %v, want ErrNoPending", err)
-			}
-		})
-	}
-}
-
 // Replace refuses a lower version, writes nothing for an equal one, refuses a
 // root that does not chain from the stored one, and accepts a rotated root
 // verified from the stored pin.

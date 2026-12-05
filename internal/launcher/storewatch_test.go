@@ -3,16 +3,19 @@ package launcher
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -22,10 +25,10 @@ import (
 	"github.com/localport/agent/internal/identity"
 )
 
-// fakeAPI answers renewals and key fetches of one device pinned to
-// fixtureRoot and counts them; refuse, when set, answers every renewal 404
-// with that code; holdKeys, when set, holds each key fetch answer until the
-// channel closes.
+// fakeAPI answers renewals and key fetches of one device pinned to fixtureRoot
+// and counts them. refuse, when set, answers every renewal 404 with that code;
+// holdKeys holds each key fetch answer until it closes. A renewal's proof must
+// verify with the key of the certificate it names, as the control plane does.
 type fakeAPI struct {
 	t        *testing.T
 	ref      identity.Ref
@@ -34,6 +37,47 @@ type fakeAPI struct {
 	version  atomic.Uint64
 	refuse   atomic.Pointer[string]
 	holdKeys atomic.Pointer[chan struct{}]
+
+	mu   sync.Mutex
+	from []string
+}
+
+// renewedFrom is the serial of the certificate whose key signed each renewal.
+func (a *fakeAPI) renewedFrom() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.from)
+}
+
+// verifyRenewalProof checks req's signature over the renewal digest of its
+// CSR with the key of its certificate, in this minute or the previous one,
+// and returns that certificate's serial.
+func verifyRenewalProof(req map[string]string) (string, error) {
+	certBlock, _ := pem.Decode([]byte(req["cert_pem"]))
+	csrBlock, _ := pem.Decode([]byte(req["csr_pem"]))
+	if certBlock == nil || csrBlock == nil {
+		return "", errors.New("renewal without a certificate or CSR")
+	}
+	leaf, err := x509.ParseCertificate(certBlock.Bytes)
+	if err != nil {
+		return "", err
+	}
+	pub, ok := leaf.PublicKey.(*ecdsa.PublicKey)
+	if !ok {
+		return "", fmt.Errorf("certificate key is %T, want ECDSA", leaf.PublicKey)
+	}
+	sig, err := base64.StdEncoding.DecodeString(req["signature"])
+	if err != nil {
+		return "", err
+	}
+	serial := leaf.SerialNumber.Text(16)
+	minute := time.Now().Unix() / 60
+	for _, bucket := range []int64{minute, minute - 1} {
+		if ecdsa.VerifyASN1(pub, identity.RenewalDigest(csrBlock.Bytes, bucket, serial), sig) {
+			return serial, nil
+		}
+	}
+	return "", fmt.Errorf("the renewal proof does not verify with the key of certificate %s", serial)
 }
 
 func (a *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -45,6 +89,15 @@ func (a *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/v1/devices/renew":
 		a.renews.Add(1)
+		serial, err := verifyRenewalProof(req)
+		if err != nil {
+			a.t.Error(err)
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		a.mu.Lock()
+		a.from = append(a.from, serial)
+		a.mu.Unlock()
 		if code := a.refuse.Load(); code != nil {
 			w.WriteHeader(http.StatusNotFound)
 			_ = json.NewEncoder(w).Encode(map[string]string{"code": *code, "message": "device removed"})
@@ -340,6 +393,65 @@ func TestRenewPendingRenewsFromThePendingKey(t *testing.T) {
 	if api.renews.Load() != 2 {
 		t.Fatalf("renewals = %d, want 2", api.renews.Load())
 	}
+}
+
+// SE031 on the pending certificate, refused by an edge, reaches the holder
+// over the device service's monitor links, and the holder renews from the
+// pending key: the registrar then presents the new pending certificate.
+func TestRegistrarRefusalRenewsFromThePendingKey(t *testing.T) {
+	h, ref, api, _, m := renewedHolder(t)
+	served := ServeInProcess(h, t.Logf)
+	links := NewDeviceLinks(served.Open)
+	t.Cleanup(func() {
+		_ = links.Close()
+		served.Close()
+	})
+	reg := identity.NewDeviceRegistrar(identity.NewHeldDevice(links, ref), nil)
+	p, err := reg.Present()
+	if err != nil || !p.Pending {
+		t.Fatalf("Present = %+v, %v; want the pending certificate", p, err)
+	}
+	if retry, err := reg.Refused(context.Background(), p, "SE031"); !retry || err != nil {
+		t.Fatalf("Refused(SE031) = %v, %v; want a retry", retry, err)
+	}
+	var again *identity.Presentation
+	waitFor(t, "the renewal from the pending key", func() bool {
+		again, err = reg.Present()
+		return err == nil && again.Pending && again.Serial != p.Serial
+	})
+	// The first renewal was signed by the current key, the one after SE031 by
+	// the pending key, each verified by fakeAPI.
+	if from, want := api.renewedFrom(), []string{m.Current.Meta.Serial, p.Serial}; !slices.Equal(from, want) {
+		t.Fatalf("renewals signed by the keys of %v, want the current then the pending certificate %v", from, want)
+	}
+}
+
+// A renewal request that fails abandons the renewal in the holder, so the
+// renewal lock is free at once, not at the holder's hold expiry.
+func TestAFailedRenewalReleasesTheLockAtOnce(t *testing.T) {
+	store := &identity.Store{Root: filepath.Join(t.TempDir(), "identity")}
+	ref := storeDevice(t, store, "gw-01", 0x2a)
+	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(refusing.Close)
+	h := NewStoreHolder(store, t.Logf)
+	t.Cleanup(h.Close)
+	r := &identity.Renewer{Device: identity.NewCustodyDevice(h, ref), Ref: ref, Client: &identity.Client{BaseURL: refusing.URL, HTTP: refusing.Client()}}
+	if _, err := r.RenewOnce(context.Background()); err == nil {
+		t.Fatal("the refused renewal succeeded")
+	}
+	h.mu.Lock()
+	renewing := h.renewals[ref] != nil
+	h.mu.Unlock()
+	if renewing {
+		t.Fatal("the holder still holds the failed renewal")
+	}
+	release, held, err := store.TryRenewalLock(ref)
+	if err != nil || !held {
+		t.Fatalf("renewal lock after the failed renewal: held=%v err=%v, want free", held, err)
+	}
+	release()
 }
 
 // A renewal refused with a removal code deletes nothing and reaches the

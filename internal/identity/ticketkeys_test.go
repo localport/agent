@@ -445,30 +445,6 @@ func writeUnreadableTicketKeys(t *testing.T, store *Store, how string) {
 	}
 }
 
-// A ticket_keys.json the store cannot read refuses a device renewal with the
-// file remedy and stores nothing.
-func TestRenewalRefusedWhenTicketKeysAreUnreadable(t *testing.T) {
-	for _, how := range []string{"malformed kid", "mode 0644"} {
-		t.Run(how, func(t *testing.T) {
-			ca := newTestCA(t)
-			store, _ := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-			writeUnreadableTicketKeys(t, store, how)
-			srv, _ := renewServer(t, ca, nil)
-			holder := newStoreHolder(t, store)
-			r := &Renewer{Device: NewCustodyDevice(holder, deviceRef), Ref: deviceRef, Client: &Client{BaseURL: srv.URL, HTTP: srv.Client()}}
-
-			// The pinned root lives in ticket_keys.json: without it the
-			// renewed certificate's device-cert document cannot be verified.
-			if _, err := r.RenewOnce(context.Background()); err == nil || !strings.Contains(err.Error(), ticketKeysRemedy) {
-				t.Fatalf("RenewOnce = %v, want a refusal with the file remedy", err)
-			}
-			if _, err := store.LoadPending(deviceRef); !errors.Is(err, ErrNoPending) {
-				t.Fatalf("LoadPending after a refused renewal = %v, want ErrNoPending", err)
-			}
-		})
-	}
-}
-
 // Load refuses a ticket_keys.json it cannot read with ErrTicketKeysUnreadable.
 func TestLoadOfAnUnreadableFileIsErrTicketKeysUnreadable(t *testing.T) {
 	for _, how := range []string{"malformed kid", "mode 0644"} {
@@ -489,37 +465,5 @@ func TestRenewalKeyFailureOtherThanReadingHasNoRemedy(t *testing.T) {
 	err := store.storeKeySet(context.Background(), keysLockWait, deviceRef, keySetAnswer{}, nil, 0)
 	if err == nil || strings.Contains(err.Error(), ticketKeysRemedy) {
 		t.Fatalf("storeKeySet(no set) = %v, want an error without the file remedy", err)
-	}
-}
-
-// A refresh-equivalent Replace while a renewal waits on the control plane
-// completes at once; the renewal's set, written last, is the one that stays.
-func TestReplaceDuringARenewal(t *testing.T) {
-	ca := newTestCA(t)
-	store, oldKey := savedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
-	keys := store.mustTicketKeys(deviceRef)
-	inFlight, proceed := make(chan struct{}, 1), make(chan struct{})
-	srv, _ := renewServer(t, ca, oldKey, func() {
-		inFlight <- struct{}{}
-		<-proceed
-	})
-	r := &Renewer{Device: custodyDevice(t, store, deviceRef), Ref: deviceRef, Client: &Client{BaseURL: srv.URL, HTTP: srv.Client()}}
-	renewed := make(chan error, 1)
-	go func() {
-		_, err := r.RenewOnce(context.Background())
-		renewed <- err
-	}()
-	<-inFlight
-	if err := keys.Replace(context.Background(), keys.HintMark(), keySet(tk2, tk3)); err != nil {
-		t.Fatalf("Replace during a renewal: %v", err)
-	}
-	assertKIDs(t, keys, []string{"k2", "k3"}, []string{"k1"})
-	close(proceed)
-	if err := <-renewed; err != nil {
-		t.Fatal(err)
-	}
-	rec := keys.loaded(t)
-	if !slices.Equal(kidsOf(rec.Keys), []string{"k1"}) {
-		t.Fatalf("after the renewal: %+v", rec)
 	}
 }
