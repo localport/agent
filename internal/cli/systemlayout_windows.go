@@ -19,19 +19,12 @@ func needsSystemLayout(file config.LocalConfigFile) bool {
 	return file.System && security.IsSystemWriter(0)
 }
 
-// prepareSystemLayout readies the machine-wide state for the device
-// service, as an elevated Administrator, before the service runs: the device
-// directory and run.lock with the system DACLs (config.EnsureSystemRunLock),
-// the two crash directories (security.EnsureCrashDir: crash\device, which
-// the device service may modify, and crash\launcher, which it cannot reach),
-// the system identity directory owned by Administrators with a protected
-// DACL granting SYSTEM and Administrators only, which the device service
-// cannot open (security.EnsurePrivateDir refuses an existing one another
-// trustee can write), the agent state directory (systemStateDir) with the
-// private DACL of a device service directory (the service, SYSTEM and
-// Administrators), and agent.yaml owned by Administrators and read-only to
-// the service (security.AdoptSystemFile). It is idempotent.
-func prepareSystemLayout(_ context.Context, file config.LocalConfigFile) error {
+// prepareSystemLayout readies the machine-wide state for the device service,
+// as an elevated Administrator; it is idempotent. The identity directory is
+// closed to the device service, the agent state directory and crash\device
+// are open to it, crash\launcher is out of its reach, and agent.yaml is
+// read-only to it. With no PAM service on Windows, it takes no lock.
+func prepareSystemLayout(_ context.Context, file config.LocalConfigFile, _ bool) error {
 	if err := config.EnsureSystemRunLock(file); err != nil {
 		return err
 	}
@@ -65,3 +58,6 @@ func prepareSystemLayout(_ context.Context, file config.LocalConfigFile) error {
 
 // removeAgentDirs is never reached on Windows, which has no agent account.
 func removeAgentDirs(config.LocalConfigFile, string) error { return nil }
+
+// removeSetupRecords has nothing to remove: Windows keeps no setup record.
+func removeSetupRecords(config.LocalConfigFile) error { return nil }

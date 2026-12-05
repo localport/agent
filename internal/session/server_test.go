@@ -1234,6 +1234,8 @@ func TestRefusalReasonCodes(t *testing.T) {
 		launcher.CodeFullDiskAccessRequired: CodeFullDiskAccessRequired,
 		launcher.CodeAccountRefused:         CodeLoginNotAllowed,
 		launcher.CodeInternal:               CodeKindUnavailable,
+		launcher.CodePAMServiceMissing:      CodeKindUnavailable,
+		launcher.CodeSessionAccountUnsafe:   CodeKindUnavailable,
 	} {
 		if got := refusalReason(launcher.Refusal(code)); got != want {
 			t.Errorf("%s: %s, want %s", code, got, want)

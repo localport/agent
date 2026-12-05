@@ -22,21 +22,17 @@ import (
 // others allow on (Debian), so a missing service is refused instead.
 var pamServices = []string{"localport", "sshd", "login"}
 
-// The directories Linux-PAM reads service files from, in its order
-// (libpam/pam_private.h); /etc/pam.conf only when neither exists.
-var pamDirs = []string{"/etc/pam.d", "/usr/lib/pam.d"}
+// PAMDirs are the directories Linux-PAM reads service files from, in its
+// order (libpam/pam_private.h); /etc/pam.conf only when neither exists.
+var PAMDirs = []string{"/etc/pam.d", "/usr/lib/pam.d"}
 
 const pamConf = "/etc/pam.conf"
 
 // HostHasPAM reports whether the host at root has a PAM configuration, as
 // Linux-PAM decides it: a service directory or /etc/pam.conf.
 func HostHasPAM(root string) bool {
-	for _, d := range pamDirs {
-		if p, err := Resolve(root, d); err == nil {
-			if fi, err := os.Stat(p); err == nil && fi.IsDir() {
-				return true
-			}
-		}
+	if HasPAMDir(root) {
+		return true
 	}
 	p, err := Resolve(root, pamConf)
 	if err != nil {
@@ -44,6 +40,18 @@ func HostHasPAM(root string) bool {
 	}
 	fi, err := os.Stat(p)
 	return err == nil && fi.Mode().IsRegular()
+}
+
+// HasPAMDir reports whether the host at root has one of PAMDirs.
+func HasPAMDir(root string) bool {
+	for _, d := range PAMDirs {
+		if p, err := Resolve(root, d); err == nil {
+			if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // PAMService returns the PAM service host sessions open on this host: the
@@ -66,7 +74,7 @@ func pamService(root, override string) (string, error) {
 		candidates = []string{override}
 	}
 	for _, s := range candidates {
-		ok, err := hostDefinesService(root, s)
+		ok, err := DefinesPAMService(root, s)
 		if err != nil {
 			return "", unreadable(err, "the host's PAM configuration")
 		}
@@ -77,12 +85,12 @@ func pamService(root, override string) (string, error) {
 	return "", errcode.New(errcode.HostModePAMService).With(nil, "the host defines none of the PAM services "+strings.Join(candidates, ", "))
 }
 
-// hostDefinesService reports whether Linux-PAM on the host at root finds a
+// DefinesPAMService reports whether Linux-PAM on the host at root finds a
 // configuration for service: its file in a service directory, or, when no
 // service directory exists, its lines in /etc/pam.conf.
-func hostDefinesService(root, service string) (bool, error) {
+func DefinesPAMService(root, service string) (bool, error) {
 	dirMode := false
-	for _, d := range pamDirs {
+	for _, d := range PAMDirs {
 		dir, err := Resolve(root, d)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue

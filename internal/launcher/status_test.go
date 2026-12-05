@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -211,7 +212,7 @@ func TestStatusReaderAuthorization(t *testing.T) {
 			if (reply.Facts != nil) != c.facts {
 				t.Fatalf("facts %+v, want facts: %v", reply.Facts, c.facts)
 			}
-			if c.facts && (reply.Facts.Probe != testProbe() || reply.Facts.CheckedAt.IsZero()) {
+			if c.facts && (!reflect.DeepEqual(reply.Facts.Probe, testProbe()) || reply.Facts.CheckedAt.IsZero()) {
 				t.Fatalf("facts %+v, want the probe with its time", reply.Facts)
 			}
 		})
@@ -225,7 +226,7 @@ func TestStatusReplyFactsWithoutADocument(t *testing.T) {
 	path := serveStatus(t, s)
 	waitFacts(t, s)
 	reply := readReply(t, path)
-	if reply.Document != nil || reply.Facts == nil || reply.Facts.Probe != testProbe() {
+	if reply.Document != nil || reply.Facts == nil || !reflect.DeepEqual(reply.Facts.Probe, testProbe()) {
 		t.Fatalf("reply %+v, want the facts and no document", reply)
 	}
 }
@@ -282,7 +283,7 @@ func TestDecodeStatusReply(t *testing.T) {
 	raw, err := encodeStatusReply(facts, []byte("doc"))
 	must(t, err)
 	reply, err := decodeStatusReply(raw)
-	if err != nil || string(reply.Document) != "doc" || *reply.Facts != *facts {
+	if err != nil || string(reply.Document) != "doc" || !reflect.DeepEqual(*reply.Facts, *facts) {
 		t.Fatalf("round trip = %+v, %v", reply, err)
 	}
 	other := bytes.Clone(raw)

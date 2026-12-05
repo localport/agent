@@ -28,7 +28,7 @@ func TestWritePAMServicesLeavesCurrentFilesAlone(t *testing.T) {
 	}
 	write := func() {
 		t.Helper()
-		if err := writePAMServices(dir); err != nil {
+		if err := WritePAMServices(dir); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -131,7 +131,7 @@ func upgradeServiceDefinitions(who invoker) error {
 		return err
 	}
 	if needsSystemLayout(file) {
-		if err := prepareSystemLayout(context.Background(), file); err != nil {
+		if err := prepareSystemLayout(context.Background(), file, true); err != nil {
 			return err
 		}
 	}
@@ -185,9 +185,9 @@ func installServiceLocked(who invoker, exe string) error {
 		return errNoDevice.With(nil, fmt.Sprintf("%s lists no device; enrol one %s", file.Path, elevatedCommand("up <join-token>")))
 	}
 	if needsSystemLayout(file) {
-		// Before prepareService, whose run.lock check needs the account's
-		// group (on Windows its system DACL).
-		if err := prepareSystemLayout(context.Background(), file); err != nil {
+		// prepareService's run.lock check needs the agent group (on Windows
+		// the system DACL).
+		if err := prepareSystemLayout(context.Background(), file, true); err != nil {
 			return err
 		}
 	}
@@ -326,6 +326,9 @@ func purgeSystemDevices(who invoker, m service.Manager, runLockWait time.Duratio
 		return errStoreNotPurged.With(err, "")
 	}
 	if needsSystemLayout(file) {
+		if err := removeSetupRecords(file); err != nil {
+			return err
+		}
 		if err := removeAgentDirs(file, service.AgentLogDir); err != nil {
 			return err
 		}

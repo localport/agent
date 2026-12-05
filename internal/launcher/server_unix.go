@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"sync"
 	"syscall"
@@ -35,6 +36,11 @@ type Server struct {
 	// session-account session (service.CheckSessionAccount); a failure
 	// refuses it CodeSessionAccountUnsafe. Nil refuses every such session.
 	CheckSessionAccount func(context.Context) error
+	// CheckPAMService checks, before each session, that the PAM service the
+	// session runs (PAMServiceFor) is defined; a failure refuses it
+	// CodePAMServiceMissing. Set only where sessions open PAM (libpam loads,
+	// host install); nil checks nothing.
+	CheckPAMService func(service string) error
 	// LoadConfig reads the root-owned device config; called per request.
 	LoadConfig func() (*config.LocalConfig, error)
 	// HelperPath is the absolute path of the helper's executable:
@@ -417,6 +423,15 @@ func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered 
 		if err := s.checkSessionAccount(ctx); err != nil {
 			s.Log("launcher: refused %s for device %q as the session account: %v", req.Kind, req.Device, err)
 			s.refuseWith(conn, CodeSessionAccountUnsafe, fda)
+			return
+		}
+	}
+	if s.CheckPAMService != nil {
+		// Every helper session opens PAM where libpam loads; a missing
+		// service would run on libpam's `other` stack.
+		if err := s.CheckPAMService(PAMServiceFor(runtime.GOOS, hreq.SessionAccount)); err != nil {
+			s.Log("launcher: refused %s for device %q login %q: %v", req.Kind, req.Device, req.Login, err)
+			s.refuseWith(conn, CodePAMServiceMissing, fda)
 			return
 		}
 	}

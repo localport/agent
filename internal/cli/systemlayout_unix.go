@@ -17,6 +17,7 @@ import (
 
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/pamservice"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/service"
 )
@@ -25,20 +26,15 @@ import (
 // system config, which prepareSystemLayout readies.
 func needsSystemLayout(file config.LocalConfigFile) bool { return needsAgentChild(file) }
 
-// prepareSystemLayout readies the machine-wide state, as root, before the
-// agent service runs or root touches the store: the agent account
-// (service.EnsureAccount; on macOS a recreated account takes the ids that own
-// an existing agent state directory, so its spool and pins keep their
-// owner), the status-reader group (service.EnsureStatusGroup), the session
-// account (service.EnsureSessionAccount, whose shape check needs that group),
-// the device directory root:AgentGroup 0750 with run.lock
-// root:AgentGroup 0660 (config.EnsureSystemRunLock), the identity directory
-// owned by root with mode 0700 (ensureIdentityDir), which the agent account
-// cannot open, and the agent state directory (systemStateDir) owned by the
-// account with mode 0700. agent.yaml gets root:AgentGroup 0640 from
-// config.WriteLocal. An unsafe account is refused before any file is written.
-// It is idempotent. Tests that must not create host accounts replace it.
-var prepareSystemLayout = func(ctx context.Context, file config.LocalConfigFile) error {
+// prepareSystemLayout readies the machine-wide state as root, before the
+// agent service runs or root touches the store: the agent account, status
+// group and session account, the device directory with run.lock, the identity
+// directory (closed to the agent account) and the agent state directory
+// (owned by it), then, under the service-definition lock unless
+// serviceLockHeld, the PAM services sessions open. An unsafe account is
+// refused before any file is written. It is idempotent. Tests that must not
+// create host accounts replace it.
+var prepareSystemLayout = func(ctx context.Context, file config.LocalConfigFile, serviceLockHeld bool) error {
 	deviceDir := filepath.Dir(file.Path)
 	stateDir := systemStateDir(deviceDir)
 	acct, err := service.EnsureAccount(ctx, stateDir)
@@ -57,7 +53,25 @@ var prepareSystemLayout = func(ctx context.Context, file config.LocalConfigFile)
 	if err := ensureIdentityDir(filepath.Join(deviceDir, "identity")); err != nil {
 		return err
 	}
-	return ensureStateDir(stateDir, acct)
+	if err := ensureStateDir(stateDir, acct); err != nil {
+		return err
+	}
+	// After EnsureSystemRunLock: the lock lives in the device directory.
+	return readySessionPAMLocked(ctx, file, serviceLockHeld)
+}
+
+// readySessionPAMLocked runs readySessionPAM under the service-definition
+// lock, taking it unless serviceLockHeld, so two setup steps never interleave
+// the PAM file's read, compare, write and record.
+func readySessionPAMLocked(ctx context.Context, file config.LocalConfigFile, serviceLockHeld bool) error {
+	if !serviceLockHeld {
+		unlock, err := lockServiceDefinitions(ctx)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	return readySessionPAM(file)
 }
 
 // ensureStateDir creates the agent state directory owned by acct, mode
@@ -173,6 +187,20 @@ func dirEmpty(fd int, path string) (bool, error) {
 		return false, errcode.New(errcode.CredentialStoreUnusable).With(err, "inspect "+path)
 	}
 	return false, nil
+}
+
+// removeSetupRecords removes the launcher socket digest and the PAM service
+// file's digest from the device directory during `service uninstall --purge`,
+// under the service-definition lock and run.lock. The PAM service file stays:
+// a package may have adopted it.
+func removeSetupRecords(file config.LocalConfigFile) error {
+	for _, name := range []string{service.SocketDigestName, pamservice.RecordName} {
+		path := filepath.Join(filepath.Dir(file.Path), name)
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return errcode.New(errcode.StoreNotPurged).With(err, "remove "+path)
+		}
+	}
+	return nil
 }
 
 // removeAgentDirs removes the identity directory, the agent state directory

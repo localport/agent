@@ -6,5 +6,8 @@ set -e
 
 localport=/usr/bin/localport
 
+# The package owns /etc/pam.d/localport, as in postinstall.sh.
+rm -f /etc/localport-device/pam-localport.sha256
+
 [ -x "$localport" ] || exit 0
 exec "$localport" service upgrade

@@ -1731,7 +1731,14 @@ their request at once per launcher, and one past that is refused
 `pending_limit` at once (logged with AG183), which the agent treats as the
 launcher being unavailable. A session that runs as the session account is
 refused `session_account_unsafe` when that account fails its shape check
-(AG147, checked at each such start).
+(AG147, checked at each such start). On a Linux or macOS host install whose
+launcher loads libpam, every session is refused `pam_service_missing` (logged
+with AG185) when the PAM service it runs is not defined: `localport`, or on
+macOS `localport-session-account` for the session account; Linux looks in
+`/etc/pam.d`, `/usr/lib/pam.d`, then `/etc/pam.conf` as Linux-PAM does,
+macOS in `/etc/pam.d` only. The agent sends both refusals to the client as
+`kind_unavailable`. Host mode opens the host's own service and is not
+checked.
 
 A monitor connection opens on the launcher socket (Unix) or pipe (Windows)
 with a launcher request of kind `monitor`, under the same peer check as every
@@ -1916,7 +1923,10 @@ in the reply's messages; the child then stops publishing for the run and
 logs it with AG184. Sessions are served either way. Each status
 reader gets one reply: a 2-byte big-endian version (1), a 2-byte big-endian
 facts length, the facts as JSON (`probe`: PAM, macOS Full Disk Access,
-Windows S4U; `checked_at`; only to root and the agent account, length 0
+Windows S4U, and `refusals`, a list of `{code, detail}` naming what refuses
+sessions when the probe ran: `pam_service_missing` per missing PAM service
+and `session_account_unsafe` for an unsafe session account, each detail the
+coded error with its remedy, which `localport status` prints; `checked_at`; only to root and the agent account, length 0
 otherwise), then the latest document. The launcher takes its facts at start,
 on a Full Disk Access change and every 60 s; a read never probes. On
 Windows an elevated Administrator's foreground run creates the status pipe

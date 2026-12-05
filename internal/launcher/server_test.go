@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -448,6 +449,80 @@ func TestSessionAccountCheckedAtEachStart(t *testing.T) {
 			if tc.code == "" {
 				if err != nil {
 					t.Fatalf("Start with the account in shape = %v", err)
+				}
+				_ = sess.Close()
+				return
+			}
+			if got := CodeOf(err); got != tc.code {
+				t.Fatalf("Start = %v, want code %s", err, tc.code)
+			}
+		})
+	}
+}
+
+// A session starts only when its PAM service (PAMServiceFor) is defined; a
+// missing one is refused pam_service_missing, naming the service, before a
+// helper starts. A server without the check (no PAM, host mode) starts it.
+func TestPAMServiceCheckedAtEachStart(t *testing.T) {
+	missing := errcode.New(errcode.PAMServiceMissing).With(nil, "not defined")
+	for _, tc := range []struct {
+		name           string
+		sessionAccount bool
+		check          func(string) error
+		code           string
+	}{
+		{"defined", false, func(string) error { return nil }, ""},
+		{"missing", false, func(string) error { return missing }, CodePAMServiceMissing},
+		{"session account, missing", true, func(string) error { return missing }, CodePAMServiceMissing},
+		{"no check configured", false, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The check runs on the server's goroutine; a channel orders its
+			// report before the test reads it.
+			asked := make(chan string, 4)
+			check := tc.check
+			if check != nil {
+				check = func(service string) error { asked <- service; return tc.check(service) }
+			}
+			device := config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal}, SessionAccount: tc.sessionAccount}
+			if !tc.sessionAccount {
+				device.Logins = []string{"pi"}
+			}
+			c, s := serve(t, uint32(os.Getuid()), testConfig(t, device), withKeys(&testKeys{}),
+				func(s *Server) {
+					s.CheckSessionAccount = func(context.Context) error { return nil }
+					s.CheckPAMService = check
+				})
+			ours, theirs, err := SocketPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ours.Close()
+			login := SessionAccount
+			if !tc.sessionAccount {
+				login = "pi"
+			}
+			sess, err := c.Start(ctx(t), admitted(s, terminalRequest(login)), theirs)
+			theirs.Close()
+			if check != nil {
+				want := PAMServiceFor(runtime.GOOS, tc.sessionAccount)
+				select {
+				case got := <-asked:
+					if got != want {
+						t.Fatalf("checked service %q, want %q", got, want)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("the PAM service %q was not checked", want)
+				}
+				select {
+				case again := <-asked:
+					t.Fatalf("the PAM service was checked again (%q), want one check per start", again)
+				default:
+				}
+			}
+			if tc.code == "" {
+				if err != nil {
+					t.Fatalf("Start = %v, want the session", err)
 				}
 				_ = sess.Close()
 				return

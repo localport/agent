@@ -231,6 +231,7 @@ const (
 	RootLoginNotAllowed     Code = "AG182"
 	LauncherPendingLimit    Code = "AG183"
 	RunStatusUnavailable    Code = "AG184"
+	PAMServiceMissing       Code = "AG185"
 )
 
 // NewJoinCommand is the remedy for every lost or unusable device credential.
@@ -377,6 +378,7 @@ var registry = []Entry{
 	{RootLoginNotAllowed, "Root login without allow_root_login", "logins names root, which sessions may use only with --allow-root-login (allow_root_login: true)"},
 	{LauncherPendingLimit, "Session launcher connection limit", "the session launcher holds its limit of connections that have not sent their request; it refused another until one ends (within 5 s)"},
 	{RunStatusUnavailable, "Run status not published", "the session launcher of this root foreground run cannot serve the status endpoint, so localport status shows the config only for this run"},
+	{PAMServiceMissing, "PAM service missing", "the PAM service localport sessions open is not defined, so the session launcher refuses PAM sessions; run sudo localport service install, or restart sudo localport run --system, which writes the service under /etc/pam.d; where /etc is read-only, ship /etc/pam.d/localport in the image (NixOS: security.pam.services.localport)"},
 	{AccountMissing, "System account missing", "a localport system account does not exist; run sudo localport service install"},
 	{AccountNotChanged, "System account not changed", "a localport system account or group could not be created, looked up or inspected"},
 	{SystemNeedsRoot, "Needs root", "only root or an elevated Administrator changes the device config directory"},

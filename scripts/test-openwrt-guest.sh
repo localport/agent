@@ -39,8 +39,9 @@ runs_release() {
 			break
 		fi
 		i=$((i + 1))
-		[ "$i" -lt 120 ] || fail "$1 does not run $2 (pid '${pid}', exe '$(readlink "/proc/${pid:-0}/exe" 2>/dev/null)')"
-		sleep 0.5
+		[ "$i" -lt 60 ] || fail "$1 does not run $2 (pid '${pid}', exe '$(readlink "/proc/${pid:-0}/exe" 2>/dev/null)')"
+		# OpenWrt's BusyBox sleep takes whole seconds only.
+		sleep 1
 	done
 	/usr/bin/localport version | grep -qF "$3" || fail "/usr/bin/localport is not $3: $(/usr/bin/localport version)"
 }
@@ -53,6 +54,8 @@ chgrp localport "$device_dir/agent.yaml"
 /usr/bin/localport service install
 runs_release localport-device /usr/bin/localport v0.0.1
 runs_release localport-session /usr/bin/localport-session v0.0.1
+# OpenWrt has no PAM: the setup step writes no PAM service.
+[ ! -e /etc/pam.d/localport ] || fail "service install wrote /etc/pam.d/localport on a host without PAM"
 
 step "upgrade a running service to 0.0.2"
 install_release 2

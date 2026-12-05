@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/localport/agent/internal/childproc"
 	"github.com/localport/agent/internal/config"
@@ -141,6 +142,49 @@ func catchHangupAndPipe() {
 // the broker a root foreground run's CLI parent passes (launcher.NewBrokerPair).
 const brokerFD = 3
 
+// checkSessionAccount is service.CheckSessionAccount's verdict.
+func checkSessionAccount(ctx context.Context) error {
+	_, err := service.CheckSessionAccount(ctx)
+	return err
+}
+
+const probeAccountTimeout = 10 * time.Second
+
+// probeRefusals is what refuses sessions on a host install of goos when the
+// probe runs: with PAM, each PAM service sessions run that checkPAM finds
+// missing (launcher.CodePAMServiceMissing), and a session account that
+// checkAccount refuses (launcher.CodeSessionAccountUnsafe).
+func probeRefusals(goos string, pam bool, checkPAM func(string) error, checkAccount func(context.Context) error) []launcher.ProbeRefusal {
+	var out []launcher.ProbeRefusal
+	if pam {
+		services := []string{launcher.PAMServiceFor(goos, false)}
+		if s := launcher.PAMServiceFor(goos, true); s != services[0] {
+			services = append(services, s)
+		}
+		for _, s := range services {
+			if err := checkPAM(s); err != nil {
+				out = append(out, launcher.ProbeRefusal{Code: launcher.CodePAMServiceMissing, Detail: err.Error()})
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), probeAccountTimeout)
+	defer cancel()
+	if err := checkAccount(ctx); err != nil {
+		out = append(out, launcher.ProbeRefusal{Code: launcher.CodeSessionAccountUnsafe, Detail: err.Error()})
+	}
+	return out
+}
+
+// pamServiceCheck is the launcher's CheckPAMService: none where sessions
+// open no PAM (libpam does not load) or open the host's own service
+// (host mode, hostmode.PAMService).
+func pamServiceCheck(pam, hostMode bool) func(string) error {
+	if !pam || hostMode {
+		return nil
+	}
+	return sessionhelper.CheckPAMService
+}
+
 // newServer is the launcher over the system store and the system device
 // config, for both modes; runLauncher adds the socket peers it serves.
 func newServer(logger *log.Logger) (*launcher.Server, error) {
@@ -157,15 +201,14 @@ func newServer(logger *log.Logger) (*launcher.Server, error) {
 		return nil, err
 	}
 	s := &launcher.Server{
-		SessionAccount: launcher.SessionAccount,
-		CheckSessionAccount: func(ctx context.Context) error {
-			_, err := service.CheckSessionAccount(ctx)
-			return err
-		},
-		LoadConfig: func() (*config.LocalConfig, error) { return config.LoadLocal(file) },
-		HelperPath: exe,
+		SessionAccount:      launcher.SessionAccount,
+		CheckSessionAccount: checkSessionAccount,
+		LoadConfig:          func() (*config.LocalConfig, error) { return config.LoadLocal(file) },
+		HelperPath:          exe,
 		Probe: func() launcher.Probe {
-			return launcher.Probe{PAM: sessionhelper.PAMAvailable(), FullDiskAccess: launcher.ReadFullDiskAccess()}
+			p := launcher.Probe{PAM: sessionhelper.PAMAvailable(), FullDiskAccess: launcher.ReadFullDiskAccess()}
+			p.Refusals = probeRefusals(runtime.GOOS, p.PAM, sessionhelper.CheckPAMService, checkSessionAccount)
+			return p
 		},
 		FullDiskAccess: sessionFullDiskAccess,
 		Holder:         launcher.NewStoreHolder(store, logger.Printf),
@@ -174,6 +217,7 @@ func newServer(logger *log.Logger) (*launcher.Server, error) {
 	if err := sessionhelper.PAMLoadError(); err != nil && !hostmode.Enabled() {
 		logger.Printf("launcher: sessions run without PAM: %v", err)
 	}
+	s.CheckPAMService = pamServiceCheck(sessionhelper.PAMAvailable(), hostmode.Enabled())
 	if hostmode.Enabled() {
 		// Sessions run as host accounts, so no request may name the
 		// container's session account. Each helper enters the host's

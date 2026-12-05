@@ -41,10 +41,16 @@ func pamServicePaths(dir string) []string {
 	return []string{filepath.Join(dir, launcher.PAMService), filepath.Join(dir, launcher.PAMSessionAccountService)}
 }
 
-// writePAMServices writes darwinPAMServices into dir, root:wheel 0644 with
-// scriptMarker; a file without the marker is refused before any is written,
-// and a file that already holds its service, mode and owner is not rewritten.
-func writePAMServices(dir string) error {
+// DarwinPAMDir is where macOS reads the PAM services WritePAMServices writes.
+const DarwinPAMDir = "/etc/pam.d"
+
+// WritePAMServices writes the macOS PAM services the session helper runs into
+// dir (DarwinPAMDir outside tests), root:wheel 0644 with scriptMarker. A file
+// without the marker is refused before any is written, and one already holding
+// its service, mode and owner is left alone. Setup (localport up, service
+// install and upgrade, run --system) calls it as root under the
+// service-definition lock; launchd Uninstall removes the marked files.
+func WritePAMServices(dir string) error {
 	if err := checkOwned(scriptMarker, pamServicePaths(dir)...); err != nil {
 		return err
 	}

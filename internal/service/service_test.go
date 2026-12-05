@@ -569,18 +569,15 @@ func TestLaunchdInstallSequence(t *testing.T) {
 	if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o750 {
 		t.Fatalf("log dir = %v, %v, want a 0750 directory", fi, err)
 	}
-	for name, content := range darwinPAMServices {
-		path := filepath.Join(l.pamDir, name)
-		if got := readFile(t, path); got != content || !hasLine([]byte(got), scriptMarker) {
-			t.Errorf("%s = %q, want %q with the marker", path, got, content)
-		}
-		if fi, err := os.Lstat(path); err != nil || fi.Mode() != 0o644 {
-			t.Errorf("%s mode = %v, %v, want 0644", path, fi, err)
+	// The PAM services are the setup step's (WritePAMServices), not Install's.
+	for _, path := range pamServicePaths(l.pamDir) {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("Install wrote %s: %v", path, err)
 		}
 	}
 
-	// Loaded: booted out first, and bootstrapped only once launchd no
-	// longer knows the label, so the new definition loads.
+	// Loaded: booted out first, then bootstrapped once launchd has dropped the
+	// label, so the new definition loads.
 	r.calls = nil
 	r.next = map[string][]error{printCmd(LaunchdLabel): {nil, nil}}
 	if err := l.Install(context.Background(), exe); err != nil {
@@ -697,6 +694,10 @@ func TestLaunchdUninstallRemovesWhatIsLeft(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &recorder{fail: notLoaded(LaunchdLabel, LaunchdLauncherLabel)}
 			l := newLaunchd(t, r)
+			// As the setup step before Install.
+			if err := WritePAMServices(l.pamDir); err != nil {
+				t.Fatal(err)
+			}
 			if err := l.Install(context.Background(), testAppExe(t)); err != nil {
 				t.Fatal(err)
 			}

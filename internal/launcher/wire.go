@@ -132,6 +132,10 @@ const (
 	// session account fails its shape check at the start (for example it was
 	// added to another group); the launcher logs the failing rule.
 	CodeSessionAccountUnsafe = "session_account_unsafe"
+	// CodePAMServiceMissing refuses a session that would open PAM when the
+	// PAM service it runs (PAMServiceFor) is not defined, so libpam never
+	// falls back to its `other` service; the launcher logs AG185.
+	CodePAMServiceMissing = "pam_service_missing"
 )
 
 // contextNameLen is the length of an admission's name (AdmitRequest): 16
@@ -493,6 +497,18 @@ type Probe struct {
 	// S4U is the Windows password-less logon's reach, one of the S4U*
 	// states; empty off Windows.
 	S4U string `json:"s4u,omitempty"`
+	// Refusals are what refuse sessions on this host when the probe ran:
+	// CodePAMServiceMissing naming the missing service, and
+	// CodeSessionAccountUnsafe naming the session account's problem. Empty
+	// when nothing does.
+	Refusals []ProbeRefusal `json:"refusals,omitempty"`
+}
+
+// ProbeRefusal is one refusal a probe found: a Code* refusal code and its
+// detail (the missing PAM service, the session account's problem).
+type ProbeRefusal struct {
+	Code   string `json:"code"`
+	Detail string `json:"detail,omitempty"`
 }
 
 // Exit is the helper's exit as the launcher reaped it.

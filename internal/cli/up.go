@@ -145,9 +145,9 @@ func runUp(version string, args []string) (retErr error) {
 		return errcode.New(errcode.NoMuxAsRoot)
 	}
 	if needsSystemLayout(file) {
-		// First: the service check below locks run.lock, which needs the
-		// account's group (on Windows its system DACL).
-		if err := prepareSystemLayout(context.Background(), file); err != nil {
+		// The service check below locks run.lock, which needs the agent group
+		// (on Windows the system DACL).
+		if err := prepareSystemLayout(context.Background(), file, false); err != nil {
 			return err
 		}
 	}

@@ -71,7 +71,7 @@ endif
 
 DIST = dist
 
-.PHONY: winres check-packaging check-build-context build build-all build-session-linux build-session-armv6 build-session-darwin build-darwin sign-darwin dist release-sign release-dryrun packages repo repo-apk clean test test-root test-host-mode test-package-hooks test-session-check test-upgrade test-upgrade-darwin test-openwrt-upgrade test-openwrt-upgrade-clean test-container-upgrade vet-all smoke lint errwrapcheck fmt vet notices notices-check cargo-deny
+.PHONY: winres check-packaging check-build-context build build-all build-session-linux build-session-armv6 build-session-darwin build-darwin sign-darwin dist release-sign release-dryrun packages repo repo-apk clean test test-root test-root-pam test-host-mode test-package-hooks test-session-check test-upgrade test-upgrade-darwin test-openwrt-upgrade test-openwrt-upgrade-clean test-container-upgrade vet-all smoke lint errwrapcheck fmt vet notices notices-check cargo-deny
 
 build:
 	$(GO_BUILD) -o bin/localport ./cmd/localport
@@ -250,6 +250,49 @@ test-host-mode:
 	docker run --rm --platform $(DOCKER_HOST_PLATFORM) --privileged -v "$(CURDIR):/src" -w /src $(GO_MUSL_IMAGE) sh -euc '\
 		apk add -q --no-cache build-base linux-pam-dev util-linux-misc; \
 		adduser -D -s /bin/sh lptest; $(HOST_MODE_TEST)'
+
+# The setup step's PAM service on a binary install, glibc and musl, each in a
+# privileged container with libpam and no localport PAM service. The root setup
+# step writes /etc/pam.d/localport (TestRootSystemLayoutWritesThePAMService)
+# and a terminal session through it gets the login's pam_limits nofile limit
+# (TestRootHelperKeepsThePAMFileLimit). The glibc run then deletes the file:
+# the launcher reports pam_service_missing and `localport status` prints it
+# (TestRootLauncherReportsAMissingPAMService); with /etc/pam.d read-only the
+# setup step warns with AG185 and goes on
+# (TestRootSetupStepWarnsOnAReadOnlyPAMDirectory); writable again, a root `run`
+# writes the file back (TestRootRunWritesTheMissingPAMService). A glibc host
+# with an unknown os-release ID gets the direct stack (the alpine template) and
+# its sessions get the nofile limit. The Alpine run deletes pam_limits.so and a
+# PAM session still opens (TestRootHelperRunsAPAMSession): the direct stack
+# skips its optional `-session` line.
+PAM_TEST_NOFILE = 4099
+PAM_ABSENT_TEST = rm /etc/pam.d/localport; \
+	LOCALPORT_TEST_PAM_MISSING=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=300s -tags pam \
+		-run "^TestRootLauncherReportsAMissingPAMService$$" ./internal/cli/; \
+	mount --bind /etc/pam.d /etc/pam.d; mount -o remount,bind,ro /etc/pam.d; \
+	LOCALPORT_TEST_PAM_READONLY=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=120s -tags pam \
+		-run "^TestRootSetupStepWarnsOnAReadOnlyPAMDirectory$$" ./internal/cli/; \
+	umount /etc/pam.d
+PAM_SETUP_TEST = printf "lptest soft nofile $(PAM_TEST_NOFILE)\nlptest hard nofile 8198\n" > /etc/security/limits.d/lptest.conf; \
+	LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=120s -tags pam \
+		-run "^TestRootSystemLayoutWritesThePAMService$$" ./internal/cli/; \
+	LOCALPORT_TEST_LOGIN=lptest LOCALPORT_TEST_NOFILE=$(PAM_TEST_NOFILE) LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=120s -tags pam \
+		-run "^TestRootHelperKeepsThePAMFileLimit$$" ./internal/sessionhelper/
+test-root-pam:
+	docker run --rm --platform $(DOCKER_HOST_PLATFORM) --privileged -v "$(CURDIR):/src" -w /src -e DEBIAN_FRONTEND=noninteractive $(GO_GLIBC_IMAGE) sh -euc '\
+		apt-get update -qq; apt-get install -qq -y --no-install-recommends libpam0g-dev >/dev/null; \
+		useradd --create-home --shell /bin/sh lptest; $(PAM_SETUP_TEST); $(PAM_ABSENT_TEST)'
+	docker run --rm --platform $(DOCKER_HOST_PLATFORM) --privileged -v "$(CURDIR):/src" -w /src -e DEBIAN_FRONTEND=noninteractive $(GO_GLIBC_IMAGE) sh -euc '\
+		apt-get update -qq; apt-get install -qq -y --no-install-recommends libpam0g-dev >/dev/null; \
+		rm -f /etc/os-release; printf "ID=lpunknown\nNAME=\"An unknown distribution\"\n" > /usr/lib/os-release; \
+		useradd --create-home --shell /bin/sh lptest; $(PAM_SETUP_TEST); \
+		cmp /etc/pam.d/localport internal/pamservice/templates/localport.alpine'
+	docker run --rm --platform $(DOCKER_HOST_PLATFORM) --privileged -v "$(CURDIR):/src" -w /src $(GO_MUSL_IMAGE) sh -euc '\
+		apk add -q --no-cache build-base linux-pam-dev; \
+		adduser -D -s /bin/sh lptest; $(PAM_SETUP_TEST); \
+		limits=$$(find /lib /usr/lib -name pam_limits.so); test -n "$$limits"; rm $$limits; \
+		LOCALPORT_TEST_LOGIN=lptest LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=120s -tags pam \
+			-run "^TestRootHelperRunsAPAMSession$$" ./internal/sessionhelper/'
 
 # BusyBox ash is the shell of Alpine and OpenWrt.
 test-package-hooks:

@@ -19,6 +19,10 @@ set -e
 
 localport=/usr/bin/localport
 
+# The package owns /etc/pam.d/localport: with the binary install's record of
+# its write removed, localport's setup step never rewrites the file.
+rm -f /etc/localport-device/pam-localport.sha256
+
 if [ "${1:-}" = configure ] && [ -d /run/systemd/system ]; then
 	systemctl daemon-reload || true
 fi

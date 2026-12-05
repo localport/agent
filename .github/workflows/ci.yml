@@ -185,11 +185,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - name: libpam and the PAM service
+      - name: libpam and the test login
         run: |
           sudo apt-get update -qq
           sudo apt-get install -qq -y --no-install-recommends libpam0g-dev >/dev/null
-          sudo install -m 0644 packaging/pam/localport.debian /etc/pam.d/localport
           sudo useradd --create-home --shell /bin/sh lptest
       - name: the test login's nofile limit
         run: |
@@ -199,6 +198,10 @@ jobs:
         run: |
           sudo install -m 0644 packaging/nfpm/sysusers.conf /usr/lib/sysusers.d/localport.conf
           sudo sh packaging/nfpm/postinstall.sh
+      # A binary install has no localport PAM service: the root setup step
+      # writes it, and the TestRoot sessions below open PAM through it.
+      - name: the setup step writes the PAM service
+        run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootSystemLayoutWritesThePAMService$' ./internal/cli
       - name: localport up accepts the accounts the package created
         run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootSystemLayout$' ./internal/cli
       - run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_LOGIN=lptest "LOCALPORT_TEST_NOFILE=$LOCALPORT_TEST_NOFILE" LOCALPORT_TEST_SESSION_ACCOUNT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 make test-root

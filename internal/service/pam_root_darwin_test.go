@@ -9,10 +9,10 @@ import (
 	"github.com/localport/agent/internal/testroot"
 )
 
-// TestRootPAMServices writes the macOS PAM services into /etc/pam.d as
-// `localport service install` does, so the session helper's root tests run
-// through them. A second write accepts what the first left. CI runs it on a
-// fresh macOS runner before `make test-root`.
+// TestRootPAMServices writes the macOS PAM services into /etc/pam.d as the
+// setup step of `localport up` and `service install` does, so the session
+// helper's root tests run through them. A second write accepts what the
+// first left. CI runs it on a fresh macOS runner before `make test-root`.
 func TestRootPAMServices(t *testing.T) {
 	if os.Getuid() != 0 {
 		testroot.Require(t, "needs root")
@@ -20,9 +20,9 @@ func TestRootPAMServices(t *testing.T) {
 	if os.Getenv("LOCALPORT_TEST_SYSTEM_LAYOUT") != "1" {
 		t.Skip("set LOCALPORT_TEST_SYSTEM_LAYOUT=1 on a throwaway host: it writes /etc/pam.d")
 	}
-	const dir = "/etc/pam.d"
+	const dir = DarwinPAMDir
 	for run := 1; run <= 2; run++ {
-		if err := writePAMServices(dir); err != nil {
+		if err := WritePAMServices(dir); err != nil {
 			t.Fatalf("run %d: %v", run, err)
 		}
 	}

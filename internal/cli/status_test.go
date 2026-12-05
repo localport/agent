@@ -72,6 +72,10 @@ func TestStatusPrintsTheLaunchersFacts(t *testing.T) {
 		want  string
 	}{
 		{"checked", checked, nil, known},
+		{"refusals", &launcher.StatusFacts{Probe: launcher.Probe{PAM: true, Refusals: []launcher.ProbeRefusal{
+			{Code: launcher.CodePAMServiceMissing, Detail: errcode.New(errcode.PAMServiceMissing).With(nil, "the PAM service localport is not defined").Error()},
+			{Code: launcher.CodeSessionAccountUnsafe, Detail: errcode.New(errcode.SystemAccountUnsafe).With(nil, "localport-session: member of wheel").Error()},
+		}}, CheckedAt: now.Add(-time.Second)}, nil, ""},
 		{"first check running", &launcher.StatusFacts{}, nil, "launcher   session auth unknown (the session launcher has not finished its first check)\n"},
 		{"no facts for this account", nil, nil, "launcher   session auth unknown (the session launcher sent no facts to this account)\n"},
 		{"launcher of another release", nil, launcher.ErrStatusVersion, "launcher   session auth unknown (status unavailable: the running session launcher is from another localport release, as during an upgrade)\n"},
@@ -80,6 +84,21 @@ func TestStatusPrintsTheLaunchersFacts(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			var out bytes.Buffer
 			printLauncherFacts(&out, c.facts, c.err, now)
+			if c.want == "" {
+				// Each refusal on its own line with its code, AG code and remedy.
+				for _, want := range []string{
+					"launcher   sessions refused pam_service_missing: ",
+					"sudo localport service install, or restart sudo localport run --system",
+					"the PAM service localport is not defined [AG185] (checked 1s ago)\n",
+					"launcher   sessions refused session_account_unsafe: ",
+					"sudo localport service install: localport-session: member of wheel [AG147] (checked 1s ago)\n",
+				} {
+					if !strings.Contains(out.String(), want) {
+						t.Errorf("printed\n%s\nlacks %q", out.String(), want)
+					}
+				}
+				return
+			}
 			if out.String() != c.want {
 				t.Fatalf("printed\n%q\nwant\n%q", out.String(), c.want)
 			}

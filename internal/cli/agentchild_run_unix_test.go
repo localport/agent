@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -355,13 +356,40 @@ func TestForegroundUpAsRootNeedsItsLauncherBeforeTheSpend(t *testing.T) {
 	t.Cleanup(func() { agentChildRoot, runLauncherExecutable, prepareSystemLayout = prevRoot, prevExe, prevLayout })
 	systemLocalConfig = func() (config.LocalConfigFile, error) { return file, nil }
 	agentChildRoot = func() bool { return true }
-	prepareSystemLayout = func(context.Context, config.LocalConfigFile) error { return nil }
+	prepareSystemLayout = func(context.Context, config.LocalConfigFile, bool) error { return nil }
 	calls := fakeEnrol(t, deviceRef("factory.gw-01"))
 	for _, refusal := range []error{errcode.New(errcode.SessionLauncherMissing), security.ErrUnsafeExecutable} {
 		runLauncherExecutable = func() (string, error) { return "", refusal }
 		if err := runUp("test", []string{"lpj_x", "--foreground", "--wait", "0"}); !errors.Is(err, refusal) || *calls != 0 {
 			t.Fatalf("up --foreground with launcher refusal %v = %v, enrolments %d; want that refusal and none", refusal, err, *calls)
 		}
+	}
+}
+
+// A root foreground `run --system` runs the setup step, which takes the
+// service-definition lock itself, before run.lock; run --service does not
+// (its install prepared the layout).
+func TestRootSystemRunRunsTheSetupStep(t *testing.T) {
+	file := asRoot(t, &fakeManager{})
+	file.System = true
+	prevRoot, prevLayout := agentChildRoot, prepareSystemLayout
+	t.Cleanup(func() { agentChildRoot, prepareSystemLayout = prevRoot, prevLayout })
+	systemLocalConfig = func() (config.LocalConfigFile, error) { return file, nil }
+	agentChildRoot = func() bool { return true }
+	stop := errors.New("setup step ran")
+	var calls []bool
+	prepareSystemLayout = func(_ context.Context, _ config.LocalConfigFile, serviceLockHeld bool) error {
+		calls = append(calls, serviceLockHeld)
+		return stop
+	}
+	if err := runEnrolledDevices(context.Background(), "test", currentInvoker(true), false, true, false, func() {}); !errors.Is(err, stop) || !slices.Equal(calls, []bool{false}) {
+		t.Fatalf("run --system = %v with setup calls %v, want the setup step once without the lock held", err, calls)
+	}
+	calls = nil
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := runEnrolledDevices(ctx, "test", currentInvoker(true), true, true, false, func() {}); errors.Is(err, stop) || len(calls) != 0 {
+		t.Fatalf("run --service = %v with setup calls %v, want no setup step", err, calls)
 	}
 }
 
@@ -545,9 +573,18 @@ func TestRootRunLauncherServesTheStatusEndpoint(t *testing.T) {
 	stale.SetUnlinkOnClose(false)
 	must(stale.Close())
 	t.Cleanup(func() { _ = os.Remove(launcher.StatusSocketPath) })
+	runLauncherStatus(t)
+}
 
+// runLauncherStatus runs a root `run` whose launcher is cmd/localport-session
+// built with buildArgs, and returns the status endpoint's reply once it
+// carries the document the child published and the launcher's checked
+// facts. The run must leave no status endpoint behind.
+func runLauncherStatus(t *testing.T, buildArgs ...string) launcher.StatusReply {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "localport-session")
-	if out, err := exec.Command("go", "build", "-o", bin, "github.com/localport/agent/cmd/localport-session").CombinedOutput(); err != nil {
+	args := append(append([]string{"build"}, buildArgs...), "-o", bin, "github.com/localport/agent/cmd/localport-session")
+	if out, err := exec.Command("go", args...).CombinedOutput(); err != nil {
 		t.Fatalf("build localport-session: %v\n%s", err, out)
 	}
 	file := asRoot(t, &fakeManager{})
@@ -605,6 +642,7 @@ func TestRootRunLauncherServesTheStatusEndpoint(t *testing.T) {
 	if _, err := os.Lstat(launcher.StatusSocketPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the run left %s behind (%v)", launcher.StatusSocketPath, err)
 	}
+	return reply
 }
 
 // execRunLauncher starts the launcher with the broker mode's argv and the

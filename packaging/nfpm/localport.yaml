@@ -83,19 +83,19 @@ contents:
     file_info:
       mode: 0644
 
-  - src: packaging/pam/localport.debian
+  - src: internal/pamservice/templates/localport.debian
     dst: /etc/pam.d/localport
     type: config|noreplace
     packager: deb
     file_info:
       mode: 0644
-  - src: packaging/pam/localport.redhat
+  - src: internal/pamservice/templates/localport.redhat
     dst: /etc/pam.d/localport
     type: config|noreplace
     packager: rpm
     file_info:
       mode: 0644
-  - src: packaging/pam/localport.alpine
+  - src: internal/pamservice/templates/localport.alpine
     dst: /etc/pam.d/localport
     type: config|noreplace
     packager: apk

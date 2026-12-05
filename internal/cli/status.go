@@ -133,6 +133,9 @@ func printLauncherFacts(w io.Writer, facts *launcher.StatusFacts, readErr error,
 	if p.fullDiskAccess != "" {
 		fmt.Fprintf(w, "launcher   full disk access %s (%s)\n", p.fullDiskAccess, age)
 	}
+	for _, r := range facts.Probe.Refusals {
+		fmt.Fprintf(w, "launcher   sessions refused %s: %s (%s)\n", security.SanitizeDisplay(r.Code), security.SanitizeDisplay(r.Detail), age)
+	}
 }
 
 // printReportedDevices prints each device the service's status document

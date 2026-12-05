@@ -38,20 +38,14 @@ import (
 	"github.com/localport/agent/internal/launcher"
 )
 
-// pamServiceFor is the PAM service a session on goos runs. A host-mode
-// session runs hostService, the host's own service the agent-host launcher
-// resolved (hostmode.PAMService); host mode has no session account. macOS
-// gives the session account, whose shell is nologin, a service whose account
-// stage skips the login-shell check; every other session runs
-// launcher.PAMService.
+// pamServiceFor is the PAM service a session on goos runs:
+// launcher.PAMServiceFor, or in host mode hostService, the host's own service
+// (host mode has no session account).
 func pamServiceFor(goos string, sessionAccount bool, hostService string) string {
 	if hostService != "" {
 		return hostService
 	}
-	if goos == "darwin" && sessionAccount {
-		return launcher.PAMSessionAccountService
-	}
-	return launcher.PAMService
+	return launcher.PAMServiceFor(goos, sessionAccount)
 }
 
 // Run serves one session and returns the helper's exit status: 0 after a

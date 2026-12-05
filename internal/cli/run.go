@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -144,6 +145,15 @@ func runEnrolledDevices(ctx context.Context, version string, who invoker, asServ
 		return run.serve(func(ctx context.Context) error {
 			return serveDevicesOn(ctx, version, home, cfg.Devices, noUI, noMux, nil, nil, nil)
 		})
+	}
+	if !asService && !asAgentChild && runtime.GOOS != "windows" && needsSystemLayout(file) {
+		// A root foreground run readies the layout as up does, the PAM
+		// service included, before run.lock, whose check needs the account's
+		// group. The service's install prepared it; the agent child's root
+		// parent did.
+		if err := prepareSystemLayout(ctx, file, false); err != nil {
+			return err
+		}
 	}
 	var release func() error
 	if asAgentChild && !asService {

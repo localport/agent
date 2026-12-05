@@ -6,15 +6,13 @@ const (
 	// LinuxSocketPath: systemd creates it from localport-session.socket;
 	// under OpenRC and procd the launcher binds it itself.
 	LinuxSocketPath = "/run/localport/session.sock"
-	// DarwinSocketPath: launchd binds it from the io.localport.session
-	// Sockets entry.
+	// DarwinSocketPath: launchd binds it (io.localport.session Sockets.Listeners).
 	DarwinSocketPath = "/var/run/localport/session.sock"
 
 	// LinuxStatusSocketPath is the status endpoint: systemd creates it from
 	// localport-status.socket; under OpenRC and procd the launcher binds it.
 	LinuxStatusSocketPath = "/run/localport/status.sock"
-	// DarwinStatusSocketPath: launchd binds it from the io.localport.session
-	// Sockets entry Status.
+	// DarwinStatusSocketPath: launchd binds it (io.localport.session Sockets.Status).
 	DarwinStatusSocketPath = "/var/run/localport/status.sock"
 
 	// LinuxControlSocketPath is a foreground run's control endpoint, which
@@ -33,3 +31,12 @@ const (
 	PAMService               = "localport"
 	PAMSessionAccountService = "localport-session-account"
 )
+
+// PAMServiceFor is the PAM service a host-install session on goos runs, which
+// is PAMService except for the session account on macOS.
+func PAMServiceFor(goos string, sessionAccount bool) string {
+	if goos == "darwin" && sessionAccount {
+		return PAMSessionAccountService
+	}
+	return PAMService
+}

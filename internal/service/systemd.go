@@ -69,8 +69,7 @@ type systemd struct {
 	// systemctl is the absolute path of systemctl.
 	systemctl string
 	run       runner
-	// deviceDir holds the launcher socket digest record
-	// (socketDigestName): systemdDeviceDir; tests point it elsewhere.
+	// deviceDir holds the SocketDigestName record.
 	deviceDir string
 }
 
@@ -600,12 +599,11 @@ func activeSockets(running map[string]bool) []string {
 	return sockets
 }
 
-// socketDigestName is the record of the launcher sockets' digest in the
-// device directory, root:root 0600: the definition the running sockets
-// listen with, so Upgrade restarts them only when it changed. It is not in
-// the agent's StateDirectory, which the agent account owns: a forged record
-// would skip a socket change.
-const socketDigestName = "launcher-sockets.sha256"
+// SocketDigestName records the digest of the running launcher sockets'
+// definition in the device directory (root, 0600), so Upgrade restarts them
+// only when it changes. It is kept out of the agent-owned StateDirectory: a
+// forged record would skip a socket change.
+const SocketDigestName = "launcher-sockets.sha256"
 
 // socketDigest is the SHA-256 of the sockets' effective definitions,
 // drop-ins included. Call it after daemon-reload.
@@ -618,7 +616,7 @@ func (s systemd) socketDigest(ctx context.Context) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func (s systemd) socketDigestPath() string { return filepath.Join(s.deviceDir, socketDigestName) }
+func (s systemd) socketDigestPath() string { return filepath.Join(s.deviceDir, SocketDigestName) }
 
 // recordSocketDigest replaces the record with digest. Without a device
 // directory nothing is recorded, and the next Upgrade restarts the sockets.

@@ -193,15 +193,13 @@ func (l launchd) render(exe string) (launchdDefinitions, error) {
 }
 
 // write prepares the log directory, installs the launcher bundle beside exe
-// and writes the PAM services and both plists.
+// and writes both plists. The PAM services the helper runs are the setup
+// step's (WritePAMServices), which every caller runs first.
 func (l launchd) write(ctx context.Context, exe string, defs launchdDefinitions) error {
 	if err := prepareLogDir(l.logDir, defs.acct); err != nil {
 		return err
 	}
 	if err := l.app.install(ctx, exe); err != nil {
-		return err
-	}
-	if err := writePAMServices(l.pamDir); err != nil {
 		return err
 	}
 	for _, j := range l.jobs() {

@@ -39,7 +39,7 @@ func TestRootSystemLayout(t *testing.T) {
 	systemStateDir = func(string) string { return stateDir }
 	t.Cleanup(func() { systemStateDir = prev })
 	for run := 1; run <= 2; run++ {
-		if err := prepareSystemLayout(context.Background(), file); err != nil {
+		if err := prepareSystemLayout(context.Background(), file, false); err != nil {
 			t.Fatalf("run %d: %v", run, err)
 		}
 	}
