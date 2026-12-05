@@ -27,10 +27,8 @@ const (
 	pinsLockWait = 10 * time.Second
 )
 
-// ErrDesktopPinsUnreadable wraps every refusal to read desktop_pins.json: an
-// untrusted directory, a file that is not an owner-only regular file of this
-// user, or content that fails to decode or validate. It is never read as an
-// empty set: a pin that cannot be read refuses the connection.
+// ErrDesktopPinsUnreadable refuses a pin file that cannot be trusted or
+// decoded. It is never read as an empty set, so the connection is refused.
 var ErrDesktopPinsUnreadable = errcode.New(errcode.DesktopPinsUnreadable)
 
 // ErrDesktopPinsBusy means another process held .pins.lock past pinsLockWait.
@@ -53,22 +51,29 @@ type desktopPin struct {
 	KeySHA256 string `json:"key_sha256"`
 }
 
-// DesktopPins is a device identity's pinned desktop target keys, kept in
-// desktop_pins.json in the identity's agent state directory, keyed by desktop
-// kind ("rdp": the SHA-256 of the leaf certificate's SPKI; "vnc": of the
-// RA2ne key), each naming the target address it was pinned for. Writers hold
-// writeMu, then the file lock .pins.lock beside the file, and re-read the
-// file under both, so writers in this process and in others (`localport set
-// --rdp-reset-pin`, `--vnc-reset-pin`) never lose a write. .pins.lock is held
-// across file I/O only. The directory goes with the identity
-// (AgentState.Remove, AgentState.Purge).
+// DesktopPins holds the desktop server keys a person trusted for one device
+// identity, by desktop kind: for "rdp" the SHA-256 of the certificate's SPKI,
+// for "vnc" of the RA2ne key, each with the target address it was pinned for.
+// Writers hold writeMu, then .pins.lock, and re-read the file under both, so
+// writers in any process never lose a write.
 //
-// Obtain it with AgentState.DesktopPins; each AgentState holds one instance
-// per identity.
+// A store serves one enrolment (Meta.Enrolment); get it from
+// AgentState.DesktopPins after AgentState.ClaimIdentityDir. Claiming the
+// directory for another enrolment resets it and retires the store, which then
+// refuses Lookup and Pin with ErrStateOfAnotherEnrolment. Lookup and Pin hold
+// the directory's fence as readers, so a reset in this process never runs
+// beside them; against other processes, Pin checks the enrolment stamp under
+// .pins.lock.
+// AgentState.ResetPins gives a store that can only Reset.
 type DesktopPins struct {
 	state *AgentState
 	ref   Ref
 	dir   string
+	// enrolment is "" for a reset-only store; retired is set under fence once
+	// the directory is claimed for another enrolment.
+	enrolment string
+	fence     *sync.RWMutex
+	retired   bool
 	// writeMu queues this process's writers, so they do not poll .pins.lock.
 	writeMu sync.Mutex
 	// Test hooks: afterLock runs once .pins.lock is held, afterRead between
@@ -79,6 +84,11 @@ type DesktopPins struct {
 // Lookup returns the key pinned for kind at target; held is false when none
 // is pinned, or the pin names another target.
 func (p *DesktopPins) Lookup(kind, target string) (key [32]byte, held bool, err error) {
+	p.fence.RLock()
+	defer p.fence.RUnlock()
+	if err := p.servesEnrolment(); err != nil {
+		return key, false, err
+	}
 	pins, _, err := p.read()
 	if err != nil {
 		return key, false, err
@@ -98,6 +108,11 @@ func (p *DesktopPins) Lookup(kind, target string) (key [32]byte, held bool, err 
 func (p *DesktopPins) Pin(ctx context.Context, kind, target string, key [32]byte) (PinResult, error) {
 	if kind == "" || target == "" {
 		return 0, ErrDesktopPinsUnreadable.With(nil, "a pin needs a kind and a target")
+	}
+	p.fence.RLock()
+	defer p.fence.RUnlock()
+	if err := p.servesEnrolment(); err != nil {
+		return 0, err
 	}
 	var result PinResult
 	err := p.update(ctx, func(pins map[string]desktopPin) bool {
@@ -132,6 +147,8 @@ const (
 // pin file that fails to read or validate is removed whole, since every pin
 // in it is refused anyway; an untrusted directory is never touched.
 func (p *DesktopPins) Reset(ctx context.Context, kind string) (ResetResult, error) {
+	p.fence.RLock()
+	defer p.fence.RUnlock()
 	result := ResetNone
 	discarded, err := p.updateOrDiscard(ctx, true, func(pins map[string]desktopPin) bool {
 		if _, held := pins[kind]; held {
@@ -144,6 +161,15 @@ func (p *DesktopPins) Reset(ctx context.Context, kind string) (ResetResult, erro
 		result = ResetDiscarded
 	}
 	return result, err
+}
+
+// servesEnrolment refuses a reset-only store and a retired one. The caller
+// holds fence as a reader.
+func (p *DesktopPins) servesEnrolment() error {
+	if p.enrolment == "" || p.retired {
+		return ErrStateOfAnotherEnrolment
+	}
+	return nil
 }
 
 // update runs change on the pins read under writeMu and .pins.lock and
@@ -169,6 +195,14 @@ func (p *DesktopPins) updateOrDiscard(ctx context.Context, discard bool, change 
 	defer release()
 	if p.afterLock != nil {
 		p.afterLock()
+	}
+	// Another process cannot hold this store's fence: the stamp, read
+	// under .pins.lock, keeps a write within the enrolment it belongs to.
+	if p.enrolment != "" {
+		stamp, err := security.ReadPrivateFile(filepath.Join(p.dir, enrolmentStampFile))
+		if err != nil || string(stamp) != p.enrolment {
+			return false, ErrStateOfAnotherEnrolment
+		}
 	}
 	pins, dirTrusted, err := p.read()
 	if p.afterRead != nil {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/identity"
+	"github.com/localport/agent/internal/session"
 )
 
 // custodyHome is home with an in-process custody over its store, as an
@@ -96,17 +97,53 @@ func TestRemoveIdentityDeletesTheDeviceState(t *testing.T) {
 	}
 }
 
-// A repeat enrolment of a ref replaces the credential and drops the state
-// (pins, locks) of the device it replaced.
-func TestEnrolInStoreDropsTheReplacedDeviceState(t *testing.T) {
+// A repeat enrolment of a ref replaces the credential with a new enrolment
+// value and deletes no state: a server may be serving the device from it.
+// The serving process's claim then resets the previous enrolment's pins and
+// keeps its sessions lock.
+func TestReenrolmentResetsTheStateAtTheNextClaim(t *testing.T) {
 	ref := deviceRef("factory.gw-01")
 	fakeEnrol(t, ref)
 	store := &identity.Store{Root: filepath.Join(t.TempDir(), "identity")}
 	home := testHome(t, store)
-	stateDir := stateWithPins(t, home, ref)
-	res, err := enrolInStore(home, enrolRequest{JoinToken: "lpj_x", APIURL: "https://127.0.0.1:1"})
-	if err != nil || res.Ref != ref {
+	// Store.Save draws each enrolment value (identity tests); these stand
+	// for two enrolments of ref.
+	first, second := testEnrolment, "BBBBBBBBBBBBBBBBBBBBBA"
+	dir, err := home.state.ClaimIdentityDir(context.Background(), ref, first, session.SessionsLockFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := session.LockSessions(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	pins := filepath.Join(dir, "desktop_pins.json")
+	if err := os.WriteFile(pins, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old, err := home.state.DesktopPins(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if res, err := enrolInStore(home, enrolRequest{JoinToken: "lpj_x", APIURL: "https://127.0.0.1:1"}); err != nil || res.Ref != ref {
 		t.Fatalf("enrolInStore = %+v, %v", res, err)
 	}
-	requireGone(t, stateDir)
+	if _, err := os.Stat(pins); err != nil {
+		t.Fatalf("re-enrolment deleted the served state: %v", err)
+	}
+	if _, err := home.state.ClaimIdentityDir(context.Background(), ref, second, session.SessionsLockFile); err != nil {
+		t.Fatal(err)
+	}
+	requireGone(t, pins)
+	if _, err := os.Stat(filepath.Join(dir, session.SessionsLockFile)); err != nil {
+		t.Fatalf("the reset removed the sessions lock: %v", err)
+	}
+	if _, _, err := old.Lookup("vnc", "127.0.0.1:5900"); !errors.Is(err, identity.ErrStateOfAnotherEnrolment) {
+		t.Fatalf("the previous enrolment's pin store after the reset = %v, want ErrStateOfAnotherEnrolment", err)
+	}
+	if _, err := old.Pin(context.Background(), "vnc", "127.0.0.1:5900", [32]byte{1}); !errors.Is(err, identity.ErrStateOfAnotherEnrolment) {
+		t.Fatalf("a Pin through the previous enrolment's store = %v, want ErrStateOfAnotherEnrolment", err)
+	}
 }

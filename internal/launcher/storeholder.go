@@ -59,6 +59,9 @@ type StoreHolder struct {
 	// onMaterialKeys, when set, runs after a material read took the key set
 	// and before it reads the device's standing; tests end a fetch there.
 	onMaterialKeys func()
+	// onRefresherStart, when set, runs on a key refresher's goroutine
+	// before its first material read and Run; tests hold the start there.
+	onRefresherStart func()
 	// instance names this holder in the key set fetches it numbers
 	// (identity.FetchID), drawn at random in NewStoreHolder.
 	instance uint64
@@ -922,8 +925,14 @@ func (h *StoreHolder) startRefresherLocked(ref identity.Ref, l *deviceLife) {
 			h.setStanding(func() { h.recordRemovalLocked(ref, e, false) })
 		},
 	}
+	// A RefreshKeys before Run reaches it reserves Run's first fetch
+	// (KeyRefresher.Start), so it never answers a fetch that does not run.
 	l.refresher = f
+	onStart := h.onRefresherStart
 	h.loops.Go(func() {
+		if onStart != nil {
+			onStart()
+		}
 		if _, err := l.device.Material(); err != nil {
 			h.log("launcher: key refresh of %s: %v", ref, err)
 		}

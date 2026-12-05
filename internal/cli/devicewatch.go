@@ -38,14 +38,17 @@ type deviceWatch struct {
 	done   sync.WaitGroup
 }
 
-// watchedDevice is one device the watch names: the material version last
-// seen and the removal last reported, by its code and serial.
+// watchedDevice is one device the watch names. version is the material last
+// seen, removal the last reported refusal (code/serial), and enrolment the
+// last one reported to onReplaced, starting with the device's own.
 type watchedDevice struct {
-	device    *identity.HeldDevice
-	sessions  bool
-	onRemoved func(*identity.RemovedError)
-	version   []byte
-	removal   string
+	device     *identity.HeldDevice
+	sessions   bool
+	onRemoved  func(*identity.RemovedError)
+	onReplaced func(enrolment string)
+	version    []byte
+	removal    string
+	enrolment  string
 }
 
 // startDeviceWatch runs the watch over link until close.
@@ -56,12 +59,14 @@ func startDeviceWatch(link deviceWatcher) *deviceWatch {
 	return w
 }
 
-// add names device in the watch; sessions says the run serves its sessions,
+// add names device in the watch; sessions means the run serves its sessions,
 // so the holder refreshes its key set. onRemoved receives each new removal
-// refusal the holder reports for it.
-func (w *deviceWatch) add(device *identity.HeldDevice, sessions bool, onRemoved func(*identity.RemovedError)) {
+// refusal. For a session device, onReplaced receives each enrolment its
+// material names other than the last one seen, starting from enrolment: the
+// device was enrolled again.
+func (w *deviceWatch) add(device *identity.HeldDevice, sessions bool, enrolment string, onRemoved func(*identity.RemovedError), onReplaced func(string)) {
 	w.mu.Lock()
-	w.devices[device.Ref()] = &watchedDevice{device: device, sessions: sessions, onRemoved: onRemoved}
+	w.devices[device.Ref()] = &watchedDevice{device: device, sessions: sessions, enrolment: enrolment, onRemoved: onRemoved, onReplaced: onReplaced}
 	w.mu.Unlock()
 	select {
 	case w.wake <- struct{}{}:
@@ -143,6 +148,7 @@ func (w *deviceWatch) apply(ch launcher.WatchedMaterial) {
 	w.mu.Lock()
 	d := w.devices[ref]
 	var report *identity.RemovedError
+	replaced := ""
 	if d != nil {
 		d.version = ch.Version
 		removal := ""
@@ -153,6 +159,9 @@ func (w *deviceWatch) apply(ch launcher.WatchedMaterial) {
 			}
 		}
 		d.removal = removal
+		if e := ch.Material.Current.Meta.Enrolment; d.sessions && e != d.enrolment {
+			d.enrolment, replaced = e, e
+		}
 	}
 	w.mu.Unlock()
 	if d == nil {
@@ -161,5 +170,8 @@ func (w *deviceWatch) apply(ch launcher.WatchedMaterial) {
 	d.device.Seen(ch.Material)
 	if report != nil && d.onRemoved != nil {
 		d.onRemoved(report)
+	}
+	if replaced != "" && d.onReplaced != nil {
+		d.onReplaced(replaced)
 	}
 }

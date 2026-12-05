@@ -8,24 +8,24 @@ import (
 	"github.com/localport/agent/internal/security"
 )
 
-const sessionsLockFile = ".sessions.lock"
+// SessionsLockFile is the lock file LockSessions creates in its directory.
+const SessionsLockFile = ".sessions.lock"
 
 // ErrSessionsLocked means another process serves this identity's sessions.
 var ErrSessionsLocked = errcode.New(errcode.SessionsLocked)
 
-// SessionsLock is the single-process guard for serving one device identity's
-// sessions: two processes serving them would each take recording slots and
-// spool entries for the same identity.
+// SessionsLock lets one process serve a device identity's sessions. Two would
+// each take recording slots and spool entries for the same identity.
 type SessionsLock struct {
 	release func()
 }
 
-// LockSessions takes .sessions.lock in dir, the identity's lock directory
-// (identity.Store.LockDir), until Close. It returns ErrSessionsLocked when another holder has it.
+// LockSessions holds the sessions lock in dir (identity.Store.LockDir) until
+// Close, or returns ErrSessionsLocked when another process holds it.
 func LockSessions(dir string) (*SessionsLock, error) {
-	f, err := security.OpenLockFile(filepath.Join(dir, sessionsLockFile))
+	f, err := security.OpenLockFile(filepath.Join(dir, SessionsLockFile))
 	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", sessionsLockFile, err)
+		return nil, fmt.Errorf("open %s: %w", SessionsLockFile, err)
 	}
 	held, err := security.TryLockFile(f)
 	if err != nil || !held {

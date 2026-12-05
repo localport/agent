@@ -52,6 +52,34 @@ func TestDeviceWatchReportsAPendingRemovalOnce(t *testing.T) {
 	}
 }
 
+// A new enrolment of a device that serves sessions reaches it once; the
+// enrolment it was built with, a renewal (same enrolment, another serial)
+// and a device without sessions report nothing.
+func TestDeviceWatchReportsANewEnrolmentOnce(t *testing.T) {
+	const built, next = "AAAAAAAAAAAAAAAAAAAAAA", "BBBBBBBBBBBBBBBBBBBBBA"
+	withSessions := identity.Ref{Team: "01kpq7x2abcd34", Kind: identity.KindDevice, Identity: "tun12345.gw-01"}
+	without := identity.Ref{Team: "01kpq7x2abcd34", Kind: identity.KindDevice, Identity: "tun12345.gw-02"}
+	var reports []string
+	report := func(e string) { reports = append(reports, e) }
+	w := &deviceWatch{devices: map[identity.Ref]*watchedDevice{
+		withSessions: {device: identity.NewHeldDevice(nil, withSessions), sessions: true, enrolment: built, onReplaced: report},
+		without:      {device: identity.NewHeldDevice(nil, without), enrolment: built, onReplaced: report},
+	}}
+	material := func(ref identity.Ref, serial, enrolment string) launcher.WatchedMaterial {
+		return launcher.WatchedMaterial{Device: ref.String(), Version: make([]byte, 32), Material: &identity.DeviceMaterial{
+			Current: identity.DeviceCert{Meta: identity.Meta{Serial: serial, Enrolment: enrolment}},
+		}}
+	}
+	w.apply(material(withSessions, "2a", built))
+	w.apply(material(withSessions, "2b", built))
+	w.apply(material(withSessions, "3a", next))
+	w.apply(material(withSessions, "3b", next))
+	w.apply(material(without, "3a", next))
+	if len(reports) != 1 || reports[0] != next {
+		t.Fatalf("enrolment reports = %q, want one of %q", reports, next)
+	}
+}
+
 // Once the last device leaves the watch, the loop sends one watch of no
 // device, which ends the holder's lifecycle for it, and then waits for the
 // next device instead of watching.
@@ -60,7 +88,7 @@ func TestDeviceWatchSendsAnEmptyWatchAfterTheLastDevice(t *testing.T) {
 	w := startDeviceWatch(rec)
 	defer func() { w.close(); w.wait() }()
 	ref := identity.Ref{Team: "01kpq7x2abcd34", Kind: identity.KindDevice, Identity: "tun12345.gw-01"}
-	w.add(identity.NewHeldDevice(nil, ref), false, nil)
+	w.add(identity.NewHeldDevice(nil, ref), false, "", nil, nil)
 	waitUntil(t, "a watch naming the device", func() bool {
 		calls := rec.snapshot()
 		return len(calls) > 0 && calls[len(calls)-1] == 1

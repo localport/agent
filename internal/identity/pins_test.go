@@ -36,8 +36,94 @@ func mustIdentityDir(t *testing.T, state *AgentState) string {
 	return dir
 }
 
+// A state directory with no enrolment stamp (a crash between a reset and
+// its stamp write, or a directory the set-pins child created) is reset by
+// the next claim, which keeps both lock files and writes the stamp last; a
+// claim for the stamped enrolment keeps the contents.
+func TestClaimResetsAnUnstampedDirectory(t *testing.T) {
+	state := testAgentState(t)
+	dir := mustIdentityDir(t, state)
+	for name, content := range map[string]string{desktopPinsFile: "{}", desktopPinsLockFile: "", ".sessions.lock": ""} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := state.ClaimIdentityDir(context.Background(), deviceRef, testEnrolment, ".sessions.lock"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, desktopPinsFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pins of no enrolment after the claim: %v, want removed", err)
+	}
+	for _, kept := range []string{desktopPinsLockFile, ".sessions.lock"} {
+		if _, err := os.Stat(filepath.Join(dir, kept)); err != nil {
+			t.Fatalf("%s after the reset: %v, want kept", kept, err)
+		}
+	}
+	mustPin(t, mustDesktopPins(t, state), "127.0.0.1:5900", "a")
+	other, err := NewAgentState(state.Root, state.base, state.follow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.ClaimIdentityDir(context.Background(), deviceRef, testEnrolment, ".sessions.lock"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, desktopPinsFile)); err != nil {
+		t.Fatalf("pins of the stamped enrolment after a claim for it: %v, want kept", err)
+	}
+}
+
+// A pin store of an enrolment that another process (another AgentState, not
+// fenced in this one) reset the directory away from refuses a Pin by the
+// stamp it reads under .pins.lock, and writes nothing.
+func TestPinOfAnotherProcessesEnrolmentIsRefusedByTheStamp(t *testing.T) {
+	state := testAgentState(t)
+	old := mustDesktopPins(t, state)
+	other, err := NewAgentState(state.Root, state.base, state.follow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const next = "BBBBBBBBBBBBBBBBBBBBBA"
+	if _, err := other.ClaimIdentityDir(context.Background(), deviceRef, next, ".sessions.lock"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Pin(context.Background(), "vnc", "127.0.0.1:5900", pinKey("a")); !errors.Is(err, ErrStateOfAnotherEnrolment) {
+		t.Fatalf("Pin of the previous enrolment after another process's reset = %v, want ErrStateOfAnotherEnrolment", err)
+	}
+	if _, err := os.Stat(filepath.Join(state.IdentityDir(deviceRef), desktopPinsFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the refused Pin wrote %s: %v", desktopPinsFile, err)
+	}
+}
+
+// A claim reads the stamp every time: a directory removed under a live pin
+// store of the same enrolment is stamped again, so the store pins again; an
+// enrolment that is not a valid value is refused with its own error.
+func TestClaimStampsADirectoryRemovedUnderTheLiveStore(t *testing.T) {
+	state := testAgentState(t)
+	pins := mustDesktopPins(t, state)
+	if err := os.RemoveAll(state.IdentityDir(deviceRef)); err != nil {
+		t.Fatal(err)
+	}
+	if mustDesktopPins(t, state) != pins {
+		t.Fatal("a claim for the same enrolment replaced the live store")
+	}
+	if got := mustPin(t, pins, "127.0.0.1:5900", "a"); got != PinNew {
+		t.Fatalf("Pin after the directory was recreated = %v, want PinNew", got)
+	}
+	if _, err := state.ClaimIdentityDir(context.Background(), deviceRef, "", ".sessions.lock"); !errors.Is(err, ErrInvalidEnrolment) {
+		t.Fatalf("claim for no enrolment = %v, want ErrInvalidEnrolment", err)
+	}
+}
+
+// testEnrolment is the enrolment the pin tests claim deviceRef's state for.
+const testEnrolment = "AAAAAAAAAAAAAAAAAAAAAA"
+
+// mustDesktopPins claims deviceRef's state directory in state for
+// testEnrolment, as a serving device does, and returns its pin store.
 func mustDesktopPins(t *testing.T, state *AgentState) *DesktopPins {
 	t.Helper()
+	if _, err := state.ClaimIdentityDir(context.Background(), deviceRef, testEnrolment, ".sessions.lock"); err != nil {
+		t.Fatal(err)
+	}
 	p, err := state.DesktopPins(deviceRef)
 	if err != nil {
 		t.Fatal(err)
@@ -134,6 +220,7 @@ func TestDesktopPinsRefuseARefThatIsNotADevice(t *testing.T) {
 func TestDesktopPinsRefuseACorruptFile(t *testing.T) {
 	state := testAgentState(t)
 	path := filepath.Join(mustIdentityDir(t, state), desktopPinsFile)
+	pins := mustDesktopPins(t, state)
 	for _, tc := range []struct {
 		content string
 		mode    os.FileMode
@@ -152,7 +239,6 @@ func TestDesktopPinsRefuseACorruptFile(t *testing.T) {
 		if err := os.Chmod(path, tc.mode); err != nil {
 			t.Fatal(err)
 		}
-		pins := mustDesktopPins(t, state)
 		if _, _, err := pins.Lookup("vnc", "127.0.0.1:5900"); !errors.Is(err, ErrDesktopPinsUnreadable) {
 			t.Fatalf("Lookup over %q %v = %v, want ErrDesktopPinsUnreadable", tc.content, tc.mode, err)
 		}
@@ -240,6 +326,7 @@ func TestConcurrentDesktopPins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mustDesktopPins(t, other)
 	for round := range 5 {
 		if _, err := mustDesktopPins(t, state).Reset(context.Background(), "vnc"); err != nil {
 			t.Fatal(err)
@@ -281,6 +368,7 @@ func TestConcurrentDesktopPins(t *testing.T) {
 // A pin waiting for another process's lock stops when its context ends.
 func TestDesktopPinWaitIsCancellable(t *testing.T) {
 	state := testAgentState(t)
+	pins := mustDesktopPins(t, state)
 	release, held, err := tryLockFile(filepath.Join(mustIdentityDir(t, state), desktopPinsLockFile), false)
 	if err != nil || !held {
 		t.Fatalf("hold the lock: %v, %v", held, err)
@@ -288,7 +376,7 @@ func TestDesktopPinWaitIsCancellable(t *testing.T) {
 	defer release()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := mustDesktopPins(t, state).Pin(ctx, "vnc", "127.0.0.1:5900", pinKey("a")); !errors.Is(err, context.Canceled) {
+	if _, err := pins.Pin(ctx, "vnc", "127.0.0.1:5900", pinKey("a")); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Pin with the lock held and ctx cancelled = %v, want context.Canceled", err)
 	}
 }
@@ -312,11 +400,11 @@ func TestAgentStateRemoveDeletesTheDesktopPins(t *testing.T) {
 	if err := state.Remove(deviceRef); err != nil {
 		t.Fatal(err)
 	}
-	if mustDesktopPins(t, state) == pins {
-		t.Fatal("Remove kept the instance")
-	}
 	if _, err := os.Lstat(state.IdentityDir(deviceRef)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("identity state directory after Remove: %v", err)
+	}
+	if mustDesktopPins(t, state) == pins {
+		t.Fatal("Remove kept the instance")
 	}
 	for _, kept := range []string{otherDir, spool} {
 		if _, err := os.Lstat(kept); err != nil {

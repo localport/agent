@@ -70,12 +70,16 @@ type servedDevice struct {
 	watch          *deviceWatch
 	servesSessions bool
 	onRemoved      func(*identity.RemovedError)
+	// enrolment is the credential's enrolment (identity.Meta.Enrolment) the
+	// device was built with; onReplaced receives another one the watch sees.
+	enrolment  string
+	onReplaced func(enrolment string)
 }
 
 // start adds the device to the run's watch.
 func (s *servedDevice) start() {
 	if s.watch != nil && s.device != nil {
-		s.watch.add(s.device, s.servesSessions, s.onRemoved)
+		s.watch.add(s.device, s.servesSessions, s.enrolment, s.onRemoved, s.onReplaced)
 	}
 }
 
@@ -126,14 +130,16 @@ type deviceRunner struct {
 	endWake chan struct{}
 }
 
-// deviceEnd is a device tunnel's end, a removal refusal from its renewal or
-// key refresh loop (tunnel nil), or the retry of retry, a removed or
-// launcher-waiting device.
+// deviceEnd is an event for the owner goroutine: a tunnel's end, a removal
+// refusal from renewal or key refresh (tunnel nil), a due retry of a removed
+// or launcher-waiting device (retry), or a re-enrolled credential (replaced).
 type deviceEnd struct {
 	identifier string
 	tunnel     *tunnel.Tunnel
 	err        error
 	retry      *servedDevice
+	replaced   *servedDevice
+	enrolment  string
 }
 
 // build returns the runtime spec of d and records its served state. A device
@@ -165,9 +171,13 @@ func (r *deviceRunner) build(d config.LocalDevice, waits int) (spec config.Devic
 		spec.FullDiskAccess = r.fda
 	}
 	served := &servedDevice{local: d, device: device, watch: r.home.custody.watch,
+		enrolment: startedEnrolment(device),
 		onRemoved: func(err *identity.RemovedError) {
 			r.queueEnd(deviceEnd{identifier: d.Identity.Identity, err: err})
 		}}
+	served.onReplaced = func(enrolment string) {
+		r.queueEnd(deviceEnd{identifier: d.Identity.Identity, replaced: served, enrolment: enrolment})
+	}
 	state, err := deviceSessions(r.home, device, &spec, r.uploads, r.notices, r.logEvent)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  device %s: sessions disabled: %v\n", d.Identity, err)
@@ -327,19 +337,24 @@ func (r *deviceRunner) handleEnds(a *agent.Agent) {
 	}
 }
 
-// handleEnd ends a device refused for good, or runs the registration retry
-// of a removed one. An end stops and awaits the device's tunnel, cancels and
-// awaits its loops and releases its sessions lock; then a removal refusal
-// (SE018, SE041) marks the device removed and schedules its registration
-// retry on the hibernation backoff, and any other refusal parks it. Nothing
-// is deleted: the credential and the sealed recordings stay. An end of a
-// tunnel a reload already replaced or of a device already ended, and a retry
-// of a device other than that removed entry, do nothing.
+// handleEnd handles one queued event. A retry or replaced event rebuilds the
+// device. An end stops the device's tunnel and loops and releases its sessions
+// lock; a removal refusal (SE018, SE041) then marks it removed and schedules a
+// registration retry on the hibernation backoff, and any other refusal parks
+// it. The credential and sealed recordings stay. A stale event, for a tunnel a
+// reload replaced or a device ended or rebuilt since, does nothing.
 func (r *deviceRunner) handleEnd(a *agent.Agent, ev deviceEnd) {
 	ref, s := r.servedByIdentifier(ev.identifier)
 	if ev.retry != nil {
 		if s == ev.retry && (s.removed || s.launcherWait) {
 			r.retryEntry(a, ref, s)
+		}
+		return
+	}
+	if ev.replaced != nil {
+		// A reload or retry since then built the device on the new credential.
+		if s == ev.replaced && s.enrolment != ev.enrolment && !s.paused {
+			r.replaceEntry(a, ref, s)
 		}
 		return
 	}
@@ -375,6 +390,27 @@ func (r *deviceRunner) handleEnd(a *agent.Agent, ev deviceEnd) {
 		retry := time.Now().Add(delay).UTC()
 		r.board.Set(status.Device{Identity: ref.Identity, State: status.StateRemoved, Code: code, Since: time.Now().UTC(), NextRetry: &retry})
 	}
+}
+
+// replaceEntry restarts device s on its re-enrolled credential, whatever its
+// state: its sessions end with config_changed within reloadSessionWait, its
+// tunnel stops and it is built again. The build claims its state directory for
+// the new enrolment, which resets the old enrolment's pins.
+func (r *deviceRunner) replaceEntry(a *agent.Agent, ref identity.Ref, s *servedDevice) {
+	r.logEvent(fmt.Sprintf("device %s: enrolled again; restarting it on its new credential", ref))
+	if s.sessions != nil {
+		ctx, cancel := context.WithTimeout(r.parent, reloadSessionWait)
+		if err := endSessionsForReload(s.sessions, ctx); err != nil {
+			r.logEvent(fmt.Sprintf("device %s: its sessions did not end in time: %v", ref, err))
+		}
+		cancel()
+	}
+	if t := deviceTunnel(a.Tunnels(), ref.Identity); t != nil {
+		_, _ = a.Apply([]*tunnel.Tunnel{t}, nil)
+	}
+	// The new credential starts with no removal history.
+	s.removed, s.parked, s.launcherWait, s.removals, s.launcherWaits = false, false, false, 0, 0
+	r.retryEntry(a, ref, s)
 }
 
 // retryEntry builds removed or launcher-waiting device s again and starts it,

@@ -67,8 +67,11 @@ type KeyRefresher struct {
 	fetches sync.WaitGroup
 
 	// mu guards the fields below and every decision on them.
-	mu          sync.Mutex
-	running     bool
+	mu      sync.Mutex
+	running bool
+	// ran is set when Run starts and never cleared: a fetch asked for before
+	// Run is reserved for it; one asked for after Run returned is refused.
+	ran         bool
 	runCtx      context.Context
 	inflight    *keyFetch
 	lastAttempt time.Time // start of the latest fetch
@@ -82,11 +85,13 @@ type KeyRefresher struct {
 }
 
 // keyFetch is one fetch that RefreshNow callers share, numbered when it
-// starts. err is written before done closes and read only after.
+// starts or, before Run, when it is reserved; launched is set when its
+// goroutine starts. err is written before done closes and read only after.
 type keyFetch struct {
-	number uint64
-	done   chan struct{}
-	err    error
+	number   uint64
+	launched bool
+	done     chan struct{}
+	err      error
 }
 
 // keyClock is the time source of a KeyRefresher. NewTimer returns the timer's
@@ -134,12 +139,16 @@ func (r *KeyRefresher) Run(ctx context.Context) {
 	keys := r.Device.Keys()
 	r.mu.Lock()
 	r.changed = make(chan struct{}, 1)
-	r.running = true
+	r.running, r.ran = true, true
 	r.runCtx = ctx
 	r.nextDue = r.now()
 	// A hint given before Run started asks for the first fetch at once.
 	if !keys.Empty() && !r.hinted {
 		r.nextDue = r.nextDue.Add(refreshWait())
+	}
+	// A fetch Start or RefreshNow reserved before Run is its first.
+	if f := r.inflight; f != nil && !f.launched {
+		r.launchLocked(ctx, f)
 	}
 	r.mu.Unlock()
 	defer r.stop()
@@ -155,7 +164,7 @@ func (r *KeyRefresher) Run(ctx context.Context) {
 		busy := r.inflight != nil
 		wait := r.nextDue.Sub(r.now())
 		if !busy && wait <= 0 {
-			r.startLocked(ctx)
+			r.startLocked()
 			busy = true
 		}
 		r.mu.Unlock()
@@ -190,11 +199,12 @@ func (r *KeyRefresher) stop() {
 // callers share one fetch. Within keyRefreshFloor of the latest fetch start it
 // does not fetch and returns the latest finished fetch's result: nil if it
 // stored a set, else its error. ctx bounds only this caller's wait; the fetch
-// continues under Run's context and its result is stored either way. It
-// returns ErrKeyRefresherStopped while Run is not running.
+// continues under Run's context and its result is stored either way. Before
+// Run starts it reserves Run's first fetch and waits for it; after Run
+// returned it returns ErrKeyRefresherStopped.
 func (r *KeyRefresher) RefreshNow(ctx context.Context) error {
 	r.mu.Lock()
-	if !r.running {
+	if r.stoppedLocked() {
 		r.mu.Unlock()
 		return ErrKeyRefresherStopped
 	}
@@ -206,7 +216,7 @@ func (r *KeyRefresher) RefreshNow(ctx context.Context) error {
 		return err
 	}
 	if f == nil {
-		f = r.startLocked(r.runCtx)
+		f = r.startLocked()
 	}
 	r.mu.Unlock()
 	r.notifyDecided()
@@ -268,11 +278,12 @@ func (r *KeyRefresher) Fetching() bool {
 // Start starts or joins a fetch, as RefreshNow does, without waiting for it,
 // and returns the fetch's number. When keyRefreshFloor holds the fetch back
 // it returns the number of the latest fetch, which has ended, or 0 when no
-// fetch ran. It returns ErrKeyRefresherStopped while Run is not running.
+// fetch ran. Before Run starts it reserves Run's first fetch and returns its
+// number; after Run returned it returns ErrKeyRefresherStopped.
 func (r *KeyRefresher) Start() (fetch uint64, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.running {
+	if r.stoppedLocked() {
 		return 0, ErrKeyRefresherStopped
 	}
 	if r.inflight != nil {
@@ -281,8 +292,11 @@ func (r *KeyRefresher) Start() (fetch uint64, err error) {
 	if !r.lastAttempt.IsZero() && r.now().Sub(r.lastAttempt) < keyRefreshFloor {
 		return r.lastFetch, nil
 	}
-	return r.startLocked(r.runCtx).number, nil
+	return r.startLocked().number, nil
 }
+
+// stoppedLocked reports whether Run returned. The caller holds mu.
+func (r *KeyRefresher) stoppedLocked() bool { return r.ran && !r.running }
 
 func (r *KeyRefresher) notifyDecided() {
 	if r.decided != nil {
@@ -290,9 +304,10 @@ func (r *KeyRefresher) notifyDecided() {
 	}
 }
 
-// startLocked numbers and starts a fetch under ctx. The caller holds mu, has
-// seen no fetch in flight and has checked that Run is running.
-func (r *KeyRefresher) startLocked(ctx context.Context) *keyFetch {
+// startLocked numbers a fetch and starts it under Run's context, or, before
+// Run starts, reserves it for Run (launchLocked). The caller holds mu, has
+// seen no fetch in flight and has checked that Run has not returned.
+func (r *KeyRefresher) startLocked() *keyFetch {
 	if r.NextFetch != nil {
 		r.lastFetch = r.NextFetch()
 	} else {
@@ -303,6 +318,15 @@ func (r *KeyRefresher) startLocked(ctx context.Context) *keyFetch {
 	r.hinted = false
 	r.lastAttempt = r.now()
 	r.notifyFetchingLocked(true, f.number)
+	if r.running {
+		r.launchLocked(r.runCtx, f)
+	}
+	return f
+}
+
+// launchLocked runs f under ctx on a goroutine Run joins. The caller holds mu.
+func (r *KeyRefresher) launchLocked(ctx context.Context, f *keyFetch) {
+	f.launched = true
 	r.fetches.Add(1)
 	go func() {
 		defer r.fetches.Done()
@@ -329,7 +353,6 @@ func (r *KeyRefresher) startLocked(ctx context.Context) *keyFetch {
 			}
 		}
 	}()
-	return f
 }
 
 // finishLocked records a fetch's result, sets the next due time and returns

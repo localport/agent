@@ -604,6 +604,39 @@ func renewedDevice(t *testing.T) (store *Store, old, next *Material) {
 	return store, old, next
 }
 
+// Each Save of a device credential draws the enrolment value; the pending
+// renewal and Promote keep it, and a device's meta.json requires it.
+func TestEnrolmentIsDrawnAtEnrolmentAndKeptByRenewal(t *testing.T) {
+	store, old, next := renewedDevice(t)
+	if !ValidEnrolment(old.Meta.Enrolment) {
+		t.Fatalf("enrolled device's enrolment %q, want a drawn value", old.Meta.Enrolment)
+	}
+	if next.Meta.Enrolment != old.Meta.Enrolment {
+		t.Fatalf("renewal's enrolment %q, want the current %q", next.Meta.Enrolment, old.Meta.Enrolment)
+	}
+	if pending, err := store.LoadPending(deviceRef); err != nil || pending.Meta.Enrolment != old.Meta.Enrolment {
+		t.Fatalf("pending enrolment = %v, %v; want %q", pending, err, old.Meta.Enrolment)
+	}
+	if err := store.Promote(deviceRef, next.Meta.Serial); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := store.Load(deviceRef)
+	if err != nil || cur.Meta.Enrolment != old.Meta.Enrolment {
+		t.Fatalf("promoted enrolment = %v, %v; want %q", cur, err, old.Meta.Enrolment)
+	}
+
+	again, _ := savedDevice(t, newTestCA(t), time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))
+	if other, err := again.Load(deviceRef); err != nil || other.Meta.Enrolment == old.Meta.Enrolment {
+		t.Fatalf("another enrolment's value = %v, %v; want a fresh one", other, err)
+	}
+
+	missing := cur.Meta
+	missing.Enrolment = ""
+	if err := missing.validate(); err == nil {
+		t.Fatal("a device meta.json without an enrolment validated")
+	}
+}
+
 // A crash between Promote's meta.json write and its pending.json removal
 // leaves the superseded pair behind. Promoting again finishes the cleanup.
 func TestPromoteAgainCleansUpAfterAnInterruptedPromote(t *testing.T) {

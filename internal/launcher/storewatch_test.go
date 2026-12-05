@@ -253,6 +253,38 @@ func TestRefreshKeysEndsInTheWatchedMaterial(t *testing.T) {
 	}
 }
 
+// A RefreshKeys between the key refresher's start and its Run reserves Run's
+// first fetch: the FetchID it answers is the fetch that then runs and ends,
+// never the zero ID of a fetch that never runs.
+func TestRefreshKeysBeforeTheRefresherRunsIsItsFirstFetch(t *testing.T) {
+	h, ref, api := renewingHolder(t)
+	held := make(chan struct{})
+	release := make(chan struct{})
+	h.onRefresherStart = func() {
+		close(held)
+		<-release
+	}
+	owner := new(int)
+	watchUntil(t, h, owner, ref, true, func(*identity.DeviceMaterial) bool { return true })
+	<-held
+	fetch, err := h.RefreshKeys(ref)
+	if err != nil || fetch.Number == 0 {
+		close(release)
+		t.Fatalf("RefreshKeys before Run = %+v, %v; want a fetch", fetch, err)
+	}
+	if api.fetches.Load() != 0 {
+		close(release)
+		t.Fatalf("fetches before Run = %d, want 0", api.fetches.Load())
+	}
+	close(release)
+	m := watchUntil(t, h, owner, ref, true, func(m *identity.DeviceMaterial) bool {
+		return m.Fetched != nil && m.Fetched.Number >= fetch.Number
+	})
+	if *m.Fetched != fetch || api.fetches.Load() < 1 {
+		t.Fatalf("Fetched = %+v after %d fetches, want the reserved %+v", *m.Fetched, api.fetches.Load(), fetch)
+	}
+}
+
 // startedFetch waits for ref's key refresher to run and returns the fetch
 // RefreshKeys started. Until then RefreshKeys answers the last ended fetch, so
 // after names that number and only a higher one is returned.

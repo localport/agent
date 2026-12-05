@@ -48,8 +48,10 @@ type issuedMaterial struct {
 	RenewAfter string
 	// TeamName is cosmetic and may be empty; see Meta.TeamName.
 	TeamName string
-	// Device is set for a device credential only.
-	Device *DeviceInfo
+	// Device and Enrolment are set for a device credential only. Store.Save
+	// assigns Enrolment, and every renewal keeps it.
+	Device    *DeviceInfo
+	Enrolment string
 }
 
 // RedeemSetupToken exchanges a single-use setup token for a consumer
@@ -163,14 +165,13 @@ func (c *Client) Renew(ctx context.Context, cur *Material) (*Material, error) {
 		return nil, err
 	}
 
-	// Proof is Sign(oldKey, SHA256(csrDER || minuteBucket || serial)). The
-	// minute bucket limits replay without a nonce store. The serial binds the
-	// proof to one certificate.
+	// The proof's minute bucket limits replay without a nonce store; the
+	// serial binds it to one certificate.
 	serial := leaf.SerialNumber.Text(16)
 	const path = "/v1/mtls/certs/renew"
 
-	// Sign per attempt, since a retry can cross a minute boundary; the key
-	// stays, and the signature is not part of what it identifies.
+	// Sign per attempt: a retry can cross a minute boundary. The idempotency
+	// key stays, as it identifies the request without its signature.
 	var resp renewResponse
 	key := newIdempotencyKey()
 	if err := retry(ctx, DefaultRetryBudget, nil, func() error {
@@ -227,6 +228,7 @@ func renewed(apiURL string, cur Meta, key Key, resp renewResponse) (*Material, e
 		RenewAfter: resp.RenewAfter,
 		TeamName:   teamName,
 		Device:     device,
+		Enrolment:  cur.Enrolment,
 	})
 	if err != nil {
 		return nil, err
@@ -288,6 +290,8 @@ func assemble(apiURL string, key Key, in issuedMaterial) (*Material, error) {
 		Serial:   leaf.SerialNumber.Text(16),
 		NotAfter: leaf.NotAfter.UTC(),
 		Device:   in.Device,
+
+		Enrolment: in.Enrolment,
 	}
 	// No renew_after means the certificate does not renew. It is stored only
 	// for a source that renews.

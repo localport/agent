@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/localport/agent/internal/errcode"
@@ -34,9 +36,25 @@ type AgentState struct {
 	base   string
 	follow bool
 
-	mu   sync.Mutex
+	mu sync.Mutex
+	// pins holds each directory's live pin store, for the enrolment
+	// ClaimIdentityDir last claimed; dirs fences each directory's reset
+	// (writer) against this process's pin reads and writes (readers).
 	pins map[string]*DesktopPins
+	dirs map[string]*sync.RWMutex
 }
+
+// enrolmentStampFile names, in a device's state directory, the enrolment
+// (Meta.Enrolment) the directory's contents belong to.
+const enrolmentStampFile = "enrolment"
+
+// ErrStateOfAnotherEnrolment refuses pin reads and writes through a store
+// whose device was enrolled again, which reset its state directory.
+var ErrStateOfAnotherEnrolment = errcode.New(errcode.DesktopPinsUnreadable).With(nil, "the device was enrolled again; its desktop pins were reset")
+
+// ErrInvalidEnrolment refuses a state directory claim for a credential
+// without a valid Meta.Enrolment.
+var ErrInvalidEnrolment = errStateUnusable.With(nil, "the device credential names no valid enrolment")
 
 // NewAgentState returns the state directory root, walked as a private
 // directory from base (followed as a symlink only when follow is set).
@@ -94,25 +112,124 @@ func (a *AgentState) Spool() (base, dir string, follow bool) {
 	return a.base, filepath.Join(a.Root, spoolDirName), a.follow
 }
 
-// DesktopPins returns the device identity's pin store, the same instance on
-// every call to this AgentState. A ref that is not a valid device identity
-// returns ErrNotDeviceIdentity.
+// DesktopPins returns the pin store of the enrolment ClaimIdentityDir last
+// claimed ref's directory for, the same instance until another enrolment
+// claims it. It returns ErrNotDeviceIdentity for an invalid device ref and
+// ErrStateOfAnotherEnrolment for an unclaimed directory.
 func (a *AgentState) DesktopPins(ref Ref) (*DesktopPins, error) {
 	if ref.Kind != KindDevice || !ref.valid() {
 		return nil, fmt.Errorf("%w: %s", ErrNotDeviceIdentity, security.SanitizeDisplay(ref.String()))
 	}
-	dir := a.IdentityDir(ref)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if p, ok := a.pins[dir]; ok {
+	if p, ok := a.pins[a.IdentityDir(ref)]; ok {
 		return p, nil
+	}
+	return nil, ErrStateOfAnotherEnrolment
+}
+
+// ResetPins returns a reset-only store of ref for the set-pins child, which
+// belongs to no enrolment. An invalid device ref gets ErrNotDeviceIdentity.
+func (a *AgentState) ResetPins(ref Ref) (*DesktopPins, error) {
+	if ref.Kind != KindDevice || !ref.valid() {
+		return nil, fmt.Errorf("%w: %s", ErrNotDeviceIdentity, security.SanitizeDisplay(ref.String()))
+	}
+	dir := a.IdentityDir(ref)
+	return &DesktopPins{state: a, ref: ref, dir: dir, fence: a.dirFence(dir)}, nil
+}
+
+// dirFence is dir's reset fence, created on first use.
+func (a *AgentState) dirFence(dir string) *sync.RWMutex {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.dirs == nil {
+		a.dirs = make(map[string]*sync.RWMutex)
+	}
+	f, ok := a.dirs[dir]
+	if !ok {
+		f = new(sync.RWMutex)
+		a.dirs[dir] = f
+	}
+	return f
+}
+
+// ClaimIdentityDir readies ref's state directory for enrolment
+// (Meta.Enrolment) and returns its path. The caller holds the device's
+// sessions lock, whose file name is keep. A directory stamped for another
+// enrolment, or not stamped, is emptied under its fence and .pins.lock (all
+// but .pins.lock and keep) and then stamped, so a crash before the stamp
+// makes the next claim reset again. Pin stores of other enrolments are
+// retired. An invalid enrolment returns ErrInvalidEnrolment.
+func (a *AgentState) ClaimIdentityDir(ctx context.Context, ref Ref, enrolment, keep string) (string, error) {
+	if ref.Kind != KindDevice || !ref.valid() {
+		return "", fmt.Errorf("%w: %s", ErrNotDeviceIdentity, security.SanitizeDisplay(ref.String()))
+	}
+	if !ValidEnrolment(enrolment) {
+		return "", ErrInvalidEnrolment.With(nil, security.SanitizeDisplay(ref.String()))
+	}
+	dir, err := a.EnsureIdentityDir(ref)
+	if err != nil {
+		return "", err
+	}
+	fence := a.dirFence(dir)
+	fence.Lock()
+	defer fence.Unlock()
+	a.mu.Lock()
+	live := a.pins[dir]
+	a.mu.Unlock()
+	release, err := waitLockFile(ctx, filepath.Join(dir, desktopPinsLockFile), false, pinsLockWait, ErrDesktopPinsBusy, nil)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	stamp, err := security.ReadPrivateFile(filepath.Join(dir, enrolmentStampFile))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", errStateUnusable.With(err, "read the enrolment of "+dir)
+	}
+	if string(stamp) != enrolment {
+		if err := a.resetIdentityDir(dir, desktopPinsLockFile, keep); err != nil {
+			return "", err
+		}
+		if err := security.WritePrivateFileAtomic(filepath.Join(dir, enrolmentStampFile), []byte(enrolment)); err != nil {
+			return "", errStateUnusable.With(err, "write the enrolment of "+dir)
+		}
+	}
+	if live != nil && live.enrolment == enrolment {
+		return dir, nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if live != nil {
+		live.retired = true
 	}
 	if a.pins == nil {
 		a.pins = make(map[string]*DesktopPins)
 	}
-	p := &DesktopPins{state: a, ref: ref, dir: dir}
-	a.pins[dir] = p
-	return p, nil
+	a.pins[dir] = &DesktopPins{state: a, ref: ref, dir: dir, enrolment: enrolment, fence: fence}
+	return dir, nil
+}
+
+// resetIdentityDir removes every entry of dir but the named ones, without
+// following a link.
+func (a *AgentState) resetIdentityDir(dir string, keep ...string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return errStateUnusable.With(err, "open "+dir)
+	}
+	defer root.Close()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return errStateUnusable.With(err, "read "+dir)
+	}
+	for _, e := range entries {
+		if slices.Contains(keep, e.Name()) {
+			continue
+		}
+		if err := root.RemoveAll(e.Name()); err != nil {
+			return errStateUnusable.With(err, "remove "+filepath.Join(dir, e.Name()))
+		}
+	}
+	return nil
 }
 
 // Remove deletes ref's state directory; a missing one is not an error. Root

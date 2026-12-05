@@ -481,6 +481,45 @@ func TestKeyRefresherHintBeforeRunFetchesAtOnce(t *testing.T) {
 	}
 }
 
+// Start before Run (the holder's RefreshKeys can call it in that gap) returns
+// the number of the fetch Run starts first, not a refusal.
+func TestKeyRefresherStartBeforeRunIsItsFirstFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		failing := identity.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return nil, errors.New("fetch refused by the test")
+		})
+		f := newRefresherFixture(t, &identity.Client{BaseURL: "https://control.invalid", HTTP: &http.Client{Transport: failing}}, identity.Tk1)
+		ended := make(chan uint64, 4)
+		f.r.OnFetching = func(fetching bool, fetch uint64) {
+			if !fetching {
+				ended <- fetch
+			}
+		}
+		n, err := f.r.Start()
+		if err != nil || n == 0 {
+			t.Fatalf("Start before Run = %d, %v, want a fetch number", n, err)
+		}
+		waited := make(chan error, 1)
+		go func() { waited <- f.r.RefreshNow(context.Background()) }()
+		synctest.Wait()
+		if calls.Load() != 0 {
+			t.Fatalf("fetches before Run = %d, want 0", calls.Load())
+		}
+		f.run(t)
+		if got := <-ended; got != n {
+			t.Fatalf("first fetch ended = %d, want the reserved %d", got, n)
+		}
+		if err := <-waited; err == nil {
+			t.Fatal("a RefreshNow before Run did not wait for the reserved fetch's failure")
+		}
+		if calls.Load() == 0 {
+			t.Fatal("Run did not start the reserved fetch")
+		}
+	})
+}
+
 // Run does not return on cancel until its fetch ends. The transport ignores the
 // request's context, so the fetch outlives the cancel until released.
 func TestKeyRefresherRunJoinsItsFetchOnCancel(t *testing.T) {

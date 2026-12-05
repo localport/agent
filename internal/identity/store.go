@@ -8,8 +8,10 @@ package identity
 import (
 	"context"
 	"crypto"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -105,6 +107,12 @@ type Meta struct {
 	// Device is set for a device credential only: what enrolment reported
 	// besides the certificate.
 	Device *DeviceInfo `json:"device,omitempty"`
+
+	// Enrolment is set for a device credential only: a random value drawn
+	// at enrolment and kept by every renewal, so the agent tells a
+	// re-enrolment of the device (another value) from a renewal (the same
+	// value) and resets the device's state directory on the first.
+	Enrolment string `json:"enrolment,omitempty"`
 
 	// RenewedFrom is set in pending.json only: the serial of the current
 	// credential the renewal started from. A pending credential whose parent
@@ -633,21 +641,16 @@ func (s *Store) trusted(dir string) error {
 	return err
 }
 
-// Save writes a credential and returns its Ref. The path and the identity
-// fields of Meta both come from the certificate.
-//
-// The certificate and key are written first under serial-named files. Writing
-// meta.json commits them, so a crash cannot pair a new key with the old
-// certificate.
-//
-// Save replaces the whole credential: a pending device renewal is discarded,
-// since a new enrolment revokes every earlier certificate of the device.
-// It stores the certificate only; m.DeviceKeys is the caller's to pass to
-// TicketKeys.Replace. It waits up to saveLockWait for a renewal in flight to
-// finish, then returns ErrRenewalInProgress; it returns ctx.Err() when ctx
-// ends first.
+// Save writes a credential and returns its Ref; the path and Meta's identity
+// fields come from the certificate. The certificate and key go to
+// serial-named files first and meta.json commits them, so a crash cannot pair
+// a new key with the old certificate. Save replaces the whole credential,
+// dropping a pending device renewal, since a new enrolment revokes every
+// earlier certificate of the device. m.DeviceKeys is the caller's to pass to
+// TicketKeys.Replace. It waits up to saveLockWait for a renewal in flight,
+// then returns ErrRenewalInProgress, or ctx.Err() when ctx ends first.
 func (s *Store) Save(ctx context.Context, m Material) (Ref, error) {
-	ref, err := completeMeta(&m)
+	ref, err := completeMeta(&m, true)
 	if err != nil {
 		return Ref{}, err
 	}
@@ -707,7 +710,7 @@ func (s *Store) commitCurrent(dir string, m *Material) (err error) {
 // prepare completes m.Meta from the certificate and creates the credential
 // directory. It writes no credential file. The caller holds the renewal lock.
 func (s *Store) prepare(m *Material) (Ref, string, error) {
-	ref, err := completeMeta(m)
+	ref, err := completeMeta(m, false)
 	if err != nil {
 		return Ref{}, "", err
 	}
@@ -716,7 +719,9 @@ func (s *Store) prepare(m *Material) (Ref, string, error) {
 }
 
 // completeMeta completes m.Meta from the certificate and returns its Ref.
-func completeMeta(m *Material) (Ref, error) {
+// With enrol (Save: a device credential saved whole is an enrolment) it
+// draws a device's enrolment value; a renewal keeps the one it carries.
+func completeMeta(m *Material, enrol bool) (Ref, error) {
 	leaf, err := leafOf(m.CertPEM)
 	if err != nil {
 		return Ref{}, err
@@ -735,6 +740,9 @@ func completeMeta(m *Material) (Ref, error) {
 	m.Meta.NotAfter = leaf.NotAfter.UTC()
 	m.Meta.Key = m.Key.Ref()
 	m.Meta.UpdatedAt = time.Now().UTC()
+	if enrol && ref.Kind == KindDevice {
+		m.Meta.Enrolment = NewEnrolment()
+	}
 
 	// The serial is a path component. Text(16) is hex and always valid.
 	if !validPathComponent(m.Meta.Serial) {
@@ -898,8 +906,30 @@ func (m Meta) validate() error {
 		return fmt.Errorf("identity metadata names an unusable key file %q", m.Key.File)
 	case m.Device != nil && m.Kind != KindDevice:
 		return fmt.Errorf("identity metadata for a %s credential carries device details", m.Kind)
+	case m.Kind == KindDevice && !ValidEnrolment(m.Enrolment):
+		return errors.New("device identity metadata names no valid enrolment")
+	case m.Kind != KindDevice && m.Enrolment != "":
+		return fmt.Errorf("identity metadata for a %s credential names an enrolment", m.Kind)
 	}
 	return nil
+}
+
+// enrolmentBytes is the size of an enrolment value before encoding.
+const enrolmentBytes = 16
+
+// NewEnrolment returns enrolmentBytes random bytes in unpadded base64url.
+func NewEnrolment() string {
+	b := make([]byte, enrolmentBytes)
+	// crypto/rand.Read never returns an error; it crashes the program
+	// when the system's randomness fails.
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// ValidEnrolment reports whether s has the form NewEnrolment returns.
+func ValidEnrolment(s string) bool {
+	b, err := base64.RawURLEncoding.DecodeString(s)
+	return err == nil && len(b) == enrolmentBytes
 }
 
 func refFromMeta(m Meta) (Ref, error) {

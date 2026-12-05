@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -188,6 +189,63 @@ func TestRemovedDeviceKeepsItsCredentialAndRetries(t *testing.T) {
 	h.runner.queueEnd(deviceEnd{identifier: h.ref.Identity, tunnel: again,
 		err: &tunnel.RegistrationError{Code: identity.CodeDeviceCertRevoked, Serial: "07"}})
 	removedAfter(t, retries, 1)
+}
+
+// A device the watch sees enrolled again (another enrolment value) is ended
+// and built again on its new credential, removed before or not; the build
+// resets its state directory, so the previous enrolment's pins are gone. A
+// report of the enrolment the device already serves restarts nothing.
+func TestReenrolledDeviceRestartsOnAResetState(t *testing.T) {
+	for _, removedFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("removed first %v", removedFirst), func(t *testing.T) {
+			d := config.LocalDevice{Identity: testDeviceRef(), Enable: []config.Capability{config.CapabilityDesktop}, RDP: "127.0.0.1:3389"}
+			h := serveOneDevice(t, d, true)
+			tn := h.tunnel(t)
+			// Read before any end is queued: the owner goroutine is idle.
+			s := h.runner.served[h.ref]
+			if !s.servesSessions || s.enrolment != testEnrolment {
+				t.Fatalf("served device serves sessions %v with enrolment %q, want true and %q", s.servesSessions, s.enrolment, testEnrolment)
+			}
+			pins := filepath.Join(h.home.state.IdentityDir(h.ref), "desktop_pins.json")
+			if err := os.WriteFile(pins, []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if removedFirst {
+				retries := h.captureRetries()
+				h.runner.queueEnd(deviceEnd{identifier: h.ref.Identity, tunnel: tn,
+					err: &tunnel.RegistrationError{Code: identity.CodeDeviceCertRevoked, Serial: "07"}})
+				removedAfter(t, retries, 0)
+			}
+			const next = "BBBBBBBBBBBBBBBBBBBBBA"
+			metaPath := filepath.Join(h.store.Dir(h.ref), "meta.json")
+			raw, err := os.ReadFile(metaPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(metaPath, bytes.ReplaceAll(raw, []byte(testEnrolment), []byte(next)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			s.onReplaced(next)
+			again := h.tunnel(t)
+			for deadline := time.Now().Add(5 * time.Second); again == tn; again = h.tunnel(t) {
+				if time.Now().After(deadline) {
+					t.Fatal("the re-enrolled device was not restarted")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			requireGone(t, pins)
+			stamp, err := os.ReadFile(filepath.Join(h.home.state.IdentityDir(h.ref), "enrolment"))
+			if err != nil || string(stamp) != next {
+				t.Fatalf("state stamp = %q, %v; want %q", stamp, err, next)
+			}
+			// The stale report of the replaced device restarts nothing.
+			s.onReplaced(next)
+			h.alive(t)
+			if now := h.tunnel(t); now != again {
+				t.Fatal("a report for the replaced device restarted the new one")
+			}
+		})
+	}
 }
 
 // A removal the renewer or key refresher reports (no tunnel in the end) also

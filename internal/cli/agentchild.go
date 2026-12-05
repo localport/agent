@@ -22,13 +22,12 @@ import (
 	"github.com/localport/agent/internal/service"
 )
 
-// Root never opens a path inside the system identity directory, which the
-// agent account owns: every privileged command that reads or writes the
-// system store runs that part in a child process re-executed as the agent
-// account (runAsAgentAccount), the rule runuser follows. The child's first
-// argument is agentChildCommand; it marks the process as serving the
-// machine-wide devices, as `run --system` does, and grants nothing the OS
-// does not.
+// agentChildCommand is the first argument of a process root re-executes as
+// the agent account. Root owns the system identity store but never serves the
+// devices or writes into the agent-owned state directory: a root foreground
+// run and the desktop pin reset of `set` run in this child. Root only deletes
+// state there (identity remove, up's forgetUnrecorded, purge). The command
+// grants nothing the OS does not.
 const agentChildCommand = "__agent"
 
 // asAgentChild is set in a process root started as the agent account; it
@@ -154,12 +153,9 @@ func enrolInStore(home deviceHome, req enrolRequest) (enrolResult, error) {
 	if err != nil {
 		return enrolResult{}, errcode.New(errcode.CredentialNotSaved).With(err, joinTokenSpent)
 	}
-	// A repeat enrolment of ref replaced its credential; the pins and locks
-	// of the replaced device go with it. The credential is already saved, so
-	// a refusal warns instead of failing the enrolment.
-	if err := home.state.Remove(ref); err != nil {
-		fmt.Fprintf(os.Stderr, "  warning: the previous agent state of %s was not removed: %v\n", ref, err)
-	}
+	// A repeat enrolment gets a new enrolment value, and the serving process
+	// resets the device's state when it claims it, so nothing here deletes
+	// state a live server holds.
 	storeEnrolledKeys(store, ref, material.DeviceKeys)
 	fmt.Fprintf(os.Stderr, "\n  enrolled\n")
 	printCredential(store, ref, material.Meta)
