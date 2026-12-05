@@ -80,6 +80,47 @@ func TestControlReloadRoundTrip(t *testing.T) {
 	}
 }
 
+// A status request is answered by the Status handler alone: ok once the run
+// has read the config, starting before, and no reload is queued either way.
+// A run without a Status handler closes without an answer.
+func TestControlStatusChangesNothing(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		status func() bool
+		want   error
+	}{
+		{"serving", func() bool { return true }, nil},
+		{"starting", func() bool { return false }, ErrRunStarting},
+		{"no handler", nil, ErrNoForegroundRun},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			controlAt(t)
+			ctl, err := ListenControl()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reloads atomic.Int32
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				ctl.Serve(ctx, ControlRequests{Status: c.status, Reload: func() bool { reloads.Add(1); return true }}, t.Logf)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				<-done
+				_ = ctl.Close()
+			})
+			if err := RequestStatus(context.Background()); !errors.Is(err, c.want) {
+				t.Fatalf("RequestStatus = %v, want %v", err, c.want)
+			}
+			if reloads.Load() != 0 {
+				t.Fatalf("reloads = %d, want 0", reloads.Load())
+			}
+		})
+	}
+}
+
 // An upgrade request reaches the Upgrade handler alone with the identity of
 // the named file and is answered by its result: ok once queued, starting
 // before the run reads the config, other for another binary. A run without

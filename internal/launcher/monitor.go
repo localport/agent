@@ -372,6 +372,9 @@ func (s *monitorService) serve(ctx context.Context, conn monitorStream) {
 		}
 		reply, err := c.handle(req, password)
 		clear(password)
+		if errors.Is(err, errMonitorPeerClosed) {
+			return
+		}
 		if err != nil {
 			s.log("%v; closing the connection", err)
 			return
@@ -503,7 +506,13 @@ func (c *monitorConn) watch(req WatchRequest) (MonitorReply, error) {
 	stopReading := c.readDuringWatch(cancel)
 	changes, err := s.store.Watch(ctx, c, entries)
 	if peerErr := stopReading(); peerErr != nil {
-		return MonitorReply{}, fmt.Errorf("%w: during a watch: %w", errMonitorFatal, peerErr)
+		// The connection ends. A byte before the watch's answer is out of
+		// sequence; a read error (the agent's close or reset, the launcher's
+		// shutdown) is a clean end, as it is between requests.
+		if errors.Is(peerErr, errWatchOutOfSequence) {
+			return MonitorReply{}, fmt.Errorf("%w: during a watch: %w", errMonitorFatal, peerErr)
+		}
+		return MonitorReply{}, errMonitorPeerClosed
 	}
 	if err != nil {
 		return s.answer(nil, err)
@@ -518,15 +527,15 @@ func (c *monitorConn) watch(req WatchRequest) (MonitorReply, error) {
 // readDuringWatch reads the connection while a watch waits, so the agent's
 // close (or launcher shutdown closing the connection) ends the watch at once
 // through cancel. stop ends the read and returns nil when the read was only
-// interrupted, else the reason the connection ends: its close, or a byte the
-// agent sent out of sequence.
+// interrupted, else the reason the connection ends: the read error, or
+// errWatchOutOfSequence for a byte the agent sent before the answer.
 func (c *monitorConn) readDuringWatch(cancel context.CancelFunc) (stop func() error) {
 	done := make(chan error, 1)
 	go func() {
 		var b [1]byte
 		_, err := c.conn.Read(b[:])
 		if err == nil {
-			err = errors.New("a request before the watch's answer")
+			err = errWatchOutOfSequence
 		}
 		if !errors.Is(err, os.ErrDeadlineExceeded) {
 			cancel()

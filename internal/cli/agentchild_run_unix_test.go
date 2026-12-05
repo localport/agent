@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -95,10 +96,17 @@ func inProcessRunLauncher(t *testing.T, file config.LocalConfigFile) func(string
 // agent child with in-process fakes; child runs as the agent child.
 func relayedRunSeams(t *testing.T, file config.LocalConfigFile, child func(extra []*os.File) error) (opened *int, endpoint **fakeEndpoint) {
 	t.Helper()
-	prevOpen, prevRun, prevExe, prevStart := openControl, runAgentWith, runLauncherExecutable, startRunLauncher
+	prevOpen, prevRun, prevExe, prevStart, prevLayout := openControl, runAgentWith, runLauncherExecutable, startRunLauncher, prepareSystemLayout
 	t.Cleanup(func() {
-		openControl, runAgentWith, runLauncherExecutable, startRunLauncher = prevOpen, prevRun, prevExe, prevStart
+		openControl, runAgentWith, runLauncherExecutable, startRunLauncher, prepareSystemLayout = prevOpen, prevRun, prevExe, prevStart, prevLayout
 	})
+	prepareSystemLayout = func(context.Context, config.LocalConfigFile, bool) error { return nil }
+	// An enrolled machine: a run with no config refuses before it starts.
+	if _, err := os.Lstat(file.Path); errors.Is(err, fs.ErrNotExist) {
+		private := file
+		private.System = false
+		writeDevices(t, private)
+	}
 	runLauncherExecutable = func() (string, error) { return "/nonexistent/localport-session", nil }
 	startRunLauncher = inProcessRunLauncher(t, file)
 	var count int
@@ -366,30 +374,61 @@ func TestForegroundUpAsRootNeedsItsLauncherBeforeTheSpend(t *testing.T) {
 	}
 }
 
-// A root foreground `run --system` runs the setup step, which takes the
-// service-definition lock itself, before run.lock; run --service does not
-// (its install prepared the layout).
+// A root foreground `run` from the command line runs the setup step, which
+// takes the service-definition lock itself, before run.lock and before the
+// child starts. `run --service` (its install prepared the layout) and a run
+// that ends at its flags do not.
 func TestRootSystemRunRunsTheSetupStep(t *testing.T) {
 	file := asRoot(t, &fakeManager{})
 	file.System = true
-	prevRoot, prevLayout := agentChildRoot, prepareSystemLayout
-	t.Cleanup(func() { agentChildRoot, prepareSystemLayout = prevRoot, prevLayout })
+	prevRoot := agentChildRoot
+	t.Cleanup(func() { agentChildRoot = prevRoot })
 	systemLocalConfig = func() (config.LocalConfigFile, error) { return file, nil }
 	agentChildRoot = func() bool { return true }
+	t.Cleanup(security.OverrideSystemOwner(os.Getuid()))
+	// The device directory, so that as root with the agent group (make
+	// test-root) a run that took run.lock before the step would hold it when
+	// the step runs; elsewhere such a run fails at run.lock.
+	if err := os.Mkdir(filepath.Dir(file.Path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var relayed [][]string
+	opened, _ := relayedRunSeams(t, file, func([]*os.File) error { return nil })
+	runAgentWith = func(args []string, _ io.Reader, _ io.Writer, extra []*os.File, _ <-chan struct{}) error {
+		for _, f := range extra {
+			_ = f.Close()
+		}
+		relayed = append(relayed, args)
+		return nil
+	}
 	stop := errors.New("setup step ran")
 	var calls []bool
 	prepareSystemLayout = func(_ context.Context, _ config.LocalConfigFile, serviceLockHeld bool) error {
+		if held, err := config.RunLockHeld(file); err != nil || held {
+			t.Errorf("run.lock during the setup step: held %v, %v; want it free", held, err)
+		}
 		calls = append(calls, serviceLockHeld)
 		return stop
 	}
-	if err := runEnrolledDevices(context.Background(), "test", currentInvoker(true), false, true, false, func() {}); !errors.Is(err, stop) || !slices.Equal(calls, []bool{false}) {
-		t.Fatalf("run --system = %v with setup calls %v, want the setup step once without the lock held", err, calls)
+	// A failed setup step ends the run before the control endpoint opens or
+	// the child starts.
+	if err := New("test", "", "").Run([]string{"run"}); !errors.Is(err, stop) || !slices.Equal(calls, []bool{false}) || *opened != 0 || len(relayed) != 0 {
+		t.Fatalf("root run = %v with setup calls %v, endpoints %d, children %q; want the setup step once without the service lock held and nothing after it", err, calls, *opened, relayed)
 	}
-	calls = nil
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := runEnrolledDevices(ctx, "test", currentInvoker(true), true, true, false, func() {}); errors.Is(err, stop) || len(calls) != 0 {
-		t.Fatalf("run --service = %v with setup calls %v, want no setup step", err, calls)
+	for _, args := range [][]string{{"run", "--service"}, {"run", "--help"}} {
+		calls, relayed = nil, nil
+		if err := New("test", "", "").Run(args); err != nil || len(calls) != 0 || len(relayed) != 1 || !slices.Equal(relayed[0], args) {
+			t.Fatalf("root %v = %v with setup calls %v, children %q; want it relayed once as it is, without the setup step", args, err, calls, relayed)
+		}
+	}
+	// A machine never enrolled: the run refuses with the missing config
+	// before the setup step changes the host.
+	if err := os.Remove(file.Path); err != nil {
+		t.Fatal(err)
+	}
+	calls, relayed = nil, nil
+	if err := New("test", "", "").Run([]string{"run"}); !errors.Is(err, fs.ErrNotExist) || len(calls) != 0 || *opened != 0 || len(relayed) != 0 {
+		t.Fatalf("root run without a config = %v with setup calls %v, endpoints %d, children %q; want the missing config and nothing run", err, calls, *opened, relayed)
 	}
 }
 

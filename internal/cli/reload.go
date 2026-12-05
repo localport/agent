@@ -241,7 +241,7 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 		return
 	}
 	r.storeConfigured(devices)
-	_, err := a.Apply(stop, func() []config.DeviceSpec {
+	started, err := a.Apply(stop, func() []config.DeviceSpec {
 		for _, s := range ended {
 			s.end()
 		}
@@ -260,7 +260,8 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 		r.logEvent(fmt.Sprintf("reload: %v", err))
 		return
 	}
-	r.logEvent(fmt.Sprintf("reload: stopped %d device(s), started %d", len(ended), len(added)))
+	// started leaves out added devices that are paused or failed to build.
+	r.logEvent(fmt.Sprintf("reload: stopped %d device(s), started %d", len(ended), len(started)))
 }
 
 // storeConfigured sets the device list the uploader accepts recordings for.
@@ -549,6 +550,7 @@ func serveControl(ctl *launcher.ControlListener, run *runStop) (reloads reloadSo
 // upgrades of run's own file that trigger run once r is subscribed.
 func controlRequests(r *controlReloads, run *runStop) launcher.ControlRequests {
 	return launcher.ControlRequests{
+		Status: r.subscribed.Load,
 		Reload: r.request,
 		Upgrade: func(installed launcher.FileID) launcher.UpgradeAnswer {
 			if !upgradeRestarts || !run.runsFrom(installed) {

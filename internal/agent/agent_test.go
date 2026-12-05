@@ -51,6 +51,9 @@ func TestApplySwapsOnlyTheNamedDevice(t *testing.T) {
 	if got := a.Tunnels(); len(got) != 2 || got[0] != keep || got[1] != started[0] {
 		t.Fatalf("tunnels after Apply = %v, want the kept device then the new one", identities(a))
 	}
+	if s := old.Status().State; s != tunnel.StateStopped {
+		t.Fatalf("a tunnel Apply stopped is in state %v, want stopped", s)
+	}
 	// Removing every device and adding one back keeps Run running.
 	added, err := a.Apply(a.Tunnels(), specs(unreachableDevice("c.three")))
 	if err != nil || len(added) != 1 {
@@ -69,6 +72,9 @@ func TestApplySwapsOnlyTheNamedDevice(t *testing.T) {
 	case <-ran:
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return after cancel")
+	}
+	if s := added[0].Status().State; s != tunnel.StateStopped {
+		t.Fatalf("a tunnel after shutdown is in state %v, want stopped", s)
 	}
 	if _, err := a.Apply(nil, nil); !errors.Is(err, ErrNotRunning) {
 		t.Fatalf("Apply after Run = %v, want ErrNotRunning", err)

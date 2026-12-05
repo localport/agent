@@ -28,24 +28,24 @@ var newExitWatch = childproc.NewWatcher
 // killGroup signals the process group pid leads; tests replace it.
 var killGroup = func(pid int, s syscall.Signal) error { return syscall.Kill(-pid, s) }
 
-// runRelayed starts cmd in its own session and waits for it, as sudo with
-// use_pty does: the child never shares root's terminal, so it cannot push
-// input into it (TIOCSTI) or act on root's session. Each of stdin, stdout and
-// stderr that is a terminal becomes, in the child, the slave of one new PTY
-// (its controlling terminal); root relays bytes and the window size between
-// its terminal and the master. Pipes, readers and writers stay as given.
-// SIGINT and SIGTERM go to the child's process group. On terminal loss the
-// group gets SIGHUP, unless hangupIgnored (root ignores SIGHUP): then root
-// stops writing output, keeps draining the master and waits. Once the
-// child's exit watch fails, signals go to the child alone, since its group
-// number may be reused. A receive on stop (nil: never) sends the group
-// SIGTERM as root's own SIGTERM would. It returns cmd.Wait's error.
+// runRelayed runs cmd in its own session and waits for it, as sudo's use_pty
+// does, so the child cannot push input into root's terminal (TIOCSTI) or act
+// on root's session. Each standard stream that is a terminal is replaced by
+// one new PTY, which becomes the child's controlling terminal; output and
+// window size are relayed to root's terminal, input only while root is its
+// foreground process group. Other streams pass through unchanged.
+//
+// It returns cmd.Wait's error. SIGINT, SIGTERM, a close of stop, and terminal
+// loss (SIGHUP, unless hangupIgnored) signal the child's process group; once
+// the exit watch fails the group number may be reused, so only the child.
 func runRelayed(cmd *exec.Cmd, stdin io.Reader, stdout, stderr io.Writer, hangupIgnored bool, stop <-chan struct{}) error {
 	std := [3]any{stdin, stdout, stderr}
 	var term *os.File
+	var onTerminal [3]bool
 	ctty := -1
 	for i, s := range std {
 		if f, ok := s.(*os.File); ok && isTerminal(f) {
+			onTerminal[i] = true
 			if term == nil {
 				term, ctty = f, i
 			}
@@ -71,8 +71,8 @@ func runRelayed(cmd *exec.Cmd, stdin io.Reader, stdout, stderr io.Writer, hangup
 		return err
 	}
 	child := [3]any{stdin, stdout, stderr}
-	for i, s := range std {
-		if f, ok := s.(*os.File); ok && isTerminal(f) {
+	for i := range std {
+		if onTerminal[i] {
 			child[i] = slave
 		}
 	}
@@ -90,6 +90,7 @@ func runRelayed(cmd *exec.Cmd, stdin io.Reader, stdout, stderr io.Writer, hangup
 			return err
 		}
 		r.input, r.cancelR, r.cancelW = term, cr, cw
+		r.foreground, r.inputStop = make(chan struct{}, 1), make(chan struct{})
 	}
 	return runWithSignals(cmd, r, hangupIgnored, stop, append([]*os.File{slave}, extra...)...)
 }
@@ -108,6 +109,14 @@ func runWithSignals(cmd *exec.Cmd, r *ptyRelay, hangupIgnored bool, stop <-chan 
 	sig := make(chan os.Signal, 4)
 	signal.Notify(sig, sigs...)
 	defer signal.Stop(sig)
+	// SIGCONT has its own channel, so a burst of other signals never drops
+	// it; one pending SIGCONT stands for any number.
+	var cont chan os.Signal
+	if r != nil {
+		cont = make(chan os.Signal, 1)
+		signal.Notify(cont, syscall.SIGCONT)
+		defer signal.Stop(cont)
+	}
 	watch, err := childproc.StartWatched(cmd, newExitWatch, (*exec.Cmd).Start, killGroup)
 	for _, f := range closeAfterStart {
 		_ = f.Close()
@@ -118,9 +127,10 @@ func runWithSignals(cmd *exec.Cmd, r *ptyRelay, hangupIgnored bool, stop <-chan 
 		}
 		return err
 	}
-	if r != nil && r.input != nil {
-		restore, err := makeRaw(r.input)
-		if err != nil {
+	if r != nil {
+		// Raw mode only once the child runs, so a failed start leaves the
+		// terminal as it was.
+		if err := r.resume(); err != nil {
 			// The child is unreaped, so its group number is still its own.
 			_ = killGroup(cmd.Process.Pid, syscall.SIGKILL)
 			_ = cmd.Wait()
@@ -128,16 +138,15 @@ func runWithSignals(cmd *exec.Cmd, r *ptyRelay, hangupIgnored bool, stop <-chan 
 			r.closeUnstarted()
 			return err
 		}
-		defer restore()
+		defer r.restoreTerminal()
 	}
 	pid := cmd.Process.Pid
 	var exitMu sync.Mutex
 	// exited: the exit was observed or the child reaped. unobserved: the
 	// watch failed, so the group number may be reused before the reap.
 	exited, unobserved := false, false
-	// group signals the child's process group while it is unreaped and its
-	// exit observable, so a reused group number is never signalled; with the
-	// exit unobservable, only the child.
+	// group signals the child's process group, only the child while its exit
+	// is unobserved, and nothing after it exited.
 	group := func(s syscall.Signal) {
 		exitMu.Lock()
 		defer exitMu.Unlock()
@@ -186,6 +195,10 @@ func runWithSignals(cmd *exec.Cmd, r *ptyRelay, hangupIgnored bool, stop <-chan 
 			default:
 				group(s.(syscall.Signal))
 			}
+		case <-cont:
+			// A failure here leaves the input unrelayed, as in the
+			// background; the next SIGCONT tries again.
+			_ = r.resume()
 		case <-stop:
 			group(syscall.SIGTERM)
 			// Once: a nil channel never fires again.
@@ -209,6 +222,16 @@ type ptyRelay struct {
 	input         *os.File
 	hangupIgnored bool
 	hangup        func()
+
+	// mu guards raw, true while input is in raw mode and relayed, and
+	// restore, which puts back the mode input had before the first raw mode.
+	mu      sync.Mutex
+	raw     bool
+	restore func()
+	// foreground wakes the input copier when the input is relayed again;
+	// inputStop ends a copier that waits for it.
+	foreground chan struct{}
+	inputStop  chan struct{}
 
 	lostOnce   sync.Once
 	termLost   chan struct{}
@@ -277,13 +300,105 @@ func (r *ptyRelay) copyOutput() {
 	}
 }
 
-// copyInput writes what root's terminal reads to the master until the
-// terminal ends (its loss) or finish cancels it.
+// resume follows root's terminal after the start and each SIGCONT, as sudo's
+// resume_terminal does. It copies the window size. In the foreground it sets
+// raw mode again, since a shell restores its own mode while the job is
+// stopped, and wakes the input relay. In the background it leaves the
+// terminal alone: a mode change would stop root with SIGTTOU, and the input
+// belongs to the foreground job.
+func (r *ptyRelay) resume() error {
+	_ = pty.InheritSize(r.term, r.master)
+	if r.input == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !inForeground(r.input) {
+		r.raw = false
+		return nil
+	}
+	restore, err := makeRaw(r.input)
+	if errors.Is(err, unix.EINTR) {
+		// Moved to the background between the check and the change.
+		r.raw = false
+		return nil
+	}
+	if err != nil {
+		r.raw = false
+		return err
+	}
+	if r.restore == nil {
+		r.restore = restore
+	}
+	r.raw = true
+	select {
+	case r.foreground <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// relaying reports whether the input is in raw mode and relayed.
+func (r *ptyRelay) relaying() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.raw
+}
+
+// relayingInForeground reports whether the input is relayed and root is
+// still the terminal's foreground process group. It checks the terminal under
+// mu, as resume does, because the copier can wake after a stop and bg before
+// the signal loop handles SIGCONT. A move to the background after this check
+// stops root with SIGTTIN on the read, or fails it with EIO (inputEnded).
+func (r *ptyRelay) relayingInForeground() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.raw {
+		return false
+	}
+	if inForeground(r.input) {
+		return true
+	}
+	r.raw = false
+	return false
+}
+
+// inputEnded reports whether a read returning n and err means the terminal is
+// gone. EIO while the terminal still answers a mode read and root is in the
+// background is a read with SIGTTIN ignored; the input then waits for SIGCONT.
+func (r *ptyRelay) inputEnded(n int, err error) bool {
+	if errors.Is(err, unix.EIO) && isTerminal(r.input) && !r.relayingInForeground() {
+		return false
+	}
+	return n <= 0
+}
+
+// restoreTerminal puts back the input's original mode when root is still its
+// foreground process group, as sudo's pty_cleanup does.
+func (r *ptyRelay) restoreTerminal() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.restore != nil && inForeground(r.input) {
+		r.restore()
+	}
+	r.raw, r.restore = false, nil
+}
+
+// copyInput writes what root's terminal reads to the master while the input
+// is relayed, until the terminal ends (its loss) or finish cancels it.
 func (r *ptyRelay) copyInput() {
 	defer close(r.inputDone)
 	in, cancel := int(r.input.Fd()), int(r.cancelR.Fd())
 	buf := make([]byte, 4<<10)
 	for {
+		if !r.relaying() {
+			select {
+			case <-r.foreground:
+			case <-r.inputStop:
+				return
+			}
+			continue
+		}
 		fds := []unix.PollFd{{Fd: int32(in), Events: unix.POLLIN}, {Fd: int32(cancel), Events: unix.POLLIN}}
 		if _, err := unix.Poll(fds, -1); err != nil {
 			if errors.Is(err, unix.EINTR) {
@@ -295,13 +410,20 @@ func (r *ptyRelay) copyInput() {
 		if fds[1].Revents != 0 {
 			return
 		}
+		if !r.relayingInForeground() {
+			// Moved to the background since the poll.
+			continue
+		}
 		n, err := unix.Read(in, buf)
 		if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
 			continue
 		}
-		if n <= 0 {
+		if r.inputEnded(n, err) {
 			r.lost()
 			return
+		}
+		if n <= 0 {
+			continue
 		}
 		if _, err := r.master.Write(buf[:n]); err != nil {
 			return
@@ -323,6 +445,7 @@ func (r *ptyRelay) finish() {
 	_ = r.master.Close()
 	<-r.outputDone
 	if r.inputDone != nil {
+		close(r.inputStop)
 		_ = r.cancelW.Close()
 		<-r.inputDone
 		_ = r.cancelR.Close()
@@ -332,6 +455,15 @@ func (r *ptyRelay) finish() {
 func isTerminal(f *os.File) bool {
 	_, err := unix.IoctlGetTermios(int(f.Fd()), ioctlReadTermios)
 	return err == nil
+}
+
+// inForeground reports whether this process's group is the foreground process
+// group of terminal f. It is false in a background job, when sudo starts us in
+// the background of its own terminal, and when f is not our controlling
+// terminal. Tests replace it.
+var inForeground = func(f *os.File) bool {
+	fg, err := unix.IoctlGetInt(int(f.Fd()), unix.TIOCGPGRP)
+	return err == nil && fg == unix.Getpgrp()
 }
 
 // makeRaw puts f in raw mode, as cfmakeraw: every byte, ^C included, goes to

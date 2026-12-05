@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,7 +62,8 @@ func TestReloadAppliesOnlyChangedDevices(t *testing.T) {
 	keep := deviceTunnel(a.Tunnels(), unchanged.Identity)
 
 	store := &identity.Store{Root: t.TempDir()}
-	r := &deviceRunner{parent: ctx, home: custodyHome(t, testHome(t, store)), logEvent: func(string) {}, probed: true, noMux: true, served: map[identity.Ref]*servedDevice{}}
+	var events []string
+	r := &deviceRunner{parent: ctx, home: custodyHome(t, testHome(t, store)), logEvent: func(s string) { events = append(events, s) }, probed: true, noMux: true, served: map[identity.Ref]*servedDevice{}}
 	for _, ref := range []identity.Ref{unchanged, changed, removed} {
 		r.served[ref] = &servedDevice{local: config.LocalDevice{Identity: ref}}
 	}
@@ -78,6 +80,11 @@ func TestReloadAppliesOnlyChangedDevices(t *testing.T) {
 	}
 	if !r.isConfigured(changed.Identity) || r.isConfigured(removed.Identity) {
 		t.Fatal("the uploader's device list was not replaced")
+	}
+	// The edited device has no credential in this store, so it is not
+	// started, as a paused one is not: the event counts only started ones.
+	if last := events[len(events)-1]; !strings.HasSuffix(last, ", started 0") {
+		t.Fatalf("reload event %q, want started 0: no device could start", last)
 	}
 	cancel()
 	<-ran

@@ -492,6 +492,10 @@ func (t *Tunnel) Run(ctx context.Context) error {
 	if h := t.opts.Handler; h != nil {
 		h.OnStart(t.EventKey(), t.opts.Label)
 	}
+	// A tunnel whose Run returned is stopped, however it ended (a reload or
+	// pause stopping it, shutdown, a terminal refusal), so every handler and
+	// OnStatus sees the end; a Tunnel runs once.
+	defer t.setState(StateStopped)
 	attempt := 0
 	// refusals counts consecutive hinted refusals of a device.
 	refusals := 0

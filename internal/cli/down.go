@@ -218,6 +218,9 @@ const (
 // requestReload is launcher.RequestReload; tests replace it.
 var requestReload = launcher.RequestReload
 
+// untrustedControlRemedy is the remedy for launcher.ErrControlUntrusted.
+const untrustedControlRemedy = "the foreground run's control endpoint must belong to root (SYSTEM or Administrators on Windows); find what created this one and remove it"
+
 // applyConfig makes the run serving the system devices apply a config change.
 // A foreground run is asked through its control endpoint first, so a stopped
 // service is never started beside it; one that holds run.lock but has not yet
@@ -236,7 +239,7 @@ func applyConfig(start bool) (applyTarget, error) {
 		return appliedNowhere, nil
 	case errors.Is(err, launcher.ErrControlUntrusted):
 		return appliedNowhere, errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(err, "ask the foreground run to reload"),
-			"a foreground run's control endpoint is root's (SYSTEM and Administrators' on Windows) and closed to everyone else; find what created this one and remove it")
+			untrustedControlRemedy)
 	case !errors.Is(err, launcher.ErrNoForegroundRun):
 		return appliedNowhere, errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(err, "ask the foreground run to reload"),
 			"stop the foreground run and start it again")
@@ -316,9 +319,8 @@ type choiceNeeded struct {
 
 func (*choiceNeeded) Error() string { return errChoiceNeeded.Error() }
 
-// pauseLocked is one pass of setPaused under the config's lock: with chosen
-// set it acts on those devices, a chosen one gone since the choice being
-// DeviceNotFound; otherwise on selectDevices' answer, returning choiceNeeded
+// pauseLocked is one pass of setPaused under the config lock. It acts on
+// chosen when set, else on selectDevices' answer, and returns *choiceNeeded
 // when the terminal must choose.
 func pauseLocked(file config.LocalConfigFile, who invoker, selector string, all, pause bool, command string, chosen []identity.Ref) (changed, unchanged []identity.Ref, err error) {
 	unlock, err := config.LockLocal(file)

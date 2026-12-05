@@ -943,6 +943,59 @@ func TestMonitorEndsAConnectionThatSendsDuringAWatch(t *testing.T) {
 	wantEnded(t, "a byte during a watch", conn, done)
 }
 
+// A connection that ends while a watch waits ends the watch and the
+// connection: without a log line when its read fails (the agent's close, the
+// launcher's own side closed at shutdown, as on the in-process and Windows
+// links), with one for a byte the agent sent before the answer.
+func TestMonitorEndsAWatchQuietlyWhenTheConnectionCloses(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		end    func(launcherEnd, agentEnd net.Conn) error
+		logged bool
+	}{
+		{"the agent closes", func(_, agentEnd net.Conn) error { return agentEnd.Close() }, false},
+		{"the launcher's side closes", func(launcherEnd, _ net.Conn) error { return launcherEnd.Close() }, false},
+		{"a byte out of sequence", func(_, agentEnd net.Conn) error { _, err := agentEnd.Write([]byte{0}); return err }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, keys := newStoreHolder(t)
+			ref := anyKey(keys).Ref
+			var mu sync.Mutex
+			var logged []string
+			logf := func(format string, args ...any) {
+				mu.Lock()
+				defer mu.Unlock()
+				logged = append(logged, fmt.Sprintf(format, args...))
+			}
+			svc := &monitorService{keys: h, store: h, clock: newFakeClock(), log: logf}
+			launcherEnd, agentEnd := net.Pipe()
+			defer agentEnd.Close()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				defer launcherEnd.Close()
+				svc.serve(context.Background(), launcherEnd)
+			}()
+			writeRaw(t, agentEnd, mustJSON(t, MonitorRequest{V: MonitorVersion, Watch: &WatchRequest{
+				Devices: []WatchedDevice{{Device: ref.String(), Version: currentVersion(t, h, ref)}}}}))
+			waitFor(t, "the watch to start the lifecycle", func() bool { return lifecycles(h) == 1 })
+			if err := tc.end(launcherEnd, agentEnd); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the connection did not end")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if (len(logged) != 0) != tc.logged {
+				t.Fatalf("logged %q, want a log line %v", logged, tc.logged)
+			}
+		})
+	}
+}
+
 // The agent ends the connection on a watch answer naming a device the watch
 // did not name or carrying a version that is not a SHA-256.
 func TestMonitorClientRefusesABadWatchAnswer(t *testing.T) {

@@ -14,7 +14,8 @@ import (
 // `up`, `down` and `set` can make that run reload its config as the service
 // manager's reload makes the service do. Only root (Unix) or SYSTEM and
 // elevated Administrators (Windows) may connect. The exchange is one request,
-// controlReload or an upgrade request (`service upgrade` asks the run to stop
+// controlStatus (whether a run serves, which changes nothing; `up` asks it
+// before it spends a join token), controlReload or an upgrade request (`service upgrade` asks the run to stop
 // and re-execute the installed binary; controlUpgradePrefix followed by the
 // installed file's FileID as "<dev>:<ino>\n"), answered by controlOK once the
 // request is queued, or by controlStarting while the run holds run.lock but
@@ -29,6 +30,7 @@ import (
 // to the agent-account child that serves the devices (socket activation); a
 // client that connects during the hand-off waits until the child accepts.
 const (
+	controlStatus        = "status\n"
 	controlReload        = "reload\n"
 	controlUpgradePrefix = "upgrade "
 	controlOK            = "ok\n"
@@ -127,11 +129,13 @@ type deadlineConn interface {
 	SetDeadline(time.Time) error
 }
 
-// ControlRequests are a run's handlers of the control requests. Reload queues
-// a reload and reports true, or reports false while the run has not yet read
-// the config. Upgrade decides an upgrade request naming the installed file.
-// A nil handler refuses its request.
+// ControlRequests are a run's handlers of the control requests. Status
+// reports whether the run has read the config, with no other effect. Reload
+// queues a reload and reports true, or reports false while the run has not
+// yet read the config. Upgrade decides an upgrade request naming the
+// installed file. A nil handler refuses its request.
 type ControlRequests struct {
+	Status  func() bool
 	Reload  func() bool
 	Upgrade func(installed FileID) UpgradeAnswer
 }
@@ -157,6 +161,11 @@ func answerControl(conn deadlineConn, reqs ControlRequests) error {
 			answer = controlOther
 		default:
 			answer = controlStarting
+		}
+	} else if req == controlStatus && reqs.Status != nil {
+		answer = controlStarting
+		if reqs.Status() {
+			answer = controlOK
 		}
 	} else if req == controlReload && reqs.Reload != nil {
 		answer = controlStarting

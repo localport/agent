@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"io"
@@ -12,7 +13,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -49,6 +52,22 @@ func TestMain(m *testing.M) {
 		}
 		fmt.Println(" END")
 		os.Exit(0)
+	case "foreground":
+		// Whether the relay would take over stdin, the child's controlling
+		// terminal in its own session.
+		fmt.Printf("foreground=%v END\n", inForeground(os.Stdin))
+		os.Exit(0)
+	case "echo":
+		// Echo each line of input until "bye".
+		in := bufio.NewReader(os.Stdin)
+		for {
+			line, err := in.ReadString('\n')
+			line = strings.TrimSpace(line)
+			if err != nil || line == "bye" {
+				os.Exit(0)
+			}
+			fmt.Printf("GOT %s END\n", line)
+		}
 	case "hold":
 		// Report READY, outlive the terminal's loss, then record any SIGHUP.
 		hup := make(chan os.Signal, 1)
@@ -96,6 +115,11 @@ func newTestTerminal(t *testing.T) *testTerminal {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The test process is not in the foreground of this PTY, as root is in
+	// its own terminal; it stands in for that terminal.
+	prev := inForeground
+	inForeground = func(f *os.File) bool { return f == slave || prev(f) }
+	t.Cleanup(func() { inForeground = prev })
 	tt := &testTerminal{master: master, slave: slave, readerDone: make(chan struct{})}
 	go func() {
 		defer close(tt.readerDone)
@@ -206,6 +230,375 @@ func TestRunRelayedKeepsANonTerminalStdin(t *testing.T) {
 	m := tt.waitFor(t, reportPattern)
 	if m[3] != "fifo" || m[5] != "chr" || m[7] != "chr" || m[6] == ttyRdev(t, tt.slave) {
 		t.Fatalf("child fds %v, want fd0 a pipe and fd1, fd2 a new PTY", m[3:])
+	}
+}
+
+// A terminal whose foreground group is not root's (a background job; sudo in
+// a pipeline runs its command in the background of its own terminal) still
+// reaches the child only as a new PTY, and root leaves its mode alone: no
+// raw mode outside the foreground.
+func TestRunRelayedKeepsABackgroundTerminalFromTheChild(t *testing.T) {
+	master, slave, err := pty.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer master.Close()
+	defer slave.Close()
+	if inForeground(slave) {
+		t.Fatal("the test process is in the foreground of a new PTY")
+	}
+	var out bytes.Buffer
+	waitRelay(t, runRelayedAsync(stageCmd(t, "report"), slave, &out, io.Discard, false))
+	m := reportPattern.FindStringSubmatch(out.String())
+	if m == nil || m[3] != "chr" || m[4] == ttyRdev(t, slave) || m[5] != "fifo" {
+		t.Fatalf("child report %q, want fd0 a new PTY, not the given terminal %s, and fd1 a pipe", out.String(), ttyRdev(t, slave))
+	}
+	if !canonical(t, slave) {
+		t.Fatal("the background terminal was left in raw mode")
+	}
+}
+
+// foregroundToggle makes tt's terminal report root's foreground as fg says.
+// cont sets fg and sends SIGCONT, then waits for the relay's foreground check
+// (waitAsked); the fake reports each check of the terminal without blocking.
+type foregroundToggle struct {
+	fg    atomic.Bool
+	asked chan struct{}
+}
+
+func newForegroundToggle(t *testing.T, tt *testTerminal) *foregroundToggle {
+	ft := &foregroundToggle{asked: make(chan struct{}, 16)}
+	prev := inForeground
+	inForeground = func(f *os.File) bool {
+		if f != tt.slave {
+			return prev(f)
+		}
+		defer func() {
+			select {
+			case ft.asked <- struct{}{}:
+			default:
+			}
+		}()
+		return ft.fg.Load()
+	}
+	t.Cleanup(func() { inForeground = prev })
+	return ft
+}
+
+func (ft *foregroundToggle) waitAsked(t *testing.T, when string) {
+	t.Helper()
+	select {
+	case <-ft.asked:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s did not check the foreground", when)
+	}
+}
+
+func (ft *foregroundToggle) cont(t *testing.T, foreground bool) {
+	t.Helper()
+	for len(ft.asked) > 0 {
+		<-ft.asked
+	}
+	ft.fg.Store(foreground)
+	if err := syscall.Kill(os.Getpid(), syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	ft.waitAsked(t, "SIGCONT")
+}
+
+// Input waits while root is in the background; a SIGCONT in the foreground
+// sets raw mode and relays it. Each later foreground SIGCONT sets raw mode
+// again over the mode the shell restored while the job was stopped. The run
+// ends with the mode from before the first raw mode.
+func TestRunRelayedRelaysInputOnlyInTheForeground(t *testing.T) {
+	tt := newTestTerminal(t)
+	ft := newForegroundToggle(t, tt)
+	cooked, err := unix.IoctlGetTermios(int(tt.slave.Fd()), ioctlReadTermios)
+	if err != nil {
+		t.Fatal(err)
+	}
+	absent := func(what string) {
+		t.Helper()
+		time.Sleep(300 * time.Millisecond)
+		tt.mu.Lock()
+		defer tt.mu.Unlock()
+		if strings.Contains(tt.out.String(), what) {
+			t.Fatalf("input relayed in the background: %q", tt.out.String())
+		}
+	}
+	done := runRelayedAsync(stageCmd(t, "echo"), tt.slave, tt.slave, tt.slave, false)
+	ft.waitAsked(t, "the start")
+	if _, err := tt.master.Write([]byte("early\r")); err != nil {
+		t.Fatal(err)
+	}
+	absent("GOT early")
+	if !canonical(t, tt.slave) {
+		t.Fatal("raw mode in the background")
+	}
+	ft.cont(t, true)
+	tt.waitFor(t, regexp.MustCompile(`GOT early END`))
+	ft.cont(t, false)
+	if _, err := tt.master.Write([]byte("late\r")); err != nil {
+		t.Fatal(err)
+	}
+	absent("GOT late")
+	ft.cont(t, true)
+	tt.waitFor(t, regexp.MustCompile(`GOT late END`))
+	// A shell puts its own mode back while the job is stopped.
+	if err := unix.IoctlSetTermios(int(tt.slave.Fd()), ioctlWriteTermios, cooked); err != nil {
+		t.Fatal(err)
+	}
+	ft.cont(t, true)
+	waitRaw(t, tt.slave, "a SIGCONT in the foreground left the terminal in the shell's mode")
+	// Another resume while raw: the mode restored at the end stays the first
+	// one, not the raw mode found now.
+	ft.cont(t, true)
+	if _, err := tt.master.Write([]byte("bye\r")); err != nil {
+		t.Fatal(err)
+	}
+	waitRelay(t, done)
+	if !canonical(t, tt.slave) {
+		t.Fatal("the terminal's mode was not restored")
+	}
+}
+
+// The copier checks the terminal before each read: input that arrives once
+// root is in the background, before any SIGCONT reached the relay (a stop,
+// then bg, wakes the copier first), is not read until a SIGCONT finds root in
+// the foreground again.
+func TestRunRelayedChecksTheForegroundBeforeEachRead(t *testing.T) {
+	tt := newTestTerminal(t)
+	ft := newForegroundToggle(t, tt)
+	ft.fg.Store(true)
+	done := runRelayedAsync(stageCmd(t, "echo"), tt.slave, tt.slave, tt.slave, false)
+	ft.waitAsked(t, "the start")
+	waitRaw(t, tt.slave, "no raw mode in the foreground")
+	ft.fg.Store(false)
+	if _, err := tt.master.Write([]byte("late\r")); err != nil {
+		t.Fatal(err)
+	}
+	ft.waitAsked(t, "the read")
+	time.Sleep(300 * time.Millisecond)
+	tt.mu.Lock()
+	early := strings.Contains(tt.out.String(), "GOT late")
+	tt.mu.Unlock()
+	if early {
+		t.Fatalf("input read in the background: %q", tt.out.String())
+	}
+	ft.cont(t, true)
+	tt.waitFor(t, regexp.MustCompile(`GOT late END`))
+	if _, err := tt.master.Write([]byte("bye\r")); err != nil {
+		t.Fatal(err)
+	}
+	waitRelay(t, done)
+}
+
+// The copier's foreground check and resume decide the relay in one critical
+// section: when the shell brings root back (SIGCONT) while the copier is
+// finding it in the background, the resume that follows the copier's
+// decision relays the input. Checked outside the lock, the copier would
+// clear the relay after that resume and leave a raw terminal with no input.
+func TestRunRelayedForegroundCheckIsOneCriticalSectionWithResume(t *testing.T) {
+	tt := newTestTerminal(t)
+	var fg, stall atomic.Bool
+	resumed := make(chan struct{}, 1)
+	prev := inForeground
+	inForeground = func(f *os.File) bool {
+		if f != tt.slave {
+			return prev(f)
+		}
+		if stall.CompareAndSwap(true, false) {
+			// The copier's check: the shell brings root back meanwhile.
+			fg.Store(true)
+			if err := syscall.Kill(os.Getpid(), syscall.SIGCONT); err != nil {
+				t.Error(err)
+			}
+			select {
+			case <-resumed:
+				// The resume ran beside this check: return once its raw
+				// mode is in place, so the check decides after it. This
+				// runs on the copier, so failures use t.Error.
+				deadline := time.Now().Add(10 * time.Second)
+				for time.Now().Before(deadline) {
+					tio, err := unix.IoctlGetTermios(int(tt.slave.Fd()), ioctlReadTermios)
+					if err != nil {
+						t.Error(err)
+						break
+					}
+					if tio.Lflag&unix.ICANON == 0 {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			case <-time.After(3 * time.Second):
+				// The resume waits for this check's critical section; the
+				// bound only has to exceed the time a resume beside an
+				// unlocked check takes to reach its foreground check.
+			}
+			return false
+		}
+		select {
+		case resumed <- struct{}{}:
+		default:
+		}
+		return fg.Load()
+	}
+	t.Cleanup(func() { inForeground = prev })
+	cooked, err := unix.IoctlGetTermios(int(tt.slave.Fd()), ioctlReadTermios)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fg.Store(true)
+	done := runRelayedAsync(stageCmd(t, "echo"), tt.slave, tt.slave, tt.slave, false)
+	waitRaw(t, tt.slave, "no raw mode in the foreground")
+	for len(resumed) > 0 {
+		<-resumed
+	}
+	fg.Store(false)
+	// The shell puts its own mode back while root is stopped, so the
+	// resume's raw mode is visible.
+	if err := unix.IoctlSetTermios(int(tt.slave.Fd()), ioctlWriteTermios, cooked); err != nil {
+		t.Fatal(err)
+	}
+	stall.Store(true)
+	if _, err := tt.master.Write([]byte("x\r")); err != nil {
+		t.Fatal(err)
+	}
+	tt.waitFor(t, regexp.MustCompile(`GOT x END`))
+	if _, err := tt.master.Write([]byte("bye\r")); err != nil {
+		t.Fatal(err)
+	}
+	waitRelay(t, done)
+}
+
+// A resume in the foreground whose raw-mode change fails stops relaying the
+// input, as in the background; the next SIGCONT tries again.
+func TestRelayResumeFailureStopsTheInput(t *testing.T) {
+	master, slave, err := pty.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer master.Close()
+	defer slave.Close()
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+	defer pw.Close()
+	prev := inForeground
+	inForeground = func(*os.File) bool { return true }
+	t.Cleanup(func() { inForeground = prev })
+	// A pipe is no terminal, so the raw-mode change fails.
+	r := &ptyRelay{master: master, term: slave, input: pr, raw: true, foreground: make(chan struct{}, 1)}
+	if err := r.resume(); err == nil {
+		t.Fatal("resume with a failing mode change returned no error")
+	}
+	if r.relaying() {
+		t.Fatal("the input is still relayed after a failed mode change")
+	}
+}
+
+// A failed read of the input is its end, except EIO from a live terminal in
+// the background, a read with SIGTTIN ignored. A terminal that hung up (its
+// mode cannot be read) has ended in the background too.
+func TestRelayInputEndedOnlyOnALossInTheForeground(t *testing.T) {
+	_, slave, err := pty.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slave.Close()
+	var fg atomic.Bool
+	prev := inForeground
+	inForeground = func(*os.File) bool { return fg.Load() }
+	t.Cleanup(func() { inForeground = prev })
+	gone, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gone.Close()
+	defer w.Close()
+	for _, tc := range []struct {
+		name       string
+		input      *os.File
+		foreground bool
+		n          int
+		err        error
+		want       bool
+	}{
+		{"EIO in the background", slave, false, -1, unix.EIO, false},
+		{"EIO in the foreground", slave, true, -1, unix.EIO, true},
+		{"EIO from a terminal that hung up", gone, false, -1, unix.EIO, true},
+		{"end of input", slave, true, 0, nil, true},
+		{"bytes read", slave, true, 3, nil, false},
+	} {
+		fg.Store(tc.foreground)
+		r := &ptyRelay{input: tc.input, raw: true}
+		if got := r.inputEnded(tc.n, tc.err); got != tc.want {
+			t.Errorf("%s: inputEnded = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A run that ends while root is in the background leaves the terminal's mode
+// to the foreground job: a mode change from the background would stop root.
+func TestRunRelayedLeavesTheModeWhenItEndsInTheBackground(t *testing.T) {
+	tt := newTestTerminal(t)
+	ft := newForegroundToggle(t, tt)
+	ft.fg.Store(true)
+	result := filepath.Join(t.TempDir(), "result")
+	done := runRelayedAsync(stageCmd(t, "hold", "LOCALPORT_RELAY_RESULT="+result), tt.slave, tt.slave, tt.slave, false)
+	ft.waitAsked(t, "the start")
+	tt.waitFor(t, regexp.MustCompile(`READY`))
+	waitRaw(t, tt.slave, "no raw mode in the foreground")
+	ft.cont(t, false)
+	waitRelay(t, done)
+	if canonical(t, tt.slave) {
+		t.Fatal("the mode was written from the background at the end")
+	}
+}
+
+// waitRaw waits until f leaves canonical mode: the relay's foreground check
+// comes before its mode change.
+func waitRaw(t *testing.T, f *os.File, failure string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for canonical(t, f) {
+		if time.Now().After(deadline) {
+			t.Fatal(failure)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// canonical reports whether f is in canonical (line) mode, cleared by raw mode.
+func canonical(t *testing.T, f *os.File) bool {
+	t.Helper()
+	tio, err := unix.IoctlGetTermios(int(f.Fd()), ioctlReadTermios)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tio.Lflag&unix.ICANON != 0
+}
+
+// In its own session with the PTY as its controlling terminal, a process is
+// that terminal's foreground group, so the relay takes the terminal over.
+func TestRelayedTerminalInItsForeground(t *testing.T) {
+	master, slave, err := pty.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer master.Close()
+	defer slave.Close()
+	var out bytes.Buffer
+	cmd := stageCmd(t, "foreground")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, &out, io.Discard
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); got != "foreground=true END\n" {
+		t.Fatalf("child in its terminal's foreground reports %q, want foreground=true", got)
 	}
 }
 

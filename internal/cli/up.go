@@ -16,6 +16,7 @@ import (
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/identity"
+	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/service"
 	"github.com/localport/agent/internal/ui"
@@ -159,10 +160,18 @@ func runUp(version string, args []string) (retErr error) {
 			return err
 		}
 	}
+	// A root foreground run that serves the devices takes the new device on a
+	// reload, and no service is installed beside it. Decided before the spend.
 	var svc *deviceService
+	var intoRun bool
 	if who.privileged && !*foreground {
-		if svc, err = prepareService(file, ""); err != nil {
+		if intoRun, err = foregroundRunServes(file); err != nil {
 			return err
+		}
+		if !intoRun {
+			if svc, err = prepareService(file, ""); err != nil {
+				return err
+			}
 		}
 	}
 	req := enrolRequest{JoinToken: joinToken, APIURL: resolveAPIURL(*apiURL), Wait: *wait}
@@ -170,11 +179,11 @@ func runUp(version string, args []string) (retErr error) {
 	if err != nil {
 		return err
 	}
-	// A privileged up --foreground holds run.lock from before the token spend
-	// and opens its control endpoint right after, so up, down and set reach
-	// the run while it enrols. heldRun and heldControl are the lock and the
-	// socket the child run serves the devices under (runHeldAsAgent);
-	// heldReloads are the requests this process serves the devices with.
+	// A privileged up --foreground holds run.lock from before the spend and
+	// opens its control endpoint right after, so up, down and set reach the
+	// run while it enrols. heldRun and heldControl are the lock and socket the
+	// relayed child serves under; heldReloads delivers the reload requests
+	// when this process serves.
 	var heldRun *os.File
 	var heldControl *startingControl
 	var heldReloads reloadSource
@@ -257,8 +266,8 @@ func runUp(version string, args []string) (retErr error) {
 			unlockConfig()
 			fmt.Fprintf(os.Stderr, "  join token not used: this machine already holds device %s\n", held.Devices[0].Identity)
 			fmt.Fprintf(os.Stderr, "  settings   kept as enrolled; change them with localport set\n\n")
-			if svc != nil {
-				return nil // the installed service runs the devices
+			if svc != nil || intoRun {
+				return nil // the installed service or the foreground run serves them
 			}
 			return serveAfterUp(held.Devices)
 		}
@@ -302,8 +311,45 @@ func runUp(version string, args []string) (retErr error) {
 		fmt.Fprintf(os.Stderr, "  service    %s, running\n\n", svc.manager.Name())
 		return nil
 	}
+	if intoRun {
+		// The device is recorded; an unreachable run serves it at its next
+		// start, as applyConfig reports.
+		_, err := applyConfig(false)
+		fmt.Fprintln(os.Stderr)
+		return err
+	}
 	fmt.Fprintln(os.Stderr)
 	return serveAfterUp([]config.LocalDevice{inForce})
+}
+
+// requestStatus asks the foreground run whether it serves; tests replace it.
+var requestStatus = launcher.RequestStatus
+
+// foregroundRunServes reports whether a root foreground run (run, up
+// --foreground) serves the devices of file: run.lock is held and the run's
+// control endpoint answers a status request, which changes nothing. A run
+// still starting counts, since it reads the config when it serves. Otherwise
+// the holder is the device service, which prepareService checks.
+func foregroundRunServes(file config.LocalConfigFile) (bool, error) {
+	release, err := config.LockRun(file, 0)
+	if err == nil {
+		return false, release()
+	}
+	if !errors.Is(err, config.ErrRunLocked) {
+		return false, err
+	}
+	switch err := requestStatus(context.Background()); {
+	case err == nil, errors.Is(err, launcher.ErrRunStarting):
+		return true, nil
+	case errors.Is(err, launcher.ErrNoForegroundRun):
+		return false, nil
+	case errors.Is(err, launcher.ErrControlUntrusted):
+		return false, errcode.WithRemedy(errcode.New(errcode.ControlEndpointFailed).With(err, "reach the foreground run"),
+			untrustedControlRemedy)
+	default:
+		return false, errcode.WithRemedy(errcode.New(errcode.ControlEndpointFailed).With(err, "reach the foreground run"),
+			"stop the foreground run and start it again")
+	}
 }
 
 // storeEnrolledKeys writes the enrolment's verified key set and pinned team
@@ -861,7 +907,8 @@ func usageUp(fs *flag.FlagSet) {
   as localport run --system does, under the agent account; --no-mux is
   not available there. On Windows it also runs every device in the
   machine-wide config. up, down and set reach that run through its control
-  endpoint.
+  endpoint: up with a join token beside it enrols the device into that run
+  and installs no service.
 
   Without root, the device is recorded in $LOCALPORT_HOME/agent.yaml and runs
   in the foreground, and --logins may name only the user running the command.

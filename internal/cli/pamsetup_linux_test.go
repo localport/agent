@@ -235,6 +235,38 @@ func TestRootSystemLayoutWritesThePAMService(t *testing.T) {
 	}
 }
 
+// A root `run` from the command line writes a missing /etc/pam.d/localport
+// and its record before it serves, the remedy AG185 names. The agent child is
+// a stand-in that ends at once.
+func TestRootRunWritesTheMissingPAMService(t *testing.T) {
+	requirePAMServiceAbsent(t, "LOCALPORT_TEST_PAM_RUN")
+	dir := filepath.Join(t.TempDir(), security.DeviceDirName)
+	file := config.LocalConfigFile{Path: filepath.Join(dir, "agent.yaml"), Base: dir, System: true}
+	prevConfig, prevState, prevRoot := systemLocalConfig, systemStateDir, agentChildRoot
+	stateDir := filepath.Join(t.TempDir(), "localport")
+	t.Cleanup(func() { systemLocalConfig, systemStateDir, agentChildRoot = prevConfig, prevState, prevRoot })
+	systemLocalConfig = func() (config.LocalConfigFile, error) { return file, nil }
+	systemStateDir = func(string) string { return stateDir }
+	agentChildRoot = func() bool { return true }
+	setupStep := prepareSystemLayout
+	relayedRunSeams(t, file, func([]*os.File) error { return nil })
+	prepareSystemLayout = setupStep
+	if err := New("test", "", "").Run([]string{"run"}); err != nil {
+		t.Fatalf("root run = %v", err)
+	}
+	got, err := os.ReadFile(pamservice.ServiceFile)
+	if err != nil {
+		t.Fatalf("the root run wrote no service file: %v", err)
+	}
+	record, err := security.ReadPrivateFile(filepath.Join(dir, pamservice.RecordName))
+	if err != nil {
+		t.Fatalf("no record of the written file: %v", err)
+	}
+	if sum := sha256.Sum256(got); strings.TrimSpace(string(record)) != hex.EncodeToString(sum[:]) {
+		t.Fatalf("record %q, want the SHA-256 of the written file", record)
+	}
+}
+
 // requirePAMServiceAbsent gates the root tests that need a host with a PAM
 // service directory and no localport service: env opts the host in, as the
 // tests change /etc.

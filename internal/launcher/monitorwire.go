@@ -358,6 +358,14 @@ func (r MonitorReply) empty() bool {
 // of an unknown operation or out of sequence.
 var errMonitorFatal = errors.New("launcher monitor: malformed or out-of-sequence request")
 
+// errMonitorPeerClosed ends a monitor connection whose read failed while a
+// watch waited (the agent's close or reset, the launcher's shutdown): a clean
+// end, not logged.
+var errMonitorPeerClosed = errors.New("launcher monitor: the connection closed during a watch")
+
+// errWatchOutOfSequence is a byte the agent sent before a watch's answer.
+var errWatchOutOfSequence = errors.New("a request before the watch's answer")
+
 // operations returns how many operations r sets.
 func (r *MonitorRequest) operations() int {
 	n := 0

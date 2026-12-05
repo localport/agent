@@ -191,6 +191,7 @@ func (c *ControlSocket) ServeStarting(logf func(format string, args ...any)) (st
 	go func() {
 		defer close(done)
 		l.Serve(ctx, ControlRequests{
+			Status:  func() bool { return false },
 			Reload:  func() bool { return false },
 			Upgrade: func(FileID) UpgradeAnswer { return UpgradeStarting },
 		}, logf)
@@ -273,6 +274,13 @@ func (l *ControlListener) Close() error {
 // is reset or closed).
 func RequestReload(ctx context.Context) error {
 	return requestControl(ctx, controlReload)
+}
+
+// RequestStatus asks whether a foreground run serves the control endpoint,
+// with RequestReload's checks and errors; the run changes nothing. It returns
+// nil once the run has read the config and ErrRunStarting before.
+func RequestStatus(ctx context.Context) error {
+	return requestControl(ctx, controlStatus)
 }
 
 // RequestUpgrade asks the foreground run serving the control endpoint to stop

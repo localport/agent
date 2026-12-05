@@ -165,6 +165,29 @@ func TestControlUpgradeRequestTriggersTheRun(t *testing.T) {
 	}
 }
 
+// The control endpoint's status request reports whether the run has
+// subscribed and queues nothing, before and after.
+func TestControlStatusRequestQueuesNothing(t *testing.T) {
+	run, _ := runStopFrom(t)
+	r := newControlReloads()
+	reqs := controlRequests(r, run)
+	if reqs.Status == nil || reqs.Status() {
+		t.Fatal("status before the run subscribed: want a handler that reports starting")
+	}
+	sig, _ := r.subscribe()
+	if !reqs.Status() {
+		t.Fatal("status after the run subscribed = starting, want serving")
+	}
+	select {
+	case <-sig:
+		t.Fatal("the status request queued a reload")
+	default:
+	}
+	if run.ctx.Err() != nil {
+		t.Fatal("the status request stopped the run")
+	}
+}
+
 // An upgrade request naming another file (another copy of localport) is
 // answered other, and the run keeps serving: started or not, and also when
 // the other file has the same contents.

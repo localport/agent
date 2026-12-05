@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -16,6 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/localport/agent/internal/childproc"
+	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/launcher"
@@ -97,7 +99,7 @@ func agentChildCmd(exe string, acct service.Account, args []string) *exec.Cmd {
 // takes run.lock in the child.
 func runRunAsAgent(args []string, stdin io.Reader, stdout io.Writer) (retErr error) {
 	if !runServesInForeground(args[1:]) {
-		return runAsAgentAccount(args, stdin, stdout)
+		return runAgentWith(args, stdin, stdout, nil, nil)
 	}
 	launcherPath, err := runLauncherExecutable()
 	if err != nil {
@@ -105,6 +107,16 @@ func runRunAsAgent(args []string, stdin io.Reader, stdout io.Writer) (retErr err
 	}
 	file, err := systemLocalConfig()
 	if err != nil {
+		return err
+	}
+	// Refuse a never-enrolled machine before the setup step changes the host.
+	// A config without devices is served (the run idles until up adds one);
+	// other load errors are left to the child, since setup may repair them.
+	if _, err := config.LoadLocal(file); errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	// Before run.lock, whose check needs the account's group.
+	if err := prepareSystemLayout(context.Background(), file, false); err != nil {
 		return err
 	}
 	lock, release, err := holdRunLock(context.Background(), file, "localport run", false)

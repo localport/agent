@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -89,6 +90,13 @@ func RequestReload(ctx context.Context) error {
 	return requestControl(ctx, controlReload)
 }
 
+// RequestStatus asks whether a foreground run serves the control pipe, with
+// RequestReload's checks and errors; the run changes nothing. It returns nil
+// once the run has read the config and ErrRunStarting before.
+func RequestStatus(ctx context.Context) error {
+	return requestControl(ctx, controlStatus)
+}
+
 // RequestUpgrade sends the upgrade request naming installed with
 // RequestReload's checks and errors. A Windows run answers ErrOtherBinary to
 // any upgrade request: a running localport.exe cannot be replaced, and its
@@ -111,7 +119,23 @@ func requestControl(ctx context.Context, req string) error {
 	defer conn.Close()
 	// The run creates the pipe right after it takes run.lock and answers while
 	// it starts, so no wait covers a start.
-	return askControl(conn, req, controlTimeout)
+	return askPipe(conn, req)
+}
+
+// askPipe is askControl on a control pipe, where a pipe closed before the
+// answer means ErrNoForegroundRun.
+func askPipe(conn deadlineConn, req string) error {
+	return closedBeforeAnswer(askControl(conn, req, controlTimeout))
+}
+
+// closedBeforeAnswer maps a pipe the run closed before its answer to
+// ErrNoForegroundRun, as requestOn does on Unix.
+func closedBeforeAnswer(err error) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, windows.ERROR_BROKEN_PIPE) ||
+		errors.Is(err, windows.ERROR_NO_DATA) || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) {
+		return ErrNoForegroundRun
+	}
+	return err
 }
 
 // openControlPipe opens the control pipe at identification level, retrying
