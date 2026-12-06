@@ -33,9 +33,8 @@ func expectFailedOpen(t *testing.T, client *captureClient) recording.FailedOpen 
 // signed over the key hash the certificate names. A Strict channel is refused
 // and a Best effort one runs unrecorded.
 func TestFailedRecordingStartSendsOneFailedOpen(t *testing.T) {
-	saved, savedSealer := strictOpenTimeout, newRecordingSealer
-	strictOpenTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { strictOpenTimeout, newRecordingSealer = saved, savedSealer })
+	savedSealer := newRecordingSealer
+	t.Cleanup(func() { newRecordingSealer = savedSealer })
 	cases := []struct {
 		name      string
 		block     bool
@@ -55,6 +54,7 @@ func TestFailedRecordingStartSendsOneFailedOpen(t *testing.T) {
 				}
 				client := &captureClient{block: tc.block, opens: make(chan capturedOpen, 2), failedOpens: make(chan recording.FailedOpen, 2)}
 				f, keySum, _ := recordingFixture(t, client)
+				f.srv.cfg.timeouts.strictOpen = 200 * time.Millisecond
 				o := f.defaults()
 				o.kind = "ssh"
 				o.rec = &sessioncert.Rec{Policy: policy, PubSHA256: keySum}
@@ -163,9 +163,8 @@ func TestRecorderAbortReportsTheFailedStart(t *testing.T) {
 
 // A failing open leaves the sealer sealed: its DEK is gone.
 func TestFailedOpenDiscardsTheSealer(t *testing.T) {
-	saved, savedSealer := strictOpenTimeout, newRecordingSealer
-	strictOpenTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { strictOpenTimeout, newRecordingSealer = saved, savedSealer })
+	savedSealer := newRecordingSealer
+	t.Cleanup(func() { newRecordingSealer = savedSealer })
 	sealers := make(chan *recording.Sealer, 1)
 	newRecordingSealer = func(id string, key []byte) (*recording.Sealer, error) {
 		s, err := savedSealer(id, key)
@@ -174,6 +173,7 @@ func TestFailedOpenDiscardsTheSealer(t *testing.T) {
 	}
 	client := &captureClient{block: true, opens: make(chan capturedOpen, 1)}
 	f, keySum, _ := recordingFixture(t, client)
+	f.srv.cfg.timeouts.strictOpen = 200 * time.Millisecond
 	o := f.defaults()
 	o.kind = "ssh"
 	o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: keySum}

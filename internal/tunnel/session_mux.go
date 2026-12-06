@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/localport/agent/internal/netdeadline"
 	"github.com/localport/agent/internal/proto"
 	"github.com/localport/agent/internal/recording"
 )
@@ -302,12 +303,11 @@ func (t *Tunnel) drainSessions(ctx context.Context) {
 	m.drain(ctx, t.opts.FlushRecordings)
 }
 
-// drainReadingControl drains the sessions (drainSessions) while it reads the
-// control connection, when readerDone says the receive loop no longer does. A
-// terminal Shutdown read meanwhile (a removal, teardown or revocation during
-// an admin's Disconnect) ends the drain at once and is returned; heartbeats are
-// acked and anything else read is dropped. The connection's read deadline ends
-// the reader.
+// drainReadingControl drains the sessions (drainSessions) and, when readerDone
+// reports the receive loop stopped, reads the control connection meanwhile. A
+// terminal Shutdown read then (a removal, teardown or revocation during an
+// admin's Disconnect) ends the drain at once and is returned; heartbeats are
+// acked and anything else is dropped.
 func (t *Tunnel) drainReadingControl(ctx context.Context, readerDone bool) *proto.ShutdownPayload {
 	raw, pc := t.snapshotConnPair()
 	if !readerDone || raw == nil || pc == nil {
@@ -316,8 +316,13 @@ func (t *Tunnel) drainReadingControl(ctx context.Context, readerDone bool) *prot
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// interruptReader left a past deadline when the session ended.
-	_ = raw.SetReadDeadline(time.Time{})
+	// interruptReader left a past deadline when the session ended. A
+	// connection that refuses the clear (closed by the edge) has nothing more
+	// to read; the caller closes it after the session mux.
+	if err := raw.SetReadDeadline(time.Time{}); err != nil {
+		t.drainSessions(ctx)
+		return nil
+	}
 	found := make(chan *proto.ShutdownPayload, 1)
 	reading := make(chan struct{})
 	go func() {
@@ -346,7 +351,8 @@ func (t *Tunnel) drainReadingControl(ctx context.Context, readerDone bool) *prot
 		}
 	}()
 	t.drainSessions(ctx)
-	_ = raw.SetReadDeadline(time.Now())
+	// A failure closes raw, which ends the read as well.
+	_ = netdeadline.Set(raw, raw.SetReadDeadline, time.Now())
 	<-reading
 	select {
 	case sd := <-found:
@@ -611,8 +617,9 @@ func flushSessionStream(stream net.Conn) {
 		return
 	}
 	_ = closer.CloseWrite()
-	_ = stream.SetReadDeadline(time.Now().Add(sessionStreamFlushTimeout))
-	_, _ = io.Copy(io.Discard, stream)
+	if netdeadline.Set(stream, stream.SetReadDeadline, time.Now().Add(sessionStreamFlushTimeout)) == nil {
+		_, _ = io.Copy(io.Discard, stream)
+	}
 }
 
 // newSessionMuxRequest builds a request on the session mux. A nil body sends

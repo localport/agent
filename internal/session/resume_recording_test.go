@@ -617,10 +617,10 @@ func TestEndAttemptIsOneCriticalSection(t *testing.T) {
 // Keyboard-interactive has its own bound: a slow person succeeds past the
 // handshake bound, and the prompt still ends at its own.
 func TestKeyboardInteractiveHasItsOwnBound(t *testing.T) {
-	savedHandshake, savedInteractive := handshakeTimeout, interactiveAuthTimeout
-	t.Cleanup(func() { handshakeTimeout, interactiveAuthTimeout = savedHandshake, savedInteractive })
-	handshakeTimeout, interactiveAuthTimeout = 200*time.Millisecond, 3*time.Second
-	f := newSSHFixture(t, func(c *ServerConfig) { c.PasswordLogins = []string{testLogin} })
+	f := newSSHFixture(t, func(c *ServerConfig) {
+		c.PasswordLogins = []string{testLogin}
+		c.timeouts = timeouts{handshake: 200 * time.Millisecond, interactiveAuth: 3 * time.Second}
+	})
 	f.contexts.password = "s3cret"
 	o := f.defaults()
 	o.kind = "ssh"
@@ -631,8 +631,7 @@ func TestKeyboardInteractiveHasItsOwnBound(t *testing.T) {
 			return []string{"s3cret"}, nil
 		}
 	}
-	// In a goroutine: past a bound the agent ends the connection and the test
-	// client stays blocked, one it could still resume.
+	// In a goroutine: the client blocks when the agent ends the handshake.
 	dialed := make(chan error, 1)
 	go func() {
 		_, err := f.dial(t, o.serial, signer, func(c *ssh.ClientConfig) {
@@ -649,7 +648,8 @@ func TestKeyboardInteractiveHasItsOwnBound(t *testing.T) {
 		t.Fatal("the agent ended the handshake during the prompt")
 	}
 	_ = f.srv.Shutdown(context.Background())
-	interactiveAuthTimeout = 200 * time.Millisecond
+	// Set before the next dial, which reads it on a later goroutine.
+	f.srv.cfg.timeouts.interactiveAuth = 200 * time.Millisecond
 	wantServerEndsHandshake(t, f, o.serial, signer, func(c *ssh.ClientConfig) {
 		c.Auth = append(c.Auth, ssh.KeyboardInteractive(answer(30*time.Second)))
 	})
@@ -676,10 +676,7 @@ func wantServerEndsHandshake(t *testing.T, f *sshFixture, serial uint64, signer 
 
 // A stalled handshake outside the prompt ends at the handshake bound.
 func TestAStalledHandshakeEndsAtItsBound(t *testing.T) {
-	saved := handshakeTimeout
-	t.Cleanup(func() { handshakeTimeout = saved })
-	handshakeTimeout = 200 * time.Millisecond
-	f := newSSHFixture(t, nil)
+	f := newSSHFixture(t, func(c *ServerConfig) { c.timeouts = timeouts{handshake: 200 * time.Millisecond} })
 	o := f.defaults()
 	o.kind = "ssh"
 	signer, _ := f.mint(t, o)

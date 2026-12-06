@@ -1291,10 +1291,8 @@ func TestClientAddrReachesTheLauncherRequest(t *testing.T) {
 // A client that stops reading fills its channel window, so the end reason
 // write blocks; Shutdown still ends the connection within the write bound.
 func TestShutdownIsBoundedByAClientThatStopsReading(t *testing.T) {
-	old := endWriteTimeout
-	endWriteTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { endWriteTimeout = old })
 	f := newSSHFixture(t, nil)
+	f.srv.cfg.timeouts.endWrite = 200 * time.Millisecond
 	o := f.defaults()
 	o.kind = "ssh"
 	client := f.connect(t, o)
@@ -1518,10 +1516,8 @@ func TestHandshakeCap(t *testing.T) {
 
 // A stream that sends no prelude within the handshake timeout frees its count.
 func TestHandshakeTimeoutReleasesTheCount(t *testing.T) {
-	old := handshakeTimeout
-	handshakeTimeout = time.Second
-	t.Cleanup(func() { handshakeTimeout = old })
 	f := newSSHFixture(t, nil)
+	f.srv.cfg.timeouts.handshake = time.Second
 	_ = f.serveStream(t, 42)
 	waitHandshakes(t, f.srv, 1)
 	waitHandshakes(t, f.srv, 0)
@@ -1774,11 +1770,9 @@ func TestSFTPRecordingHoldsFileEventsOnly(t *testing.T) {
 // A Best effort open that fails leaves the channel running unrecorded, with
 // no spool entry.
 func TestBestEffortRecordingOpenFailureRunsUnrecorded(t *testing.T) {
-	saved := strictOpenTimeout
-	strictOpenTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { strictOpenTimeout = saved })
 	client := &captureClient{block: true, opens: make(chan capturedOpen, 1)}
 	f, keySum, spoolDir := recordingFixture(t, client)
+	f.srv.cfg.timeouts.strictOpen = 200 * time.Millisecond
 	o := f.defaults()
 	o.kind = "ssh"
 	o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyBestEffort, PubSHA256: keySum}
@@ -1845,15 +1839,13 @@ func TestRecordingOpenRefusedAsNotFound(t *testing.T) {
 	}
 }
 
-// A Strict open that does not answer within strictOpenTimeout refuses that
+// A Strict open that does not answer within the strictOpen timeout refuses that
 // channel before its helper starts and leaves no spool entry; the connection
 // stays and its next channel tries its own recording.
 func TestStrictRecordingLateOpenRefusesTheChannel(t *testing.T) {
-	saved := strictOpenTimeout
-	strictOpenTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { strictOpenTimeout = saved })
 	client := &captureClient{block: true, opens: make(chan capturedOpen, 2)}
 	f, keySum, spoolDir := recordingFixture(t, client)
+	f.srv.cfg.timeouts.strictOpen = 200 * time.Millisecond
 	o := f.defaults()
 	o.kind = "ssh"
 	o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: keySum}

@@ -8,10 +8,12 @@ import (
 	"io"
 	"sync/atomic"
 	"time"
+
+	"github.com/localport/agent/internal/netdeadline"
 )
 
-// CloseDesktopProtocolViolation: a desktop connection's bytes left the set
-// the agent frames and allows.
+// CloseDesktopProtocolViolation means a desktop connection's bytes left the
+// set the agent frames and allows.
 const CloseDesktopProtocolViolation = "desktop_protocol_violation"
 
 // RFB security types and Tight sub-authentication types the agent frames
@@ -88,7 +90,7 @@ const (
 	rfbMaxCompressed = 256 << 20
 	// rfbMaxFence bounds a fence payload (RFB community spec: at most 64).
 	rfbMaxFence = 64
-	// rfbMaxTightCaps bounds each Tight capability list.
+	// Bounds of the Tight capability lists.
 	rfbMaxTightTunnels, rfbMaxTightAuths, rfbMaxTightInitCaps = 16, 16, 64
 	// rfbMaxARDKey bounds an ARD Diffie-Hellman key.
 	rfbMaxARDKey = 512
@@ -138,8 +140,7 @@ func rfbSubtypeAllowed(t uint32) bool {
 
 // rfbEncodingBit returns the bit of a kept encoding in rfbFilter.offered, and
 // whether the rewritten SetEncodings keeps it. Quality and compress levels
-// are settings with no rectangle or message, so they share bit 0, which no
-// check reads.
+// have no rectangle or message, so they share bit 0, which no check reads.
 func rfbEncodingBit(e int32) (uint64, bool) {
 	switch {
 	case e >= rfbEncQualityFirst && e <= rfbEncQualityLast, e >= rfbEncCompressFirst && e <= rfbEncCompressLast:
@@ -325,9 +326,10 @@ func newRFBFilter(check *rfbCheck, peer io.Writer) *rfbFilter {
 	return f
 }
 
-// arm sets the target deadline of one handshake step.
+// arm sets the target deadline of one handshake step. A deadline that cannot
+// be set closes the target, so the step's next target read or write fails.
 func (f *rfbFilter) arm() {
-	_ = f.check.target.SetDeadline(time.Now().Add(f.check.timeout))
+	_ = netdeadline.Set(f.check.target, f.check.target.SetDeadline, time.Now().Add(f.check.timeout))
 }
 
 // serverSends forwards n handshake bytes from the target at once.
@@ -408,7 +410,8 @@ func rfbUint(b []byte) uint64 {
 // handshake frames everything between the key check and the first message.
 // It returns errRFBClosed after forwarding a server's refusal.
 func (f *rfbFilter) handshake() error {
-	defer func() { _ = f.check.target.SetDeadline(time.Time{}) }()
+	// A clear that fails closes the target, which ends the relay after it.
+	defer func() { _ = netdeadline.Set(f.check.target, f.check.target.SetDeadline, time.Time{}) }()
 	switch f.check.refusal {
 	case rfbRefusedNoReason:
 		return errRFBClosed
@@ -629,8 +632,8 @@ func (f *rfbFilter) tight() error {
 	return nil
 }
 
-// securityResult forwards the result; a failure and its 3.8 reason end the
-// handshake.
+// securityResult forwards the result. A failure ends the handshake after its
+// reason, which only RFB 3.8 sends.
 func (f *rfbFilter) securityResult() error {
 	f.arm()
 	b, err := f.toClient.need(4)
@@ -695,8 +698,7 @@ func (f *rfbFilter) serverInit() error {
 }
 
 // end maps a direction's end to the relay's end reason: a violation's code,
-// desktop_target_closed for the target's EOF or I/O error, or "" for the
-// client's close.
+// desktop_target_closed for a target EOF or I/O error, "" for a client close.
 func (f *rfbFilter) end(err error) string {
 	switch {
 	case errors.Is(err, errRFBViolation):

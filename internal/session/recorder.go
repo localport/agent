@@ -65,19 +65,6 @@ const (
 	recorderQueueBytes = 2 * recording.MaxPlaintext
 )
 
-// Recorder timings, variables so tests shorten them.
-var (
-	// strictOpenTimeout caps the open a recorded connection sends before any
-	// channel, for either policy.
-	strictOpenTimeout = 5 * time.Second
-	// strictBackpressure is how long Strict terminal output waits for queue
-	// space before the recording fails and the session ends.
-	strictBackpressure = 5 * time.Second
-	// recorderEndTimeout bounds end and abort waiting for the recorder
-	// goroutine; past it the recorder is abandoned.
-	recorderEndTimeout = 3 * time.Second
-)
-
 // wrapRecordingHandoff, when set by a test, wraps the uploader handoff of
 // every recording the server starts.
 var wrapRecordingHandoff atomic.Pointer[func(recordingHandoff) recordingHandoff]
@@ -88,13 +75,12 @@ var errRecordingUnavailable = errcode.New(errcode.RecordingUnavailable)
 // newRecordingSealer makes a recording's sealer; tests replace it.
 var newRecordingSealer = recording.NewSealer
 
-// startRecording creates the entry of recording id, one session channel of
-// connection sessionID, and hands it to the uploader with the admitting
-// certificate, from which the first open creates the recording, and sends that
-// open, bounded by strictOpenTimeout. channels is the stream's cumulative
-// recorded start count, which the open carries. The entry exists only when it
-// returns a recorder. A start that fails with an uploader present queues one
-// failed open, as does a later abort of the returned recorder.
+// startRecording begins recording id for a session channel of connection
+// sessionID. It opens the uploader entry with the admitting certificate, which
+// the control plane creates the recording from, bounded by the strictOpen
+// timeout; the open carries channels, the stream's cumulative recorded start
+// count. A recorder is returned only when the entry exists. A failed start
+// with an uploader present queues one failed open, as does a later abort.
 func (s *Server) startRecording(id, sessionID string, adm *sessioncert.Admission, start time.Time, channels int32) (*sessionRecorder, error) {
 	if s.cfg.Uploader == nil || s.cfg.RecordingKey == nil {
 		return nil, errRecordingUnavailable.With(nil, "no uploader")
@@ -109,7 +95,7 @@ func (s *Server) startRecording(id, sessionID string, adm *sessioncert.Admission
 	// the live connection, so the control plane checks the certificate at its
 	// admission however late the channel starts.
 	strict := adm.Rec.Policy == sessioncert.RecPolicyStrict
-	ctx, cancel := context.WithTimeout(context.Background(), strictOpenTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.timeouts.strictOpen)
 	defer cancel()
 	sealer, err := newRecordingSealer(id, key)
 	if err != nil {
@@ -136,7 +122,7 @@ func (s *Server) startRecording(id, sessionID string, adm *sessioncert.Admission
 	if wrap := wrapRecordingHandoff.Load(); wrap != nil {
 		handoff = (*wrap)(handoff)
 	}
-	r := newSessionRecorder(handoff, sealer, strict, s.log)
+	r := newSessionRecorder(handoff, sealer, strict, s.cfg.timeouts, s.log)
 	r.onAbort = func() { reportFailed(recording.ReasonRecordingFailed) }
 	return r, nil
 }
@@ -176,22 +162,21 @@ type recordingHandoff interface {
 }
 
 // sessionRecorder records one session channel. The taps (start, output,
-// resize, exit, file) stamp each event and append it to one ordered queue;
-// the recorder goroutine (run) owns the writer, segmenter and cut timer and
-// makes every handoff and sealing call. Only a Strict output tap on a full
-// queue waits for the spool, at most strictBackpressure. Segments are cut at
-// recording.SegmentInterval or recording.MaxPlaintext, sealed and handed to
-// the uploader; end seals the final segment and hands over the complete
-// fields. The taps, end, abort and failedC are safe for concurrent use and
-// no-ops on a nil recorder, so an unrecorded session passes nil.
-//
-// The first close (end, abort, or a failure) decides how the recording ends;
-// later ones are no-ops.
+// resize, exit, file, forward, marker) stamp each event and append it to one
+// ordered queue; the recorder goroutine (run) owns the writer, segmenter and
+// cut timer and makes every handoff and sealing call. Only a Strict output tap
+// on a full queue waits, at most the backpressure bound. The taps, end, abort
+// and failedC are safe for concurrent use and no-ops on a nil recorder, so an
+// unrecorded session passes nil. The first close (end, abort or a failure)
+// decides how the recording ends; later ones are no-ops.
 type sessionRecorder struct {
 	handoff recordingHandoff
 	sealer  *recording.Sealer
 	strict  bool
 	log     func(format string, args ...any)
+	// endTimeout bounds end and abort waiting for run; backpressure is how
+	// long Strict output waits for queue space (timeouts).
+	endTimeout, backpressure time.Duration
 	// onAbort reports the failed start after abort; nil in tests.
 	onAbort func()
 
@@ -260,10 +245,12 @@ const (
 	recFail
 )
 
-// newSessionRecorder starts the recorder goroutine of a begun recording.
-func newSessionRecorder(h recordingHandoff, sealer *recording.Sealer, strict bool, log func(string, ...any)) *sessionRecorder {
+// newSessionRecorder starts the recorder goroutine of a begun recording,
+// bounded by t's recorderEnd and strictBackpressure.
+func newSessionRecorder(h recordingHandoff, sealer *recording.Sealer, strict bool, t timeouts, log func(string, ...any)) *sessionRecorder {
 	r := &sessionRecorder{
 		handoff: h, sealer: sealer, strict: strict, log: log,
+		endTimeout: t.recorderEnd, backpressure: t.strictBackpressure,
 		failed: make(chan struct{}),
 		closed: make(chan struct{}),
 		wake:   make(chan struct{}, 1),
@@ -353,7 +340,7 @@ func (r *sessionRecorder) tap(kind recEventKind, p []byte, halt <-chan struct{})
 		}
 		r.mu.Unlock()
 		if timer == nil {
-			timer = time.NewTimer(strictBackpressure)
+			timer = time.NewTimer(r.backpressure)
 		}
 		select {
 		case <-r.space:
@@ -362,7 +349,7 @@ func (r *sessionRecorder) tap(kind recEventKind, p []byte, halt <-chan struct{})
 			return
 		case <-timer.C:
 			r.closeWith(recFail, recording.ReasonRecordingFailed)
-			r.log("session: recording %s stopped (%s): channel output waited %v for the recording queue", r.sealer.ID(), recording.ReasonRecordingFailed, strictBackpressure)
+			r.log("session: recording %s stopped (%s): channel output waited %v for the recording queue", r.sealer.ID(), recording.ReasonRecordingFailed, r.backpressure)
 			return
 		}
 	}
@@ -433,7 +420,7 @@ func (r *sessionRecorder) abort() {
 }
 
 // closeAndWait closes the recording with how and waits for run, at most
-// recorderEndTimeout. Past that the recorder is abandoned: the session never
+// r.endTimeout. Past that the recorder is abandoned: the session never
 // calls into the handoff itself, so a handoff blocked on the spool does not
 // hold the session's end.
 func (r *sessionRecorder) closeAndWait(how recClose) {
@@ -441,13 +428,13 @@ func (r *sessionRecorder) closeAndWait(how recClose) {
 		return
 	}
 	r.closeWith(how, "")
-	timer := time.NewTimer(recorderEndTimeout)
+	timer := time.NewTimer(r.endTimeout)
 	defer timer.Stop()
 	select {
 	case <-r.exited:
 	case <-timer.C:
 		r.abandoned.Store(true)
-		r.log("session: recording %s abandoned: its final segment was not handed over within %v", r.sealer.ID(), recorderEndTimeout)
+		r.log("session: recording %s abandoned: its final segment was not handed over within %v", r.sealer.ID(), r.endTimeout)
 	}
 }
 

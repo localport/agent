@@ -27,7 +27,6 @@ import (
 // fakeSessionEdge plays the edge's session mux server: HTTP/2 with prior
 // knowledge, the accept stream and session streams.
 type fakeSessionEdge struct {
-	notices  chan []byte
 	accepted chan acceptRequest
 	sessions chan *edgeStream
 	// recording, when set before the mux starts, serves /v1/recording/*.
@@ -42,11 +41,15 @@ type fakeSessionEdge struct {
 
 	mu      sync.Mutex
 	servers []*http.Server
+	// notices feeds the accept stream expectAccept returned last.
+	notices chan []byte
 }
 
 type acceptRequest struct {
 	contentLength int64
 	bodyEOF       bool
+	// notices feeds this accept stream only.
+	notices chan []byte
 }
 
 // edgeStream is one session stream as the edge sees it. Its handler holds the
@@ -62,7 +65,6 @@ type edgeStream struct {
 
 func newFakeSessionEdge(t *testing.T) *fakeSessionEdge {
 	e := &fakeSessionEdge{
-		notices:  make(chan []byte),
 		accepted: make(chan acceptRequest, 8),
 		sessions: make(chan *edgeStream, 8),
 	}
@@ -101,7 +103,8 @@ func (e *fakeSessionEdge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == sessionAcceptPath:
 		n, err := r.Body.Read(make([]byte, 1))
-		e.accepted <- acceptRequest{contentLength: r.ContentLength, bodyEOF: n == 0 && errors.Is(err, io.EOF)}
+		notices := make(chan []byte)
+		e.accepted <- acceptRequest{contentLength: r.ContentLength, bodyEOF: n == 0 && errors.Is(err, io.EOF), notices: notices}
 		w.WriteHeader(http.StatusOK)
 		if rc.Flush() != nil {
 			return
@@ -110,7 +113,7 @@ func (e *fakeSessionEdge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			select {
 			case <-r.Context().Done():
 				return
-			case b := <-e.notices:
+			case b := <-notices:
 				if _, err := w.Write(b); err != nil || rc.Flush() != nil {
 					return
 				}
@@ -204,12 +207,21 @@ func TestParseNotice(t *testing.T) {
 	}
 }
 
+// sendNotice writes b on the accept stream expectAccept returned last; an
+// earlier stream, even one whose handler has not yet seen its connection end,
+// never takes it.
 func (e *fakeSessionEdge) sendNotice(t *testing.T, b []byte) {
 	t.Helper()
+	e.mu.Lock()
+	notices := e.notices
+	e.mu.Unlock()
+	if notices == nil {
+		t.Fatal("sendNotice before expectAccept")
+	}
 	select {
-	case e.notices <- b:
+	case notices <- b:
 	case <-time.After(3 * time.Second):
-		t.Fatal("no accept stream took the notice")
+		t.Fatal("the accept stream did not take the notice")
 	}
 }
 
@@ -217,6 +229,9 @@ func (e *fakeSessionEdge) expectAccept(t *testing.T) acceptRequest {
 	t.Helper()
 	select {
 	case a := <-e.accepted:
+		e.mu.Lock()
+		e.notices = a.notices
+		e.mu.Unlock()
 		return a
 	case <-time.After(3 * time.Second):
 		t.Fatal("the agent did not open the accept stream")
@@ -279,8 +294,7 @@ type streamEchoHandler struct {
 	shutdownCalls atomic.Int32
 	recordingUps  atomic.Int32
 	farewellErr   chan error
-	// lastID, lastSerial and lastAddr are the notice values of the latest
-	// Serve.
+	// lastID, lastSerial and lastAddr hold the latest Serve's notice values.
 	lastID     atomic.Pointer[[16]byte]
 	lastSerial atomic.Uint64
 	lastAddr   atomic.Pointer[string]
@@ -1122,8 +1136,7 @@ func TestSessionMuxClientSettings(t *testing.T) {
 			if v, ok := f.Value(http2.SettingMaxFrameSize); !ok || v != 16<<10 {
 				t.Errorf("MAX_FRAME_SIZE = %d, want 16 KiB", v)
 			}
-			// Go advertises MaxResponseHeaderBytes plus 320 bytes of per-field
-			// overhead.
+			// Go advertises MaxResponseHeaderBytes plus 320 bytes of field overhead.
 			if v, ok := f.Value(http2.SettingMaxHeaderListSize); !ok || v != 4<<10+320 {
 				t.Errorf("MAX_HEADER_LIST_SIZE = %d, want 4 KiB + 320", v)
 			}

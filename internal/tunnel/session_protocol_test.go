@@ -248,9 +248,10 @@ func TestNonRetryableShutdownStopsTheTunnel(t *testing.T) {
 		return len(shutdowns) > 0
 	}, "the shutdown was never published")
 
+	// The handler hears the shutdown before Stop closes tn.shutdown.
 	select {
 	case <-tn.shutdown:
-	default:
+	case <-time.After(3 * time.Second):
 		t.Fatal("a non-retryable shutdown left the tunnel willing to reconnect")
 	}
 	_, _, shutdowns, _ := rec.snapshot()

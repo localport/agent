@@ -957,8 +957,8 @@ func settled(t *testing.T, s *Server, e *resumable) {
 	}
 }
 
-// noClaim waits until no connection on s holds a resume claim: every
-// attempt's end ran on the server.
+// noClaim waits until no connection or end record on s holds a resume claim:
+// every attempt's end ran on the server.
 func noClaim(t *testing.T, s *Server) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -967,6 +967,9 @@ func noClaim(t *testing.T, s *Server) {
 		held := false
 		for _, e := range s.conns {
 			held = held || e.resuming
+		}
+		for _, r := range s.ended {
+			held = held || r.resuming
 		}
 		s.mu.Unlock()
 		if !held {

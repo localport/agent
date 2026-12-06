@@ -72,6 +72,13 @@ const testRecordingID = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
 
 func newTestRecorder(t *testing.T, policy string, h recordingHandoff) (*sessionRecorder, hpke.PrivateKey) {
 	t.Helper()
+	return newTestRecorderWith(t, policy, h, timeouts{})
+}
+
+// newTestRecorderWith is newTestRecorder with the bounds in to; zero ones
+// take the defaults.
+func newTestRecorderWith(t *testing.T, policy string, h recordingHandoff, to timeouts) (*sessionRecorder, hpke.PrivateKey) {
+	t.Helper()
 	priv, err := hpke.MLKEM768X25519().GenerateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +87,7 @@ func newTestRecorder(t *testing.T, policy string, h recordingHandoff) (*sessionR
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newSessionRecorder(h, sealer, policy == sessioncert.RecPolicyStrict, t.Logf), priv
+	return newSessionRecorder(h, sealer, policy == sessioncert.RecPolicyStrict, to.withDefaults(), t.Logf), priv
 }
 
 // decryptRecording returns the asciicast text of recording testRecordingID.
@@ -318,10 +325,10 @@ func (h *stallHandoff) unblock() {
 // stallRecorder starts a recorder on a stalled handoff and fills it until
 // its goroutine is blocked in the first Segment and the queue is full. The
 // cleanup releases the handoff and waits for the goroutine.
-func stallRecorder(t *testing.T, policy string) (*sessionRecorder, *stallHandoff, []byte) {
+func stallRecorder(t *testing.T, policy string, to timeouts) (*sessionRecorder, *stallHandoff, []byte) {
 	t.Helper()
 	h := newStallHandoff()
-	r, _ := newTestRecorder(t, policy, h)
+	r, _ := newTestRecorderWith(t, policy, h, to)
 	t.Cleanup(func() {
 		h.unblock()
 		r.end()
@@ -372,7 +379,7 @@ func waitQueueEmpty(t *testing.T, r *sessionRecorder) {
 // waits strictBackpressure, then the session ends with recording_failed.
 func TestRecorderBackpressureOnAStalledHandoff(t *testing.T) {
 	t.Run("best effort", func(t *testing.T) {
-		r, _, chunk := stallRecorder(t, sessioncert.RecPolicyBestEffort)
+		r, _, chunk := stallRecorder(t, sessioncert.RecPolicyBestEffort, timeouts{})
 		began := time.Now()
 		r.output(chunk, nil)
 		if took := time.Since(began); took > time.Second {
@@ -390,10 +397,8 @@ func TestRecorderBackpressureOnAStalledHandoff(t *testing.T) {
 		}
 	})
 	t.Run("strict", func(t *testing.T) {
-		old := strictBackpressure
-		strictBackpressure = 300 * time.Millisecond
-		t.Cleanup(func() { strictBackpressure = old })
-		r, _, chunk := stallRecorder(t, sessioncert.RecPolicyStrict)
+		const strictBackpressure = 300 * time.Millisecond
+		r, _, chunk := stallRecorder(t, sessioncert.RecPolicyStrict, timeouts{strictBackpressure: strictBackpressure})
 		returned := make(chan time.Duration, 1)
 		began := time.Now()
 		go func() {
@@ -419,7 +424,7 @@ func TestRecorderBackpressureOnAStalledHandoff(t *testing.T) {
 // A Strict output tap waiting for queue space returns as soon as the
 // session's end path closes halt.
 func TestRecorderStrictWaitEndsWithTheSession(t *testing.T) {
-	r, _, chunk := stallRecorder(t, sessioncert.RecPolicyStrict)
+	r, _, chunk := stallRecorder(t, sessioncert.RecPolicyStrict, timeouts{})
 	halt := make(chan struct{})
 	returned := make(chan struct{})
 	go func() {
@@ -493,11 +498,9 @@ func TestRecorderKeepsOrderAndTimesThroughABacklog(t *testing.T) {
 // the stalled call returns, the abandoned recorder ends the entry
 // incomplete and exits.
 func TestRecorderEndIsBoundedOnAStalledHandoff(t *testing.T) {
-	old := recorderEndTimeout
-	recorderEndTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { recorderEndTimeout = old })
+	const recorderEndTimeout = 200 * time.Millisecond
 	h := newStallHandoff()
-	r, _ := newTestRecorder(t, sessioncert.RecPolicyBestEffort, h)
+	r, _ := newTestRecorderWith(t, sessioncert.RecPolicyBestEffort, h, timeouts{recorderEnd: recorderEndTimeout})
 	t.Cleanup(h.unblock)
 	r.start(time.Now(), 80, 24, "", nil)
 	r.output([]byte("hello"), nil)
@@ -529,7 +532,7 @@ func TestRecorderEndIsBoundedOnAStalledHandoff(t *testing.T) {
 // Resizes queued behind a stalled handoff collapse into the latest one, so
 // they cannot grow the queue without output between them.
 func TestRecorderCollapsesQueuedResizes(t *testing.T) {
-	r, _, _ := stallRecorder(t, sessioncert.RecPolicyBestEffort)
+	r, _, _ := stallRecorder(t, sessioncert.RecPolicyBestEffort, timeouts{})
 	r.mu.Lock()
 	n := len(r.queue)
 	r.mu.Unlock()

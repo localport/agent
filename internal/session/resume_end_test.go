@@ -214,9 +214,6 @@ func TestACloseResumeRacingADetachedEndSpendsTheRecord(t *testing.T) {
 // A connection that Shutdown ends before run decided an end leaves its record
 // when it is removed, attached or not: the abort tells no client.
 func TestRemovingAConnectionShutdownEndedLeavesARecord(t *testing.T) {
-	old := closeFlushTimeout
-	closeFlushTimeout = 10 * time.Millisecond
-	t.Cleanup(func() { closeFlushTimeout = old })
 	for name, tc := range map[string]struct {
 		stoppedBy, want string
 		attached        bool
@@ -227,7 +224,7 @@ func TestRemovingAConnectionShutdownEndedLeavesARecord(t *testing.T) {
 		// stopped the handler: no shutdown record.
 		"handshake failed": {"", "", false},
 	} {
-		s := NewServer(ServerConfig{clock: &manualClock{}})
+		s := NewServer(ServerConfig{clock: &manualClock{}, timeouts: timeouts{closeFlush: 10 * time.Millisecond}})
 		e := &resumable{rc: NewResumableConn(), handle: "h", ended: make(chan string, 1)}
 		if tc.attached {
 			agentSide, clientSide := net.Pipe()

@@ -411,14 +411,13 @@ func (c pausedReads) Read(p []byte) (int, error) {
 // run in turn, so Shutdown takes their sum and no more; the session mux's
 // sessionShutdownTimeout is set from the same sum at production values.
 func TestShutdownWorstCaseIsTheSumOfTheEndBounds(t *testing.T) {
-	oldWrite, oldRec, oldFlush := endWriteTimeout, recorderEndTimeout, closeFlushTimeout
-	endWriteTimeout, recorderEndTimeout, closeFlushTimeout = 100*time.Millisecond, 200*time.Millisecond, 300*time.Millisecond
-	t.Cleanup(func() { endWriteTimeout, recorderEndTimeout, closeFlushTimeout = oldWrite, oldRec, oldFlush })
-	sum := endWriteTimeout + 2*recorderEndTimeout + closeFlushTimeout
+	bounds := timeouts{endWrite: 100 * time.Millisecond, recorderEnd: 200 * time.Millisecond, closeFlush: 300 * time.Millisecond}
+	sum := bounds.endWrite + 2*bounds.recorderEnd + bounds.closeFlush
 
 	client := &captureClient{opens: make(chan capturedOpen, 3)}
 	f, keySum, _ := recordingFixture(t, client)
 	f.cfg.Capabilities = []string{"terminal", "forwarding"}
+	f.cfg.timeouts = bounds
 	f.srv = NewServer(*f.cfg)
 	serveForwards(t, f.launcher)
 	release := make(chan struct{})

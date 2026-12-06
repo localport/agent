@@ -11,6 +11,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/localport/agent/internal/identity"
+	"github.com/localport/agent/internal/netdeadline"
 )
 
 // Reasons a desktop connection's handshake ends it with, both kinds.
@@ -44,8 +45,7 @@ const (
 	rfbMinKeyBits, rfbMaxKeyBits = 1024, 8192
 )
 
-// DesktopKeys is the device's pinned desktop target keys
-// (identity.DesktopPins).
+// DesktopKeys holds the device's pinned desktop target keys (identity.DesktopPins).
 type DesktopKeys interface {
 	Lookup(kind, target string) (key [32]byte, held bool, err error)
 	Pin(ctx context.Context, kind, target string, key [32]byte) (identity.PinResult, error)
@@ -88,11 +88,11 @@ const (
 	rfbRefusedNoReason
 )
 
-// run runs the handshake check. It returns the reason to end the
-// connection with, or "" to relay; err is a handshakeError or the
-// connection's end (handshakeOutcome maps it).
+// run returns the reason to close the connection with, or "" to relay. err is
+// a handshakeError or the connection's end (handshakeOutcome).
 func (k *rfbCheck) run(ctx context.Context) (reason string, err error) {
-	defer func() { _ = k.target.SetDeadline(time.Time{}) }()
+	// A clear that fails closes the target, which ends the relay after it.
+	defer func() { _ = netdeadline.Set(k.target, k.target.SetDeadline, time.Time{}) }()
 	return k.check(ctx)
 }
 
@@ -226,7 +226,8 @@ func (k *rfbCheck) veNCrypt() (sub uint32, ok bool, reason string, err error) {
 	return sub, true, "", nil
 }
 
-// nonRSA ends a connection whose target was pinned and now uses no key.
+// nonRSA ends the connection when the target offers no key but one is pinned,
+// or when the pin cannot be read.
 func (k *rfbCheck) nonRSA() (string, error) {
 	_, held, err := k.keys.Lookup(k.kind, k.addr)
 	switch {

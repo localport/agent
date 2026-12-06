@@ -18,6 +18,8 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/localport/agent/internal/netdeadline"
 )
 
 // Reasons an rdp connection's gateway ends it with.
@@ -68,10 +70,8 @@ const (
 	rdcpTagX224        = 6
 )
 
-// rdcleanpathResponse is the RDCleanPath PDU the gateway sends: a response
-// (x224, chain, server_addr) or a negotiation error (error, x224). Every
-// field is EXPLICIT-tagged; strings are UTF8String, the only string type
-// the client decodes.
+// rdcleanpathResponse decodes either RDCleanPath response; the gateway
+// encodes only the negotiation error with it.
 type rdcleanpathResponse struct {
 	Version    int64            `asn1:"explicit,tag:0"`
 	Error      rdcleanpathError `asn1:"optional,explicit,tag:1"`
@@ -101,12 +101,11 @@ type rdpKeyInfo struct {
 	NotAfter   uint64
 }
 
-// rdpGateway is the RDCleanPath gateway of an rdp connection: it reads the
-// client's request, relays its X.224 Connection Request unchanged, checks
-// the confirm, runs TLS with the target, pins the leaf's key, and answers
-// with the RDCleanPath response; the relay then carries the TLS plaintext
-// through the rdp filter. Nothing from the target reaches the client before
-// the pin decision.
+// rdpGateway runs an rdp connection's RDCleanPath exchange: it relays the
+// client's X.224 request, checks the target's confirm, runs TLS with the
+// target and pins its leaf key before answering. Nothing from the target
+// reaches the client before the pin decision. The relay then carries the TLS
+// plaintext through the rdp filter.
 type rdpGateway struct {
 	*desktopHandshake
 	// tls is the target's TLS session once the gateway succeeded.
@@ -115,11 +114,11 @@ type rdpGateway struct {
 	protocol uint32
 }
 
-// run runs the gateway. It returns the reason to end the connection with,
-// or "" to relay over g.tls; err is a handshakeError or the connection's
-// end (handshakeOutcome maps it).
+// run returns the reason to close the connection with, or "" to relay over
+// g.tls. err is a handshakeError or the connection's end (handshakeOutcome).
 func (g *rdpGateway) run(ctx context.Context) (string, error) {
-	defer func() { _ = g.target.SetDeadline(time.Time{}) }()
+	// A clear that fails closes the target, which ends the relay after it.
+	defer func() { _ = netdeadline.Set(g.target, g.target.SetDeadline, time.Time{}) }()
 	x224, err := g.readRequest()
 	if err != nil {
 		return "", err
@@ -153,9 +152,10 @@ func (g *rdpGateway) run(ctx context.Context) (string, error) {
 		return CloseRDPSecurityRefused, nil
 	}
 
-	_ = g.target.SetDeadline(time.Now().Add(g.timeout))
-	// The pinned SPKI below replaces chain verification; no server name is
-	// sent.
+	if err := netdeadline.Set(g.target, g.target.SetDeadline, time.Now().Add(g.timeout)); err != nil {
+		return "", targetIOError(err)
+	}
+	// The pinned SPKI replaces chain verification, so no server name is sent.
 	tc := tls.Client(g.target, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12, ClientSessionCache: noResumption{}})
 	if err := tc.Handshake(); err != nil {
 		if !isTLSProtocolError(err) {
@@ -320,14 +320,12 @@ func parseX224Confirm(confirm []byte) (protocol uint32, failed bool, err error) 
 	return 0, false, malformed(sideTarget, "X.224 negotiation type %#x", neg[0])
 }
 
-// noResumption is the gateway's TLS session cache: it never stores or
-// returns a session, so every connection runs a full handshake in which the
-// target proves the key the pin checks. crypto/tls offers
-// psk_key_exchange_modes on TLS 1.3 only when a cache is set, and the
-// Windows RDP listener aborts a TLS 1.3 session whose client offered none
-// once the client idles, as the gateway does during the key question. RDP
-// clients send the same hello: rustls (IronRDP) with resumption disabled,
-// OpenSSL (FreeRDP).
+// noResumption is a TLS session cache that stores nothing, so every
+// connection runs a full handshake in which the target proves the pinned key.
+// crypto/tls offers psk_key_exchange_modes on TLS 1.3 only when a cache is
+// set, and the Windows RDP listener aborts a TLS 1.3 session without it once
+// the client idles, as the gateway does during the key question. IronRDP
+// (rustls, resumption off) and FreeRDP (OpenSSL) send the same hello.
 type noResumption struct{}
 
 func (noResumption) Get(string) (*tls.ClientSessionState, bool) { return nil, false }
@@ -355,8 +353,7 @@ func isTLSProtocolError(err error) bool {
 	return true
 }
 
-// newRDPKeyInfo describes the target's leaf certificate for the key
-// question.
+// newRDPKeyInfo describes the target's leaf certificate for the key question.
 func newRDPKeyInfo(leaf *x509.Certificate, spki [32]byte, pinned bool) rdpKeyInfo {
 	cert := sha256.Sum256(leaf.Raw)
 	thumb := sha1.Sum(leaf.Raw)

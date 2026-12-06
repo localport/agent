@@ -23,6 +23,7 @@ import (
 
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
+	"github.com/localport/agent/internal/netdeadline"
 	"github.com/localport/agent/internal/ports"
 	"github.com/localport/agent/internal/proto"
 	"github.com/localport/agent/internal/recording"
@@ -799,8 +800,11 @@ func (t *Tunnel) connect(ctx context.Context, attempt int) error {
 		// registrationTimeout bounds the Register write and the RegisterAck
 		// read; xctx ending moves the deadline to now. Nothing else sets a
 		// deadline before Recv returns, so a cancellation is never overwritten.
-		_ = raw.SetDeadline(time.Now().Add(registrationTimeout))
-		interrupt := context.AfterFunc(xctx, func() { _ = raw.SetDeadline(time.Now()) })
+		if err := netdeadline.Set(raw, raw.SetDeadline, time.Now().Add(registrationTimeout)); err != nil {
+			return fmt.Errorf("connect %s: %w", addr, err)
+		}
+		// A failure closes raw, which ends the registration as well.
+		interrupt := context.AfterFunc(xctx, func() { _ = netdeadline.Set(raw, raw.SetDeadline, time.Now()) })
 
 		pc := proto.NewConn(raw)
 		t.setState(StateRegistering)
@@ -818,7 +822,9 @@ func (t *Tunnel) connect(ctx context.Context, attempt int) error {
 		msgType, body, err := pc.Recv()
 		// Every path below closes raw, except a successful ack, which checks
 		// xctx before it stores raw.
-		_ = raw.SetDeadline(time.Time{})
+		if clearErr := netdeadline.Set(raw, raw.SetDeadline, time.Time{}); err == nil {
+			err = clearErr
+		}
 		if err != nil {
 			raw.Close()
 			return ErrRegisterFailed.With(err, "register response")
@@ -1061,7 +1067,12 @@ func (t *Tunnel) receiveLoop(sessionDone <-chan struct{}) {
 		// Compared by value since the Windows wall clock is too coarse to
 		// order the arming and a fast answer.
 		armed := t.fastProbeAt.Load()
-		_ = raw.SetReadDeadline(t.readDeadline(lastInbound))
+		// A connection that refuses its read bound ends the session, which
+		// closes it after the session mux.
+		if err := raw.SetReadDeadline(t.readDeadline(lastInbound)); err != nil {
+			t.signalDisconnected(controlReadFailed(err))
+			return
+		}
 		msgType, body, err := pc.Recv()
 		if err != nil {
 			var ne net.Error

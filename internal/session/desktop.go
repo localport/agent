@@ -15,6 +15,7 @@ import (
 
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
+	"github.com/localport/agent/internal/netdeadline"
 )
 
 const (
@@ -76,10 +77,9 @@ const (
 	clipboardDeniedFormat = "denied_format"
 )
 
-// ClipboardDecision is one clipboard transfer decision of a desktop
-// connection, never its content: SessionID is the canonical UUID of the
-// stream the connection runs on now, Kind vnc or rdp, Bytes the text size
-// the decision was about, At the decision time.
+// ClipboardDecision is a clipboard transfer decision of a desktop connection,
+// never its content. SessionID is the UUID of the stream the connection
+// currently runs on; Bytes is the text size the decision was about.
 type ClipboardDecision struct {
 	SessionID string
 	Kind      string
@@ -253,10 +253,8 @@ func (c *conn) openDesktop(nc ssh.NewChannel, kind string, wg *sync.WaitGroup) {
 	})
 }
 
-// desktopHandshake is what both desktop handshakes share: the accepted
-// channel, the target connection, the buffered client reader the relay
-// continues from, the pin store and the client wait. Only the open
-// goroutine uses it.
+// desktopHandshake is the state both desktop handshakes share; the relay
+// continues from fromClient. Only the open goroutine uses it.
 type desktopHandshake struct {
 	c          *conn
 	ch         ssh.Channel
@@ -406,7 +404,9 @@ func (h *desktopHandshake) writeClient(b []byte) error {
 
 // readTarget reads n target bytes from r within the target deadline.
 func (h *desktopHandshake) readTarget(r io.Reader, n int) ([]byte, error) {
-	_ = h.target.SetReadDeadline(time.Now().Add(h.timeout))
+	if err := netdeadline.Set(h.target, h.target.SetReadDeadline, time.Now().Add(h.timeout)); err != nil {
+		return nil, targetIOError(err)
+	}
 	b := make([]byte, n)
 	if _, err := io.ReadFull(r, b); err != nil {
 		return nil, targetIOError(err)
@@ -416,7 +416,9 @@ func (h *desktopHandshake) readTarget(r io.Reader, n int) ([]byte, error) {
 
 // writeTarget writes b to the target within the target deadline.
 func (h *desktopHandshake) writeTarget(b []byte) error {
-	_ = h.target.SetWriteDeadline(time.Now().Add(h.timeout))
+	if err := netdeadline.Set(h.target, h.target.SetWriteDeadline, time.Now().Add(h.timeout)); err != nil {
+		return targetIOError(err)
+	}
 	if _, err := h.target.Write(b); err != nil {
 		return targetIOError(err)
 	}
@@ -432,10 +434,9 @@ func (h *desktopHandshake) clientWaitDone() error {
 	return nil
 }
 
-// trust runs the key step both kinds share for the target key sum: a
-// pinned, different key ends desktop_key_changed; otherwise the client is
-// asked (payload built with whether the key is pinned), a refusal ends
-// desktop_key_rejected, and a key not pinned is pinned on first use. A
+// trust runs the key step both kinds share for the target key's sum. A pinned
+// different key ends desktop_key_changed; otherwise the client is asked, and a
+// refusal ends desktop_key_rejected. An unpinned key is pinned on first use; a
 // store failure ends desktop_key_unavailable. "" lets the handshake go on.
 func (h *desktopHandshake) trust(ctx context.Context, sum [32]byte, payload func(pinned bool) []byte) (string, error) {
 	pinned, held, err := h.keys.Lookup(h.kind, h.addr)
@@ -525,14 +526,12 @@ func (noDesktopKeys) Pin(context.Context, string, string, [32]byte) (identity.Pi
 	return 0, errNoDesktopKeys
 }
 
-// relayDesktop runs both directions of a desktop connection until either
-// ends: neither desktop protocol has a half-close, so one side's end is the
-// session's. A pump returns "" for the client's close, and the relay then
-// closes the channel and the target and waits for the other pump. A pump's
-// reason (a violation, a refusal, the target's end) closes
-// the target only and is returned at once: the channel stays open so the
-// connection's end can tell the client why, and that end's close of the
-// channel stops the other pump.
+// relayDesktop runs both directions until either ends; neither desktop
+// protocol has a half-close. A pump returns "" for the client's close: the
+// relay closes the channel and the target and waits for the other pump. A
+// pump's reason (a violation, a refusal, the target's end) closes only the
+// target and returns at once, so the connection's end can tell the client why
+// on the open channel; that end's close of the channel stops the other pump.
 func (c *conn) relayDesktop(ch ssh.Channel, target net.Conn, toTarget, toClient func() string) string {
 	done := make(chan string, 2)
 	go func() { done <- toTarget() }()
@@ -581,12 +580,11 @@ func (c *conn) noteDesktopEnd(d *desktopChannel, detail string) {
 	c.mu.Unlock()
 }
 
-// logDesktopEnd logs a desktop connection's end once, from run, which
-// decides it: the kind, the target, the reason ("exited" when it has none)
-// and the open's detail when one was recorded. The detail explains only an
-// end the open path caused, which is "exited"; an end decided otherwise
-// (idle, shutdown, a kick) that raced the open's failure is logged without
-// it. The line holds no error text and no bytes from either side.
+// logDesktopEnd logs a desktop connection's end once, from run: the kind, the
+// target and the reason ("exited" when it has none). The open's detail is
+// added only to an "exited" end, the one the open path causes; an end decided
+// otherwise (idle, shutdown, a kick) that raced the open's failure omits it.
+// The line holds no error text and no bytes from either side.
 func (c *conn) logDesktopEnd(reason string) {
 	kind := c.adm.Load().Kind
 	c.mu.Lock()

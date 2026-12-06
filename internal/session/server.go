@@ -1,15 +1,13 @@
 // Package session serves remote access sessions on a device. Each session
-// stream from the device's session mux carries one SSH connection: Server
-// runs an x/crypto/ssh server on it with the device key as host key, admits
-// the client by its SSH user certificate (signed by a session CA key, for the
-// serial the edge admitted, for this device, for a login the local config
-// enables), and serves the channels the certificate's kind allows: session
-// channels through the root session launcher (a terminal on a PTY, a command
-// (exec) or the SFTP subsystem), local and remote port forwarding, and VNC or
-// RDP desktop channels relayed to the configured local target through a
-// protocol filter. When the certificate asks for recording, each session
-// channel opens its own recording and the connection's port forwards share
-// one forwards recording; a desktop connection is never recorded.
+// stream from the session mux carries one SSH connection: Server runs an SSH
+// server on it with the device key as host key, admits the client by its SSH
+// user certificate (signed by a session CA key, for the serial the edge
+// admitted, this device and a login the local config enables), and serves what the
+// certificate's kind allows: session channels through the root session
+// launcher (terminal, exec or SFTP), port forwarding, and VNC or RDP channels
+// relayed to the configured target through a protocol filter. A recorded
+// connection records each session channel and, in one recording, its
+// forwards; a desktop connection is never recorded.
 package session
 
 import (
@@ -39,6 +37,7 @@ import (
 
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
+	"github.com/localport/agent/internal/netdeadline"
 	"github.com/localport/agent/internal/prelude"
 	"github.com/localport/agent/internal/recording"
 	"github.com/localport/agent/internal/sessioncert"
@@ -70,18 +69,47 @@ const (
 	serverVersion = "SSH-2.0-localport"
 )
 
-// Handshake and end bounds, variables so tests shorten them.
-var (
-	// handshakeTimeout bounds key exchange and userauth from the stream's start.
-	handshakeTimeout = 10 * time.Second
-	// interactiveAuthTimeout bounds one keyboard-interactive prompt, which a
-	// person answers, as the trust dialog does; the rest of the handshake
-	// stays under handshakeTimeout.
-	interactiveAuthTimeout = 5 * time.Minute
-	// endWriteTimeout bounds the end reason writes of a connection that is
-	// ending; the connection closes after it whether or not they completed.
-	endWriteTimeout = 2 * time.Second
-)
+// timeouts are a server's handshake, end and recording bounds. NewServer
+// fills each zero field with its default; tests set short ones.
+type timeouts struct {
+	// handshake bounds key exchange and userauth from the stream's start.
+	handshake time.Duration
+	// interactiveAuth bounds one keyboard-interactive prompt, which a person
+	// answers; the rest of the handshake stays under handshake.
+	interactiveAuth time.Duration
+	// endWrite bounds the end reason writes of a connection that is ending;
+	// the connection closes after it whether or not they completed.
+	endWrite time.Duration
+	// closeFlush bounds how long an ended connection's last bytes and
+	// closeTag may take on its attached stream.
+	closeFlush time.Duration
+	// strictOpen caps the open a recorded connection sends before any
+	// channel, for either policy.
+	strictOpen time.Duration
+	// recorderEnd bounds end and abort waiting for the recorder goroutine;
+	// past it the recorder is abandoned.
+	recorderEnd time.Duration
+	// strictBackpressure is how long Strict terminal output waits for queue
+	// space before the recording fails and the session ends.
+	strictBackpressure time.Duration
+}
+
+// withDefaults is t with each zero field set to its default.
+func (t timeouts) withDefaults() timeouts {
+	set := func(d *time.Duration, def time.Duration) {
+		if *d == 0 {
+			*d = def
+		}
+	}
+	set(&t.handshake, 10*time.Second)
+	set(&t.interactiveAuth, 5*time.Minute)
+	set(&t.endWrite, 2*time.Second)
+	set(&t.closeFlush, 5*time.Second)
+	set(&t.strictOpen, 5*time.Second)
+	set(&t.recorderEnd, 3*time.Second)
+	set(&t.strictBackpressure, 5*time.Second)
+	return t
+}
 
 // Permissions extension keys carrying the admitted identity from userauth to
 // the channel handlers. Nothing else is read from a connection.
@@ -168,7 +196,7 @@ type ServerConfig struct {
 	// Device names the device's local config entry (identity.Ref.String()),
 	// which the launcher authorizes each session against.
 	Device string
-	// Launcher starts sessions; nil is the launcher socket or pipe.
+	// Launcher starts sessions; nil uses the system launcher.
 	Launcher Launcher
 	// OnFullDiskAccess receives the launcher's Full Disk Access reading of
 	// every session start, started or refused (macOS; never empty); it must
@@ -183,6 +211,8 @@ type ServerConfig struct {
 	// desktopCheckTimeout replaces the desktop handshake's per-operation
 	// target deadline when set. Tests set it.
 	desktopCheckTimeout time.Duration
+	// timeouts are the server's bounds; zero fields take their defaults.
+	timeouts timeouts
 }
 
 // clock is the time source of the validity, idle and desktop client wait
@@ -536,15 +566,12 @@ var beforeConnUnregister atomic.Pointer[func(*Server)]
 // detachTimeout bounds how long a connection waits detached for a resume.
 const detachTimeout = 5 * time.Minute
 
-// closeFlushTimeout bounds how long an ended connection's last bytes and
-// closeTag may take on its attached stream; a variable for tests.
-var closeFlushTimeout = 5 * time.Second
-
 // NewServer returns the session server of one device.
 func NewServer(cfg ServerConfig) *Server {
 	if cfg.clock == nil {
 		cfg.clock = wallClock{}
 	}
+	cfg.timeouts = cfg.timeouts.withDefaults()
 	return &Server{cfg: cfg, launcher: launcherFor(cfg.Launcher), handlers: map[*handler]struct{}{},
 		conns: map[string]*resumable{}, ended: map[string]*endRecord{}}
 }
@@ -593,7 +620,7 @@ func (s *Server) noteFullDiskAccess(reading string) {
 // Serve returns. With maxHandshakes streams awaiting their handshake decision,
 // Serve returns refusedUnread at once.
 func (s *Server) Serve(stream net.Conn, id [16]byte, serial uint64, clientAddr string) (refusedUnread bool) {
-	h := &handler{stop: make(chan struct{}), handshaking: true, abort: func() { _ = stream.SetDeadline(time.Now()) }}
+	h := &handler{stop: make(chan struct{}), handshaking: true, abort: func() { _ = netdeadline.Set(stream, stream.SetDeadline, time.Now()) }}
 	if ok, logIt := s.register(h); !ok {
 		if logIt {
 			s.log("session: %d handshakes in progress, closing new streams", maxHandshakes)
@@ -607,7 +634,10 @@ func (s *Server) Serve(stream net.Conn, id [16]byte, serial uint64, clientAddr s
 			_ = stream.Close()
 		}
 	}()
-	_ = stream.SetDeadline(time.Now().Add(handshakeTimeout))
+	if err := netdeadline.Set(stream, stream.SetDeadline, time.Now().Add(s.cfg.timeouts.handshake)); err != nil {
+		s.log("session: prelude: %v", err)
+		return false
+	}
 	hello, resume, raw, err := readClientPrelude(stream)
 	if err != nil {
 		s.log("session: prelude: %v", err)
@@ -752,7 +782,10 @@ func (s *Server) serveNew(h *handler, stream net.Conn, hello *prelude.Hello, raw
 	if err := writePrelude(stream, prelude.FinishReply{Status: prelude.StatusOK}); err != nil {
 		return
 	}
-	_ = stream.SetDeadline(time.Time{})
+	if err := netdeadline.Set(stream, stream.SetDeadline, time.Time{}); err != nil {
+		s.log("session: %v", err)
+		return
+	}
 
 	e := &resumable{rc: NewResumableConn(), handle: string(handle), host: host, ownsHost: true, ended: make(chan string, 1),
 		launcherContext: launcherContext,
@@ -978,7 +1011,11 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw
 		s.answerRecord(answer, handle, r, false)
 		return
 	}
-	_ = stream.SetDeadline(time.Time{})
+	if err := netdeadline.Set(stream, stream.SetDeadline, time.Time{}); err != nil {
+		// The stream is closed; the attempt ends as a failed resume.
+		s.log("session: resume: %v", err)
+		return
+	}
 	// Installed while this resume still holds its claim, so no other resume
 	// runs between the positions it settled and the stream taking over. An
 	// expired or removed connection's conn has ended and refuses the stream.
@@ -1306,7 +1343,7 @@ func (s *Server) serveConn(h *handler, e *resumable, id [16]byte, serial uint64,
 			s.log("session: connection panic: %s", panicDetail(r))
 		}
 	}()
-	handshake := time.AfterFunc(handshakeTimeout, func() { e.rc.End(errHandshakeTimeout) })
+	handshake := time.AfterFunc(s.cfg.timeouts.handshake, func() { e.rc.End(errHandshakeTimeout) })
 	cfg, err := s.serverConfig(e.host, serial, admitted, func(d time.Duration) { handshake.Reset(d) })
 	if err != nil {
 		handshake.Stop()
@@ -1333,12 +1370,12 @@ func (s *Server) serveConn(h *handler, e *resumable, id [16]byte, serial uint64,
 	s.run(h, conn, chans, reqs, &connAdmission{Admission: admissionOf(conn.Permissions), sessionID: uuidText(id), clientAddr: clientAddr}, e)
 }
 
-// removeConn forgets an ended connection, gives an attached stream
-// closeFlushTimeout to flush, then frees its session slot. The slot is freed
-// before the handler is unregistered so a returned Shutdown leaves no slot
-// taken. stoppedBy, the reason of a Shutdown that ended the SSH handshake,
-// leaves an end record whether attached or not: Shutdown's abort does not
-// tell the client. Other ends before run leave none.
+// removeConn forgets an ended connection, gives an attached stream the
+// closeFlush timeout to flush, then frees its session slot before the handler
+// is unregistered, so a returned Shutdown leaves no slot taken. stoppedBy,
+// the reason of a Shutdown that ended the SSH handshake, leaves an end record
+// whether attached or not, since Shutdown's abort does not tell the client.
+// Other ends before run leave none.
 func (s *Server) removeConn(e *resumable, h *handler, stoppedBy string) {
 	s.mu.Lock()
 	if stoppedBy != "" {
@@ -1356,7 +1393,7 @@ func (s *Server) removeConn(e *resumable, h *handler, stoppedBy string) {
 	_ = e.rc.Close()
 	select {
 	case <-e.rc.Done():
-	case <-time.After(closeFlushTimeout):
+	case <-time.After(s.cfg.timeouts.closeFlush):
 	}
 	e.rc.End(errConnEnded)
 	s.releaseSlot()
@@ -1415,9 +1452,9 @@ func (s *Server) serverConfig(host HostContext, serial uint64, admitted *ssh.Cer
 			}
 			return nil, &ssh.PartialSuccessError{Next: ssh.ServerAuthCallbacks{
 				KeyboardInteractiveCallback: func(_ ssh.ConnMetadata, client ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
-					rearmHandshake(interactiveAuthTimeout)
+					rearmHandshake(s.cfg.timeouts.interactiveAuth)
 					answers, err := client("", "", []string{passwordPrompt}, []bool{false})
-					rearmHandshake(handshakeTimeout)
+					rearmHandshake(s.cfg.timeouts.handshake)
 					if err != nil {
 						return nil, err
 					}
@@ -1919,14 +1956,13 @@ func (c *conn) fail(reason string) {
 	}
 }
 
-// run serves an admitted connection until its first recorded end: the client
-// closing it, the idle timeout, a Shutdown, the last channel of a terminal or
-// files connection or a desktop connection's channel closing (a failed Strict
-// recording ends its own channel), or a failed Strict forwards recording, or an
-// end e queues (detach timeout, a resume refused or lost). It then ends the
-// forwards, writes the reason to every open channel's stderr (a detached conn
-// is dropped first, so nothing waits for a stream; the writes are bounded by
-// endWriteTimeout), closes the connection and joins the channels and forwards.
+// run serves an admitted connection until its first end: the client's close,
+// the idle timeout, a Shutdown, the last channel of a terminal or files
+// connection or a desktop connection's channel closing, a failed Strict
+// forwards recording, or an end e queues (detach timeout, a resume refused or
+// lost). It then ends the forwards, writes the reason to every open channel
+// (a detached conn is dropped first, so nothing waits for a stream; endWrite
+// bounds the writes), closes the connection and joins its goroutines.
 func (s *Server) run(h *handler, sc *ssh.ServerConn, chans <-chan ssh.NewChannel, reqs <-chan *ssh.Request, adm *connAdmission, e *resumable) {
 	c := &conn{s: s, login: sc.User(), launcherContext: e.launcherContext, readmitted: make(chan struct{}, 1),
 		channels: map[*channel]struct{}{}, allClosed: make(chan struct{}, 1), failed: make(chan string, 1)}
@@ -2030,11 +2066,11 @@ wait:
 }
 
 // end decides the connection's end, ends the forwards and ends every open
-// channel, telling the client why when there is a reason: on a session
-// channel's stderr, on a desktop channel by end@localport.io. It waits at
-// most endWriteTimeout for those writes, which a client that stopped reading
-// blocks; the caller then closes the connection, which fails a write still
-// waiting, and receives from the returned channel once every write is done.
+// channel, telling the client the reason if any: on a session channel's
+// stderr, on a desktop channel by end@localport.io. It waits at most endWrite
+// for those writes, which a client that stopped reading blocks; the caller
+// then closes the connection, which fails a write still waiting, and receives
+// from the returned channel once every write is done.
 func (c *conn) end(reason string) <-chan struct{} {
 	c.mu.Lock()
 	c.ended = true
@@ -2054,7 +2090,7 @@ func (c *conn) end(reason string) <-chan struct{} {
 		wg.Go(func() { c.endDesktop(reason) })
 		wg.Wait()
 	}()
-	bound := time.NewTimer(endWriteTimeout)
+	bound := time.NewTimer(c.s.cfg.timeouts.endWrite)
 	defer bound.Stop()
 	select {
 	case <-done:
