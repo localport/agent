@@ -16,6 +16,7 @@ import (
 	"os"
 	"strconv"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/windows"
 
@@ -136,17 +137,22 @@ func runLauncher(ctx context.Context, running func(), logger *log.Logger) error 
 		Log:    logger.Printf,
 	}
 	go s.RefreshProbe(ctx, func() { s4u.Store(sessionhelper.S4UAvailability()) })
-	// The status endpoint never stops the launcher: a failure is logged and
-	// session requests keep being served.
-	if statusLn, err := launcher.ListenStatusPipe(agent); err != nil {
-		logger.Printf("localport-session: status endpoint %s: %v", launcher.StatusPipePath, err)
-	} else {
-		go func() {
-			if err := s.ServeStatus(ctx, statusLn); err != nil {
-				logger.Printf("localport-session: status endpoint: %v", err)
-			}
-		}()
-	}
+	// The status endpoint never stops the launcher: while another process
+	// (an Administrator's foreground run) holds the pipe name, the listen is
+	// retried, and session requests keep being served.
+	go func() {
+		statusLn, err := launcher.ListenRetrying(ctx, time.Second, time.Minute,
+			func() (*launcher.PipeListener, error) { return launcher.ListenStatusPipe(agent) },
+			func(err error, retryIn time.Duration) {
+				logger.Printf("localport-session: status endpoint %s: %v; retrying in %v", launcher.StatusPipePath, err, retryIn)
+			})
+		if err != nil {
+			return
+		}
+		if err := s.ServeStatus(ctx, statusLn); err != nil {
+			logger.Printf("localport-session: status endpoint: %v", err)
+		}
+	}()
 	running()
 	logger.Printf("localport-session: launcher serving %s for %s", launcher.PipePath, agent)
 	if err := s.Serve(ctx, ln); err != nil {

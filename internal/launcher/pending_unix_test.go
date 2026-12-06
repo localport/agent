@@ -66,14 +66,15 @@ func TestServeRefusesPastThePendingCap(t *testing.T) {
 // A held connection that never sends its request frees its slot when the
 // request timeout ends it.
 func TestServePendingSlotFreesAtTheRequestTimeout(t *testing.T) {
-	c, s := serve(t, uint32(os.Getuid()), testConfig(t, config.LocalDevice{}))
+	const bound = 300 * time.Millisecond
+	c, s := serve(t, uint32(os.Getuid()), testConfig(t, config.LocalDevice{}), func(s *Server) { s.requestTimeout = bound })
 	idleConns(t, s, c.Path, maxPending)
 	_, err := c.Probe(ctx(t))
 	wantPendingLimit(t, "a probe past the pending cap", err)
-	deadline := time.Now().Add(requestTimeout + 5*time.Second)
+	deadline := time.Now().Add(bound + 2*time.Second)
 	for len(s.pending) != 0 {
 		if time.Now().After(deadline) {
-			t.Fatalf("%d pending slots held past requestTimeout", len(s.pending))
+			t.Fatalf("%d pending slots held past the request timeout", len(s.pending))
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/localport/agent/internal/errcode"
 )
 
 // The status relay. The publisher (the device service, or a root foreground
@@ -45,9 +47,9 @@ const (
 	statusWriteTimeout = 2 * time.Second
 )
 
-// ErrStatusFrame refuses a status frame that is empty or over
-// MaxStatusFrame; the publisher is disconnected.
-var ErrStatusFrame = errors.New("status frame size out of range")
+// ErrStatusFrame refuses a status frame that is empty or over MaxStatusFrame
+// (its publisher is disconnected) and a malformed status reply.
+var ErrStatusFrame = errcode.New(errcode.StatusFrame)
 
 // ErrStatusVersion is a status reply of another StatusReplyVersion: the
 // launcher holding the endpoint is of another release, as during an upgrade.
@@ -137,6 +139,9 @@ type statusRelay struct {
 	// probe finished; tests replace both.
 	ticker func(time.Duration) (<-chan time.Time, func())
 	now    func() time.Time
+	// fullDiskAccess, when set, is read once for each reply with facts, so
+	// a grant or revocation shows at the next status read (macOS).
+	fullDiskAccess func() string
 
 	readers atomic.Int32
 }
@@ -263,6 +268,9 @@ func (r *statusRelay) writeTo(conn interface {
 	var facts *StatusFacts
 	if withFacts {
 		f := r.currentFacts()
+		if r.fullDiskAccess != nil {
+			f.Probe.FullDiskAccess = r.fullDiskAccess()
+		}
 		facts = &f
 	}
 	reply, err := encodeStatusReply(facts, r.frame())
@@ -284,7 +292,7 @@ func readStatusReply(conn io.Reader) (StatusReply, error) {
 		return StatusReply{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	if len(raw) > MaxStatusReply {
-		return StatusReply{}, fmt.Errorf("%w: over %d bytes", ErrStatusFrame, MaxStatusReply)
+		return StatusReply{}, ErrStatusFrame.With(nil, fmt.Sprintf("over %d bytes", MaxStatusReply))
 	}
 	return decodeStatusReply(raw)
 }
@@ -292,7 +300,7 @@ func readStatusReply(conn io.Reader) (StatusReply, error) {
 // WriteStatusFrame sends one status document on a publishing connection.
 func WriteStatusFrame(w io.Writer, doc []byte) error {
 	if len(doc) == 0 || len(doc) > MaxStatusFrame {
-		return fmt.Errorf("%w: %d bytes", ErrStatusFrame, len(doc))
+		return ErrStatusFrame.With(nil, fmt.Sprintf("%d bytes", len(doc)))
 	}
 	buf := make([]byte, 4+len(doc))
 	binary.BigEndian.PutUint32(buf, uint32(len(doc)))
@@ -308,7 +316,7 @@ func readStatusFrame(r io.Reader) ([]byte, error) {
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
 	if n == 0 || n > MaxStatusFrame {
-		return nil, fmt.Errorf("%w: %d bytes", ErrStatusFrame, n)
+		return nil, ErrStatusFrame.With(nil, fmt.Sprintf("%d bytes", n))
 	}
 	frame := make([]byte, n)
 	if _, err := io.ReadFull(r, frame); err != nil {

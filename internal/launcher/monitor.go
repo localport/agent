@@ -25,6 +25,7 @@ import (
 
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
+	"github.com/localport/agent/internal/netdeadline"
 	"github.com/localport/agent/internal/prelude"
 	"github.com/localport/agent/internal/recording"
 	"github.com/localport/agent/internal/sessioncert"
@@ -100,6 +101,8 @@ type monitorService struct {
 	store *StoreHolder
 	clock monitorClock
 	log   func(format string, args ...any)
+	// requestTimeout bounds reading a logon's password; zero is the default.
+	requestTimeout time.Duration
 	// logon serves logon requests; nil refuses them CodeUnsupportedKind.
 	logon LogonFunc
 
@@ -131,17 +134,20 @@ func newMonitorService(keys KeyHolder, log func(format string, args ...any)) *mo
 
 // serverMonitor is a Server's monitor service: over holder, signing with
 // its keys and running its store operations, or over keys alone; nil when
-// neither is set.
-func serverMonitor(keys KeyHolder, holder *StoreHolder, log func(format string, args ...any)) *monitorService {
+// neither is set. requestTimeout is the Server's.
+func serverMonitor(keys KeyHolder, holder *StoreHolder, requestTimeout time.Duration, log func(format string, args ...any)) *monitorService {
+	var s *monitorService
 	switch {
 	case holder != nil:
-		s := newMonitorService(holder, log)
+		s = newMonitorService(holder, log)
 		s.store = holder
-		return s
 	case keys != nil:
-		return newMonitorService(keys, log)
+		s = newMonitorService(keys, log)
+	default:
+		return nil
 	}
-	return nil
+	s.requestTimeout = requestTimeout
+	return s
 }
 
 // stop shuts the service down and closes the store's holder, which stops
@@ -365,7 +371,7 @@ func (s *monitorService) serve(ctx context.Context, conn monitorStream) {
 		}
 		var password []byte
 		if req.Logon != nil {
-			if password, err = readLogonPassword(conn); err != nil {
+			if password, err = readLogonPassword(conn, s.requestTimeout); err != nil {
 				s.log("launcher monitor: logon password trailer: %v; closing the connection", err)
 				return
 			}
@@ -380,13 +386,16 @@ func (s *monitorService) serve(ctx context.Context, conn monitorStream) {
 			return
 		}
 		if err := s.write(conn, reply); err != nil {
+			s.log("launcher monitor: writing a reply: %v; closing the connection", err)
 			return
 		}
 	}
 }
 
 func (s *monitorService) write(conn monitorStream, reply MonitorReply) error {
-	_ = conn.SetWriteDeadline(time.Now().Add(replyTimeout))
+	if err := netdeadline.Set(conn, conn.SetWriteDeadline, time.Now().Add(replyTimeout)); err != nil {
+		return err
+	}
 	return writeMonitorMessage(conn, reply)
 }
 
@@ -543,11 +552,15 @@ func (c *monitorConn) readDuringWatch(cancel context.CancelFunc) (stop func() er
 		done <- err
 	}()
 	return func() error {
-		_ = c.conn.SetReadDeadline(time.Now())
+		// A deadline that cannot be set closes the connection, which ends
+		// the read as well; the connection then ends.
+		interruptErr := netdeadline.Set(c.conn, c.conn.SetReadDeadline, time.Now())
 		err := <-done
-		_ = c.conn.SetReadDeadline(time.Time{})
+		if interruptErr != nil {
+			return interruptErr
+		}
 		if errors.Is(err, os.ErrDeadlineExceeded) {
-			return nil
+			return netdeadline.Set(c.conn, c.conn.SetReadDeadline, time.Time{})
 		}
 		return err
 	}

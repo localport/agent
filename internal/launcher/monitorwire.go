@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/localport/agent/internal/identity"
+	"github.com/localport/agent/internal/netdeadline"
 )
 
 // KindMonitor opens a monitor connection: after the launcher answers
@@ -252,12 +253,21 @@ type LogonRequest struct {
 	Context uint32 `json:"context"`
 }
 
-// readLogonPassword reads a logon request's password trailer within
-// requestTimeout. The caller clears the returned buffer.
-func readLogonPassword(conn monitorStream) ([]byte, error) {
-	_ = conn.SetReadDeadline(time.Now().Add(requestTimeout))
-	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
-	return readSecret(conn)
+// readLogonPassword reads a logon request's password trailer within timeout
+// (zero is defaultRequestTimeout). The caller clears the returned buffer.
+func readLogonPassword(conn monitorStream, timeout time.Duration) ([]byte, error) {
+	if err := netdeadline.Set(conn, conn.SetReadDeadline, time.Now().Add(orDefaultRequestTimeout(timeout))); err != nil {
+		return nil, err
+	}
+	secret, err := readSecret(conn)
+	if err == nil {
+		err = netdeadline.Set(conn, conn.SetReadDeadline, time.Time{})
+	}
+	if err != nil {
+		clear(secret)
+		return nil, err
+	}
+	return secret, nil
 }
 
 // RecordingOpenSign asks for an open's signature (recording.OpenDigest).

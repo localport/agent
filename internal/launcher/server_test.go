@@ -53,8 +53,9 @@ func fakeHelper() int {
 		_ = WriteHelperReply(control, HelperReply{Refused: CodeAccountRefused})
 		return 1
 	case "slow-refuse":
-		// A lookup or PAM account step slower than the request read bound.
-		time.Sleep(requestTimeout + time.Second)
+		// A lookup or PAM account step slower than the request read bound
+		// its test sets (300 ms).
+		time.Sleep(time.Second)
 		_ = WriteHelperReply(control, HelperReply{Refused: CodeAccountRefused})
 		return 1
 	case "granted":
@@ -126,7 +127,7 @@ func serve(t *testing.T, uid uint32, load func() (*config.LocalConfig, error), e
 	// Set before Serve, which keeps it, so admitted can register admissions
 	// without racing the serving goroutine. A start needs one: give such a
 	// server keys (withKeys).
-	s.monitor = serverMonitor(s.Keys, s.Holder, s.Log)
+	s.monitor = serverMonitor(s.Keys, s.Holder, s.requestTimeout, s.Log)
 	// Likewise the pending slots, which the pending cap tests count.
 	s.pending = newPendingSlots()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -379,7 +380,10 @@ func TestStartRefusesWhatTheConfigDoesNotEnable(t *testing.T) {
 		{"admitted for another login", config.LocalDevice{Enable: terminal, Logins: []string{"pi"}}, terminalRequest("pi"), CodeNotAdmitted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, s := serve(t, uint32(os.Getuid()), testConfig(t, tc.device), withKeys(&testKeys{}))
+			// The slow helper (fakeHelper) answers 1 s after the request,
+			// past this request read bound.
+			c, s := serve(t, uint32(os.Getuid()), testConfig(t, tc.device), withKeys(&testKeys{}),
+				func(s *Server) { s.requestTimeout = 300 * time.Millisecond })
 			ours, theirs, err := SocketPair()
 			if err != nil {
 				t.Fatal(err)

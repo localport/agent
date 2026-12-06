@@ -82,7 +82,7 @@ func (s *Server) brokerMonitor(ctx context.Context, conn *net.UnixConn) error {
 	}
 	served, agent, err := s.brokerPair()
 	if err != nil {
-		return err
+		return s.refusePair(conn, "monitor", err)
 	}
 	ok, open := s.monitor.enter(served)
 	if !ok {
@@ -100,7 +100,7 @@ func (s *Server) brokerMonitor(ctx context.Context, conn *net.UnixConn) error {
 		defer s.monitor.leave(served)
 		s.monitor.serve(ctx, served)
 	}()
-	return sendUntilReceived(conn, Response{Monitoring: true}, agent)
+	return s.sendUntilReceived(conn, Response{Monitoring: true}, agent)
 }
 
 // brokerConnect opens one launcher connection, serves its request on its own
@@ -116,21 +116,21 @@ func (s *Server) brokerConnect(ctx context.Context, conn *net.UnixConn) error {
 	served, agent, err := s.brokerPair()
 	if err != nil {
 		s.pending.leave()
-		return err
+		return s.refusePair(conn, "launcher", err)
 	}
 	s.wg.Go(func() {
 		defer served.Close()
 		s.serveRequest(ctx, served, true, s.pending.leave)
 	})
-	return sendUntilReceived(conn, Response{Connected: true}, agent)
+	return s.sendUntilReceived(conn, Response{Connected: true}, agent)
 }
 
 // sendUntilReceived sends resp with agent attached on conn and closes agent
-// once the child's KindAck arrives, within requestTimeout. Closing it earlier
-// leaves the socket's only references in flight, and XNU's Unix socket garbage
-// collector flushes such a socket's receive buffer. A missing or malformed
-// receipt is an error, which ends the broker.
-func sendUntilReceived(conn *net.UnixConn, resp Response, agent *os.File) error {
+// once the child's KindAck arrives, within s's request timeout. Closing it
+// earlier leaves the socket's only references in flight, and XNU's Unix
+// socket garbage collector flushes such a socket's receive buffer. A missing
+// or malformed receipt is an error, which ends the broker.
+func (s *Server) sendUntilReceived(conn *net.UnixConn, resp Response, agent *os.File) error {
 	defer agent.Close()
 	if err := sendMessage(conn, resp, agent); err != nil {
 		return err
@@ -138,7 +138,7 @@ func sendUntilReceived(conn *net.UnixConn, resp Response, agent *os.File) error 
 	// The child sends its next request right after the receipt, so the
 	// receipt is read by its exact length, unlike recvRequest's one read.
 	var ack Request
-	err := readWithin(conn, requestTimeout, func() error {
+	err := readWithin(conn, orDefaultRequestTimeout(s.requestTimeout), func() error {
 		body, err := readBody(conn)
 		if err == nil {
 			ack, err = decodeRequest(body)
@@ -154,10 +154,22 @@ func sendUntilReceived(conn *net.UnixConn, resp Response, agent *os.File) error 
 	return nil
 }
 
+// refusePair answers a request whose connection could not be made (a
+// descriptor limit, memory) CodeInternal and keeps the broker serving, as
+// the limit refusals do; only the answer's write failing ends it.
+func (s *Server) refusePair(conn *net.UnixConn, kind string, err error) error {
+	s.Log("launcher: cannot open a brokered %s connection: %v", kind, err)
+	return sendMessage(conn, Response{Refused: &Refused{Code: CodeInternal}}, nil)
+}
+
 // brokerPair is a fresh socketpair: served stays here as a connection, agent
 // is sent to the child.
 func (s *Server) brokerPair() (served *net.UnixConn, agent *os.File, err error) {
-	ours, agent, err := NewBrokerPair()
+	newPair := NewBrokerPair
+	if s.newPair != nil {
+		newPair = s.newPair
+	}
+	ours, agent, err := newPair()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -175,6 +187,8 @@ func (s *Server) brokerPair() (served *net.UnixConn, agent *os.File, err error) 
 type Broker struct {
 	mu   sync.Mutex
 	conn *net.UnixConn
+	// timeout bounds one exchange; zero is defaultRequestTimeout.
+	timeout time.Duration
 }
 
 // BrokerOn is the Broker over f, the child end of a broker pair, which it
@@ -202,12 +216,11 @@ func (b *Broker) Client() Client {
 }
 
 // request sends one broker request of kind and returns the connection its
-// answer carries, after acknowledging it (KindAck, sendUntilReceived). The
-// launcher answers at once, so the exchange is bounded by
-// requestTimeout; a failed or timed out exchange leaves the stream at an
-// unknown position, so it closes the broker, which ends the per-run launcher
-// and with it the run (AG172 in the CLI parent). A refusal is a *RefusalError; a
-// broken or closed broker is ErrUnavailable.
+// answer carries, after acknowledging it (KindAck). The launcher answers at
+// once, so b's timeout bounds the exchange. A failed or timed-out exchange
+// leaves the stream at an unknown position, so it closes the broker, which
+// ends the per-run launcher and the run (AG172 in the CLI parent). A refusal
+// is a *RefusalError; a broken or closed broker is ErrUnavailable.
 func (b *Broker) request(kind string) (*net.UnixConn, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -215,7 +228,7 @@ func (b *Broker) request(kind string) (*net.UnixConn, error) {
 		_ = b.conn.Close()
 		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
-	if err := b.conn.SetDeadline(time.Now().Add(requestTimeout)); err != nil {
+	if err := b.conn.SetDeadline(time.Now().Add(orDefaultRequestTimeout(b.timeout))); err != nil {
 		return nil, broken(err)
 	}
 	if err := sendMessage(b.conn, Request{V: Version, Kind: kind}, nil); err != nil {

@@ -143,17 +143,33 @@ func TestRevocationChangedOnEveryReadingChange(t *testing.T) {
 	}
 }
 
-// An end whose control channel its run goroutine already closed is the normal
-// race of a revocation with a session's end and logs nothing.
-func TestRevocationEndOnClosedControlIsQuiet(t *testing.T) {
+// An end after the run goroutine shut the session, the normal race of a
+// revocation with a session's end, writes and logs nothing.
+func TestRevocationEndAfterShutIsQuiet(t *testing.T) {
+	_, ours := pipe(t)
+	g := &grantedSession{control: ours}
+	g.shut()
+	_ = ours.Close()
+	var logged []string
+	g.end(func(format string, args ...any) {
+		logged = append(logged, format)
+	})
+	if len(logged) != 0 {
+		t.Fatalf("logged %s for a shut session", strings.Join(logged, "; "))
+	}
+}
+
+// An end whose deadline cannot be set (a closed channel the session was not
+// shut for) is logged.
+func TestRevocationEndFailureIsLogged(t *testing.T) {
 	_, ours := pipe(t)
 	_ = ours.Close()
 	var logged []string
 	(&grantedSession{control: ours}).end(func(format string, args ...any) {
 		logged = append(logged, format)
 	})
-	if len(logged) != 0 {
-		t.Fatalf("logged %s for a closed control channel", strings.Join(logged, "; "))
+	if len(logged) != 1 {
+		t.Fatalf("logged %d lines for a failed end, want 1", len(logged))
 	}
 }
 

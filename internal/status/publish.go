@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/localport/agent/internal/launcher"
+	"github.com/localport/agent/internal/netdeadline"
 )
 
 // Publisher retry bounds after a failure to reach the launcher.
@@ -105,7 +106,9 @@ func publishOn(ctx context.Context, b *Board, conn io.ReadWriteCloser) error {
 	for {
 		doc := b.Latest()
 		if deadline != nil {
-			_ = deadline.SetWriteDeadline(time.Now().Add(publishWriteTimeout))
+			if err := netdeadline.Set(conn, deadline.SetWriteDeadline, time.Now().Add(publishWriteTimeout)); err != nil {
+				return err
+			}
 		}
 		// A full board fits a frame (config.MaxDevices, TestFullBoardFitsAFrame).
 		if err := launcher.WriteStatusFrame(conn, doc); err != nil {

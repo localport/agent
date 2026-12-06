@@ -276,6 +276,28 @@ func TestStatusFactsRefresh(t *testing.T) {
 	}
 }
 
+// Each reply with facts reads Full Disk Access once, so a grant or a
+// revocation shows at the next read without waiting for a refresh.
+func TestStatusReadsFullDiskAccessPerReply(t *testing.T) {
+	var reads atomic.Int32
+	var fda atomic.Value
+	fda.Store(FullDiskAccessDenied)
+	s := &Server{AgentUID: 450, StatusGID: 452, Probe: testProbe, Log: t.Logf,
+		FullDiskAccess: func() string { reads.Add(1); return fda.Load().(string) }}
+	s.peerGroups = func(*net.UnixConn) (uint32, []uint32, error) { return 0, []uint32{0}, nil }
+	path := serveStatus(t, s)
+	waitFacts(t, s)
+	for i, want := range []string{FullDiskAccessDenied, FullDiskAccessGranted} {
+		fda.Store(want)
+		if got := readReply(t, path).Facts.Probe.FullDiskAccess; got != want {
+			t.Fatalf("read %d: Full Disk Access %q, want %q", i, got, want)
+		}
+		if n := reads.Load(); n != int32(i+1) {
+			t.Fatalf("%d Full Disk Access reads after %d replies, want one each", n, i+1)
+		}
+	}
+}
+
 // A reply of another version is ErrStatusVersion; a truncated or oversized
 // one is refused; an empty one is a refused reader's.
 func TestDecodeStatusReply(t *testing.T) {

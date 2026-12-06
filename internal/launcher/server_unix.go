@@ -20,6 +20,7 @@ import (
 
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/hostmode"
+	"github.com/localport/agent/internal/netdeadline"
 )
 
 // Server is the launcher daemon's configuration.
@@ -37,9 +38,10 @@ type Server struct {
 	// refuses it CodeSessionAccountUnsafe. Nil refuses every such session.
 	CheckSessionAccount func(context.Context) error
 	// CheckPAMService checks, before each session, that the PAM service the
-	// session runs (PAMServiceFor) is defined; a failure refuses it
-	// CodePAMServiceMissing. Set only where sessions open PAM (libpam loads,
-	// host install); nil checks nothing.
+	// session runs (PAMServiceFor) is defined; a failure refuses it with the
+	// *RefusalError's code it carries (CodePAMUnavailable for a PAM host
+	// where libpam does not load), else CodePAMServiceMissing. Set only on a
+	// host install where sessions open PAM or must; nil checks nothing.
 	CheckPAMService func(service string) error
 	// LoadConfig reads the root-owned device config; called per request.
 	LoadConfig func() (*config.LocalConfig, error)
@@ -90,18 +92,25 @@ type Server struct {
 	revoke *revocation
 	// peerGroups is peerCredGroups; tests replace it.
 	peerGroups func(*net.UnixConn) (uid uint32, gids []uint32, err error)
+	// newPair, when set, replaces NewBrokerPair for brokered connections;
+	// tests inject a resource failure.
+	newPair func() (*os.File, *os.File, error)
+	// requestTimeout bounds reading a connection's one request and the
+	// status decision wait; zero is defaultRequestTimeout. Tests shorten it.
+	requestTimeout time.Duration
 	// helper is HelperPath's file as begin found it; a start after an upgrade
 	// replaced it is refused CodeBinaryReplaced (macOS).
 	helper helperFile
 }
 
-// ServeStatus serves the status reply on ln until ctx ends: to root, the
-// agent account and members of the status group, by the kernel's record of
-// the peer; anyone else is closed without a byte. Only root and the agent
-// account get the launcher's facts, which it keeps current meanwhile
-// (keepFacts over Probe). The socket's mode admits the same set; this check
-// holds if the mode is ever wider.
+// ServeStatus serves the status reply on ln until ctx ends: to root, the agent
+// account and members of the status group, by the kernel's record of the peer;
+// anyone else is closed without a byte. Only root and the agent account get the
+// launcher's facts, kept current by keepFacts, with Full Disk Access read for
+// each reply. The socket's mode admits the same set, and this check holds if
+// the mode is ever wider.
 func (s *Server) ServeStatus(ctx context.Context, ln *net.UnixListener) error {
+	s.status.fullDiskAccess = s.FullDiskAccess
 	ctx, cancel := context.WithCancel(ctx)
 	facts := make(chan struct{})
 	go func() {
@@ -207,7 +216,10 @@ func (s *Server) publish(conn *net.UnixConn) {
 	}
 	defer s.status.release()
 	respond(conn, Response{Publishing: true})
-	_ = conn.SetDeadline(time.Time{})
+	if err := netdeadline.Set(conn, conn.SetDeadline, time.Time{}); err != nil {
+		s.Log("launcher: status publisher: %v", err)
+		return
+	}
 	if err := s.status.relay(conn); !errors.Is(err, io.EOF) {
 		s.Log("launcher: status publisher: %v", err)
 	}
@@ -233,7 +245,10 @@ func (s *Server) serveMonitor(ctx context.Context, conn *net.UnixConn) {
 	}
 	defer s.monitor.leave(conn)
 	respond(conn, Response{Monitoring: true})
-	_ = conn.SetDeadline(time.Time{})
+	if err := netdeadline.Set(conn, conn.SetDeadline, time.Time{}); err != nil {
+		s.Log("launcher: monitor connection: %v", err)
+		return
+	}
 	s.monitor.serve(ctx, conn)
 }
 
@@ -286,7 +301,7 @@ func (s *Server) readyStarts() {
 func (s *Server) begin(ctx context.Context) (end func()) {
 	s.readyStarts()
 	if s.monitor == nil {
-		s.monitor = serverMonitor(s.Keys, s.Holder, s.Log)
+		s.monitor = serverMonitor(s.Keys, s.Holder, s.requestTimeout, s.Log)
 	}
 	if s.FullDiskAccess != nil && s.revoke == nil {
 		s.revoke = newRevocation(s.FullDiskAccess, s.Log)
@@ -335,10 +350,11 @@ func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered 
 		req     Request
 		channel *os.File
 	)
-	err := readWithin(conn, requestTimeout, func() (err error) {
+	err := readWithin(conn, orDefaultRequestTimeout(s.requestTimeout), func() (err error) {
 		req, channel, err = recvRequest(conn)
 		return err
 	})
+
 	if read != nil {
 		read()
 	}
@@ -431,7 +447,11 @@ func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered 
 		// service would run on libpam's `other` stack.
 		if err := s.CheckPAMService(PAMServiceFor(runtime.GOOS, hreq.SessionAccount)); err != nil {
 			s.Log("launcher: refused %s for device %q login %q: %v", req.Kind, req.Device, req.Login, err)
-			s.refuseWith(conn, CodePAMServiceMissing, fda)
+			code := CodePAMServiceMissing
+			if r, ok := errors.AsType[*RefusalError](err); ok {
+				code = r.Code
+			}
+			s.refuseWith(conn, code, fda)
 			return
 		}
 	}
@@ -449,7 +469,7 @@ func (s *Server) brokeredStatusServed(ctx context.Context, conn *net.UnixConn) b
 		s.refuse(conn, CodeStatusElsewhere)
 		return false
 	}
-	st, ok := s.RunStatus.wait(ctx, requestTimeout)
+	st, ok := s.RunStatus.wait(ctx, orDefaultRequestTimeout(s.requestTimeout))
 	switch {
 	case !ok && ctx.Err() != nil:
 		return false
@@ -583,12 +603,17 @@ func (s *Server) run(ctx context.Context, conn *net.UnixConn, req HelperRequest,
 		return
 	}
 	// start bounded the control channel for the reply; End writes set their own.
-	_ = ours.SetDeadline(time.Time{})
-	if fda == FullDiskAccessGranted && s.revoke != nil {
+	if err := netdeadline.Set(ours, ours.SetDeadline, time.Time{}); err != nil {
+		// The closed channel carries no revocation end; the helper's own
+		// Full Disk Access check still ends the session.
+		s.Log("launcher: helper %d control channel: %v", cmd.Process.Pid, err)
+	} else if fda == FullDiskAccessGranted && s.revoke != nil {
 		g := &grantedSession{control: ours}
 		s.revoke.add(ctx, g)
-		// Runs before the deferred close of ours.
+		// Both run before the deferred close of ours: shut first, so an end
+		// still in progress finishes before the close.
 		defer s.revoke.remove(g)
+		defer g.shut()
 	}
 	id := newSessionID()
 	s.Log("launcher: session %s: %s for %q, helper %d", id, req.Kind, req.Login, cmd.Process.Pid)
@@ -600,13 +625,16 @@ func (s *Server) run(ctx context.Context, conn *net.UnixConn, req HelperRequest,
 
 // respond writes one response under its own write deadline.
 func respond(conn *net.UnixConn, r Response) {
-	_ = conn.SetWriteDeadline(time.Now().Add(replyTimeout))
-	_ = sendMessage(conn, r, nil)
+	if netdeadline.Set(conn, conn.SetWriteDeadline, time.Now().Add(replyTimeout)) == nil {
+		_ = sendMessage(conn, r, nil)
+	}
 }
 
 // start sends req on the control socket and reads the helper's one reply.
 func (s *Server) start(control *os.File, req HelperRequest) (HelperReply, error) {
-	_ = control.SetDeadline(time.Now().Add(helperStartTimeout))
+	if err := netdeadline.Set(control, control.SetDeadline, time.Now().Add(helperStartTimeout)); err != nil {
+		return HelperReply{}, err
+	}
 	if err := WriteHelperRequest(control, req); err != nil {
 		return HelperReply{}, err
 	}

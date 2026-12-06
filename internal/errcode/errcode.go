@@ -232,6 +232,13 @@ const (
 	LauncherPendingLimit    Code = "AG183"
 	RunStatusUnavailable    Code = "AG184"
 	PAMServiceMissing       Code = "AG185"
+	StartingRunUnknown      Code = "AG186"
+	EnrolmentUnknown        Code = "AG187"
+	ExpiredNotRenewed       Code = "AG188"
+	StatusUntrusted         Code = "AG189"
+	StatusFrame             Code = "AG190"
+	PAMUnavailable          Code = "AG191"
+	SessionGlibcFloor       Code = "AG192"
 )
 
 // NewJoinCommand is the remedy for every lost or unusable device credential.
@@ -379,6 +386,13 @@ var registry = []Entry{
 	{LauncherPendingLimit, "Session launcher connection limit", "the session launcher holds its limit of connections that have not sent their request; it refused another until one ends (within 5 s)"},
 	{RunStatusUnavailable, "Run status not published", "the session launcher of this root foreground run cannot serve the status endpoint, so localport status shows the config only for this run"},
 	{PAMServiceMissing, "PAM service missing", "the PAM service localport sessions open is not defined, so the session launcher refuses PAM sessions; run sudo localport service install, or restart sudo localport run --system, which writes the service under /etc/pam.d; where /etc is read-only, ship /etc/pam.d/localport in the image (NixOS: security.pam.services.localport)"},
+	{StartingRunUnknown, "Starting foreground run unknown", "could not check for a starting foreground run: run.lock is held, but reading the config, the lock, its holder or the service manager failed, so the command cannot tell whether a foreground run or the device service holds it; retry, and if it persists check the named cause"},
+	{EnrolmentUnknown, "Device credential names no enrolment", "the device credential names no valid enrolment, so its state directory cannot be claimed and the device serves no sessions; " + NewJoinCommand + " and enrol the device again"},
+	{ExpiredNotRenewed, "Certificate expired, renewal refused", "the device certificate expired and the control plane refused its renewal for good, so the device stopped and its renewal is not retried; " + NewJoinCommand + " and enrol the device again"},
+	{StatusUntrusted, "Status endpoint untrusted", "the device status endpoint is not the session launcher's (a link, not a socket or pipe, the wrong owner, open to others, or in a directory others may write), so its status is not read; another process may hold its path: stop that process, remove the path, and restart the device service with sudo localport service install (an elevated prompt on Windows)"},
+	{PAMUnavailable, "PAM unavailable", "the host has a PAM configuration but the session launcher cannot load libpam.so.0, so it refuses every session rather than run it without the host's PAM account and session policy; install or repair libpam (Debian, Ubuntu: libpam0g; Fedora, RHEL: pam; Alpine: linux-pam), then restart the device service"},
+	{SessionGlibcFloor, "glibc too old for the session launcher", "this 32-bit ARM host's glibc is older than the 2.36 the session launcher needs, so localport-session is not installed: fleet device sessions and root foreground runs are unavailable, tunnels work; upgrade the OS: Raspberry Pi OS 12 (bookworm) or later, Debian 12 or later, Ubuntu 24.04 or later, or Yocto Scarthgap (5.0) or later"},
+	{StatusFrame, "Status reply malformed", "the session launcher's status reply or the device service's status document is empty or over its size bound, so the status cannot be shown; restart the device service with sudo localport service install (an elevated prompt on Windows)"},
 	{AccountMissing, "System account missing", "a localport system account does not exist; run sudo localport service install"},
 	{AccountNotChanged, "System account not changed", "a localport system account or group could not be created, looked up or inspected"},
 	{SystemNeedsRoot, "Needs root", "only root or an elevated Administrator changes the device config directory"},

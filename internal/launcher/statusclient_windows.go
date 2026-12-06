@@ -14,6 +14,8 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/netdeadline"
 	"github.com/localport/agent/internal/security"
 )
 
@@ -36,7 +38,9 @@ func (c Client) OpenStatus(ctx context.Context) (io.ReadWriteCloser, error) {
 	}
 	switch {
 	case resp.Publishing:
-		_ = conn.SetDeadline(time.Time{})
+		if err := netdeadline.Set(conn, conn.SetDeadline, time.Time{}); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
 		return conn, nil
 	case resp.Refused != nil:
 		conn.Close()
@@ -49,8 +53,9 @@ func (c Client) OpenStatus(ctx context.Context) (io.ReadWriteCloser, error) {
 const statusReadTimeout = 3 * time.Second
 
 // ErrStatusUntrusted refuses a status pipe that is not the launcher's: its
-// owner is not SYSTEM or Administrators, or its DACL admits anyone else.
-var ErrStatusUntrusted = errors.New("the status pipe is not the launcher's")
+// owner is not SYSTEM or Administrators, or its DACL admits anyone but them
+// and the device service.
+var ErrStatusUntrusted = errcode.New(errcode.StatusUntrusted)
 
 // ErrStatusDenied is the status pipe refusing this token: only SYSTEM, an
 // elevated Administrator and the device service may open it.
@@ -115,7 +120,9 @@ func openStatusPipe(ctx context.Context, op byte) (*os.File, error) {
 	}
 	conn := os.NewFile(uintptr(h), statusPipeName)
 	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
+		if err := netdeadline.Set(conn, conn.SetDeadline, deadline); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
 	}
 	if _, err := conn.Write([]byte{op}); err != nil {
 		conn.Close()

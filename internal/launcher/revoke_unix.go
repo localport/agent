@@ -4,10 +4,11 @@ package launcher
 
 import (
 	"context"
-	"errors"
 	"os"
 	"sync"
 	"time"
+
+	"github.com/localport/agent/internal/netdeadline"
 )
 
 // RevocationInterval is how often a running session started with Full Disk
@@ -19,21 +20,39 @@ const RevocationInterval = 30 * time.Second
 // Access granted: Localport.app is responsible for what it touches.
 type grantedSession struct {
 	// control is the launcher's end of the helper's control channel; the run
-	// goroutine that owns it closes it after removing the entry.
+	// goroutine that owns it calls shut before closing it.
 	control *os.File
-	endOnce sync.Once
+	// mu orders end against shut, so end never writes to a closed channel.
+	mu    sync.Mutex
+	ended bool
 }
 
 // end tells the helper once to end its session for the revoked grant. A
-// helper whose session already ended ignores it. os.ErrClosed (the run
-// goroutine closed the channel first) is not logged.
+// helper whose session already ended ignores it; after shut it does nothing.
 func (g *grantedSession) end(log func(string, ...any)) {
-	g.endOnce.Do(func() {
-		_ = g.control.SetWriteDeadline(time.Now().Add(replyTimeout))
-		if err := WriteHelperEnd(g.control, EndFullDiskAccessRevoked); err != nil && !errors.Is(err, os.ErrClosed) {
-			log("launcher: end a session for the revoked Full Disk Access: %v", err)
-		}
-	})
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.ended {
+		return
+	}
+	g.ended = true
+	// A deadline that cannot be set closes the channel; the helper's own
+	// Full Disk Access check then ends the session.
+	err := netdeadline.Set(g.control, g.control.SetWriteDeadline, time.Now().Add(replyTimeout))
+	if err == nil {
+		err = WriteHelperEnd(g.control, EndFullDiskAccessRevoked)
+	}
+	if err != nil {
+		log("launcher: end a session for the revoked Full Disk Access: %v", err)
+	}
+}
+
+// shut makes later ends do nothing and waits for one in progress. The run
+// goroutine calls it before it closes control.
+func (g *grantedSession) shut() {
+	g.mu.Lock()
+	g.ended = true
+	g.mu.Unlock()
 }
 
 // revocation ends every granted session when Full Disk Access goes away.

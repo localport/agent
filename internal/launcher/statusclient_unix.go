@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/netdeadline"
 	"github.com/localport/agent/internal/security"
 )
 
@@ -39,7 +41,9 @@ func (c Client) OpenStatus(ctx context.Context) (io.ReadWriteCloser, error) {
 	}
 	switch {
 	case resp.Publishing:
-		_ = conn.SetDeadline(time.Time{})
+		if err := netdeadline.Set(conn, conn.SetDeadline, time.Time{}); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
 		return conn, nil
 	case resp.Refused != nil:
 		conn.Close()
@@ -55,7 +59,7 @@ const statusReadTimeout = 3 * time.Second
 // link or anything other than a socket, a socket not owned by root and the
 // status group or open to others, or a directory root does not own or its
 // group or others may write.
-var ErrStatusUntrusted = errors.New("the status endpoint is not the launcher's")
+var ErrStatusUntrusted = errcode.New(errcode.StatusUntrusted)
 
 // ErrStatusDenied is the status endpoint refusing this account: only root,
 // the agent account and members of the status group may read it.
@@ -162,7 +166,7 @@ func checkStatusSocket(path string) error {
 	}
 	st := fi.Sys().(*syscall.Stat_t)
 	if fi.Mode().Type() != fs.ModeSocket || st.Uid != uid || st.Gid != gid || fi.Mode().Perm()&^0o660 != 0 {
-		return fmt.Errorf("%w: %s", ErrStatusUntrusted, path)
+		return ErrStatusUntrusted.With(nil, path)
 	}
 	err = checkTrustedDir(filepath.Dir(path), uid, ErrStatusUntrusted)
 	if errors.Is(err, fs.ErrPermission) {

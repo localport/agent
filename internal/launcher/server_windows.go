@@ -17,11 +17,13 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/netdeadline"
 )
 
 // Server is the launcher service's configuration on Windows.
 type Server struct {
-	// AgentSID is the only client served: the device service's virtual account.
+	// AgentSID is the device service's virtual account: the session pipe's
+	// only client, and a status pipe client beside SYSTEM and Administrators.
 	AgentSID *windows.SID
 	// LoadConfig reads the Administrators-owned device config on each request.
 	LoadConfig func() (*config.LocalConfig, error)
@@ -46,6 +48,9 @@ type Server struct {
 	// clientSID and statusClient, when set, replace pipeClientSID and statusPipeClient.
 	clientSID    func(*os.File) (*windows.SID, error)
 	statusClient func(*os.File) (pipeClient, error)
+	// requestTimeout bounds reading a connection's one request; zero is
+	// defaultRequestTimeout. Tests shorten it.
+	requestTimeout time.Duration
 }
 
 // ServeStatus serves the status pipe ln until ctx ends, then closes the
@@ -148,10 +153,11 @@ func (s *Server) serveStatusConn(ctx context.Context, conn *os.File) {
 		return
 	}
 	var op [1]byte
-	err = readWithin(conn, requestTimeout, func() error {
+	err = readWithin(conn, orDefaultRequestTimeout(s.requestTimeout), func() error {
 		_, err := io.ReadFull(conn, op[:])
 		return err
 	})
+
 	if err != nil {
 		return
 	}
@@ -177,7 +183,7 @@ func (s *Server) statusPrivileged(c pipeClient) bool {
 	return c.admin || c.sid.IsWellKnown(windows.WinLocalSystemSid) || c.sid.Equals(s.AgentSID)
 }
 
-// publish takes the publisher slot for conn, the device service's KindStatus
+// publish takes the publisher slot for conn, a status pipe publish
 // connection, and relays its frames until it closes. It takes no helper slot.
 func (s *Server) publish(conn *os.File) {
 	if !s.status.claim() {
@@ -187,7 +193,10 @@ func (s *Server) publish(conn *os.File) {
 	}
 	defer s.status.release()
 	respond(conn, Response{Publishing: true})
-	_ = conn.SetDeadline(time.Time{})
+	if err := netdeadline.Set(conn, conn.SetDeadline, time.Time{}); err != nil {
+		s.Log("launcher: status publisher: %v", err)
+		return
+	}
 	if err := s.status.relay(conn); !errors.Is(err, io.EOF) {
 		s.Log("launcher: status publisher: %v", err)
 	}
@@ -213,7 +222,10 @@ func (s *Server) serveMonitor(ctx context.Context, conn *os.File) {
 	}
 	defer s.monitor.leave(conn)
 	respond(conn, Response{Monitoring: true})
-	_ = conn.SetDeadline(time.Time{})
+	if err := netdeadline.Set(conn, conn.SetDeadline, time.Time{}); err != nil {
+		s.Log("launcher: monitor connection: %v", err)
+		return
+	}
 	s.monitor.serve(ctx, conn)
 }
 
@@ -225,7 +237,7 @@ func (s *Server) Serve(ctx context.Context, ln *PipeListener) error {
 	s.slots = make(chan struct{}, maxHelpers)
 	s.pending = newPendingSlots()
 	if s.monitor == nil {
-		s.monitor = serverMonitor(s.Keys, s.Holder, s.Log)
+		s.monitor = serverMonitor(s.Keys, s.Holder, s.requestTimeout, s.Log)
 	}
 	if s.monitor != nil {
 		s.monitor.logon = s.Logon
@@ -280,10 +292,11 @@ func (s *Server) handle(ctx context.Context, conn *os.File) {
 		return
 	}
 	var body []byte
-	err = readWithin(conn, requestTimeout, func() (err error) {
+	err = readWithin(conn, orDefaultRequestTimeout(s.requestTimeout), func() (err error) {
 		body, err = readBody(conn)
 		return err
 	})
+
 	s.pending.leave()
 	if err != nil {
 		return
@@ -422,8 +435,9 @@ func waitExit(cmd *exec.Cmd) Exit {
 
 // respond writes one response under its own write deadline.
 func respond(conn *os.File, r Response) {
-	_ = conn.SetWriteDeadline(time.Now().Add(replyTimeout))
-	_ = writeMessage(conn, r)
+	if netdeadline.Set(conn, conn.SetWriteDeadline, time.Now().Add(replyTimeout)) == nil {
+		_ = writeMessage(conn, r)
+	}
 }
 
 func (s *Server) refuse(conn *os.File, code string) {

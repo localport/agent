@@ -280,7 +280,8 @@ func TestHostBuildSelection(t *testing.T) {
 		want    string // build picked; "" when none loads
 		wantErr string
 		// noLibPAM: the host has a PAM configuration but no libpam, so the
-		// build loads and HostPAM is false.
+		// build loads, HostPAM is false and pickHostBuild refuses it; a want
+		// also turns into that refusal when this test build loads no libpam.
 		noLibPAM bool
 	}{
 		{name: "host with PAM", root: func(t *testing.T) string { return loaderRoot(t, self.interp, []string{self.path}, true) }, want: self.path},
@@ -330,6 +331,10 @@ func TestHostBuildSelection(t *testing.T) {
 				return
 			}
 			loader, got, err := pickHostBuild(root, openAll(t, paths))
+			if tc.want != "" && (tc.noLibPAM || !pamAvailable()) {
+				// The build loads but not with the host's libpam: refused.
+				tc.want, tc.wantErr = "", "does not; install or repair libpam"
+			}
 			if tc.want != "" {
 				if err != nil || got.Name() != tc.want || path.Base(loader) != path.Base(self.interp) {
 					t.Fatalf("pickHostBuild = %s, %v, %v; want %s", loader, got, err, tc.want)

@@ -26,6 +26,9 @@ type MonitorLink struct {
 	mu     sync.Mutex
 	m      *Monitor
 	closed bool
+	// opening is closed when the open in progress ends; nil when none runs.
+	// The open runs without mu, so Close never waits for it.
+	opening chan struct{}
 }
 
 // NewMonitorLink returns a link that opens its connections with open.
@@ -34,22 +37,42 @@ func NewMonitorLink(open MonitorOpener) *MonitorLink { return &MonitorLink{open:
 var _ identity.DeviceHolder = (*MonitorLink)(nil)
 
 // monitor returns the open connection, opening one when there is none or
-// the last one ended.
+// the last one ended. One open runs at a time; other callers wait for it.
+// A connection opened after Close is closed at once.
 func (l *MonitorLink) monitor() (*Monitor, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed {
-		return nil, ErrMonitorClosed
+	for {
+		l.mu.Lock()
+		if l.closed {
+			l.mu.Unlock()
+			return nil, ErrMonitorClosed
+		}
+		if m := l.m; m != nil && !m.ended() {
+			l.mu.Unlock()
+			return m, nil
+		}
+		if wait := l.opening; wait != nil {
+			l.mu.Unlock()
+			<-wait
+			continue
+		}
+		done := make(chan struct{})
+		l.opening = done
+		l.mu.Unlock()
+
+		m, err := l.open(context.Background())
+		l.mu.Lock()
+		l.opening = nil
+		close(done)
+		if err == nil && l.closed {
+			_ = m.Close()
+			m, err = nil, ErrMonitorClosed
+		}
+		if err == nil {
+			l.m = m
+		}
+		l.mu.Unlock()
+		return m, err
 	}
-	if l.m != nil && !l.m.ended() {
-		return l.m, nil
-	}
-	m, err := l.open(context.Background())
-	if err != nil {
-		return nil, err
-	}
-	l.m = m
-	return m, nil
 }
 
 // Close ends the connection; later calls return ErrMonitorClosed.
@@ -302,7 +325,7 @@ type InProcess struct {
 // ServeInProcess returns the in-process service over holder. Close ends it.
 func ServeInProcess(holder *StoreHolder, log func(format string, args ...any)) *InProcess {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &InProcess{svc: serverMonitor(nil, holder, log), ctx: ctx, cancel: cancel}
+	return &InProcess{svc: serverMonitor(nil, holder, 0, log), ctx: ctx, cancel: cancel}
 }
 
 // Open opens a monitor connection to the service. It takes a slot of the

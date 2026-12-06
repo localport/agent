@@ -3,8 +3,9 @@
 // Command localport-session is the root session launcher and its per-session helper.
 //
 //	localport-session launcher                  the daemon the service manager starts
+//	localport-session launcher --broker         one root foreground run's launcher, serving the broker on descriptor 3; started only by the CLI
 //	localport-session helper                    one session; started only by the launcher
-//	localport-session files-server <access> <root> <home> <privacy>  one file session as the login; started only by a helper
+//	localport-session files-server <access> <privacy>  one file session as the login, root and home in its environment; started only by a helper
 //	localport-session forward-server            one connection's port forwards as the login; started only by a helper
 //	localport-session shell-exec <path> <argv0> [args...]  replaces itself with a session's shell, its own responsible process (macOS); started only by a helper
 //
@@ -26,6 +27,7 @@ import (
 
 	"github.com/localport/agent/internal/childproc"
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
@@ -151,38 +153,66 @@ func checkSessionAccount(ctx context.Context) error {
 const probeAccountTimeout = 10 * time.Second
 
 // probeRefusals is what refuses sessions on a host install of goos when the
-// probe runs: with PAM, each PAM service sessions run that checkPAM finds
-// missing (launcher.CodePAMServiceMissing), and a session account that
-// checkAccount refuses (launcher.CodeSessionAccountUnsafe).
-func probeRefusals(goos string, pam bool, checkPAM func(string) error, checkAccount func(context.Context) error) []launcher.ProbeRefusal {
+// probe runs, each with the sessions it refuses: with PAM, each PAM service
+// sessions run that checkPAM finds missing (launcher.CodePAMServiceMissing;
+// every session when one service serves both kinds, else the kind it
+// serves), and a session account that checkAccount refuses
+// (launcher.CodeSessionAccountUnsafe, session-account sessions only). With
+// unavailable (pamUnavailable) every session is refused
+// launcher.CodePAMUnavailable instead of any PAM service check.
+func probeRefusals(goos string, pam bool, unavailable error, checkPAM func(string) error, checkAccount func(context.Context) error) []launcher.ProbeRefusal {
 	var out []launcher.ProbeRefusal
+	if unavailable != nil {
+		out = append(out, launcher.ProbeRefusal{Code: launcher.CodePAMUnavailable, Scope: launcher.RefusalScopeAll, Detail: unavailable.Error()})
+	}
 	if pam {
-		services := []string{launcher.PAMServiceFor(goos, false)}
-		if s := launcher.PAMServiceFor(goos, true); s != services[0] {
-			services = append(services, s)
+		login, account := launcher.PAMServiceFor(goos, false), launcher.PAMServiceFor(goos, true)
+		services := []struct{ name, scope string }{{login, launcher.RefusalScopeAll}}
+		if account != login {
+			services = []struct{ name, scope string }{{login, launcher.RefusalScopeLogin}, {account, launcher.RefusalScopeSessionAccount}}
 		}
 		for _, s := range services {
-			if err := checkPAM(s); err != nil {
-				out = append(out, launcher.ProbeRefusal{Code: launcher.CodePAMServiceMissing, Detail: err.Error()})
+			if err := checkPAM(s.name); err != nil {
+				out = append(out, launcher.ProbeRefusal{Code: launcher.CodePAMServiceMissing, Scope: s.scope, Detail: err.Error()})
 			}
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeAccountTimeout)
 	defer cancel()
 	if err := checkAccount(ctx); err != nil {
-		out = append(out, launcher.ProbeRefusal{Code: launcher.CodeSessionAccountUnsafe, Detail: err.Error()})
+		out = append(out, launcher.ProbeRefusal{Code: launcher.CodeSessionAccountUnsafe, Scope: launcher.RefusalScopeSessionAccount, Detail: err.Error()})
 	}
 	return out
 }
 
-// pamServiceCheck is the launcher's CheckPAMService: none where sessions
-// open no PAM (libpam does not load) or open the host's own service
-// (host mode, hostmode.PAMService).
-func pamServiceCheck(pam, hostMode bool) func(string) error {
-	if !pam || hostMode {
+// pamServiceCheck is the launcher's CheckPAMService: with unavailable
+// (pamUnavailable) every session is refused pam_unavailable; none where
+// sessions open no PAM on a host without a PAM configuration or open the
+// host's own service (host mode, hostmode.PAMService).
+func pamServiceCheck(pam, hostMode bool, unavailable error) func(string) error {
+	switch {
+	case unavailable != nil:
+		return func(string) error {
+			return fmt.Errorf("%w: %w", launcher.Refusal(launcher.CodePAMUnavailable), unavailable)
+		}
+	case !pam || hostMode:
 		return nil
 	}
 	return sessionhelper.CheckPAMService
+}
+
+// pamUnavailable returns the AG191 cause that refuses every session when the
+// host has a PAM configuration but libpam does not load (cause says why; nil
+// for a build without PAM). A host without a PAM configuration gets nil and
+// keeps the no-PAM checks.
+func pamUnavailable(pam, hostPAM bool, cause error) error {
+	if pam || !hostPAM {
+		return nil
+	}
+	if cause == nil {
+		cause = errors.New("this localport-session build does not load libpam")
+	}
+	return errcode.New(errcode.PAMUnavailable).With(cause, "")
 }
 
 // newServer is the launcher over the system store and the system device
@@ -205,19 +235,27 @@ func newServer(logger *log.Logger) (*launcher.Server, error) {
 		CheckSessionAccount: checkSessionAccount,
 		LoadConfig:          func() (*config.LocalConfig, error) { return config.LoadLocal(file) },
 		HelperPath:          exe,
-		Probe: func() launcher.Probe {
-			p := launcher.Probe{PAM: sessionhelper.PAMAvailable(), FullDiskAccess: launcher.ReadFullDiskAccess()}
-			p.Refusals = probeRefusals(runtime.GOOS, p.PAM, sessionhelper.CheckPAMService, checkSessionAccount)
-			return p
-		},
-		FullDiskAccess: sessionFullDiskAccess,
-		Holder:         launcher.NewStoreHolder(store, logger.Printf),
-		Log:            logger.Printf,
+		FullDiskAccess:      sessionFullDiskAccess,
+		Holder:              launcher.NewStoreHolder(store, logger.Printf),
+		Log:                 logger.Printf,
 	}
-	if err := sessionhelper.PAMLoadError(); err != nil && !hostmode.Enabled() {
-		logger.Printf("launcher: sessions run without PAM: %v", err)
+	// A host install decides once: libpam loads at start or never.
+	var unavailable error
+	if !hostmode.Enabled() {
+		unavailable = pamUnavailable(sessionhelper.PAMAvailable(), hostmode.HostHasPAM("/"), sessionhelper.PAMLoadError())
+		switch err := sessionhelper.PAMLoadError(); {
+		case unavailable != nil:
+			logger.Printf("launcher: refusing every session: %v", unavailable)
+		case err != nil:
+			logger.Printf("launcher: sessions run without PAM (the host has no PAM configuration): %v", err)
+		}
 	}
-	s.CheckPAMService = pamServiceCheck(sessionhelper.PAMAvailable(), hostmode.Enabled())
+	s.Probe = func() launcher.Probe {
+		p := launcher.Probe{PAM: sessionhelper.PAMAvailable(), FullDiskAccess: launcher.ReadFullDiskAccess()}
+		p.Refusals = probeRefusals(runtime.GOOS, p.PAM, unavailable, sessionhelper.CheckPAMService, checkSessionAccount)
+		return p
+	}
+	s.CheckPAMService = pamServiceCheck(sessionhelper.PAMAvailable(), hostmode.Enabled(), unavailable)
 	if hostmode.Enabled() {
 		// Sessions run as host accounts, so no request may name the
 		// container's session account. Each helper enters the host's
@@ -242,8 +280,15 @@ func newServer(logger *log.Logger) (*launcher.Server, error) {
 			s.HelperEnv = append(s.HelperEnv, hostmode.PAMServiceEnvVar+"="+service)
 		}
 		s.HostBuilds = hostmode.HostBuilds
+		// A PAM host that no host build loads with libpam refuses every
+		// session in its helper (pickHostBuild); the probe reports it.
 		s.Probe = func() launcher.Probe {
-			return launcher.Probe{PAM: sessionhelper.HostPAM(hostmode.HostRoot, hostmode.HostBuilds, logger.Printf)}
+			p := launcher.Probe{PAM: sessionhelper.HostPAM(hostmode.HostRoot, hostmode.HostBuilds, logger.Printf)}
+			cause := errors.New("no localport-session build loads on the host with its libpam")
+			if err := pamUnavailable(p.PAM, hostmode.HostHasPAM(hostmode.HostRoot), cause); err != nil {
+				p.Refusals = []launcher.ProbeRefusal{{Code: launcher.CodePAMUnavailable, Scope: launcher.RefusalScopeAll, Detail: err.Error()}}
+			}
+			return p
 		}
 	}
 	return s, nil

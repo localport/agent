@@ -192,7 +192,7 @@ func (c *ControlSocket) ServeStarting(logf func(format string, args ...any)) (st
 		defer close(done)
 		l.Serve(ctx, ControlRequests{
 			Status:  func() bool { return false },
-			Reload:  func() bool { return false },
+			Reload:  func() ReloadAnswer { return ReloadStarting },
 			Upgrade: func(FileID) UpgradeAnswer { return UpgradeStarting },
 		}, logf)
 	}()

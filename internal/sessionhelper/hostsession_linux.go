@@ -96,19 +96,26 @@ func hostSessionEnvName() string { return C.GoString(C.lp_host_session_env_name(
 func selfExecutable() (string, error) { return selfExePath, nil }
 
 // errNoHostBuild means the host has a PAM configuration and no build loads
-// there; the session is refused rather than run without the host's PAM.
-var errNoHostBuild = errors.New("no localport-session build loads on this host")
+// there with the host's libpam; the session is refused rather than run
+// without the host's PAM.
+var errNoHostBuild = errors.New("no localport-session build loads on this host with its libpam")
 
-// pickHostBuild returns the host's loader and the first of files it loads.
+// pickHostBuild returns the host's loader and the first of files it loads
+// with the host's libpam. The caller runs it only on a host with a PAM
+// configuration, so a build that loads without libpam (libpam.so.0 missing
+// or broken) is refused: the session would skip the host's PAM policy.
 func pickHostBuild(root string, files []*os.File) (loader string, build *os.File, err error) {
 	if loader, err = hostLoader(root); err != nil {
 		return "", nil, fmt.Errorf("%w: %w", errNoHostBuild, err)
 	}
 	var errs []error
 	for _, file := range files {
-		_, err := loadsOn(root, loader, file)
-		if err == nil {
+		pam, err := loadsOn(root, loader, file)
+		switch {
+		case err == nil && pam:
 			return loader, file, nil
+		case err == nil:
+			err = errors.New("it loads but the host's libpam.so.0 does not; install or repair libpam")
 		}
 		errs = append(errs, fmt.Errorf("%s: %w", file.Name(), err))
 	}

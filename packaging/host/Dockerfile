@@ -39,9 +39,10 @@ LABEL org.opencontainers.image.title="localport agent-host" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.created="${CREATED}"
 
-# root, the agent account localport (64101), the session account
-# localport-session (64102) and the status group localport-status (64103):
-# locked passwords, no login shell, no home.
+# root, the agent account localport (60706), the session account
+# localport-session (60707) and the status group localport-status (60708):
+# locked passwords, no login shell, no home. The ids are hostmode.ImageIDs;
+# internal/hostmode/ids.go explains the choice.
 COPY --from=host --chmod=0644 passwd /etc/passwd
 COPY --from=host --chmod=0644 group /etc/group
 

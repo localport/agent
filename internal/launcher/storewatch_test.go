@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -231,6 +233,95 @@ func TestWatchAnswersAtOnceOrAfterItsTimeout(t *testing.T) {
 	}
 	if took := time.Since(start); took < h.watchWait {
 		t.Fatalf("empty answer after %v, want the watch timeout %v", took, h.watchWait)
+	}
+}
+
+// A watch that names a device with no stored credential leaves it out: no
+// lifecycle starts for it, and the watched device next to it is answered.
+func TestWatchLeavesOutADeviceWithNoCredential(t *testing.T) {
+	h, ref, _ := renewingHolder(t)
+	h.watchWait = 50 * time.Millisecond
+	unknown, err := identity.ParseDeviceRef(strings.Replace(ref.String(), "gw-01", "gw-99", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var started []identity.Ref // written and read under h.lmu
+	h.onLifeStart = func(r identity.Ref) { started = append(started, r) }
+	changes, err := h.Watch(context.Background(), new(int), []WatchEntry{{Ref: unknown, Sessions: true}, {Ref: ref}})
+	if err != nil || len(changes) != 1 || changes[0].Ref != ref {
+		t.Fatalf("Watch = %v, %v; want only the stored device", changes, err)
+	}
+	h.lmu.Lock()
+	got := slices.Clone(started)
+	h.lmu.Unlock()
+	if !slices.Equal(got, []identity.Ref{ref}) {
+		t.Fatalf("lifecycles started for %v, want only %v", got, ref)
+	}
+}
+
+// A watch answer carries only the changed materials one monitor message holds;
+// the rest follow on later watches, and every encoded answer fits the bound.
+func TestWatchAnswersFitOneMessage(t *testing.T) {
+	store := &identity.Store{Root: filepath.Join(t.TempDir(), "identity")}
+	refs := []identity.Ref{storeDevice(t, store, "gw-01", 0x2a), storeDevice(t, store, "gw-02", 0x2b), storeDevice(t, store, "gw-03", 0x2c)}
+	h := NewStoreHolder(store, t.Logf)
+	t.Cleanup(h.Close)
+	h.watchWait = 50 * time.Millisecond
+	m, err := h.Material(refs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, size, err := materialVersion(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Room for one material and its overhead, not two.
+	h.replyBound = 2*watchEntryOverhead + size + size/2
+
+	versions := map[identity.Ref][]byte{}
+	owner := new(int)
+	for answers := 1; len(versions) < len(refs); answers++ {
+		if answers > len(refs) {
+			t.Fatalf("%d answers delivered %d of %d devices", answers-1, len(versions), len(refs))
+		}
+		entries := make([]WatchEntry, 0, len(refs))
+		for _, ref := range refs {
+			entries = append(entries, WatchEntry{Ref: ref, Version: versions[ref]})
+		}
+		changes, err := h.Watch(context.Background(), owner, entries)
+		if err != nil || len(changes) != 1 {
+			t.Fatalf("answer %d = %d changes, %v; want one", answers, len(changes), err)
+		}
+		reply := MonitorReply{Watched: []WatchedMaterial{{Device: changes[0].Ref.String(), Version: changes[0].Version, Material: changes[0].Material}}}
+		if b, err := json.Marshal(reply); err != nil || len(b) > h.replyBound {
+			t.Fatalf("answer %d encodes to %d bytes, %v; bound %d", answers, len(b), err, h.replyBound)
+		}
+		versions[changes[0].Ref] = changes[0].Version
+	}
+}
+
+// A credential removed under a watch ends its renewals and key refresh, and a
+// later watch that still names it starts neither again.
+func TestRemovedCredentialEndsItsLifecycle(t *testing.T) {
+	h, ref, _ := renewingHolder(t)
+	h.watchWait = 50 * time.Millisecond
+	owner := new(int)
+	watchUntil(t, h, owner, ref, true, func(*identity.DeviceMaterial) bool { return true })
+	waitFor(t, "the key refresher to run", func() bool { return h.refresher(ref) != nil })
+	if err := h.store.Remove(context.Background(), ref); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Material(ref); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Material after the removal = %v, want fs.ErrNotExist", err)
+	}
+	if lifecycles(h) != 0 || h.refresher(ref) != nil {
+		t.Fatalf("lifecycles %d after the removal, want 0", lifecycles(h))
+	}
+	if _, err := h.Watch(context.Background(), owner, []WatchEntry{{Ref: ref, Sessions: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if lifecycles(h) != 0 {
+		t.Fatalf("a watch of the removed device started %d lifecycles, want 0", lifecycles(h))
 	}
 }
 

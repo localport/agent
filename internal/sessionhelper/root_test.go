@@ -24,6 +24,13 @@ import (
 	"github.com/localport/agent/internal/testroot"
 )
 
+func init() {
+	// As cmd/localport-session's init: PAM modules such as pam_loginuid write
+	// /proc/self/loginuid, which the kernel accepts only from the thread-group
+	// leader, so the helper must run on the main OS thread.
+	runtime.LockOSThread()
+}
+
 // TestMain runs this test binary as the helper when started with the
 // launcher's helper argv.
 func TestMain(m *testing.M) {
@@ -387,6 +394,29 @@ func TestRootHelperRunsTheSessionAccount(t *testing.T) {
 	for _, g := range groups[1:] {
 		if !slices.Contains(universal, g) {
 			t.Errorf("output %q: group %s is not one every account has (%q)", out, g, universal)
+		}
+	}
+}
+
+// A session-account terminal and exec session run /bin/sh, never the
+// account's own shell, which refuses every login (nologin or false).
+func TestRootSessionAccountRunsBinShNotItsShell(t *testing.T) {
+	sessionAccountTest(t)
+	a, err := lookupAccount(launcher.SessionAccount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base := filepath.Base(a.Shell); base != "nologin" && base != "false" {
+		t.Fatalf("the session account's shell is %s, want nologin or false", a.Shell)
+	}
+	for _, req := range []launcher.HelperRequest{
+		{Kind: launcher.KindTerminal, Login: launcher.SessionAccount, SessionAccount: true, Cols: 80, Rows: 24, Term: "xterm"},
+		{Kind: launcher.KindExec, Login: launcher.SessionAccount, SessionAccount: true, Cols: 80, Rows: 24, Term: "xterm", Command: `echo "SH=$0 END"`},
+	} {
+		out, code := runRootTerminal(t, req, "echo \"SH=$0 END\"; exit 0\n")
+		// A login shell's argv[0] is "-" and the shell's base name.
+		if code != 0 || !regexp.MustCompile(`SH=-?(/bin/)?sh END`).MatchString(out) {
+			t.Fatalf("%s: exit %d, output %q; want /bin/sh to run", req.Kind, code, out)
 		}
 	}
 }

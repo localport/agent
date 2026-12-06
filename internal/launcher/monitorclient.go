@@ -46,7 +46,10 @@ type Monitor struct {
 	err error
 	// closed is set by Close, which closes conn without m.mu, so a call in
 	// flight (a watch waits up to watchTimeout) fails at once.
-	closed    atomic.Bool
+	closed atomic.Bool
+	// failed is set with err, so ended reads it without m.mu, which a call
+	// in flight holds.
+	failed    atomic.Bool
 	closeConn sync.Once
 }
 
@@ -63,15 +66,8 @@ func (m *Monitor) Close() error {
 	return err
 }
 
-// ended reports whether the connection ended.
-func (m *Monitor) ended() bool {
-	if m.closed.Load() {
-		return true
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.err != nil
-}
+// ended reports whether the connection ended, without waiting on a call.
+func (m *Monitor) ended() bool { return m.closed.Load() || m.failed.Load() }
 
 // fail ends the connection after err. Call with m.mu held.
 func (m *Monitor) fail(err error) error {
@@ -80,6 +76,7 @@ func (m *Monitor) fail(err error) error {
 	} else {
 		m.err = fmt.Errorf("%w: %w", ErrMonitorClosed, err)
 	}
+	m.failed.Store(true)
 	m.closeConn.Do(func() { _ = m.conn.Close() })
 	return m.err
 }
@@ -113,7 +110,9 @@ func (m *Monitor) callWith(req MonitorRequest, secret []byte, check func(Monitor
 		// helper start gives its logon.
 		timeout = helperStartTimeout
 	}
-	_ = m.conn.SetDeadline(time.Now().Add(timeout))
+	if err := m.conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return MonitorReply{}, m.fail(err)
+	}
 	err := writeMonitorMessage(m.conn, req)
 	if err == nil && req.Logon != nil {
 		err = writeSecret(m.conn, secret)

@@ -34,13 +34,16 @@ const (
 	StateDraining     = "draining"
 	StateParked       = "parked"
 	StateRemoved      = "removed"
+	// StateExpired: the certificate expired and its renewal was refused for
+	// good (AG188); only a new enrolment serves the device again.
+	StateExpired = "expired"
 )
 
 var validStates = []string{StateRunning, StateConnecting, StatePaused, StateDisconnected,
-	StateWaiting, StateDraining, StateParked, StateRemoved}
+	StateWaiting, StateDraining, StateParked, StateRemoved, StateExpired}
 
 // Device is one device's row. Code is the refusal behind waiting,
-// disconnected, parked and removed; NextRetry is set while waiting or
+// disconnected, parked, removed and expired; NextRetry is set while waiting or
 // disconnected. It carries no address, login, key, serial or path.
 type Device struct {
 	Identity  string     `json:"identity"`
@@ -107,8 +110,7 @@ func validCode(code string) bool {
 
 // Board holds the latest state of each device and its encoded document. Set
 // and Remove are safe for concurrent use and never wait on a reader: Latest
-// loads the newest encoding without a lock, and Changed signals that a newer
-// one exists.
+// loads the newest encoding without a lock, and Changed signals a newer one.
 type Board struct {
 	pid     int
 	latest  atomic.Pointer[[]byte]

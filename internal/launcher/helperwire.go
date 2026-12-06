@@ -12,20 +12,38 @@ import (
 	"time"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/netdeadline"
 )
+
+// orDefaultRequestTimeout is d, or defaultRequestTimeout when d is zero.
+func orDefaultRequestTimeout(d time.Duration) time.Duration {
+	if d == 0 {
+		return defaultRequestTimeout
+	}
+	return d
+}
 
 // readWithin runs read under a deadline on conn and clears the deadline
 // after it. The bound covers the request only: a helper may take up to
 // helperStartTimeout before the answer, and each reply bounds its own write.
-func readWithin(conn interface{ SetDeadline(time.Time) error }, timeout time.Duration, read func() error) error {
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-	defer func() { _ = conn.SetDeadline(time.Time{}) }()
-	return read()
+func readWithin(conn interface {
+	SetDeadline(time.Time) error
+	io.Closer
+}, timeout time.Duration, read func() error) error {
+	if err := netdeadline.Set(conn, conn.SetDeadline, time.Now().Add(timeout)); err != nil {
+		return err
+	}
+	err := read()
+	if clearErr := netdeadline.Set(conn, conn.SetDeadline, time.Time{}); err == nil {
+		err = clearErr
+	}
+	return err
 }
 
 const (
-	// requestTimeout bounds reading the one request after accept.
-	requestTimeout = 5 * time.Second
+	// defaultRequestTimeout bounds reading the one request after accept
+	// unless a Server or Broker sets its own (requestTimeout).
+	defaultRequestTimeout = 5 * time.Second
 	// helperStartTimeout bounds a helper's account lookup, logon, session setup
 	// and process start; the launcher then kills it.
 	helperStartTimeout = 30 * time.Second

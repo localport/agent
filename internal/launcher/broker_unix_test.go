@@ -11,6 +11,8 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -36,7 +38,7 @@ func brokerServer(t *testing.T, h *StoreHolder, load func() (*config.LocalConfig
 	}
 	// Set before ServeBroker, which keeps it, so admitted can register
 	// admissions without racing the serving goroutine.
-	s.monitor = serverMonitor(s.Keys, s.Holder, s.Log)
+	s.monitor = serverMonitor(s.Keys, s.Holder, s.requestTimeout, s.Log)
 	parent, child, err := NewBrokerPair()
 	if err != nil {
 		t.Fatal(err)
@@ -107,6 +109,38 @@ func TestBrokerOpensAConnectionPerRequest(t *testing.T) {
 	}
 }
 
+// A connection the broker cannot make (a descriptor limit) is refused
+// CodeInternal for a monitor and a launcher request alike, and the broker
+// keeps serving: the next request gets its connection.
+func TestBrokerRefusesAFailedPairAndKeepsServing(t *testing.T) {
+	h, keys := newStoreHolder(t)
+	k := anyKey(keys)
+	var failing atomic.Bool
+	failing.Store(true)
+	b, _, _, _ := brokerServer(t, h, testConfig(t, config.LocalDevice{}), func(s *Server) {
+		s.newPair = func() (*os.File, *os.File, error) {
+			if failing.Load() {
+				return nil, nil, &os.SyscallError{Syscall: "socketpair", Err: syscall.EMFILE}
+			}
+			return NewBrokerPair()
+		}
+	})
+	_, err := b.Open(context.Background())
+	wantRefusal(t, "a monitor request without a pair", err, CodeInternal)
+	_, err = b.Client().Probe(context.Background())
+	wantRefusal(t, "a launcher request without a pair", err, CodeInternal)
+	failing.Store(false)
+
+	m, err := b.Open(context.Background())
+	if err != nil {
+		t.Fatalf("a monitor request after the failure = %v, want a connection", err)
+	}
+	defer m.Close()
+	if _, err := m.signature(tlsRequest(k.Leaf)); err != nil {
+		t.Fatalf("a signature after the failure = %v", err)
+	}
+}
+
 // The child's end closing (its exit) ends ServeBroker cleanly.
 func TestBrokerEndsWhenTheChildCloses(t *testing.T) {
 	h, _ := newStoreHolder(t)
@@ -130,12 +164,14 @@ func TestBrokerRequestIsBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const bound = 300 * time.Millisecond
+	b.timeout = bound
 	start := time.Now()
 	if _, err := b.Open(context.Background()); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("Open against a silent launcher = %v, want ErrUnavailable", err)
 	}
-	if d := time.Since(start); d < requestTimeout || d > requestTimeout+2*time.Second {
-		t.Fatalf("Open failed after %v, want about %v", d, requestTimeout)
+	if d := time.Since(start); d < bound || d > bound+2*time.Second {
+		t.Fatalf("Open failed after %v, want about %v", d, bound)
 	}
 	start = time.Now()
 	if _, err := b.Client().Probe(context.Background()); !errors.Is(err, ErrUnavailable) || time.Since(start) > time.Second {
@@ -338,7 +374,7 @@ func TestBrokerHoldsADescriptorUntilItsReceipt(t *testing.T) {
 	defer peer.Close()
 
 	done := make(chan error, 1)
-	go func() { done <- sendUntilReceived(server, Response{Connected: true}, agent) }()
+	go func() { done <- (&Server{}).sendUntilReceived(server, Response{Connected: true}, agent) }()
 	if _, fd, err := recvResponse(childConn); err != nil || fd == nil {
 		t.Fatalf("answer = %v, %v; want a descriptor", fd, err)
 	} else {
@@ -385,8 +421,8 @@ func TestBrokerEndsOnABadReceipt(t *testing.T) {
 				if !errors.As(err, &refusal) || refusal.Code != CodeBadRequest {
 					t.Fatalf("ServeBroker after a %s receipt = %v, want a %s refusal", kind, err, CodeBadRequest)
 				}
-			case <-time.After(requestTimeout):
-				t.Fatalf("ServeBroker still serves %v after a %s receipt", requestTimeout, kind)
+			case <-time.After(defaultRequestTimeout):
+				t.Fatalf("ServeBroker still serves %v after a %s receipt", defaultRequestTimeout, kind)
 			}
 		})
 	}

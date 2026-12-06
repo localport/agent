@@ -136,6 +136,10 @@ const (
 	// PAM service it runs (PAMServiceFor) is not defined, so libpam never
 	// falls back to its `other` service; the launcher logs AG185.
 	CodePAMServiceMissing = "pam_service_missing"
+	// CodePAMUnavailable refuses every session on a host with a PAM
+	// configuration where libpam does not load, so no session skips the
+	// host's PAM policy; the launcher logs AG191.
+	CodePAMUnavailable = "pam_unavailable"
 )
 
 // contextNameLen is the length of an admission's name (AdmitRequest): 16
@@ -504,12 +508,22 @@ type Probe struct {
 	Refusals []ProbeRefusal `json:"refusals,omitempty"`
 }
 
-// ProbeRefusal is one refusal a probe found: a Code* refusal code and its
-// detail (the missing PAM service, the session account's problem).
+// ProbeRefusal is one refusal a probe found: a Code* refusal code, the
+// sessions it refuses (a RefusalScope*) and its detail (the missing PAM
+// service, the session account's problem).
 type ProbeRefusal struct {
 	Code   string `json:"code"`
+	Scope  string `json:"scope"`
 	Detail string `json:"detail,omitempty"`
 }
+
+// The sessions a ProbeRefusal refuses: every session, the sessions of a
+// named login, or the session-account sessions.
+const (
+	RefusalScopeAll            = "all"
+	RefusalScopeLogin          = "login"
+	RefusalScopeSessionAccount = "session_account"
+)
 
 // Exit is the helper's exit as the launcher reaped it.
 type Exit struct {

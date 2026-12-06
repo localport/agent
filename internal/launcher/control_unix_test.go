@@ -53,7 +53,7 @@ func serveOn(t *testing.T, ctl *ControlListener) *atomic.Int32 {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ctl.Serve(ctx, ControlRequests{Reload: func() bool { reloads.Add(1); return true }}, t.Logf)
+		ctl.Serve(ctx, ControlRequests{Reload: func() ReloadAnswer { reloads.Add(1); return ReloadApplied }}, t.Logf)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -104,7 +104,7 @@ func TestControlStatusChangesNothing(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				ctl.Serve(ctx, ControlRequests{Status: c.status, Reload: func() bool { reloads.Add(1); return true }}, t.Logf)
+				ctl.Serve(ctx, ControlRequests{Status: c.status, Reload: func() ReloadAnswer { reloads.Add(1); return ReloadApplied }}, t.Logf)
 			}()
 			t.Cleanup(func() {
 				cancel()
@@ -143,7 +143,7 @@ func TestControlUpgradeRoundTrip(t *testing.T) {
 	var answer atomic.Int32
 	answer.Store(int32(UpgradeStarting))
 	reqs := ControlRequests{
-		Reload: func() bool { reloads.Add(1); return true },
+		Reload: func() ReloadAnswer { reloads.Add(1); return ReloadApplied },
 		Upgrade: func(got FileID) UpgradeAnswer {
 			if got != want {
 				t.Errorf("upgrade named %+v, want %+v", got, want)
@@ -188,7 +188,7 @@ func TestControlMalformedUpgradeIsRefused(t *testing.T) {
 	}
 	var calls atomic.Int32
 	reqs := ControlRequests{
-		Reload:  func() bool { calls.Add(1); return true },
+		Reload:  func() ReloadAnswer { calls.Add(1); return ReloadApplied },
 		Upgrade: func(FileID) UpgradeAnswer { calls.Add(1); return UpgradeQueued },
 	}
 	ctx, cancel := context.WithCancel(context.Background())

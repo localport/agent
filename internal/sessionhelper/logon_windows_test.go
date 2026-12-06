@@ -91,9 +91,16 @@ func TestRootPasswordLogonOfAnAdministratorNeedsAllowRootLogin(t *testing.T) {
 		t.Fatalf("password logon: %v", err)
 	}
 	defer token.Close()
+	if token.IsElevated() {
+		t.Fatal("the password logon of an Administrators member is elevated; want the UAC-filtered token")
+	}
 	req := launcher.HelperRequest{Kind: launcher.KindExec, Login: name, Command: "exit"}
 	if _, got, code, err := admitLogon(req, token); code != launcher.CodeRootLoginNotAllowed || err == nil || got != 0 {
-		t.Fatalf("an Administrators password logon (elevated %v): token %v, %q, %v; want refused %q", token.IsElevated(), got, code, err, launcher.CodeRootLoginNotAllowed)
+		t.Fatalf("an Administrators password logon (filtered): token %v, %q, %v; want refused %q", got, code, err, launcher.CodeRootLoginNotAllowed)
+	}
+	req.AllowRootLogin = true
+	if _, got, code, err := admitLogon(req, token); err != nil || code != "" || got != token {
+		t.Fatalf("with allow_root_login: token %v, %q, %v; want the filtered token admitted", got, code, err)
 	}
 }
 

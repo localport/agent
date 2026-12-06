@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/launcher"
 )
 
@@ -23,27 +24,28 @@ func TestProbeRefusals(t *testing.T) {
 	accountOK := func(context.Context) error { return nil }
 	accountUnsafe := func(context.Context) error { return unsafe }
 
-	for goos, services := range map[string][]string{
-		"linux":  {launcher.PAMService},
-		"darwin": {launcher.PAMService, launcher.PAMSessionAccountService},
+	for goos, c := range map[string]struct{ services, scopes []string }{
+		"linux":  {[]string{launcher.PAMService}, []string{launcher.RefusalScopeAll}},
+		"darwin": {[]string{launcher.PAMService, launcher.PAMSessionAccountService}, []string{launcher.RefusalScopeLogin, launcher.RefusalScopeSessionAccount}},
 	} {
+		services := c.services
 		checked = nil
-		got := probeRefusals(goos, true, checkPAM, accountUnsafe)
+		got := probeRefusals(goos, true, nil, checkPAM, accountUnsafe)
 		var want []launcher.ProbeRefusal
-		for range services {
-			want = append(want, launcher.ProbeRefusal{Code: launcher.CodePAMServiceMissing, Detail: missing.Error()})
+		for _, scope := range c.scopes {
+			want = append(want, launcher.ProbeRefusal{Code: launcher.CodePAMServiceMissing, Scope: scope, Detail: missing.Error()})
 		}
-		want = append(want, launcher.ProbeRefusal{Code: launcher.CodeSessionAccountUnsafe, Detail: unsafe.Error()})
+		want = append(want, launcher.ProbeRefusal{Code: launcher.CodeSessionAccountUnsafe, Scope: launcher.RefusalScopeSessionAccount, Detail: unsafe.Error()})
 		if !reflect.DeepEqual(got, want) || !slices.Equal(checked, services) {
 			t.Errorf("%s: refusals %v checking %v, want %v checking %v", goos, got, checked, want, services)
 		}
 	}
 
 	checked = nil
-	if got := probeRefusals("linux", false, checkPAM, accountOK); got != nil || checked != nil {
+	if got := probeRefusals("linux", false, nil, checkPAM, accountOK); got != nil || checked != nil {
 		t.Fatalf("without PAM: refusals %v checking %v, want none", got, checked)
 	}
-	if got := probeRefusals("linux", true, func(string) error { return nil }, accountOK); got != nil {
+	if got := probeRefusals("linux", true, nil, func(string) error { return nil }, accountOK); got != nil {
 		t.Fatalf("all defined: refusals %v, want none", got)
 	}
 }
@@ -51,10 +53,35 @@ func TestProbeRefusals(t *testing.T) {
 // Host mode and hosts without libpam get no PAM service check: host mode
 // opens the host's own service, and no PAM means no fallback to refuse.
 func TestPAMServiceCheckOnlyOnHostInstallsWithPAM(t *testing.T) {
-	if pamServiceCheck(true, false) == nil {
+	if pamServiceCheck(true, false, nil) == nil {
 		t.Fatal("a host install with PAM has no PAM service check")
 	}
-	if pamServiceCheck(true, true) != nil || pamServiceCheck(false, false) != nil {
+	if pamServiceCheck(true, true, nil) != nil || pamServiceCheck(false, false, nil) != nil {
 		t.Fatal("host mode or a host without PAM has a PAM service check")
+	}
+}
+
+// A host with a PAM configuration where libpam does not load refuses every
+// session pam_unavailable (AG191), in the check and the probe; a host without
+// a PAM configuration, or with libpam, is not refused.
+func TestPAMUnavailableRefusesEverySession(t *testing.T) {
+	if pamUnavailable(true, true, nil) != nil || pamUnavailable(false, false, errors.New("no libpam")) != nil {
+		t.Fatal("libpam loads, or the host has no PAM configuration, yet sessions are refused")
+	}
+	unavailable := pamUnavailable(false, true, errors.New("libpam.so.0: cannot open shared object file"))
+	if c, ok := errors.AsType[*errcode.Error](unavailable); !ok || c.Code != errcode.PAMUnavailable {
+		t.Fatalf("pamUnavailable = %v, want AG191", unavailable)
+	}
+	check := pamServiceCheck(false, false, unavailable)
+	if check == nil {
+		t.Fatal("a PAM host without libpam has no session check")
+	}
+	if code := launcher.CodeOf(check(launcher.PAMService)); code != launcher.CodePAMUnavailable {
+		t.Fatalf("session check refusal %q, want %s", code, launcher.CodePAMUnavailable)
+	}
+	got := probeRefusals("linux", false, unavailable, func(string) error { return nil }, func(context.Context) error { return nil })
+	want := []launcher.ProbeRefusal{{Code: launcher.CodePAMUnavailable, Scope: launcher.RefusalScopeAll, Detail: unavailable.Error()}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("probe refusals %v, want %v", got, want)
 	}
 }

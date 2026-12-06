@@ -45,6 +45,9 @@ type StoreHolder struct {
 	client *identity.Client
 	// watchWait is watchTimeout; tests shorten it.
 	watchWait time.Duration
+	// replyBound is the size a watch answer fits in, MaxMonitorMessage;
+	// tests lower it.
+	replyBound int
 	// onReload, when set, runs each time the held keys are read from the
 	// store again; tests count reads with it.
 	onReload func()
@@ -62,6 +65,9 @@ type StoreHolder struct {
 	// onRefresherStart, when set, runs on a key refresher's goroutine
 	// before its first material read and Run; tests hold the start there.
 	onRefresherStart func()
+	// onLifeStart, when set, runs under lmu as a device's lifecycle starts;
+	// tests count the starts.
+	onLifeStart func(identity.Ref)
 	// instance names this holder in the key set fetches it numbers
 	// (identity.FetchID), drawn at random in NewStoreHolder.
 	instance uint64
@@ -187,7 +193,7 @@ func NewStoreHolder(store *identity.Store, log func(format string, args ...any))
 	ctx, cancel := context.WithCancel(context.Background())
 	var instance [8]byte
 	_, _ = rand.Read(instance[:]) // crypto/rand.Read never fails
-	return &StoreHolder{store: store, log: log, watchWait: watchTimeout, ctx: ctx, cancel: cancel,
+	return &StoreHolder{store: store, log: log, watchWait: watchTimeout, replyBound: MaxMonitorMessage, ctx: ctx, cancel: cancel,
 		removedDelay: identity.RemovedRetryDelay, instance: binary.BigEndian.Uint64(instance[:]),
 		held: map[identity.Ref]heldCredential{}, index: map[[sha256.Size]byte]HeldKey{},
 		keysGen:  map[identity.Ref]identity.Generation{},
@@ -222,10 +228,7 @@ func (h *StoreHolder) Key(spki []byte) (HeldKey, error) {
 // whose serials did not change is not read again; one that cannot be read is
 // logged and left out. The caller holds mu.
 func (h *StoreHolder) refreshLocked() error {
-	gen, err := h.store.Generation()
-	if err != nil {
-		return err
-	}
+	gen := h.store.Generation()
 	if h.indexed && gen.Same(h.gen) {
 		return nil
 	}
@@ -477,18 +480,17 @@ func (h *StoreHolder) CAKeys(ref identity.Ref) ([]ed25519.PublicKey, error) {
 // generation changed since it was last read, so a write by another process
 // (the root CLI, a Windows Administrator foreground run) is seen at once.
 func (h *StoreHolder) material(ref identity.Ref) (*identity.DeviceMaterial, *identity.TicketKeys, error) {
-	gen, err := h.store.Generation()
-	if err != nil {
-		return nil, nil, err
-	}
+	gen := h.store.Generation()
 	cur, pending, err := h.store.DeviceCerts(ref)
 	if errors.Is(err, fs.ErrNotExist) {
-		// The credential is gone: a refusal of it describes nothing now.
+		// The credential is gone: a refusal of it describes nothing now, and
+		// its lifecycle ends until a watch names it again with a credential.
 		h.lmu.Lock()
 		if s := h.standings[ref]; s != nil {
 			s.refused, s.refusedSerial = nil, ""
 			s.dropRemoval()
 		}
+		h.dropWatchedLocked(ref)
 		h.lmu.Unlock()
 	}
 	if err != nil {
@@ -523,7 +525,7 @@ func (h *StoreHolder) material(ref identity.Ref) (*identity.DeviceMaterial, *ide
 		h.keysGen[ref] = gen
 		h.mu.Unlock()
 	}
-	m := &identity.DeviceMaterial{Current: cur, Pending: pending, Keys: keys.View()}
+	m := &identity.DeviceMaterial{Current: cur, Pending: pending, Keys: keys.View(), Generation: identity.NewMaterialGeneration(gen)}
 	if h.onMaterialKeys != nil {
 		h.onMaterialKeys()
 	}
@@ -765,20 +767,21 @@ type WatchChange struct {
 	Material *identity.DeviceMaterial
 }
 
-// Watch makes entries the devices owner watches, replacing its earlier
-// watch, and returns the devices whose material differs from the versions
-// named: at once, else at the next change, else empty after watchTimeout; a
-// watch of no device answers empty at once. A device is watched while some
-// owner's latest watch names it; its
-// lifecycle runs only then. A write by another process is seen at the next
-// answer. The caller ends owner's watch with Unwatch.
+// Watch makes entries the devices owner watches, replacing its earlier watch,
+// and returns the devices whose material differs from the named versions: at
+// once, else at the next change, else empty after watchTimeout. A watch of no
+// device answers empty at once. A device without a stored credential is left
+// out and never answered; a device's lifecycle runs while some owner's latest
+// watch names it with a stored credential. Another process's write is seen at
+// the next answer. The caller ends owner's watch with Unwatch.
 func (h *StoreHolder) Watch(ctx context.Context, owner any, entries []WatchEntry) ([]WatchChange, error) {
-	if err := h.setWatch(owner, entries); err != nil {
-		return nil, err
-	}
 	if len(entries) == 0 {
 		// A watch of no device only ends the owner's earlier watch.
-		return nil, nil
+		return nil, h.setWatch(owner, nil)
+	}
+	entries = h.stored(entries)
+	if err := h.setWatch(owner, entries); err != nil {
+		return nil, err
 	}
 	timeout := time.NewTimer(h.watchWait)
 	defer timeout.Stop()
@@ -810,37 +813,90 @@ func (h *StoreHolder) Unwatch(owner any) {
 	h.syncLivesLocked()
 }
 
-// changes is the entries whose material differs from their version. A
-// device whose material cannot be read is logged and left out.
+// watchEntryOverhead bounds the bytes a watch reply spends on one changed
+// device besides its material's content (device name, version, generation,
+// field names), and on the reply's envelope.
+const watchEntryOverhead = 1 << 10
+
+// changes is the entries whose material differs from their version, as many
+// as one monitor message carries; the rest still differ at the next watch. A
+// device whose material cannot be read, or whose material alone exceeds the
+// message bound, is logged and left out.
 func (h *StoreHolder) changes(entries []WatchEntry) []WatchChange {
 	var out []WatchChange
+	used := watchEntryOverhead
 	for _, e := range entries {
 		m, err := h.Material(e.Ref)
 		if err != nil {
 			h.log("launcher: watch of %s: %v", e.Ref, err)
 			continue
 		}
-		v, err := MaterialVersion(m)
+		v, size, err := materialVersion(m)
 		if err != nil {
 			h.log("launcher: watch of %s: %v", e.Ref, err)
 			continue
 		}
-		if !bytes.Equal(v, e.Version) {
-			out = append(out, WatchChange{Ref: e.Ref, Version: v, Material: m})
+		if bytes.Equal(v, e.Version) {
+			continue
 		}
+		size += watchEntryOverhead
+		if watchEntryOverhead+size > h.replyBound {
+			h.log("launcher: watch of %s: its material is %d bytes, over the monitor message bound", e.Ref, size)
+			continue
+		}
+		if used+size > h.replyBound {
+			break
+		}
+		used += size
+		out = append(out, WatchChange{Ref: e.Ref, Version: v, Material: m})
 	}
 	return out
 }
 
 // MaterialVersion is the version a watch compares: the SHA-256 of m's JSON
-// encoding, which orders map keys.
+// encoding without its generation, which orders map keys. The generation
+// only orders replies, so a store write that leaves the content as it was
+// is not a change.
 func MaterialVersion(m *identity.DeviceMaterial) ([]byte, error) {
-	b, err := json.Marshal(m)
+	v, _, err := materialVersion(m)
+	return v, err
+}
+
+// materialVersion is MaterialVersion and the size of the encoding it hashed.
+func materialVersion(m *identity.DeviceMaterial) ([]byte, int, error) {
+	content := *m
+	content.Generation = nil
+	b, err := json.Marshal(&content)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	sum := sha256.Sum256(b)
-	return sum[:], nil
+	return sum[:], len(b), nil
+}
+
+// stored is the entries whose device has a stored credential. One whose
+// metadata is unreadable for another reason stays, and its watch reports it.
+func (h *StoreHolder) stored(entries []WatchEntry) []WatchEntry {
+	out := entries[:0:0]
+	for _, e := range entries {
+		if _, _, err := h.store.DeviceSerials(e.Ref); !errors.Is(err, fs.ErrNotExist) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// dropWatchedLocked ends ref's lifecycle and removes it from every watch, so
+// no later watch change restarts it; an owner's next watch names it again
+// once a credential is stored. The caller holds lmu.
+func (h *StoreHolder) dropWatchedLocked(ref identity.Ref) {
+	for _, refs := range h.watches {
+		delete(refs, ref)
+	}
+	if l := h.lives[ref]; l != nil {
+		l.cancel()
+		delete(h.lives, ref)
+	}
 }
 
 func (h *StoreHolder) setWatch(owner any, entries []WatchEntry) error {
@@ -893,6 +949,9 @@ func (h *StoreHolder) startLifeLocked(ref identity.Ref) *deviceLife {
 	ctx, cancel := context.WithCancel(h.ctx)
 	l := &deviceLife{device: identity.NewCustodyDevice(h, ref), ctx: ctx, cancel: cancel}
 	h.lives[ref] = l
+	if h.onLifeStart != nil {
+		h.onLifeStart(ref)
+	}
 	h.loops.Go(func() { h.runRenewals(ctx, ref, l) })
 	return l
 }

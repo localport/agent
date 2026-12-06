@@ -37,10 +37,33 @@ const (
 	controlStarting      = "starting\n"
 	controlOther         = "other\n"
 	controlRefused       = "refused\n"
+	// controlNotApplied answers a reload the run did not apply within
+	// ControlReloadWait, or whose config it could not read.
+	controlNotApplied = "pending\n"
 	// controlRequestMax is the longest request, an upgrade's two uint64s.
 	controlRequestMax = len(controlUpgradePrefix) + 20 + 1 + 20 + 1
 	// controlTimeout bounds the run's side of one exchange.
 	controlTimeout = 2 * time.Second
+	// ControlReloadWait bounds how long the run applies a reload (ends and
+	// starts the changed devices, each device's sessions within 5 s) before
+	// it answers controlNotApplied; the reload goes on.
+	ControlReloadWait = 30 * time.Second
+	// controlReloadAnswerWait is the client's wait for a reload's answer.
+	controlReloadAnswerWait = ControlReloadWait + controlTimeout + 3*time.Second
+)
+
+// ReloadAnswer is a run's answer to a reload request.
+type ReloadAnswer int
+
+const (
+	// ReloadStarting: the run has not read the config yet; it reads the
+	// change with it.
+	ReloadStarting ReloadAnswer = iota
+	// ReloadApplied: the run read the config and restarted changed devices.
+	ReloadApplied
+	// ReloadNotApplied: the reload did not finish within ControlReloadWait,
+	// or the config failed to read and the run kept its running config.
+	ReloadNotApplied
 )
 
 // FileID is a file's identity: device and inode on Unix, volume serial
@@ -106,6 +129,10 @@ var (
 	// read the config: the change is in the config it reads, so it applies
 	// when the run starts serving the devices.
 	ErrRunStarting = errors.New("the foreground run is starting")
+	// ErrReloadNotApplied means the foreground run did not apply a reload
+	// within ControlReloadWait, or could not read the config and kept its
+	// running one. The change is saved; what it removes may still be served.
+	ErrReloadNotApplied = errors.New("the foreground run has not applied the change")
 	// ErrControlRefused means a foreground run serves the control endpoint but
 	// refused the request because it could not read the client's credentials.
 	ErrControlRefused = errors.New("the foreground run refused the control request")
@@ -131,12 +158,12 @@ type deadlineConn interface {
 
 // ControlRequests are a run's handlers of the control requests. Status
 // reports whether the run has read the config, with no other effect. Reload
-// queues a reload and reports true, or reports false while the run has not
-// yet read the config. Upgrade decides an upgrade request naming the
-// installed file. A nil handler refuses its request.
+// applies the config change and answers once it is applied, within
+// ControlReloadWait (ReloadAnswer). Upgrade decides an upgrade request naming
+// the installed file. A nil handler refuses its request.
 type ControlRequests struct {
 	Status  func() bool
-	Reload  func() bool
+	Reload  func() ReloadAnswer
 	Upgrade func(installed FileID) UpgradeAnswer
 }
 
@@ -168,9 +195,17 @@ func answerControl(conn deadlineConn, reqs ControlRequests) error {
 			answer = controlOK
 		}
 	} else if req == controlReload && reqs.Reload != nil {
-		answer = controlStarting
-		if reqs.Reload() {
+		// Answered once applied, which may take ControlReloadWait.
+		if err := conn.SetDeadline(time.Now().Add(ControlReloadWait + controlTimeout)); err != nil {
+			return err
+		}
+		switch reqs.Reload() {
+		case ReloadApplied:
 			answer = controlOK
+		case ReloadNotApplied:
+			answer = controlNotApplied
+		default:
+			answer = controlStarting
 		}
 	}
 	if answer == "" {
@@ -180,10 +215,14 @@ func answerControl(conn deadlineConn, reqs ControlRequests) error {
 	return err
 }
 
-// askControl sends req on conn and waits up to wait for the answer: nil for
-// controlOK, ErrRunStarting for controlStarting, ErrOtherBinary for
-// controlOther, ErrControlRefused for controlRefused.
+// askControl sends req on conn and waits up to wait for the answer, returning
+// nil for controlOK, else ErrRunStarting, ErrOtherBinary, ErrControlRefused
+// or ErrReloadNotApplied for the matching answer.
 func askControl(conn deadlineConn, req string, wait time.Duration) error {
+	if req == controlReload {
+		// The run answers a reload once it applied it.
+		wait = max(wait, controlReloadAnswerWait)
+	}
 	if err := conn.SetDeadline(time.Now().Add(wait)); err != nil {
 		return err
 	}
@@ -203,6 +242,8 @@ func askControl(conn deadlineConn, req string, wait time.Duration) error {
 		return ErrOtherBinary
 	case controlRefused:
 		return ErrControlRefused
+	case controlNotApplied:
+		return ErrReloadNotApplied
 	}
 	return fmt.Errorf("unexpected control answer %q", ans)
 }

@@ -4,8 +4,11 @@ package sessionhelper
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -36,10 +39,17 @@ func setExitWatch(t *testing.T, newWatch func() (childproc.Watcher, error)) {
 	t.Cleanup(func() { newExitWatch = old })
 }
 
-// groupSignals records every signal sent to a process group by number.
+// groupSignals records every signal sent to a process group by number, with
+// the target and the sender's stack, so a failing count names its source.
 type groupSignals struct {
 	mu   sync.Mutex
-	sent []syscall.Signal
+	sent []groupSignal
+}
+
+type groupSignal struct {
+	pid   int
+	sig   syscall.Signal
+	stack []byte
 }
 
 func recordGroupSignals(t *testing.T) *groupSignals {
@@ -48,7 +58,7 @@ func recordGroupSignals(t *testing.T) *groupSignals {
 	old := killGroup
 	killGroup = func(pid int, s syscall.Signal) error {
 		g.mu.Lock()
-		g.sent = append(g.sent, s)
+		g.sent = append(g.sent, groupSignal{pid: pid, sig: s, stack: debug.Stack()})
 		g.mu.Unlock()
 		return old(pid, s)
 	}
@@ -60,6 +70,17 @@ func (g *groupSignals) count() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return len(g.sent)
+}
+
+// String lists each recorded signal with its target group and sender stack.
+func (g *groupSignals) String() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var b strings.Builder
+	for _, s := range g.sent {
+		fmt.Fprintf(&b, "\n%v (%d) to group %d from:\n%s", s.sig, int(s.sig), s.pid, s.stack)
+	}
+	return b.String()
 }
 
 // startPipeFails starts command on pipes and requires the start to fail.
@@ -186,7 +207,7 @@ func TestPipeSessionUnobservedExitSignalsOnlyTheCommand(t *testing.T) {
 		t.Fatal("Wait did not return after the SIGKILL")
 	}
 	if n := groups.count(); n != 0 {
-		t.Fatalf("%d group signals with the exit unobservable; want 0", n)
+		t.Fatalf("%d group signals with the exit unobservable; want 0 (session pid %d):%v", n, p.cmd.Process.Pid, groups)
 	}
 }
 

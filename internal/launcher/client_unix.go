@@ -9,6 +9,8 @@ import (
 	"net"
 	"os"
 	"time"
+
+	"github.com/localport/agent/internal/netdeadline"
 )
 
 // Client reaches the launcher at Path, or through a per-run launcher's broker.
@@ -38,7 +40,9 @@ func (c Client) dial(ctx context.Context) (*net.UnixConn, error) {
 		uc = conn.(*net.UnixConn)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
-		_ = uc.SetDeadline(deadline)
+		if err := netdeadline.Set(uc, uc.SetDeadline, deadline); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
 	}
 	return uc, nil
 }
@@ -86,7 +90,9 @@ func (c Client) OpenMonitor(ctx context.Context) (*Monitor, error) {
 	}
 	switch {
 	case resp.Monitoring:
-		_ = conn.SetDeadline(time.Time{})
+		if err := netdeadline.Set(conn, conn.SetDeadline, time.Time{}); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
 		return newMonitor(conn), nil
 	case resp.Refused != nil:
 		conn.Close()
@@ -127,7 +133,9 @@ func (c Client) Start(ctx context.Context, req Request, channel *os.File) (*Sess
 			conn.Close()
 			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 		}
-		_ = conn.SetDeadline(time.Time{})
+		if err := netdeadline.Set(conn, conn.SetDeadline, time.Time{}); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
 		return s, nil
 	case resp.Refused != nil:
 		conn.Close()

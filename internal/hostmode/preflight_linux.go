@@ -20,15 +20,6 @@ import (
 	"github.com/localport/agent/internal/errcode"
 )
 
-// Reserved holds the image's account ids: the agent account, the session
-// account and the status group. With the host's PID namespace shared, a
-// process running as one of them could signal or trace a host process with
-// the same id, so no host account, group or process may use one.
-type Reserved struct {
-	UIDs []uint32
-	GIDs []uint32
-}
-
 // requiredCaps are the effective capabilities namespace entry and the
 // session switch need: CAP_SETGID (6), CAP_SETUID (7), CAP_SYS_CHROOT (18),
 // CAP_SYS_PTRACE (19, to open /proc/1/ns/*) and CAP_SYS_ADMIN (21, setns).

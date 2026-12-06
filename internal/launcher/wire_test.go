@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -271,6 +272,74 @@ func TestReadWithinClearsTheDeadline(t *testing.T) {
 	go func() { _, _ = client.Write([]byte{1}) }()
 	if _, err := server.Read(make([]byte, 1)); err != nil {
 		t.Fatalf("read after the request bound = %v", err)
+	}
+}
+
+// noDeadlineConn fails every deadline set after the first okSets, as a
+// Windows handle the completion port never took fails them all.
+type noDeadlineConn struct {
+	net.Conn
+	mu       sync.Mutex
+	setFails int
+	closed   bool
+}
+
+func (c *noDeadlineConn) set(time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.setFails--; c.setFails < 0 {
+		return errors.New("no deadline")
+	}
+	return nil
+}
+
+func (c *noDeadlineConn) SetDeadline(t time.Time) error     { return c.set(t) }
+func (c *noDeadlineConn) SetReadDeadline(t time.Time) error { return c.set(t) }
+func (c *noDeadlineConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (c *noDeadlineConn) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+// A request bound that cannot be set, or a clear that fails, closes the
+// connection and fails the request; the read never runs unbounded.
+func TestReadWithinClosesWhenTheDeadlineFails(t *testing.T) {
+	for _, okSets := range []int{0, 1} {
+		server, client := net.Pipe()
+		defer client.Close()
+		conn := &noDeadlineConn{Conn: server, setFails: okSets}
+		read := false
+		err := readWithin(conn, time.Second, func() error { read = true; return nil })
+		if err == nil || !conn.isClosed() || read != (okSets == 1) {
+			t.Fatalf("%d sets succeed: readWithin = %v, closed %v, read %v; want an error and a close", okSets, err, conn.isClosed(), read)
+		}
+	}
+}
+
+// A watch whose interrupt cannot set the read deadline closes the
+// connection, which ends the read, and the watch's connection ends.
+func TestWatchReadClosesWhenTheDeadlineFails(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	conn := &noDeadlineConn{Conn: server}
+	c := &monitorConn{conn: conn}
+	stop := c.readDuringWatch(func() {})
+	done := make(chan error, 1)
+	go func() { done <- stop() }()
+	select {
+	case err := <-done:
+		if err == nil || !conn.isClosed() {
+			t.Fatalf("stop = %v, closed %v; want an error and a close", err, conn.isClosed())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the watch read did not end when its deadline could not be set")
 	}
 }
 

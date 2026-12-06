@@ -41,7 +41,7 @@ func storeDevice(t *testing.T, store *identity.Store, prefix string, serial int6
 	ref, err := store.Save(context.Background(), identity.Material{
 		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
 		Key:     key,
-		Meta: identity.Meta{Source: identity.SourceToken, APIURL: "https://api.localport.io",
+		Meta: identity.Meta{Source: identity.SourceToken, APIURL: "https://127.0.0.1:0",
 			Device: &identity.DeviceInfo{Host: "gw-01-factory.eu.localport.dev", Region: "eu"}},
 	})
 	if err != nil {

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/localport/agent/internal/netdeadline"
 )
 
 // Client reaches the launcher at Path, a pipe that must be owned by SYSTEM.
@@ -37,7 +39,9 @@ func (c Client) dial(ctx context.Context) (*os.File, error) {
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
+		if err := netdeadline.Set(conn, conn.SetDeadline, deadline); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
 	}
 	return conn, nil
 }
@@ -85,7 +89,9 @@ func (c Client) OpenMonitor(ctx context.Context) (*Monitor, error) {
 	}
 	switch {
 	case resp.Monitoring:
-		_ = conn.SetDeadline(time.Time{})
+		if err := netdeadline.Set(conn, conn.SetDeadline, time.Time{}); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
 		return newMonitor(conn), nil
 	case resp.Refused != nil:
 		conn.Close()
@@ -132,7 +138,9 @@ func (c Client) Start(ctx context.Context, req Request, channel *os.File) (*Sess
 			conn.Close()
 			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 		}
-		_ = conn.SetDeadline(time.Time{})
+		if err := netdeadline.Set(conn, conn.SetDeadline, time.Time{}); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
 		return s, nil
 	case resp.Refused != nil:
 		conn.Close()

@@ -42,6 +42,23 @@ func TestStoreHolderSeesAnotherWritersCredentials(t *testing.T) {
 	wantRefusal(t, "a device another writer removed", err, CodeKeyUnknown)
 }
 
+// Material carries the store generation the holder read before it: a write
+// raises the count in the next material, so the agent can order replies.
+func TestStoreHolderMaterialCarriesTheGeneration(t *testing.T) {
+	h, _ := newStoreHolder(t)
+	other := otherWriter(h)
+	ref := storeDevice(t, other, "gw-03", 0x4a)
+	first, err := h.Material(ref)
+	if err != nil || first.Generation == nil {
+		t.Fatalf("Material = %+v, %v; want a generation", first, err)
+	}
+	storeDevice(t, other, "gw-04", 0x4b)
+	next, err := h.Material(ref)
+	if err != nil || next.Generation == nil || next.Generation.Epoch != first.Generation.Epoch || next.Generation.Count <= first.Generation.Count {
+		t.Fatalf("after a write: %+v, %v; want the same epoch and a higher count than %+v", next.Generation, err, first.Generation)
+	}
+}
+
 // A key set another writer stores is in the holder's next material.
 func TestStoreHolderSeesAnotherWritersKeySet(t *testing.T) {
 	h, keys := pinnedStoreHolder(t)

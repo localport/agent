@@ -95,6 +95,14 @@ func Run(log func(string, ...any)) int {
 	if hostErr != nil {
 		return refuse(launcher.CodeHostLoginUnavailable, hostErr)
 	}
+	// A host-mode helper (the launcher states the agent uid) runs in the
+	// host's namespaces: an account or group the host gained since the
+	// preflight with one of the image's ids refuses the session.
+	if _, hostMode := os.LookupEnv(hostmode.AgentUIDEnvVar); hostMode {
+		if err := hostmode.CheckSessionIDs(); err != nil {
+			return refuse(launcher.CodeHostLoginUnavailable, err)
+		}
+	}
 	// Set by the agent-host launcher only (hostmode.PAMServiceEnvVar).
 	hostPAMService := os.Getenv(hostmode.PAMServiceEnvVar)
 	if hostPAMService != "" && !hostmode.ValidPAMService(hostPAMService) {
@@ -379,8 +387,8 @@ func relayChildLog(r io.Reader, prefix string, log func(string, ...any)) {
 	}
 }
 
-// maxPAMMessageBytes bounds the PAM message text one session keeps; the
-// reply then fits what is kept under launcher.MaxMessage.
+// maxPAMMessageBytes bounds the PAM message text one session keeps, so the
+// reply stays under launcher.MaxMessage.
 const maxPAMMessageBytes = 8 << 10
 
 // pamMessages collects the session setup's messages for the client: the
