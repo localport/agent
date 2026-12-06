@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,6 +37,55 @@ func TestRenewerReportsARemovalRefusalAndEnds(t *testing.T) {
 			}
 			identity.Within(t, done)
 		})
+	}
+}
+
+// An expired certificate whose renewal the control plane refused for good is
+// not sent again: the loop re-reads the credential without a request until
+// it names another serial, then renews that one.
+func TestRefusedExpiredCertificateIsNotRetriedUntilTheCredentialChanges(t *testing.T) {
+	ca := identity.NewTestCA(t)
+	store, _ := identity.SavedDevice(t, ca, time.Now().Add(-40*24*time.Hour), time.Now().Add(-time.Hour))
+	var requests atomic.Int32
+	refuse := identity.RefuseWith(t, http.StatusForbidden, "SE999")
+	srv := identity.NewServer(t, func(w http.ResponseWriter, req *http.Request) {
+		requests.Add(1)
+		refuse(w, req)
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	refused := make(chan error, 8)
+	r := &identity.Renewer{
+		Device: custodyDevice(t, store, identity.DeviceRef), Ref: identity.DeviceRef,
+		OnEvent:   func(l string) { t.Log(l) },
+		OnRefused: func(err error) { refused <- err },
+		Client:    &identity.Client{BaseURL: srv.URL, HTTP: srv.Client()},
+	}
+	// The fake clock does not move, so after the change the loop only asks
+	// to wait out the minimum interval before its next request.
+	var waits []time.Duration
+	r.SetSleep(func(ctx context.Context, d time.Duration) bool {
+		waits = append(waits, d)
+		switch len(waits) {
+		case 10:
+			// Another process enrols the device again: a new serial.
+			identity.SavedDeviceIn(t, store, ca, time.Now().Add(-40*24*time.Hour), time.Now().Add(-time.Hour))
+		case 12:
+			cancel()
+		}
+		return ctx.Err() == nil
+	})
+	r.Run(ctx)
+	if n := requests.Load(); n != 1 || len(refused) != 1 {
+		t.Fatalf("%d renewal requests, %d refusals; want 1 each", n, len(refused))
+	}
+	for i, d := range waits[:10] {
+		if d != time.Hour {
+			t.Fatalf("wait %d after the refusal = %s, want the hour between credential re-reads (no retry)", i, d)
+		}
+	}
+	if d := waits[10]; d >= time.Minute {
+		t.Fatalf("wait after the credential changed = %s, want the loop heading to a new request", d)
 	}
 }
 

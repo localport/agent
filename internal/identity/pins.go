@@ -22,8 +22,7 @@ const (
 	// writers across processes.
 	desktopPinsFile     = "desktop_pins.json"
 	desktopPinsLockFile = ".pins.lock"
-	// pinsLockWait bounds the wait for .pins.lock. Its holders do file I/O
-	// only.
+	// pinsLockWait bounds the wait for .pins.lock, whose holders do file I/O only.
 	pinsLockWait = 10 * time.Second
 )
 
@@ -199,8 +198,18 @@ func (p *DesktopPins) updateOrDiscard(ctx context.Context, discard bool, change 
 	// Another process cannot hold this store's fence: the stamp, read
 	// under .pins.lock, keeps a write within the enrolment it belongs to.
 	if p.enrolment != "" {
-		stamp, err := security.ReadPrivateFile(filepath.Join(p.dir, enrolmentStampFile))
-		if err != nil || string(stamp) != p.enrolment {
+		stampPath := filepath.Join(p.dir, enrolmentStampFile)
+		stamp, err := security.ReadPrivateFile(stampPath)
+		switch {
+		case errors.Is(err, fs.ErrNotExist) && p.servesEnrolment() == nil:
+			// The directory was deleted outside localport and recreated
+			// above. It is still this enrolment's: only the process holding
+			// the device's sessions lock serves it, and a claim for another
+			// enrolment stamps before it resets.
+			if err := security.WritePrivateFileAtomic(stampPath, []byte(p.enrolment)); err != nil {
+				return false, ErrDesktopPinsUnreadable.With(err, "write the enrolment of "+p.dir)
+			}
+		case err != nil || string(stamp) != p.enrolment:
 			return false, ErrStateOfAnotherEnrolment
 		}
 	}

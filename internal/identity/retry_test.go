@@ -127,7 +127,6 @@ func TestRetryStopsOnContextCancel(t *testing.T) {
 	}
 }
 
-// Jitter must actually vary and stay inside the bound.
 func TestJitterIsBoundedAndVaries(t *testing.T) {
 	const d = time.Second
 	seen := map[time.Duration]bool{}
@@ -180,7 +179,7 @@ func TestParseRetryAfter(t *testing.T) {
 			t.Fatalf("parseRetryAfter(%q) = %s, want %s", tc.in, got, tc.want)
 		}
 	}
-	// An HTTP-date in the future resolves to a positive delay; one in the past
+	// An HTTP-date ahead of the clock resolves to a positive delay; one in the past
 	// resolves to zero so a stale header cannot park the agent.
 	if got := parseRetryAfter(time.Now().Add(30 * time.Second).UTC().Format(http.TimeFormat)); got <= 0 {
 		t.Fatalf("a future HTTP-date must yield a positive delay, got %s", got)
@@ -291,7 +290,7 @@ func TestRetryDoesNotRetryARefusal(t *testing.T) {
 // The control plane client requires TLS 1.3 and keeps the default transport
 // proxy and pooling settings.
 func TestControlPlaneClientRequiresTLS13(t *testing.T) {
-	c, err := NewClient("https://api.localport.io")
+	c, err := NewClient(testAPIURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +302,7 @@ func TestControlPlaneClientRequiresTLS13(t *testing.T) {
 		t.Fatalf("TLSClientConfig = %+v, want MinVersion TLS 1.3", tr.TLSClientConfig)
 	}
 	if tr.Proxy == nil {
-		t.Error("Proxy was dropped: a proxied network could no longer reach the control plane")
+		t.Error("Proxy is unset: a proxied network cannot reach the control plane")
 	}
 	if c.HTTP.Timeout != requestTimeout {
 		t.Errorf("Timeout = %v, want %v", c.HTTP.Timeout, requestTimeout)

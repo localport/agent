@@ -108,3 +108,38 @@ func TestSeenKeepsTheLaterFetch(t *testing.T) {
 		t.Fatalf("another instance's material was not cached: %+v", m.Fetched)
 	}
 }
+
+// labelled is material of one fetch with a pending serial, labelled with the
+// store generation its holder read first.
+func labelled(epoch string, count int64, pending string) *DeviceMaterial {
+	m := fetched(7, 1, 1)
+	m.Generation = &MaterialGeneration{Epoch: epoch, Count: count}
+	if pending != "" {
+		m.Pending = &DeviceCert{Meta: Meta{Serial: pending}}
+	}
+	return m
+}
+
+// A watch reply computed before a Promote but arriving after the Promote
+// reply, with the same Fetched, carries an older generation and is dropped:
+// the promotion is not rolled back. A reply of another epoch (after a purge)
+// is taken whatever its count. Two replies labelled N, the older data second,
+// then N+1: the held material ends at the newest.
+func TestSeenOrdersRepliesByStoreGeneration(t *testing.T) {
+	d := NewHeldDevice(nil, Ref{Team: "01kpq7x2abcd34", Kind: KindDevice, Identity: "tun12345.gw-01"})
+	d.Seen(labelled("e1", 4, ""))   // the Promote reply: nothing pending
+	d.Seen(labelled("e1", 3, "ab")) // the late watch reply, read before it
+	if d.Latest().Pending != nil {
+		t.Fatal("a reply read before the promotion rolled the pending renewal back")
+	}
+	d.Seen(labelled("e2", 1, "cd"))
+	if m := d.Latest(); m.Generation.Epoch != "e2" || m.Pending == nil {
+		t.Fatalf("the first reply after a purge was dropped: %+v", m.Generation)
+	}
+	d.Seen(labelled("e2", 5, "new"))
+	d.Seen(labelled("e2", 5, "old"))
+	d.Seen(labelled("e2", 6, "new"))
+	if m := d.Latest(); m.Pending.Meta.Serial != "new" || m.Generation.Count != 6 {
+		t.Fatalf("held %q at count %d, want the newest at 6", m.Pending.Meta.Serial, m.Generation.Count)
+	}
+}

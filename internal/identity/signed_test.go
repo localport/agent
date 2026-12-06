@@ -230,6 +230,39 @@ func TestReplaceChecksVersionAndRoot(t *testing.T) {
 	}
 }
 
+// A repeat enrolment's set, verified from the join token's pin, replaces the
+// held one whatever its root or version: after a rotation older than the
+// chain window (a root the stored one never signed) and inside it (a lower
+// version). Later fetches verify from the new root, and an unchained root
+// is still refused there.
+func TestReplaceAtEnrolmentReanchorsTheRoot(t *testing.T) {
+	ctx := context.Background()
+	keys := deviceTicketKeys(t).mustTicketKeys(deviceRef)
+	if err := keys.Replace(ctx, 0, verified(DeviceKeys{Version: 1 << 40, TicketKeys: []TicketKey{tk1}})); err != nil {
+		t.Fatal(err)
+	}
+	if err := keys.ReplaceAtEnrolment(ctx, verified(DeviceKeys{Version: 1, TicketKeys: []TicketKey{tk2}})); err != nil {
+		t.Fatalf("enrolment inside the window: %v", err)
+	}
+	if _, ok := keys.Lookup("k2"); !ok {
+		t.Fatal("the enrolment's lower-version set was not stored")
+	}
+	r1 := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{5}, 32)).Public().(ed25519.PublicKey)
+	if err := keys.ReplaceAtEnrolment(ctx, DeviceKeys{Version: 2, SigningRoot: encodeB64(r1), walkedFrom: Pin(r1)}); err != nil {
+		t.Fatalf("enrolment after a rotation outside the window: %v", err)
+	}
+	if pin, err := keys.Pin(); err != nil || pin != Pin(r1) {
+		t.Fatalf("pin = %s, %v; want the new root's", pin, err)
+	}
+	if err := keys.Replace(ctx, 0, DeviceKeys{Version: 3, SigningRoot: encodeB64(r1), walkedFrom: Pin(r1)}); err != nil {
+		t.Fatalf("a fetch verified from the new root: %v", err)
+	}
+	r2 := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{6}, 32)).Public().(ed25519.PublicKey)
+	if err := keys.Replace(ctx, 0, DeviceKeys{Version: 4, SigningRoot: encodeB64(r2), walkedFrom: Pin(r2)}); !errors.Is(err, ErrSigningRootUntrusted) {
+		t.Fatalf("a fetch with an unchained root: %v, want ErrSigningRootUntrusted", err)
+	}
+}
+
 // An enrolment answer whose root the token's pin does not name is refused
 // and nothing is returned to store.
 func TestEnrolDeviceRefusesARootTheTokenDoesNotPin(t *testing.T) {

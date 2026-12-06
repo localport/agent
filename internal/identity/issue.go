@@ -105,12 +105,51 @@ func (c *Client) RedeemSetupToken(
 	return m, nil
 }
 
-// RootPins is what a consumer credential's answer root is checked against
-// (ConsumerRoot): a configured fingerprint, and the root an earlier
-// credential with the same Ref pinned in Store. Either may be unset.
+// RootPins are what a consumer credential's signing root is checked against:
+// a configured fingerprint and the root an earlier credential of the same Ref
+// pinned in Store; either may be unset. FingerprintVar names the environment
+// variable Fingerprint came from, so a refusal can say it holds the old value.
 type RootPins struct {
-	Fingerprint string
-	Store       *Store
+	Fingerprint    string
+	FingerprintVar string
+	Store          *Store
+}
+
+// verifyRoot checks a sign-in's signing root for team's user identity before
+// anything is claimed and returns its pin. A root that does not chain from
+// the configured or stored pin is refused with ErrSigningRootUntrusted and a
+// remedy naming its fingerprint.
+func (p RootPins) verifyRoot(team, identity string, a RootAnswer) (string, error) {
+	ref := Ref{Team: team, Kind: KindUser, Identity: identity}
+	if !ref.valid() {
+		// ref names a store directory, so it must not be a path the answer chose.
+		return "", errAnswer.With(nil, "the sign-in names an invalid team or identity")
+	}
+	pinned := ""
+	if p.Store != nil {
+		var err error
+		if pinned, err = p.Store.PinnedRoot(ref); err != nil {
+			return "", err
+		}
+	}
+	encoded, err := ConsumerRoot(team, p.Fingerprint, pinned, a, time.Now())
+	if err == nil {
+		root, perr := ParseRootKey(encoded)
+		if perr != nil {
+			return "", perr
+		}
+		return Pin(root), nil
+	}
+	root, perr := ParseRootKey(a.SigningRoot)
+	if perr != nil {
+		return "", err
+	}
+	newPin := Pin(root)
+	remedy := fmt.Sprintf("the team signing root is now %s and does not chain from the one this machine trusts; nothing was claimed. If the dashboard team settings show %s, accept it with: localport login --fingerprint %s", newPin, newPin, newPin)
+	if p.FingerprintVar != "" {
+		remedy += fmt.Sprintf(" (%s holds the old value; set it to %s)", p.FingerprintVar, newPin)
+	}
+	return "", errcode.WithRemedy(ErrSigningRootUntrusted.With(err, "team "+team), remedy)
 }
 
 // pin verifies a against p and sets m's pinned root.

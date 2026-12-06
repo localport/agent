@@ -316,9 +316,16 @@ func TestEnrolDeviceRefusesAnAnswerWithoutAKeySet(t *testing.T) {
 // savedDevice stores a device credential valid over [notBefore, notAfter].
 func savedDevice(t *testing.T, ca *testCA, notBefore, notAfter time.Time) (*Store, *ecdsa.PrivateKey) {
 	t.Helper()
+	store := &Store{Root: t.TempDir()}
+	return store, savedDeviceIn(t, store, ca, notBefore, notAfter)
+}
+
+// savedDeviceIn saves a new device credential for deviceRef in store, as an
+// enrolment does, and returns its key.
+func savedDeviceIn(t *testing.T, store *Store, ca *testCA, notBefore, notAfter time.Time) *ecdsa.PrivateKey {
+	t.Helper()
 	key := testKey(t)
 	renewAfter := notBefore.Add(notAfter.Sub(notBefore) * 2 / 3)
-	store := &Store{Root: t.TempDir()}
 	ref, err := store.Save(context.Background(), Material{
 		CertPEM: ca.sign(t, &key.PublicKey, notBefore, notAfter),
 		Key:     fileKey{key},
@@ -337,7 +344,7 @@ func savedDevice(t *testing.T, ca *testCA, notBefore, notAfter time.Time) (*Stor
 			t.Fatal(err)
 		}
 	}
-	return store, key
+	return key
 }
 
 // renewServer answers the renewal route of ca's identity kind
@@ -699,7 +706,7 @@ func TestSaveStopsWaitingWhenTheContextEnds(t *testing.T) {
 	m := Material{
 		CertPEM: ca.sign(t, &key.PublicKey, time.Now().Add(-time.Minute), time.Now().Add(time.Hour)),
 		Key:     fileKey{key},
-		Meta:    Meta{APIURL: "https://api.localport.io", Source: SourceToken},
+		Meta:    Meta{APIURL: testAPIURL, Source: SourceToken},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	saved := make(chan error, 1)

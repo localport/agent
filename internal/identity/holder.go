@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"slices"
 	"sync"
@@ -103,6 +104,34 @@ type DeviceMaterial struct {
 	// Removed is the last refusal of a renewal or key fetch that says the
 	// device was deleted; a landed renewal clears it.
 	Removed *Refusal `json:"removed,omitempty"`
+	// Generation is the store generation the holder read before this
+	// material; nil when the store had no known generation.
+	Generation *MaterialGeneration `json:"generation,omitempty"`
+}
+
+// MaterialGeneration is a store Generation as a reply carries it: the
+// epoch in hex and the write count.
+type MaterialGeneration struct {
+	Epoch string `json:"epoch"`
+	Count int64  `json:"count"`
+}
+
+// NewMaterialGeneration is g as a reply carries it, nil when g is not known.
+func NewMaterialGeneration(g Generation) *MaterialGeneration {
+	epoch, count, ok := g.Known()
+	if !ok {
+		return nil
+	}
+	return &MaterialGeneration{Epoch: hex.EncodeToString(epoch[:]), Count: count}
+}
+
+// olderThan reports whether g was read before o: the same epoch and a lower
+// count. Another epoch (a purge between them) or an unknown one is not
+// older. Equal counts are not older: the holder reads the generation before
+// the data, so a reply labelled N may hold newer data, and the write that
+// made it bumps to N+1, which a later reply carries.
+func (g *MaterialGeneration) olderThan(o *MaterialGeneration) bool {
+	return g != nil && o != nil && g.Epoch == o.Epoch && g.Count < o.Count
 }
 
 // Refusal is a control plane refusal the holder reports in a device's
@@ -185,18 +214,21 @@ func (d *HeldDevice) Latest() *DeviceMaterial {
 	return d.latest
 }
 
-// Seen caches m, material the holder answered, and wakes the callers
-// waiting on a change. A material of the cached one's holder instance whose
-// last ended fetch is older than the cached one's was read before that
-// fetch ended and is ignored, so a late reply never rolls the key set back.
+// Seen caches m, material the holder answered, and wakes callers waiting on a
+// change. Material older than the cached one is ignored, so a late reply
+// never rolls the key set or credential state back: from the same holder
+// instance with an older last ended fetch, or with an older store generation.
 // Replies of several connections may arrive out of order; d.mu orders the
 // check and the cache write.
 func (d *HeldDevice) Seen(m *DeviceMaterial) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if old := d.latest; old != nil && old.Fetched != nil && m.Fetched != nil &&
-		m.Fetched.Instance == old.Fetched.Instance && m.Fetched.Number < old.Fetched.Number {
-		return
+	if old := d.latest; old != nil {
+		fetchedOlder := old.Fetched != nil && m.Fetched != nil &&
+			m.Fetched.Instance == old.Fetched.Instance && m.Fetched.Number < old.Fetched.Number
+		if fetchedOlder || m.Generation.olderThan(old.Generation) {
+			return
+		}
 	}
 	d.keys.set(m.Keys)
 	d.latest = m

@@ -36,7 +36,7 @@ func TestPurgeDevicesWithAnEnrolmentWaiting(t *testing.T) {
 	fresh := Material{
 		CertPEM: ca.sign(t, &key.PublicKey, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour)),
 		Key:     fileKey{key},
-		Meta:    Meta{APIURL: "https://api.localport.io", Source: SourceToken, Device: &DeviceInfo{Host: "gw-01.factory.eu.localport.dev", Region: "eu"}},
+		Meta:    Meta{APIURL: testAPIURL, Source: SourceToken, Device: &DeviceInfo{Host: "gw-01.factory.eu.localport.dev", Region: "eu"}},
 	}
 	waiting := make(chan struct{})
 	var once sync.Once
@@ -114,7 +114,7 @@ func TestDeleteWithAnEnrolmentWaiting(t *testing.T) {
 			fresh := Material{
 				CertPEM: ca.sign(t, &key.PublicKey, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour)),
 				Key:     fileKey{key},
-				Meta:    Meta{APIURL: "https://api.localport.io", Source: SourceToken, Device: &DeviceInfo{Host: "gw-01.factory.eu.localport.dev", Region: "eu"}},
+				Meta:    Meta{APIURL: testAPIURL, Source: SourceToken, Device: &DeviceInfo{Host: "gw-01.factory.eu.localport.dev", Region: "eu"}},
 			}
 
 			var mu sync.Mutex

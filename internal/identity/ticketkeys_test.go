@@ -467,3 +467,46 @@ func TestRenewalKeyFailureOtherThanReadingHasNoRemedy(t *testing.T) {
 		t.Fatalf("storeKeySet(no set) = %v, want an error without the file remedy", err)
 	}
 }
+
+// A key set over a count cap is refused when received and when read back; a
+// set at every cap passes the count check.
+func TestKeySetCountCaps(t *testing.T) {
+	keys := func(n int, kid func(int) string) []TicketKey {
+		out := make([]TicketKey, n)
+		for i := range out {
+			out[i] = testTicketKey(kid(i), byte(i))
+		}
+		return out
+	}
+	caKID := func(i int) string { return fmt.Sprintf("k%d", i) }
+	receiptKID := func(i int) string { return fmt.Sprintf("01a211a5-9b89-73f7-a663-%012x", i) }
+	revoked := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("r%d", i)
+		}
+		return out
+	}
+	cases := []struct {
+		name string
+		set  DeviceKeys
+		over bool
+	}{
+		{"at every cap", DeviceKeys{TicketKeys: keys(maxCAKeys, caKID), ReceiptKeys: keys(maxReceiptKeys, receiptKID), RevokedKIDs: revoked(maxRevokedKIDs)}, false},
+		{"session CA keys", DeviceKeys{TicketKeys: keys(maxCAKeys+1, caKID)}, true},
+		{"receipt keys", DeviceKeys{ReceiptKeys: keys(maxReceiptKeys+1, receiptKID)}, true},
+		{"revoked kids", DeviceKeys{RevokedKIDs: revoked(maxRevokedKIDs + 1)}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := c.set.validate()
+			_, readErr := decodeRecord(ticketKeysRecord{Keys: c.set.TicketKeys, ReceiptKeys: c.set.ReceiptKeys, RevokedKIDs: c.set.RevokedKIDs})
+			if over := err != nil; over != c.over {
+				t.Fatalf("validate = %v, want refused %v", err, c.over)
+			}
+			if over := readErr != nil; over != c.over {
+				t.Fatalf("decodeRecord = %v, want refused %v", readErr, c.over)
+			}
+		})
+	}
+}

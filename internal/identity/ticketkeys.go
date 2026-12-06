@@ -24,9 +24,7 @@ import (
 // longer than keysLockWait.
 var ErrTicketKeysBusy = errcode.New(errcode.TicketKeysBusy)
 
-// ErrTicketKeysUnreadable wraps every refusal to read ticket_keys.json: an
-// untrusted directory, a file that is not an owner-only regular file of this
-// user, or content that fails to decode or validate.
+// ErrTicketKeysUnreadable refuses a ticket_keys.json it cannot trust or decode.
 var ErrTicketKeysUnreadable = errcode.New(errcode.TicketKeysUnreadable)
 
 // ErrRecordingKeyDropped means Load found a recording key in ticket_keys.json
@@ -38,7 +36,7 @@ var ErrRecordingKeyDropped = errors.New("the stored team recording key does not 
 // holds the pinned team signing root, so a lost file needs a new enrolment.
 const ticketKeysRemedy = "make ticket_keys.json owner-only; if it is malformed, owned by another user or not a regular file, " + errcode.NewJoinCommand + " and enrol the device again"
 
-// keysLockWait bounds the wait for .keys.lock. Its holders do file I/O only.
+// keysLockWait bounds the wait for .keys.lock, whose holders do file I/O only.
 const keysLockWait = 10 * time.Second
 
 // ticketKIDPattern is the kid grammar of the control plane's session CA keys.
@@ -47,6 +45,28 @@ var ticketKIDPattern = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 // receiptKIDPattern is the kid grammar of a team receipt key: the key's id, a
 // canonical lowercase UUID.
 var receiptKIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// Key set count caps, checked on every set received or read. They sit above
+// what the API emits (at most 32 session CA keys, the receipt keys of the
+// rotation cap, at most 1024 revoked kids) and keep one device's material
+// far below the launcher's monitor message bound.
+const (
+	maxCAKeys      = 64
+	maxReceiptKeys = 64
+	maxRevokedKIDs = 1024
+)
+
+func checkKeyCounts(ca, receipt, revoked int) error {
+	switch {
+	case ca > maxCAKeys:
+		return fmt.Errorf("%d session CA keys, more than %d", ca, maxCAKeys)
+	case receipt > maxReceiptKeys:
+		return fmt.Errorf("%d receipt keys, more than %d", receipt, maxReceiptKeys)
+	case revoked > maxRevokedKIDs:
+		return fmt.Errorf("%d revoked kids, more than %d", revoked, maxRevokedKIDs)
+	}
+	return nil
+}
 
 // ErrNotDeviceIdentity means a session CA key store was asked for a ref that is
 // not a valid device identity; only devices hold session CA keys.
@@ -320,12 +340,22 @@ func (t *TicketKeys) Hint(kids []string) (added bool, err error) {
 // lower version (ErrKeySetStale). An equal version under the same root writes
 // nothing. It waits up to keysLockWait, and ctx, for another writer.
 func (t *TicketKeys) Replace(ctx context.Context, hintMark uint64, set DeviceKeys) error {
-	return t.replace(ctx, keysLockWait, hintMark, set)
+	return t.replace(ctx, keysLockWait, hintMark, set, false)
 }
 
-// replace is Replace waiting up to lockWait for the store and key locks
-// together; past it, it returns ErrStoreBusy or ErrTicketKeysBusy.
-func (t *TicketKeys) replace(ctx context.Context, lockWait time.Duration, hintMark uint64, set DeviceKeys) error {
+// ReplaceAtEnrolment is Replace for the set an enrolment returned, verified
+// from the join token's pin: that pin is a new trust anchor, so the set
+// replaces the held one whatever its root or version. A repeat enrolment
+// after a rotation older than the root chain window otherwise keeps the old
+// root, from which no later set verifies. Only enrolment calls it.
+func (t *TicketKeys) ReplaceAtEnrolment(ctx context.Context, set DeviceKeys) error {
+	return t.replace(ctx, keysLockWait, t.HintMark(), set, true)
+}
+
+// replace is Replace, or with anchor ReplaceAtEnrolment, waiting up to
+// lockWait for the store and key locks together; past it, it returns
+// ErrStoreBusy or ErrTicketKeysBusy.
+func (t *TicketKeys) replace(ctx context.Context, lockWait time.Duration, hintMark uint64, set DeviceKeys, anchor bool) error {
 	if err := set.validate(); err != nil {
 		return errAnswer.With(err, "key set")
 	}
@@ -355,7 +385,7 @@ func (t *TicketKeys) replace(ctx context.Context, lockWait time.Duration, hintMa
 	if t.afterRead != nil {
 		t.afterRead()
 	}
-	if cur.SigningRoot != "" && cur.SigningRoot != set.SigningRoot {
+	if !anchor && cur.SigningRoot != "" && cur.SigningRoot != set.SigningRoot {
 		root, err := ParseRootKey(cur.SigningRoot)
 		if err != nil {
 			return err
@@ -364,7 +394,7 @@ func (t *TicketKeys) replace(ctx context.Context, lockWait time.Duration, hintMa
 			return ErrSigningRootUntrusted.With(nil, "the key set's signing root does not chain from the stored one")
 		}
 	}
-	if set.Version < cur.Version {
+	if !anchor && set.Version < cur.Version {
 		return ErrKeySetStale.With(nil, fmt.Sprintf("version %d is older than the stored %d", set.Version, cur.Version))
 	}
 	// Versions count content changes, so an equal version is the held set.
@@ -451,6 +481,9 @@ func (t *TicketKeys) read() (ticketKeysRecord, heldKeys, error) {
 // decodeRecord decodes and checks rec. A recording key that does not parse
 // returns the other keys and an error wrapping ErrRecordingKeyDropped.
 func decodeRecord(rec ticketKeysRecord) (heldKeys, error) {
+	if err := checkKeyCounts(len(rec.Keys), len(rec.ReceiptKeys), len(rec.RevokedKIDs)); err != nil {
+		return heldKeys{}, err
+	}
 	ca, err := parseTicketKeys(rec.Keys, ticketKIDPattern)
 	if err != nil {
 		return heldKeys{}, err

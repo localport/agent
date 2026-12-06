@@ -77,26 +77,36 @@ func TestHintIgnoresAKidNotHeldAndRefusesAMalformedOne(t *testing.T) {
 	}
 }
 
-// At most maxSuspects hints are held; a new one drops the oldest.
+// At most maxSuspects hints are held; a new one drops the oldest. Held keys
+// are capped at maxCAKeys, but Load publishes a set without pruning hints,
+// so hints on kids an earlier set held add to those on the current one.
 func TestHintKeepsAtMostMaxSuspects(t *testing.T) {
 	var set []TicketKey
-	for i := range maxSuspects + 1 {
+	for i := range maxSuspects {
 		set = append(set, testTicketKey(fmt.Sprintf("k%d", i), byte(i+1)))
 	}
 	keys, now := hintedKeys(t, set...)
-	for i := range maxSuspects + 1 {
-		*now = now.Add(time.Second)
-		if _, err := keys.Hint([]string{set[i].KID}); err != nil {
-			t.Fatal(err)
-		}
+	keys.mu.Lock()
+	for i := range maxSuspects {
+		// Hints left from a set Load replaced, oldest first.
+		keys.suspects[fmt.Sprintf("old%d", i)] = suspect{at: now.Add(time.Duration(i) * time.Millisecond)}
+	}
+	keys.mu.Unlock()
+	*now = now.Add(time.Second)
+	if _, err := keys.Hint([]string{"k1"}); err != nil {
+		t.Fatal(err)
 	}
 	keys.mu.RLock()
-	n := len(keys.suspects)
-	keys.mu.RUnlock()
-	if n != maxSuspects {
+	defer keys.mu.RUnlock()
+	if n := len(keys.suspects); n != maxSuspects {
 		t.Fatalf("held %d hints, want %d", n, maxSuspects)
 	}
-	assertKIDs(t, keys, []string{"k0"}, []string{"k1", fmt.Sprintf("k%d", maxSuspects)})
+	if _, kept := keys.suspects["old0"]; kept {
+		t.Fatal("the oldest hint was kept")
+	}
+	if _, kept := keys.suspects["k1"]; !kept {
+		t.Fatal("the new hint was dropped")
+	}
 }
 
 // Hints live in memory only: the file keeps the control plane's set.

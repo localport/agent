@@ -37,11 +37,10 @@ type Renewer struct {
 	// OnEvent receives one line per notable transition. Optional.
 	OnEvent func(string)
 
-	// OnRefused, optional, receives a renewal the control plane refused for
-	// good (a 4xx other than 429 and the in-flight 409 SE037, or
-	// ErrNotRenewable), and nil after a renewal lands. The loop keeps its
-	// schedule; a device stops retrying an expired certificate while a refusal
-	// stands.
+	// OnRefused, optional, receives each renewal DefinitiveRefusal reports,
+	// and nil after a renewal lands. An expired certificate whose renewal was
+	// refused is not sent again: the loop re-reads the credential every
+	// maxRetry until it names another serial.
 	OnRefused func(error)
 	// OnRemoved, optional, receives a refusal that says the device was
 	// deleted; the loop then ends.
@@ -49,6 +48,16 @@ type Renewer struct {
 
 	// Client, when set, replaces NewClient(APIURL); tests set it.
 	Client *Client
+
+	// sleep, when set, replaces sleepCtx in Run. Tests drive the loop.
+	sleep func(context.Context, time.Duration) bool
+}
+
+func (r *Renewer) wait(ctx context.Context, d time.Duration) bool {
+	if r.sleep != nil {
+		return r.sleep(ctx, d)
+	}
+	return sleepCtx(ctx, d)
 }
 
 func (r *Renewer) lock() (release func(), held bool, err error) {
@@ -224,15 +233,27 @@ func renewalDue(effective Meta) (time.Time, bool) {
 func (r *Renewer) Run(ctx context.Context) {
 	backoff := minRetry
 	var lastAttempt time.Time
+	// refusedExpired is the serial of an expired certificate whose renewal
+	// was refused for good; it is not sent again while it stays effective.
+	refusedExpired := ""
 	for {
 		cur, effective, err := r.schedule()
 		if err != nil {
 			r.log("identity: cannot read credential: %v", err)
-			if !sleepCtx(ctx, backoff) {
+			if !r.wait(ctx, backoff) {
 				return
 			}
 			backoff = nextRetry(backoff)
 			continue
+		}
+		if refusedExpired != "" {
+			if effective.Serial == refusedExpired {
+				if !r.wait(ctx, maxRetry) {
+					return
+				}
+				continue
+			}
+			refusedExpired, backoff = "", minRetry
 		}
 
 		// Without renew_after the certificate serves until it expires.
@@ -242,14 +263,14 @@ func (r *Renewer) Run(ctx context.Context) {
 			return
 		}
 		if wait := time.Until(due); wait > 0 {
-			if !sleepCtx(ctx, min(wait, maxSleep)) {
+			if !r.wait(ctx, min(wait, maxSleep)) {
 				return
 			}
 			continue
 		}
 
 		if since := time.Since(lastAttempt); !lastAttempt.IsZero() && since < minInterval {
-			if !sleepCtx(ctx, minInterval-since) {
+			if !r.wait(ctx, minInterval-since) {
 				return
 			}
 			continue
@@ -268,7 +289,7 @@ func (r *Renewer) Run(ctx context.Context) {
 			}
 			// Another writer is renewing; the next cycle reads its result.
 			if errors.Is(err, ErrRenewalInProgress) {
-				if !sleepCtx(ctx, minInterval) {
+				if !r.wait(ctx, minInterval) {
 					return
 				}
 				continue
@@ -278,8 +299,15 @@ func (r *Renewer) Run(ctx context.Context) {
 				r.OnRemoved(removed)
 				return
 			}
-			if r.OnRefused != nil && DefinitiveRefusal(err) {
-				r.OnRefused(err)
+			if DefinitiveRefusal(err) {
+				if r.OnRefused != nil {
+					r.OnRefused(err)
+				}
+				if !effective.NotAfter.After(time.Now()) {
+					r.log("identity: %s: the expired certificate's renewal was refused: %v; it is not retried until the credential changes: enrol the device again", r.Ref, err)
+					refusedExpired = effective.Serial
+					continue
+				}
 			}
 			// The certificate stays in use while the renewal retries. A longer
 			// Retry-After is waited out, up to maxRetry.
@@ -289,7 +317,7 @@ func (r *Renewer) Run(ctx context.Context) {
 			}
 			wait := renewalWait(base)
 			r.log("identity: renewal failed, retrying in %s: %v", wait.Round(time.Second), err)
-			if !sleepCtx(ctx, wait) {
+			if !r.wait(ctx, wait) {
 				return
 			}
 			backoff = nextRetry(backoff)

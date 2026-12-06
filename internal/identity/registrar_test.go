@@ -26,7 +26,7 @@ func TestSaveIssuedLandsAfterTheContextEnds(t *testing.T) {
 	m := Material{
 		CertPEM: ca.sign(t, &key.PublicKey, time.Now().Add(-time.Minute), time.Now().Add(time.Hour)),
 		Key:     fileKey{key},
-		Meta:    Meta{APIURL: "https://api.localport.io", Source: SourceToken},
+		Meta:    Meta{APIURL: testAPIURL, Source: SourceToken},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	saved := make(chan error, 1)

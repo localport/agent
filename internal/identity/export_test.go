@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"testing"
@@ -33,6 +34,9 @@ func (s *Store) MustTicketKeys(ref Ref) *TicketKeys { return s.mustTicketKeys(re
 // SetBetweenPairReads sets the hook DeviceCerts runs between its reads of
 // the current and the pending credential.
 func (s *Store) SetBetweenPairReads(f func()) { s.betweenPairReads = f }
+
+// SetSleep replaces Run's sleeps.
+func (r *Renewer) SetSleep(f func(context.Context, time.Duration) bool) { r.sleep = f }
 
 func (k *TicketKeys) Loaded(tb testing.TB) TicketKeysRecord { return k.loaded(tb) }
 
@@ -135,6 +139,7 @@ var (
 	RenewServer               = renewServer
 	RenewServerWith           = renewServerWith
 	SavedDevice               = savedDevice
+	SavedDeviceIn             = savedDeviceIn
 	SignedDeviceCert          = signedDeviceCert
 	TestKey                   = testKey
 	UntrustDir                = untrustDir

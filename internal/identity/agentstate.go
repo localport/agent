@@ -54,7 +54,7 @@ var ErrStateOfAnotherEnrolment = errcode.New(errcode.DesktopPinsUnreadable).With
 
 // ErrInvalidEnrolment refuses a state directory claim for a credential
 // without a valid Meta.Enrolment.
-var ErrInvalidEnrolment = errStateUnusable.With(nil, "the device credential names no valid enrolment")
+var ErrInvalidEnrolment = errcode.New(errcode.EnrolmentUnknown)
 
 // NewAgentState returns the state directory root, walked as a private
 // directory from base (followed as a symlink only when follow is set).

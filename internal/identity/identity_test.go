@@ -85,9 +85,8 @@ func TestRefFromCertReadsTheCertificate(t *testing.T) {
 }
 
 func TestRefFromCertRefusesAForeignURI(t *testing.T) {
-	// A trusted CA can put arbitrary URIs in a SAN. Anything not in Localport's
-	// trust-domain shape must not be mistaken for a team, or the credential
-	// lands in a directory named after someone else's string.
+	// A trusted CA can put any URI in a SAN. One outside Localport's trust-domain
+	// shape is not a team, or the credential would land in a directory it names.
 	leaf := selfSigned(t, "spiffe://example.com/client/whoever")
 	if _, err := RefFromCert(leaf); err == nil {
 		t.Fatal("expected a non-Localport SPIFFE ID to be refused")
@@ -285,8 +284,7 @@ func TestNewClientRefusesPlaintext(t *testing.T) {
 	}
 }
 
-// A sign-in or a CI workload credential must never reach the renewal
-// endpoint. The server refuses it; this is what stops the agent from asking.
+// The server refuses to renew a sign-in or CI workload credential; the agent never asks.
 func TestRenewNeverCallsTheServerForASignInCredential(t *testing.T) {
 	var calls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -331,7 +329,7 @@ func TestRenewNeverCallsTheServerForASignInCredential(t *testing.T) {
 func TestSignInMaterialCarriesNoRenewalDeadline(t *testing.T) {
 	leaf := selfSigned(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/user/0mkppnsc7lsdcv")
 	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}))
-	client := &Client{BaseURL: "https://api.localport.io"}
+	client := &Client{BaseURL: testAPIURL}
 
 	signIn, err := client.assemble(fileKey{testKey(t)}, issuedMaterial{CertPEM: certPEM, Source: SourceSSO})
 	if err != nil {
@@ -357,7 +355,7 @@ func TestSignInMaterialCarriesNoRenewalDeadline(t *testing.T) {
 func TestRenewalTimeComesOnlyFromTheControlPlane(t *testing.T) {
 	leaf := selfSigned(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/ci-runner")
 	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}))
-	client := &Client{BaseURL: "https://api.localport.io"}
+	client := &Client{BaseURL: testAPIURL}
 	assemble := func(source Source, renewAfter string) (*Material, error) {
 		return client.assemble(fileKey{testKey(t)}, issuedMaterial{CertPEM: certPEM, Source: source, RenewAfter: renewAfter})
 	}
@@ -524,7 +522,7 @@ func credentialFor(t *testing.T, uri string) Material {
 		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
 		Key:     fileKey{key},
 		// Save validates Source.
-		Meta: Meta{APIURL: "https://api.localport.io", Source: SourceToken},
+		Meta: Meta{APIURL: testAPIURL, Source: SourceToken},
 	}
 }
 

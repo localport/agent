@@ -17,6 +17,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -164,6 +165,9 @@ type Store struct {
 	// betweenPairReads, when set, runs in readPair between its two reads.
 	// Tests promote there.
 	betweenPairReads func()
+	// afterLoadMeta, when set, runs in Load between reading meta.json and
+	// the files it names. Tests commit a renewal there.
+	afterLoadMeta func()
 	// renewLockAttempt, when set, runs after each waitLockAt attempt with
 	// whether it took the renewal lock. Tests interleave writers there.
 	renewLockAttempt func(held bool)
@@ -415,46 +419,113 @@ func (s *Store) storeLockPath() (string, error) {
 	return filepath.Join(s.Root, storeLockFile), nil
 }
 
-// Generation identifies the store's write count: the generation file's
-// identity and size. Two values are equal only when no write completed
-// between the reads that returned them. The zero value is a store without a
-// generation file.
+// GenerationEpochLen is the length of the random store epoch the generation
+// file starts with.
+const GenerationEpochLen = 16
+
+// Generation identifies the store's write count: the random epoch the
+// generation file was created with and the writes recorded after it. Two
+// values are Same only when no write completed between their reads. The zero
+// value is a store without the file (empty or purged); the next write
+// creates it with a new epoch, so values across a purge are never Same. An
+// unreadable or short file is unknown and never Same, so a reader reloads.
 type Generation struct {
-	info os.FileInfo
+	epoch [GenerationEpochLen]byte
+	count int64
+	state generationState
 }
+
+type generationState uint8
+
+const (
+	generationMissing generationState = iota
+	generationKnown
+	generationUnknown
+)
 
 // Same reports whether g and o name the same write count.
 func (g Generation) Same(o Generation) bool {
-	if g.info == nil || o.info == nil {
-		return g.info == nil && o.info == nil
+	if g.state == generationUnknown || o.state == generationUnknown {
+		return false
 	}
-	return os.SameFile(g.info, o.info) && g.info.Size() == o.info.Size()
+	return g == o
 }
 
-// Generation returns the store's current generation with one stat. A reader
-// takes it before it reads what it caches, so a write that lands meanwhile
-// changes the next value.
-func (s *Store) Generation() (Generation, error) {
-	info, err := os.Lstat(filepath.Join(s.Root, generationFile))
+// Known reports whether g was read from a generation file, and returns its
+// epoch and count.
+func (g Generation) Known() (epoch [GenerationEpochLen]byte, count int64, ok bool) {
+	return g.epoch, g.count, g.state == generationKnown
+}
+
+// KnownGeneration is the value Known returned, as a reply carries it.
+func KnownGeneration(epoch [GenerationEpochLen]byte, count int64) Generation {
+	return Generation{epoch: epoch, count: count, state: generationKnown}
+}
+
+// Generation returns the store's current generation, epoch and count read
+// from one open file. A reader takes it before it reads what it caches, so a
+// write landing meanwhile changes the next value. On Windows the open blocks
+// the file's removal; a purge runs only while no holder or run reads the
+// store, so the two never overlap.
+func (s *Store) Generation() Generation {
+	f, err := os.Open(filepath.Join(s.Root, generationFile))
 	if errors.Is(err, fs.ErrNotExist) {
-		return Generation{}, nil
+		return Generation{}
 	}
 	if err != nil {
-		return Generation{}, errStoreUnusable.With(err, "read the store generation")
+		return Generation{state: generationUnknown}
 	}
-	return Generation{info: info}, nil
+	defer f.Close()
+	g := Generation{state: generationKnown}
+	if _, err := io.ReadFull(f, g.epoch[:]); err != nil {
+		return Generation{state: generationUnknown}
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return Generation{state: generationUnknown}
+	}
+	g.count = info.Size() - GenerationEpochLen
+	return g
 }
 
 // bumpGeneration records a completed write by appending one byte to the
-// generation file. The writer calls it under the lock its write holds,
-// after the write; the OS orders concurrent appends, so each write grows the
-// file by one byte. Writes are rare (enrolment, renewal, promotion, key set
-// change, removal), so the file stays small; a purge deletes it.
+// generation file, under the lock the write holds. Concurrent writers (store
+// lock shared plus each one's credential lock) each grow the file by one
+// byte, as the OS orders appends. A missing file is created with a new epoch
+// and this write's byte in one step; a writer that loses that race appends
+// to the winner's file, so no generation file lacks its epoch. The file stays
+// small: enrolment, renewal, promotion, key set changes and removal are rare.
 func (s *Store) bumpGeneration() error {
-	if err := security.AppendPrivateFile(filepath.Join(s.Root, generationFile), []byte{'.'}); err != nil {
+	path := filepath.Join(s.Root, generationFile)
+	err := security.AppendPrivateFile(path, []byte{'.'})
+	if errors.Is(err, fs.ErrNotExist) {
+		err = s.createGeneration(path)
+	}
+	if err != nil {
 		return errStoreUnusable.With(err, "record the store write")
 	}
 	return nil
+}
+
+// createGeneration creates the generation file with a new epoch and one
+// write, through a temporary file in the lock directory that a purge
+// deletes with any a crash left; when the file exists it appends the write.
+func (s *Store) createGeneration(path string) error {
+	content := make([]byte, GenerationEpochLen+1)
+	if _, err := rand.Read(content[:GenerationEpochLen]); err != nil {
+		return err
+	}
+	content[GenerationEpochLen] = '.'
+	tmpDir := filepath.Join(s.Root, LocksDir)
+	base, follow := s.StateRoot()
+	if err := security.EnsurePrivateDir(base, tmpDir, follow); err != nil {
+		return err
+	}
+	err := security.CreatePrivateFileOnce(path, tmpDir, content)
+	if errors.Is(err, fs.ErrExist) {
+		return security.AppendPrivateFile(path, []byte{'.'})
+	}
+	return err
 }
 
 // bumpAfter is bumpGeneration deferred by a writer whose result is *err. It
@@ -581,21 +652,33 @@ func resolveIn(sel Selector, all []Ref) (Ref, error) {
 	}
 }
 
-// Load reads one credential. The key is read through the security package,
-// which checks the open descriptor.
+// Load reads one credential without a lock. A commit between its read of
+// meta.json and of the files it names (commitCurrent sweeps the old serial's
+// files after the new meta.json) fails the second read, so Load reads
+// meta.json again and, when it names another serial, retries once.
 func (s *Store) Load(ref Ref) (*Material, error) {
 	dir := s.dir(ref)
 	if err := s.trusted(dir); err != nil {
 		return nil, errUnreadable.With(err, ref.String())
 	}
 
-	meta, err := readMeta(filepath.Join(dir, metaFile))
+	metaPath := filepath.Join(dir, metaFile)
+	meta, err := readMeta(metaPath)
 	if err != nil {
 		return nil, errUnreadable.With(err, ref.String())
 	}
+	if s.afterLoadMeta != nil {
+		s.afterLoadMeta()
+	}
 	m, err := loadMaterial(dir, meta)
 	if err != nil {
-		return nil, errUnreadable.With(err, ref.String())
+		again, metaErr := readMeta(metaPath)
+		if metaErr != nil || again.Serial == meta.Serial {
+			return nil, errUnreadable.With(err, ref.String())
+		}
+		if m, err = loadMaterial(dir, again); err != nil {
+			return nil, errUnreadable.With(err, ref.String())
+		}
 	}
 	return m, nil
 }

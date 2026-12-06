@@ -21,29 +21,65 @@ func ResolveToken(flagValue, envName string) (string, error) {
 	return token, nil
 }
 
-// ResolveOptionalToken is like ResolveToken but returns an empty token when no
-// source is set.
-//
-// The `<NAME>_FILE` form keeps the secret out of /proc/<pid>/environ and
-// works with systemd LoadCredential= and Docker secrets. An explicit value
-// takes precedence over the file.
+// ResolveOptionalToken is ResolveToken returning "" when no source is set. It
+// removes both variables from the environment, as TakeEnvToken does, whichever
+// source wins. The <NAME>_FILE form keeps the secret out of /proc/<pid>/environ
+// and works with systemd LoadCredential= and Docker secrets.
 func ResolveOptionalToken(flagValue, envName string) (string, error) {
+	env := TakeEnvToken(envName)
 	if v := strings.TrimSpace(flagValue); v != "" {
 		return v, nil
 	}
+	return env.Resolve()
+}
+
+// EnvToken is a token the environment offers: Value from the variable Name,
+// or the file the variable Name_FILE names.
+type EnvToken struct {
+	Name, Value, File string
+}
+
+// TakeEnvToken reads envName and envName_FILE and removes both from the
+// environment, so no child process (a re-executed run, a service manager call,
+// a helper) inherits the secret or its path. An empty envName takes nothing.
+func TakeEnvToken(envName string) EnvToken {
 	if envName == "" {
+		return EnvToken{}
+	}
+	t := EnvToken{
+		Name:  envName,
+		Value: strings.TrimSpace(os.Getenv(envName)),
+		File:  strings.TrimSpace(os.Getenv(envName + "_FILE")),
+	}
+	_ = os.Unsetenv(envName)
+	_ = os.Unsetenv(envName + "_FILE")
+	return t
+}
+
+// Given reports whether either variable was set.
+func (t EnvToken) Given() bool { return t.Value != "" || t.File != "" }
+
+// Source names the variable the token comes from: Name when it holds a
+// value, else Name_FILE. Refusals name it instead of echoing the value.
+func (t EnvToken) Source() string {
+	if t.Value != "" || t.File == "" {
+		return t.Name
+	}
+	return t.Name + "_FILE"
+}
+
+// Resolve returns the variable's value, else the content of the file
+// Name_FILE names, else "".
+func (t EnvToken) Resolve() (string, error) {
+	if t.Value != "" {
+		return t.Value, nil
+	}
+	if t.File == "" {
 		return "", nil
 	}
-	if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
-		return v, nil
-	}
-	path := strings.TrimSpace(os.Getenv(envName + "_FILE"))
-	if path == "" {
-		return "", nil
-	}
-	data, err := ReadSecretFile(path)
+	data, err := ReadSecretFile(t.File)
 	if err != nil {
-		return "", errcode.New(errcode.TokenFileUnreadable).With(err, envName+"_FILE")
+		return "", errcode.New(errcode.TokenFileUnreadable).With(err, t.Name+"_FILE")
 	}
 	return strings.TrimSpace(string(data)), nil
 }

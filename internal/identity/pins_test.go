@@ -7,10 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/security"
 )
 
@@ -94,6 +96,27 @@ func TestPinOfAnotherProcessesEnrolmentIsRefusedByTheStamp(t *testing.T) {
 	}
 }
 
+// The next Pin recreates and stamps a directory removed outside localport under
+// a live pin store, so the run keeps pinning without a restart.
+func TestPinRestampsADirectoryRemovedUnderTheLiveStore(t *testing.T) {
+	state := testAgentState(t)
+	pins := mustDesktopPins(t, state)
+	dir := state.IdentityDir(deviceRef)
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustPin(t, pins, "127.0.0.1:5900", "a"); got != PinNew {
+		t.Fatalf("Pin after the directory was removed = %v, want PinNew", got)
+	}
+	stamp, err := security.ReadPrivateFile(filepath.Join(dir, enrolmentStampFile))
+	if err != nil || string(stamp) != testEnrolment {
+		t.Fatalf("stamp after the Pin = %q, %v; want %q", stamp, err, testEnrolment)
+	}
+	if got := mustPin(t, pins, "127.0.0.1:5900", "a"); got != PinMatch {
+		t.Fatalf("second Pin = %v, want PinMatch", got)
+	}
+}
+
 // A claim reads the stamp every time: a directory removed under a live pin
 // store of the same enrolment is stamped again, so the store pins again; an
 // enrolment that is not a valid value is refused with its own error.
@@ -109,8 +132,13 @@ func TestClaimStampsADirectoryRemovedUnderTheLiveStore(t *testing.T) {
 	if got := mustPin(t, pins, "127.0.0.1:5900", "a"); got != PinNew {
 		t.Fatalf("Pin after the directory was recreated = %v, want PinNew", got)
 	}
-	if _, err := state.ClaimIdentityDir(context.Background(), deviceRef, "", ".sessions.lock"); !errors.Is(err, ErrInvalidEnrolment) {
-		t.Fatalf("claim for no enrolment = %v, want ErrInvalidEnrolment", err)
+	_, err := state.ClaimIdentityDir(context.Background(), deviceRef, "", ".sessions.lock")
+	if !errors.Is(err, ErrInvalidEnrolment) || errors.Is(err, errStateUnusable) {
+		t.Fatalf("claim for no enrolment = %v, want ErrInvalidEnrolment and not AG171", err)
+	}
+	// The cause is the credential, so the remedy enrols again; no path fix.
+	if text, _ := errcode.Render(err); !strings.Contains(text, "AG187") || !strings.Contains(text, "enrol the device again") || !strings.Contains(text, deviceRef.String()) {
+		t.Fatalf("rendered refusal %q, want AG187, the device and the re-enrol remedy", text)
 	}
 }
 

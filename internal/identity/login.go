@@ -34,11 +34,24 @@ type deviceStartResponse struct {
 }
 
 type deviceTokenResponse struct {
+	// State is deviceTokenVerifyRoot when nothing was claimed: the agent
+	// verifies RootAnswer for TeamID and Identity, then polls with root_pin.
+	State      string `json:"state"`
+	TeamID     string `json:"team_id"`
+	Identity   string `json:"identity"`
 	CertPEM    string `json:"cert_pem"`
 	CAChainPEM string `json:"ca_chain_pem"`
 	TeamName   string `json:"team_name"`
 	RootAnswer
 }
+
+// deviceTokenVerifyRoot is the poll answer that asks the agent to verify the
+// team root before the claim; maxVerifyRootRounds bounds how many in a row a
+// sign-in accepts (each is a rotation between polls).
+const (
+	deviceTokenVerifyRoot = "verify_root"
+	maxVerifyRootRounds   = 3
+)
 
 // LoginPrompt is the sign-in text the caller shows while Login polls.
 type LoginPrompt struct {
@@ -169,12 +182,20 @@ func (c *Client) Login(ctx context.Context, onPrompt func(LoginPrompt), pins Roo
 	// Lets an expiry after transport errors read as unreachable, not unapproved.
 	var lastUnreachable error
 
+	// rootPin pins the root verified from the last verify_root answer; the
+	// control plane claims only for the current root's pin.
+	rootPin, verifyRounds := "", 0
+	now := false
+
 	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-ticker.C:
+		if !now {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-ticker.C:
+			}
 		}
+		now = false
 
 		if time.Now().After(deadline) {
 			if lastUnreachable != nil {
@@ -184,11 +205,30 @@ func (c *Client) Login(ctx context.Context, onPrompt func(LoginPrompt), pins Roo
 		}
 
 		var tok deviceTokenResponse
-		err := c.post(ctx, "/v1/mtls/device/token", "", pollKey, map[string]string{
+		body := map[string]string{
 			"device_code": start.DeviceCode,
 			"csr_pem":     string(kp.csrPEM),
-		}, &tok)
+		}
+		if rootPin != "" {
+			body["root_pin"] = rootPin
+		}
+		err := c.post(ctx, "/v1/mtls/device/token", "", pollKey, body, &tok)
+		if err == nil && tok.State == deviceTokenVerifyRoot {
+			// Nothing was claimed or recorded: the same poll key claims once
+			// the root is verified, at once rather than after the interval.
+			if verifyRounds++; verifyRounds > maxVerifyRootRounds {
+				return nil, ErrSigningRootUntrusted.With(nil, "the team signing root changed on every poll")
+			}
+			if rootPin, err = pins.verifyRoot(tok.TeamID, tok.Identity, tok.RootAnswer); err != nil {
+				return nil, err
+			}
+			lastUnreachable, now = nil, true
+			continue
+		}
 		if err == nil {
+			if tok.State != "" {
+				return nil, errAnswer.With(nil, "unknown sign-in state "+security.SanitizeDisplay(tok.State))
+			}
 			if tok.CertPEM == "" {
 				return nil, errAnswer.With(nil, "no certificate")
 			}

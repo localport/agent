@@ -304,11 +304,10 @@ func parseRotation(payload []byte) (oldPub, newPub ed25519.PublicKey, err error)
 	return ed25519.PublicKey(o), ed25519.PublicKey(n), nil
 }
 
-// ConsumerRoot verifies the signing root of a consumer credential's answer
-// and returns it encoded for Meta.SigningRoot. fingerprint is a configured
-// pin and pinned an earlier credential's stored root; each that is set must
-// lead to the answer's root (Walk). With neither set the answer's root is
-// trusted on first use.
+// ConsumerRoot verifies the signing root of a consumer credential's answer and
+// returns it encoded for Meta.SigningRoot. A configured fingerprint decides
+// alone and may replace the pinned root. Otherwise the root must chain from
+// pinned, or is trusted on first use when nothing is pinned.
 func ConsumerRoot(team, fingerprint, pinned string, a RootAnswer, now time.Time) (string, error) {
 	root, err := ParseRootKey(a.SigningRoot)
 	if err != nil {
@@ -318,6 +317,7 @@ func ConsumerRoot(team, fingerprint, pinned string, a RootAnswer, now time.Time)
 		if _, err := a.Walk(team, fingerprint, now); err != nil {
 			return "", errcode.WithRemedy(err, "the configured team fingerprint does not match the control plane's; compare it with the one in the dashboard team settings")
 		}
+		return encodeB64(root), nil
 	}
 	if pinned != "" {
 		old, err := ParseRootKey(pinned)

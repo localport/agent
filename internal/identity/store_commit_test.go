@@ -47,8 +47,37 @@ func TestSaveCommitsThroughMetaJSON(t *testing.T) {
 	}
 }
 
-// If a crash leaves a new pair without meta.json, the previous credential
-// still loads.
+// A commit between Load's read of meta.json and of the files it names (a
+// cron `identity renew` while `localport access` loads) sweeps the files
+// Load was about to read; Load reads meta.json again and loads the new pair.
+func TestLoadDuringACommitLoadsTheNewCredential(t *testing.T) {
+	store := &Store{Root: t.TempDir()}
+	const uri = "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod"
+	ref, err := store.Save(context.Background(), credentialFor(t, uri))
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewed := credentialFor(t, uri)
+	committed := false
+	store.afterLoadMeta = func() {
+		if committed {
+			return
+		}
+		committed = true
+		if _, err := store.Save(context.Background(), renewed); err != nil {
+			t.Error(err)
+		}
+	}
+	m, err := store.Load(ref)
+	if err != nil {
+		t.Fatalf("Load across a commit = %v, want the new credential", err)
+	}
+	if string(m.CertPEM) != string(renewed.CertPEM) {
+		t.Fatal("Load returned another certificate than the committed one")
+	}
+}
+
+// A crash that leaves a new pair without meta.json keeps the previous credential loadable.
 func TestInterruptedSaveLeavesThePreviousCredentialLoadable(t *testing.T) {
 	store := &Store{Root: t.TempDir()}
 
@@ -152,8 +181,7 @@ func TestMetaValidateRejectsAHalfNamedPair(t *testing.T) {
 	}
 }
 
-// Ref components match the server grammar of lowercase alphanumerics and
-// internal dashes.
+// Ref components follow the server grammar: lowercase alphanumerics and internal dashes.
 func TestRefValidMatchesTheServerIdentityGrammar(t *testing.T) {
 	ok := []Ref{
 		{Team: "01kpq7x2abcd34", Kind: KindClient, Identity: "gw-01"},

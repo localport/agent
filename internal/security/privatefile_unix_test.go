@@ -88,8 +88,7 @@ func TestOpenPrivateFileRefusesASymlink(t *testing.T) {
 	}
 }
 
-// Correct permissions on the final directory mean nothing if a parent redirects
-// it. Whoever plants the link chooses where the key is written.
+// A symlinked parent is refused: whoever planted it would choose where keys go.
 func TestEnsurePrivateDirRefusesASymlinkedParent(t *testing.T) {
 	root := t.TempDir()
 	real := filepath.Join(root, "real")
@@ -165,10 +164,16 @@ func TestResolveOptionalTokenRefusesAGroupWritableTokenFile(t *testing.T) {
 	if !errors.Is(err, errcode.New(errcode.TokenFileUnreadable)) || !errors.Is(err, ErrUntrustedPath) {
 		t.Fatalf("ResolveOptionalToken with a 0620 token file = %v, want %s around %s", err, errcode.TokenFileUnreadable, errcode.UntrustedPath)
 	}
+	// The user sees AG146, AG012 and the AG012 remedy.
+	text, _ := errcode.Render(err)
+	for _, want := range []string{"AG146", "AG012", secretFileRemedy} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("rendered refusal %q lacks %q", text, want)
+		}
+	}
 }
 
-// A symlink component is refused before any mkdir or chmod reaches its
-// target.
+// A symlink component is refused before any mkdir or chmod reaches its target.
 func TestEnsurePrivateDirRefusesSymlinkComponent(t *testing.T) {
 	root := t.TempDir()
 	victim := filepath.Join(t.TempDir(), "victim")

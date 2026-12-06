@@ -38,8 +38,11 @@ type DeviceKeys struct {
 	walkedFrom string
 }
 
-// validate refuses a set with an unusable key, kid or signing root.
+// validate refuses a set over a count cap or with a bad key, kid or signing root.
 func (k *DeviceKeys) validate() error {
+	if err := checkKeyCounts(len(k.TicketKeys), len(k.ReceiptKeys), len(k.RevokedKIDs)); err != nil {
+		return err
+	}
 	if _, err := parseTicketKeys(k.TicketKeys, ticketKIDPattern); err != nil {
 		return fmt.Errorf("session CA keys: %w", err)
 	}

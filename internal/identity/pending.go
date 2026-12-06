@@ -134,7 +134,14 @@ func (s *Store) Promote(ref Ref, serial string) (err error) {
 		return ErrRenewalInProgress
 	}
 	defer release()
-	defer s.bumpAfter(&err)
+	// The generation is bumped only once a write started: each needless bump
+	// makes every store holder list the devices and reload their key sets.
+	wrote := false
+	defer func() {
+		if wrote {
+			s.bumpAfter(&err)
+		}
+	}()
 
 	cur, pending, err := s.readPair(ref)
 	if err != nil {
@@ -147,7 +154,11 @@ func (s *Store) Promote(ref Ref, serial string) (err error) {
 			return nil
 		}
 		// A crash after the meta.json write leaves pending.json and the
-		// superseded pair behind; finish the cleanup.
+		// superseded pair behind. Only removing pending.json changes what
+		// readers see (no metadata names the swept files), so only it bumps.
+		if _, statErr := os.Lstat(filepath.Join(dir, pendingFile)); statErr == nil {
+			wrote = true
+		}
 		if err := removeIfExists(filepath.Join(dir, pendingFile)); err != nil {
 			return err
 		}
@@ -171,6 +182,7 @@ func (s *Store) Promote(ref Ref, serial string) (err error) {
 
 	promoted := *pending
 	promoted.RenewedFrom = ""
+	wrote = true
 	if err := writeMeta(dir, metaFile, promoted); err != nil {
 		return err
 	}

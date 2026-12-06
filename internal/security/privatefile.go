@@ -1,6 +1,8 @@
 package security
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -99,13 +101,44 @@ func WritePrivateFileAtomic(path string, data []byte) error {
 // error wrapping fs.ErrNotExist.
 func AppendPrivateFile(path string, data []byte) error { return appendPrivate(path, data) }
 
+// CreatePrivateFileOnce creates path holding data, so no reader ever sees it
+// empty or partial. tmpDir must be on path's filesystem. An existing path is
+// left untouched and the error wraps fs.ErrExist.
+func CreatePrivateFileOnce(path, tmpDir string, data []byte) error {
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	tmp := filepath.Join(tmpDir, ".create-"+hex.EncodeToString(suffix[:]))
+	f, err := createPrivate(tmp)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", tmp, err)
+	}
+	defer os.Remove(tmp)
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return fmt.Errorf("write %s: %w", tmp, err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return fmt.Errorf("flush %s: %w", tmp, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("write %s: %w", tmp, err)
+	}
+	if err := os.Link(tmp, path); err != nil {
+		return err
+	}
+	SyncDir(filepath.Dir(path))
+	return nil
+}
+
 // SyncDir makes entries just created or renamed in dir survive a power loss.
 // It is best effort and ignores errors.
 func SyncDir(dir string) { syncDir(dir) }
 
-// ErrUntrustedPath is returned for a private path that is a symlink or
-// reparse point, is not the expected type, is owned by another user, or that
-// another account can write (a directory) or reach (a file).
+// ErrUntrustedPath refuses a private path that is a link, has the wrong type
+// or owner, or that another account can write (a directory) or read (a file).
 var ErrUntrustedPath = errcode.New(errcode.UntrustedPath)
 
 // errForeignOwner marks ownership refusals, the only ones whose remedy is to
@@ -120,11 +153,9 @@ func EnsurePrivateDir(root, dir string, followRoot bool) error {
 	return walkPrivateDir(root, dir, followRoot, true)
 }
 
-// CheckPrivateDir runs the EnsurePrivateDir walk without creating or changing
-// anything. Each component must also be writable by nobody but its owner (no
-// group or other write bit on Unix, no write grant to another trustee in the
-// DACL on Windows), since the walk cannot narrow it. A missing component
-// returns an error wrapping fs.ErrNotExist.
+// CheckPrivateDir applies EnsurePrivateDir's checks without changing anything,
+// so it also refuses a component anyone but its owner can write. A missing
+// component is an error wrapping fs.ErrNotExist.
 func CheckPrivateDir(root, dir string, followRoot bool) error {
 	return walkPrivateDir(root, dir, followRoot, false)
 }

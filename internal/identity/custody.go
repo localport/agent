@@ -264,7 +264,7 @@ func (s *Store) storeKeySet(ctx context.Context, lockWait time.Duration, ref Ref
 		set, err = answer.verify(ref, pin, nonce, time.Now())
 	}
 	if err == nil {
-		err = keys.replace(ctx, lockWait, hintMark, *set)
+		err = keys.replace(ctx, lockWait, hintMark, *set, false)
 	}
 	if errors.Is(err, ErrTicketKeysUnreadable) {
 		return errcode.WithRemedy(err, ticketKeysRemedy)

@@ -182,10 +182,6 @@ func OpenPinnedLockFile(path string) (*os.File, error) {
 // every write lands at the end of the file, and writes data with WriteFile on
 // the raw handle (os.File would track its own offset).
 func appendPrivate(path string, data []byte) error {
-	sa, err := privateSecurityAttributes(path, false)
-	if err != nil {
-		return err
-	}
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return &fs.PathError{Op: "open", Path: path, Err: err}
@@ -193,8 +189,8 @@ func appendPrivate(path string, data []byte) error {
 	h, err := windows.CreateFile(p,
 		windows.FILE_APPEND_DATA|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		sa,
-		windows.OPEN_ALWAYS,
+		nil,
+		windows.OPEN_EXISTING,
 		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
 		0)
 	if err != nil {
@@ -268,9 +264,8 @@ func verifyPrivate(f *os.File, path string) error {
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
 		return ErrUntrustedPath.With(nil, fmt.Sprintf("%s is a directory, not a regular file", path))
 	}
-	// Refuse anything that is not a regular disk file, as on Unix. A named
-	// pipe or device such as `\\.\pipe\...` opens and reads but has no DACL to
-	// check.
+	// Refuse anything but a regular disk file, as on Unix: a named pipe or a
+	// device such as `\\.\pipe\...` opens and reads but has no DACL to check.
 	ft, err := windows.GetFileType(h)
 	if err != nil {
 		return ErrUntrustedPath.With(err, fmt.Sprintf("cannot read the file type of %s", path))
@@ -333,11 +328,10 @@ func verifyPrivate(f *os.File, path string) error {
 	return nil
 }
 
-// directoryWriteRights are the access rights that let a trustee add, replace
-// or delete entries in a directory, or change who may. Values from winnt.h:
-// FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_WRITE_EA, FILE_DELETE_CHILD,
-// FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_ALL and
-// GENERIC_WRITE.
+// directoryWriteRights let a trustee add, replace or delete a directory's
+// entries or change who may (winnt.h): FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY,
+// FILE_WRITE_EA, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC,
+// WRITE_OWNER, GENERIC_ALL and GENERIC_WRITE.
 const directoryWriteRights windows.ACCESS_MASK = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 |
 	0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000
 

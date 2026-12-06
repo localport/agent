@@ -194,7 +194,7 @@ func (r *DeviceRegistrar) Refused(ctx context.Context, p *Presentation, code str
 	switch {
 	case code == codeCertExpired:
 		if refused := r.renewalRefused(); refused != nil {
-			return false, refused
+			return false, ErrExpiredNotRenewed.With(refused, r.ref.String())
 		}
 		return true, nil
 	case code == codeDeviceCertRefused && p.Pending:
@@ -208,6 +208,11 @@ func (r *DeviceRegistrar) Refused(ctx context.Context, p *Presentation, code str
 	}
 	return false, nil
 }
+
+// ErrExpiredNotRenewed ends a device whose certificate expired (SE006) while
+// its renewal stands refused; only a new enrolment serves it again. It wraps
+// the renewal refusal.
+var ErrExpiredNotRenewed = errcode.New(errcode.ExpiredNotRenewed)
 
 // renewalRefused is the definitive renewal refusal the holder last
 // reported for the device, nil when none stands.
