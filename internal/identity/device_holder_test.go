@@ -107,7 +107,7 @@ func TestRenewalReturnsTheMaterialAsStored(t *testing.T) {
 			ca.SetURI(uri)
 			key := identity.TestKey(t)
 			store := &identity.Store{Root: t.TempDir()}
-			meta := identity.Meta{APIURL: identity.TestAPIURL, Source: identity.SourceToken, RenewAfter: new(time.Now().Add(20 * 24 * time.Hour))}
+			meta := identity.Meta{APIURL: identity.TestAPIURL, Source: identity.SourceToken, RenewAfter: new(time.Now().Add(20 * 24 * time.Hour)), SigningRoot: identity.TestRootPin}
 			if name == "device" {
 				meta.Device = &identity.DeviceInfo{Host: "gw-01.factory.eu.localport.dev", Region: "eu"}
 			}

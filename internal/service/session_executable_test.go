@@ -14,12 +14,6 @@ import (
 	"github.com/localport/agent/internal/security"
 )
 
-// The manager tests name binaries that do not exist; CheckedSessionExecutable
-// has its own tests below.
-func init() {
-	sessionExecutable = func(exe string) (string, error) { return SessionExecutable(exe), nil }
-}
-
 // The launcher runs as root, so CheckedSessionExecutable resolves every link
 // and refuses a missing launcher and one security.CheckServiceBinary refuses;
 // it returns the real path the definitions run.

@@ -142,6 +142,7 @@ var (
 	SavedDeviceIn             = savedDeviceIn
 	SignedDeviceCert          = signedDeviceCert
 	TestKey                   = testKey
+	TestRootPin               = encodeB64(testRootPub)
 	UntrustDir                = untrustDir
 	Verified                  = verified
 	Versioned                 = versioned

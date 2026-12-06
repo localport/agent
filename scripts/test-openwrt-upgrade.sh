@@ -45,7 +45,7 @@ work="$(mktemp -d)"
 # shellcheck disable=SC2329 # invoked by the EXIT trap
 cleanup() {
 	local status=$?
-	docker rm -f "$id" >/dev/null 2>&1 || true
+	docker rm -fv "$id" >/dev/null 2>&1 || true
 	rm -rf "$work"
 	exit "$status"
 }

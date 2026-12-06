@@ -1009,3 +1009,39 @@ func TestLaunchdPrintFailuresOtherThanNotFoundAreErrors(t *testing.T) {
 		t.Fatalf("loaded on exit 113 = %v, %v; want not loaded", ok, err)
 	}
 }
+
+// Removing only a leftover launcher service is an uninstall, not "no device
+// service is installed" (the Windows uninstall walks both services).
+func TestRemoveEachReportsNotInstalledOnlyWhenNothingWasFound(t *testing.T) {
+	names := []string{"device", "launcher"}
+	failure := errors.New("delete failed")
+	for _, tc := range []struct {
+		name  string
+		found map[string]bool
+		fail  string
+		want  error
+	}{
+		{"both", map[string]bool{"device": true, "launcher": true}, "", nil},
+		{"only the launcher left", map[string]bool{"launcher": true}, "", nil},
+		{"only the device", map[string]bool{"device": true}, "", nil},
+		{"neither", nil, "", ErrNotInstalled},
+		{"a failure stops the walk", map[string]bool{"device": true, "launcher": true}, "device", failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var visited []string
+			err := removeEach(names, func(name string) (bool, error) {
+				visited = append(visited, name)
+				if name == tc.fail {
+					return false, failure
+				}
+				return tc.found[name], nil
+			})
+			if !errors.Is(err, tc.want) || (tc.want == nil && err != nil) {
+				t.Fatalf("removeEach = %v, want %v", err, tc.want)
+			}
+			if tc.fail != "" && !slices.Equal(visited, []string{tc.fail}) {
+				t.Fatalf("visited %v after a failure on %q", visited, tc.fail)
+			}
+		})
+	}
+}

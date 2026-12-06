@@ -86,6 +86,9 @@ func (l launchd) Name() string { return LaunchdLabel }
 // StopCommand unloads the job; KeepAlive would restart a killed or stopped one.
 func (l launchd) StopCommand() string { return "launchctl bootout " + target(LaunchdLabel) }
 
+// RestartCommand kills the running job and starts it again (kickstart -k).
+func (l launchd) RestartCommand() string { return "launchctl kickstart -k " + target(LaunchdLabel) }
+
 func (l launchd) jobs() []job {
 	dir := filepath.Dir(l.plistPath)
 	return []job{

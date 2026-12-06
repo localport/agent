@@ -39,9 +39,9 @@ const noSystemRange = 0
 var linuxNologinShells = []string{"/usr/sbin/nologin", "/sbin/nologin", "/usr/bin/nologin", "/bin/false", "/usr/bin/false"}
 
 // linuxPrivilegedGroups are the groups the account must not belong to: each grants
-// root, the password hashes, raw disks, the system logs, or a container
-// runtime that does.
-var linuxPrivilegedGroups = []string{"root", "wheel", "sudo", "admin", "adm", "shadow", "disk", "docker", "lxd"}
+// root, the password hashes, raw disks, the system logs or journal, or a
+// container or VM runtime that does.
+var linuxPrivilegedGroups = []string{"root", "wheel", "sudo", "admin", "adm", "shadow", "disk", "docker", "lxd", "systemd-journal", "libvirt", "incus-admin"}
 
 // linuxAccountShape refuses an existing Linux account sa that could log in or
 // reach more than it needs. It wants the shape useradd --system and

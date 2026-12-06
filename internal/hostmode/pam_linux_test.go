@@ -11,6 +11,91 @@ import (
 	"github.com/localport/agent/internal/errcode"
 )
 
+// A PAM path that exists but cannot be looked up is AG195 for every check,
+// never "no PAM": a service directory under an unsearchable /etc, and
+// /etc/pam.conf behind an unsearchable directory or unreadable itself.
+func TestPAMConfigUnreadable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads unsearchable directories")
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, root string)
+	}{
+		{"service directory path unsearchable", func(t *testing.T, root string) {
+			mustWriteFile(t, filepath.Join(root, "etc/pam.d/sshd"))
+			chmodForTest(t, filepath.Join(root, "etc"), 0)
+		}},
+		{"pam.conf path unsearchable", func(t *testing.T, root string) {
+			mustWriteFile(t, filepath.Join(root, "etc/hidden/pam.conf"))
+			if err := os.Symlink("hidden/pam.conf", filepath.Join(root, "etc/pam.conf")); err != nil {
+				t.Fatal(err)
+			}
+			chmodForTest(t, filepath.Join(root, "etc/hidden"), 0)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			tc.setup(t, root)
+			if ok, err := HostHasPAM(root); !isCode(err, errcode.PAMConfigUnreadable) {
+				t.Errorf("HostHasPAM = %v, %v; want AG195", ok, err)
+			}
+			if ok, err := DefinesPAMService(root, "sshd"); !isCode(err, errcode.PAMConfigUnreadable) {
+				t.Errorf("DefinesPAMService = %v, %v; want AG195", ok, err)
+			}
+			if s, err := pamService(root, ""); !isCode(err, errcode.PAMConfigUnreadable) {
+				t.Errorf("pamService = %q, %v; want AG195", s, err)
+			}
+		})
+	}
+	t.Run("service directory unsearchable", func(t *testing.T) {
+		root := t.TempDir()
+		mustWriteFile(t, filepath.Join(root, "etc/pam.d/sshd"))
+		chmodForTest(t, filepath.Join(root, "etc/pam.d"), 0)
+		if ok, err := HasPAMDir(root); !ok || err != nil {
+			t.Fatalf("HasPAMDir = %v, %v; want the directory found", ok, err)
+		}
+		if ok, err := DefinesPAMService(root, "sshd"); !isCode(err, errcode.PAMConfigUnreadable) {
+			t.Errorf("DefinesPAMService = %v, %v; want AG195", ok, err)
+		}
+	})
+	t.Run("pam.conf unreadable", func(t *testing.T) {
+		root := t.TempDir()
+		mustWriteFile(t, filepath.Join(root, "etc/pam.conf"))
+		chmodForTest(t, filepath.Join(root, "etc/pam.conf"), 0)
+		if ok, err := HostHasPAM(root); !ok || err != nil {
+			t.Fatalf("HostHasPAM = %v, %v; want the file found", ok, err)
+		}
+		if ok, err := DefinesPAMService(root, "sshd"); !isCode(err, errcode.PAMConfigUnreadable) {
+			t.Errorf("DefinesPAMService = %v, %v; want AG195", ok, err)
+		}
+	})
+}
+
+func isCode(err error, code errcode.Code) bool {
+	c, ok := errors.AsType[*errcode.Error](err)
+	return ok && c.Code == code
+}
+
+func mustWriteFile(t *testing.T, p string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// chmodForTest sets p's mode and restores 0755 at cleanup so TempDir can remove it.
+func chmodForTest(t *testing.T, p string, mode os.FileMode) {
+	t.Helper()
+	if err := os.Chmod(p, mode); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(p, 0o755) })
+}
+
 func TestPAMService(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

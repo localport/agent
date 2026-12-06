@@ -13,6 +13,9 @@ import (
 // delete sharing for a moment: the removal waits out the sharing violation.
 func TestDesktopPinResetWaitsOutASharingViolation(t *testing.T) {
 	state := testAgentState(t)
+	// Claimed first, as a serving device's directory is: a claim of an
+	// unstamped directory resets it, which is not the removal under test.
+	pins := mustDesktopPins(t, state)
 	path := filepath.Join(mustIdentityDir(t, state), desktopPinsFile)
 	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
@@ -27,7 +30,7 @@ func TestDesktopPinResetWaitsOutASharingViolation(t *testing.T) {
 		t.Fatalf("Remove while held = %v, want a sharing violation", err)
 	}
 	time.AfterFunc(500*time.Millisecond, func() { held.Close() })
-	if r, err := mustDesktopPins(t, state).Reset(context.Background(), "vnc"); err != nil || r != ResetDiscarded {
+	if r, err := pins.Reset(context.Background(), "vnc"); err != nil || r != ResetDiscarded {
 		t.Fatalf("Reset = %v, %v; want ResetDiscarded once the handle closes", r, err)
 	}
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {

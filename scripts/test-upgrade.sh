@@ -59,7 +59,7 @@ cache="$id-cache"
 # shellcheck disable=SC2329 # invoked by the EXIT trap
 cleanup() {
 	local status=$?
-	docker rm -f "$id" >/dev/null 2>&1 || true
+	docker rm -fv "$id" >/dev/null 2>&1 || true
 	docker rmi -f "$id" >/dev/null 2>&1 || true
 	docker volume rm -f "$cache" >/dev/null 2>&1 || true
 	rm -rf "$work"
@@ -184,7 +184,7 @@ target() {
 	else
 		guest "$3" all || status=$?
 	fi
-	docker rm -f "$id" >/dev/null
+	docker rm -fv "$id" >/dev/null
 	docker rmi -f "$id" >/dev/null
 	return "$status"
 }

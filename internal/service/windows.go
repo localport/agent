@@ -125,6 +125,12 @@ func (scm) Name() string { return WindowsName }
 // "sc" alone is Set-Content).
 func (scm) StopCommand() string { return "sc.exe stop " + WindowsName }
 
+// RestartCommand goes through PowerShell, which runs the same from cmd:
+// sc.exe has no restart.
+func (scm) RestartCommand() string {
+	return "powershell -NoProfile -Command Restart-Service " + WindowsName
+}
+
 // open runs fn on the device service, or with nil when it does not exist.
 func (scm) open(fn func(*mgr.Mgr, *mgr.Service) error) error {
 	m, err := mgr.Connect()
@@ -506,18 +512,17 @@ func (c scm) Restart(ctx context.Context) error {
 func (c scm) Upgrade(context.Context, string) error { return ErrUnsupported }
 
 // Uninstall stops and deletes the device service and then the launcher service,
-// and removes their Event Log sources, also when a service is already gone. It
-// returns ErrNotInstalled when the device service was already gone.
+// and removes their Event Log sources, also when a service is already gone.
+// Whichever of them a partial install or removal left is removed too;
+// ErrNotInstalled only when neither is there.
 func (c scm) Uninstall(ctx context.Context) error {
-	var result error
-	for _, name := range []string{WindowsName, LauncherName} {
+	return removeEach([]string{WindowsName, LauncherName}, func(name string) (bool, error) {
+		found := false
 		err := openService(name, func(_ *mgr.Mgr, s *mgr.Service) error {
 			if s == nil {
-				if name == WindowsName {
-					result = ErrNotInstalled
-				}
 				return nil
 			}
+			found = true
 			if _, err := ownedService(name, scmService{s}); err != nil {
 				return err
 			}
@@ -530,13 +535,10 @@ func (c scm) Uninstall(ctx context.Context) error {
 			return nil
 		})
 		if err != nil {
-			return err
+			return false, err
 		}
-		if err := removeEventSource(name); err != nil {
-			return err
-		}
-	}
-	return result
+		return found, removeEventSource(name)
+	})
 }
 
 func restart(ctx context.Context, name string, s winService) error {

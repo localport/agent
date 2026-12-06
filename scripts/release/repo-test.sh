@@ -19,7 +19,7 @@ platform="$("$root/scripts/docker-platform.sh")" || exit 1
 net="localport-repo-test-$$"
 server="localport-repo-$$"
 cleanup() {
-	docker rm -f "$server" >/dev/null 2>&1 || true
+	docker rm -fv "$server" >/dev/null 2>&1 || true
 	docker network rm "$net" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT

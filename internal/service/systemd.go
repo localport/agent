@@ -87,6 +87,8 @@ func (s systemd) Name() string { return SystemdUnit }
 
 func (s systemd) StopCommand() string { return "systemctl stop " + SystemdUnit }
 
+func (s systemd) RestartCommand() string { return "systemctl restart " + SystemdUnit }
+
 // unitPaths are the paths of the four units in dir, in systemdUnitNames order.
 func unitPaths(dir string) []string {
 	paths := make([]string, len(systemdUnitNames))

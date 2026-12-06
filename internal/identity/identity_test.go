@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -717,7 +718,7 @@ func TestAPIErrorDropsControlCharacters(t *testing.T) {
 	cur := &Material{
 		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}),
 		Key:     fileKey{testKey(t)},
-		Meta:    Meta{Identity: "deploy-prod", Source: SourceToken, RenewAfter: ptr(time.Now())},
+		Meta:    Meta{Identity: "deploy-prod", Source: SourceToken, RenewAfter: ptr(time.Now()), SigningRoot: encodeB64(testRootPub)},
 	}
 	_, err := client.Renew(context.Background(), cur)
 	var apiErr *APIError
@@ -747,6 +748,24 @@ func TestDeviceRenewRefusalNamesANewJoinCommand(t *testing.T) {
 	}
 }
 
+// A renewable credential that pinned no team signing root is refused before
+// any request: the answer's root could not be checked.
+func TestRenewRefusesACredentialWithoutAPinnedRoot(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer srv.Close()
+	leaf := selfSigned(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod")
+	cur := &Material{
+		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}),
+		Key:     fileKey{testKey(t)},
+		Meta:    Meta{Identity: "deploy-prod", Source: SourceToken, RenewAfter: ptr(time.Now())},
+	}
+	_, err := (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).Renew(context.Background(), cur)
+	if !errors.Is(err, ErrSigningRootUntrusted) || calls.Load() != 0 {
+		t.Fatalf("Renew = %v after %d requests; want ErrSigningRootUntrusted and none", err, calls.Load())
+	}
+}
+
 // A 403 on renew keeps the APIError code and adds the `localport setup` hint.
 func TestRenewRefusalSaysToRunSetupAgain(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -761,7 +780,7 @@ func TestRenewRefusalSaysToRunSetupAgain(t *testing.T) {
 	cur := &Material{
 		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}),
 		Key:     fileKey{testKey(t)},
-		Meta:    Meta{Identity: "deploy-prod", Source: SourceToken, RenewAfter: ptr(time.Now())},
+		Meta:    Meta{Identity: "deploy-prod", Source: SourceToken, RenewAfter: ptr(time.Now()), SigningRoot: encodeB64(testRootPub)},
 	}
 	_, err := client.Renew(context.Background(), cur)
 	if err == nil {

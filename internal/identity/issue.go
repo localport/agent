@@ -194,6 +194,11 @@ func (c *Client) Renew(ctx context.Context, cur *Material) (*Material, error) {
 	if !cur.Meta.Source.Renewable() || cur.Meta.RenewAfter == nil {
 		return nil, ErrNotRenewable
 	}
+	// The answer's root is trusted only through the pinned one: a credential
+	// without a pin would accept any root the answer names.
+	if cur.Meta.SigningRoot == "" {
+		return nil, ErrSigningRootUntrusted.With(nil, "this credential pinned no team signing root; sign in or run setup again")
+	}
 
 	leaf, err := leafOf(cur.CertPEM)
 	if err != nil {

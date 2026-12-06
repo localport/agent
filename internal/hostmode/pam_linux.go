@@ -29,29 +29,49 @@ var PAMDirs = []string{"/etc/pam.d", "/usr/lib/pam.d"}
 const pamConf = "/etc/pam.conf"
 
 // HostHasPAM reports whether the host at root has a PAM configuration, as
-// Linux-PAM decides it: a service directory or /etc/pam.conf.
-func HostHasPAM(root string) bool {
-	if HasPAMDir(root) {
-		return true
+// Linux-PAM decides it: a service directory or /etc/pam.conf. Only a path
+// that does not exist counts as absent; any other failure to look (EACCES,
+// a symlink loop) is errcode.PAMConfigUnreadable, so no caller runs a
+// session without a policy it could not see.
+func HostHasPAM(root string) (bool, error) {
+	if ok, err := HasPAMDir(root); ok || err != nil {
+		return ok, err
 	}
-	p, err := Resolve(root, pamConf)
+	fi, err := statOnHost(root, pamConf)
 	if err != nil {
-		return false
+		return false, err
 	}
-	fi, err := os.Stat(p)
-	return err == nil && fi.Mode().IsRegular()
+	return fi != nil && fi.Mode().IsRegular(), nil
 }
 
-// HasPAMDir reports whether the host at root has one of PAMDirs.
-func HasPAMDir(root string) bool {
+// HasPAMDir is HostHasPAM without the /etc/pam.conf fallback.
+func HasPAMDir(root string) (bool, error) {
 	for _, d := range PAMDirs {
-		if p, err := Resolve(root, d); err == nil {
-			if fi, err := os.Stat(p); err == nil && fi.IsDir() {
-				return true
-			}
+		fi, err := statOnHost(root, d)
+		if err != nil {
+			return false, err
+		}
+		if fi != nil && fi.IsDir() {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
+}
+
+// statOnHost stats name inside root (Resolve): nil without an error when name
+// does not exist, errcode.PAMConfigUnreadable for any other failure.
+func statOnHost(root, name string) (fs.FileInfo, error) {
+	p, err := Resolve(root, name)
+	if err == nil {
+		var fi fs.FileInfo
+		if fi, err = os.Stat(p); err == nil {
+			return fi, nil
+		}
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return nil, errcode.New(errcode.PAMConfigUnreadable).With(err, "look up "+name)
 }
 
 // PAMService returns the PAM service host sessions open on this host: the
@@ -63,8 +83,8 @@ func PAMService() (string, error) {
 }
 
 func pamService(root, override string) (string, error) {
-	if !HostHasPAM(root) {
-		return "", nil
+	if ok, err := HostHasPAM(root); !ok || err != nil {
+		return "", err
 	}
 	candidates := pamServices
 	if override != "" {
@@ -76,7 +96,7 @@ func pamService(root, override string) (string, error) {
 	for _, s := range candidates {
 		ok, err := DefinesPAMService(root, s)
 		if err != nil {
-			return "", unreadable(err, "the host's PAM configuration")
+			return "", err
 		}
 		if ok {
 			return s, nil
@@ -87,29 +107,24 @@ func pamService(root, override string) (string, error) {
 
 // DefinesPAMService reports whether Linux-PAM on the host at root finds a
 // configuration for service: its file in a service directory, or, when no
-// service directory exists, its lines in /etc/pam.conf.
+// service directory exists, its lines in /etc/pam.conf. A path it cannot
+// read is errcode.PAMConfigUnreadable, as in HostHasPAM.
 func DefinesPAMService(root, service string) (bool, error) {
 	dirMode := false
 	for _, d := range PAMDirs {
-		dir, err := Resolve(root, d)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
+		fi, err := statOnHost(root, d)
 		if err != nil {
 			return false, err
 		}
-		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		if fi == nil || !fi.IsDir() {
 			continue
 		}
 		dirMode = true
-		p, err := Resolve(root, path.Join(d, service))
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
+		fi, err = statOnHost(root, path.Join(d, service))
 		if err != nil {
 			return false, err
 		}
-		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+		if fi != nil && fi.Mode().IsRegular() {
 			return true, nil
 		}
 	}
@@ -117,12 +132,15 @@ func DefinesPAMService(root, service string) (bool, error) {
 		return false, nil
 	}
 	p, err := Resolve(root, pamConf)
-	if err != nil {
+	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
+	}
+	if err != nil {
+		return false, errcode.New(errcode.PAMConfigUnreadable).With(err, "look up "+pamConf)
 	}
 	f, err := os.Open(p)
 	if err != nil {
-		return false, err
+		return false, errcode.New(errcode.PAMConfigUnreadable).With(err, "read "+pamConf)
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
@@ -131,7 +149,10 @@ func DefinesPAMService(root, service string) (bool, error) {
 			return true, nil
 		}
 	}
-	return false, sc.Err()
+	if err := sc.Err(); err != nil {
+		return false, errcode.New(errcode.PAMConfigUnreadable).With(err, "read "+pamConf)
+	}
+	return false, nil
 }
 
 // maxLinkHops caps the symlinks one Resolve follows (the kernel's ELOOP limit).

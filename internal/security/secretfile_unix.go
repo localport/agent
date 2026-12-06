@@ -4,7 +4,6 @@ package security
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -149,8 +148,8 @@ func (p secretPolicy) checkDir(fd int, shown string) error {
 	return nil
 }
 
-// readFile opens name in the checked directory dir, the entry st describes,
-// and reads it once the descriptor passes the file rule.
+// readFile reads the entry st describes, refusing it when it changed before
+// the open or fails the file rule.
 func (p secretPolicy) readFile(dir int, name string, st *unix.Stat_t, shown string) ([]byte, error) {
 	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG {
 		return nil, untrustedSecret(nil, fmt.Sprintf("%s is not a regular file", shown))
@@ -181,7 +180,7 @@ func (p secretPolicy) readFile(dir int, name string, st *unix.Stat_t, shown stri
 			return nil, untrustedSecret(errForeignOwner, fmt.Sprintf("%s is owned by uid %d on a writable mount", shown, uid))
 		}
 	}
-	return io.ReadAll(f)
+	return readSecret(f, shown)
 }
 
 func untrustedSecret(cause error, detail string) error {

@@ -19,6 +19,15 @@ set -e
 device_dir=/etc/localport-device
 state_dir=/var/lib/localport
 log_dir=/var/log/localport
+marker=X-Managed-By=localport
+dir_line=X-Localport-Unit-Dir=
+unit_names="localport-device.service localport-session.socket localport-status.socket localport-session.service"
+unit_dirs="/usr/local/lib/systemd/system /etc/systemd/system"
+
+# ours FILE DIR: FILE is a unit of ours written for DIR.
+ours() {
+	[ -f "$1" ] && grep -qx "$marker" "$1" && grep -qxF "$dir_line$2" "$1"
+}
 
 case "${1:-}" in
 remove | purge)
@@ -29,6 +38,13 @@ remove | purge)
 esac
 
 [ "${1:-}" = purge ] || exit 0
+for dir in $unit_dirs; do
+	for name in $unit_names; do
+		ours "$dir/$name" "$dir" || continue
+		echo "localport: $dir/$name belongs to a binary install's device service, which uses $device_dir, $state_dir and $log_dir; nothing was purged" >&2
+		exit 0
+	done
+done
 for dir in "$device_dir" "$state_dir" "$log_dir"; do
 	if [ -L "$dir" ]; then
 		echo "localport: $dir is a symlink; nothing was purged" >&2

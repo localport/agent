@@ -131,6 +131,24 @@ func TestReadSecretFileAcceptsShippedShapes(t *testing.T) {
 	wantSecret(t, s, "/etc/../etc/k8s/./token")
 }
 
+// A secret file of exactly 64 KiB is read; one byte more is
+// ErrSecretFileTooLarge, read no further than the cap.
+func TestReadSecretFileCapsItsSize(t *testing.T) {
+	s := newSecretTree(t)
+	s.dir("run/secrets", 0o755)
+	for name, size := range map[string]int{"at": maxSecretFile, "over": maxSecretFile + 1} {
+		if err := os.WriteFile(s.path("run/secrets/"+name), make([]byte, size), 0o400); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := s.read("/run/secrets/at"); err != nil || len(got) != maxSecretFile {
+		t.Fatalf("a file at the cap = %d bytes, %v; want it read", len(got), err)
+	}
+	if _, err := s.read("/run/secrets/over"); !errors.Is(err, ErrSecretFileTooLarge) {
+		t.Fatalf("a file over the cap = %v, want ErrSecretFileTooLarge", err)
+	}
+}
+
 // A file another uid could have written or placed is refused, and so is a
 // path through a directory another uid can change.
 func TestReadSecretFileRefusesForeignShapes(t *testing.T) {

@@ -330,6 +330,20 @@ func TestLoginPinsTheTeamRoot(t *testing.T) {
 	}
 }
 
+// A validly signed mint answer for another device than the request named is
+// refused; the same device in another letter case is accepted.
+func TestMintSessionRefusesAnAnswerForAnotherDevice(t *testing.T) {
+	for host, wantErr := range map[string]bool{"other-device": true, "GW": false} {
+		cur := credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/user/ana")
+		answer := signedMintFor(t, &cur, SessionCertificate{Certificate: "ssh-ed25519-cert-v01@openssh.com AAAA", URL: "wss://edge/v1/session", HostKey: "ecdsa-sha2-nistp256 AAAA", DeviceHost: host})
+		srv := newServer(t, func(w http.ResponseWriter, r *http.Request) { writeJSON(t, w, answer) })
+		got, err := (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).MintSession(context.Background(), &cur, SessionRequest{DeviceHost: "gw"})
+		if wantErr != errors.Is(err, ErrSignedDocument) {
+			t.Errorf("answer signed for %q: %+v, %v; want refused %v", host, got, err, wantErr)
+		}
+	}
+}
+
 // MintSession refuses an answer with a forged or missing signature, and any
 // answer when the credential has no pinned root.
 func TestMintSessionVerifiesTheSignedAnswer(t *testing.T) {

@@ -61,12 +61,19 @@ type Manager interface {
 	// service until it is started again, for a remedy an administrator runs
 	// (with sudo on Linux and macOS, elevated on Windows).
 	StopCommand() string
+	// RestartCommand is the service manager's own command that restarts the
+	// running service, for a remedy an administrator runs (with sudo on
+	// Linux and macOS, elevated on Windows).
+	RestartCommand() string
 	// Check refuses with ErrForeignUnit a definition under the service's name
 	// (on macOS also a PAM service file the install writes) without the
-	// ManagedBy marker. It changes nothing and returns the drop-in files that
-	// extend the definition (systemd only), which install accepts and lists.
+	// ManagedBy marker. It changes nothing and returns the drop-ins and
+	// `systemctl edit --full` copies that extend or replace the definition
+	// (systemd only), which install accepts and lists.
 	Check() (dropIns []string, err error)
-	// Installed reports whether a definition recording ManagedBy exists.
+	// Installed reports whether the device service is set up: a definition
+	// recording ManagedBy exists, or, for units a package ships (systemd), any
+	// of them is enabled or runs.
 	Installed() (bool, error)
 	// StatusPathOwned reports whether the service manager serves the status
 	// socket path: the launcher's definition is ours (systemd: as Installed,
@@ -97,7 +104,8 @@ type Manager interface {
 	// Reload makes the running service re-read its config: SIGHUP on Linux
 	// and macOS, SERVICE_CONTROL_PARAMCHANGE on Windows.
 	Reload(ctx context.Context) error
-	// Uninstall stops the service and removes its definition. It returns
+	// Uninstall stops the service and removes its definition (units a
+	// package ships stay for the package manager). It returns
 	// ErrNotInstalled when there is none.
 	Uninstall(ctx context.Context) error
 }
@@ -349,6 +357,24 @@ func writeOwnedMode(path, marker string, content []byte, mode os.FileMode) error
 	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return errDefinition.With(err, "write "+path)
+	}
+	return nil
+}
+
+// removeEach calls remove for each name in order and stops at its first
+// error. It returns ErrNotInstalled only when remove found none of them, so
+// removing what a partial install or removal left counts as an uninstall.
+func removeEach(names []string, remove func(name string) (found bool, err error)) error {
+	foundAny := false
+	for _, name := range names {
+		found, err := remove(name)
+		if err != nil {
+			return err
+		}
+		foundAny = foundAny || found
+	}
+	if !foundAny {
+		return ErrNotInstalled
 	}
 	return nil
 }

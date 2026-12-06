@@ -145,7 +145,10 @@ func includesPresent(root string, t []byte) bool {
 // service-definition lock. A failed first write removes its record; when that
 // removal fails too, the error names it.
 func Ready(root, record string) (Outcome, error) {
-	if !hostmode.HasPAMDir(root) {
+	switch ok, err := hostmode.HasPAMDir(root); {
+	case err != nil:
+		return 0, err
+	case !ok:
 		return NoServiceDir, nil
 	}
 	path := filepath.Join(root, ServiceFile)

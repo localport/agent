@@ -160,6 +160,24 @@ for link in device state log; do
 	done
 	rm -f "$work/$link"
 done
+# A deb in rc state purged after the install script set up a binary install
+# leaves the directories that install uses; a copy of a binary install's
+# unit an edit --full left does not count.
+fill_purged
+for units in local-units etc-units; do
+	mkdir -p "$work/$units"
+	printf '[Unit]\nX-Managed-By=localport\nX-Localport-Unit-Dir=%s\n' "$work/$units" >"$work/$units/localport-session.socket"
+	check "deb purge with a binary install in $units" 0 "" postremove purge
+	[ -d "$work/device" ] && [ -d "$work/state" ] && [ -d "$work/log" ] ||
+		{ echo "FAIL deb purge with a binary install in $units deleted a directory"; failures=$((failures + 1)); }
+	rm -rf "${work:?}/$units"
+done
+mkdir -p "$work/etc-units"
+printf '[Unit]\nX-Managed-By=localport\nX-Localport-Unit-Dir=/usr/lib/systemd/system\n' >"$work/etc-units/localport-device.service"
+check "deb purge with an edit --full copy of the package unit" 0 "" postremove purge
+[ ! -e "$work/device" ] && [ ! -e "$work/state" ] && [ ! -e "$work/log" ] ||
+	{ echo "FAIL deb purge with a package unit copy left a directory"; failures=$((failures + 1)); }
+rm -rf "${work:?}/etc-units"
 
 # With systemd running, deb configure reloads it before the upgrade step and
 # deb remove and purge reload it after the units are gone; a failed reload

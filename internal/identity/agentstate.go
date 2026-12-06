@@ -239,6 +239,45 @@ func (a *AgentState) Remove(ref Ref) error {
 	return a.removeEntries(filepath.Base(a.IdentityDir(ref)))
 }
 
+// RemoveExcept deletes the state directory of every identity but keep; other
+// entries of Root, the recording spool among them, stay. Only the run holding
+// the config's run.lock calls it, so no live writer uses what it deletes.
+func (a *AgentState) RemoveExcept(keep []Ref) error {
+	entries, err := os.ReadDir(a.Root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return errStateUnusable.With(err, "read "+a.Root)
+	}
+	kept := make(map[string]bool, len(keep))
+	for _, ref := range keep {
+		kept[filepath.Base(a.IdentityDir(ref))] = true
+	}
+	var orphans []string
+	for _, e := range entries {
+		if name := e.Name(); identityDirName(name) && !kept[name] {
+			orphans = append(orphans, name)
+		}
+	}
+	return a.removeEntries(orphans...)
+}
+
+// identityDirName reports whether name has the shape of an IdentityDir
+// base name: a SHA-256 in lowercase hex.
+func identityDirName(name string) bool {
+	if len(name) != 2*sha256.Size {
+		return false
+	}
+	for _, c := range name {
+		isDigit, isHexLetter := '0' <= c && c <= '9', 'a' <= c && c <= 'f'
+		if !isDigit && !isHexLetter {
+			return false
+		}
+	}
+	return true
+}
+
 // Purge deletes everything in the state directory, which stays: the service
 // manager may own it (systemd StateDirectory=).
 func (a *AgentState) Purge() error {

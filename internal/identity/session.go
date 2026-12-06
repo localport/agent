@@ -109,6 +109,11 @@ func (c *Client) MintSession(ctx context.Context, cur *Material, req SessionRequ
 	if sc.Certificate == "" || sc.URL == "" || sc.HostKey == "" {
 		return nil, errAnswer.With(nil, "the session certificate answer has no certificate, URL or host key")
 	}
+	// The signed document names the device it was minted for: an answer for
+	// another device is never used for this one.
+	if lowerASCII(sc.DeviceHost) != lowerASCII(req.DeviceHost) {
+		return nil, ErrSignedDocument.With(nil, KindMint+": document for another device")
+	}
 	return sc, nil
 }
 

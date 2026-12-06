@@ -74,6 +74,9 @@ func TestLinuxAccountShapeRefusesAnUnsafeAccount(t *testing.T) {
 		{"login.defs range", safePasswd, safeShadow, safeGroup, "SYS_UID_MAX 499\n", Account{UID: 998, GID: 997}, "outside the system range 1-499"},
 		{"sudo member", safePasswd, safeShadow, strings.Replace(safeGroup, "sudo:x:27:alice", "sudo:x:27:alice,"+AgentAccount, 1), "", Account{UID: 998, GID: 997}, "member of sudo"},
 		{"own home", strings.Replace(safePasswd, "/nonexistent", home, 1), safeShadow, safeGroup, "", Account{UID: os.Getuid(), GID: 997}, "is writable by it"},
+		{"journal reader", safePasswd, safeShadow, safeGroup + "systemd-journal:x:190:" + AgentAccount + "\n", "", Account{UID: 998, GID: 997}, "member of systemd-journal"},
+		{"libvirt member", safePasswd, safeShadow, safeGroup + "libvirt:x:191:" + AgentAccount + "\n", "", Account{UID: 998, GID: 997}, "member of libvirt"},
+		{"incus admin", safePasswd, safeShadow, safeGroup + "incus-admin:x:192:" + AgentAccount + "\n", "", Account{UID: 998, GID: 997}, "member of incus-admin"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			linuxDatabases(t, c.passwd, c.shadow, c.group, c.defs)
