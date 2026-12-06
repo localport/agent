@@ -482,7 +482,7 @@ func (h *StoreHolder) CAKeys(ref identity.Ref) ([]ed25519.PublicKey, error) {
 func (h *StoreHolder) material(ref identity.Ref) (*identity.DeviceMaterial, *identity.TicketKeys, error) {
 	gen := h.store.Generation()
 	cur, pending, err := h.store.DeviceCerts(ref)
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) && h.credentialGone(ref) {
 		// The credential is gone: a refusal of it describes nothing now, and
 		// its lifecycle ends until a watch names it again with a credential.
 		h.lmu.Lock()
@@ -879,11 +879,18 @@ func materialVersion(m *identity.DeviceMaterial) ([]byte, int, error) {
 func (h *StoreHolder) stored(entries []WatchEntry) []WatchEntry {
 	out := entries[:0:0]
 	for _, e := range entries {
-		if _, _, err := h.store.DeviceSerials(e.Ref); !errors.Is(err, fs.ErrNotExist) {
+		if !h.credentialGone(e.Ref) {
 			out = append(out, e)
 		}
 	}
 	return out
+}
+
+// credentialGone reports whether ref's metadata is absent. A missing
+// certificate file beside metadata is an unreadable credential, not a gone one.
+func (h *StoreHolder) credentialGone(ref identity.Ref) bool {
+	_, _, err := h.store.DeviceSerials(ref)
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // dropWatchedLocked ends ref's lifecycle and removes it from every watch, so

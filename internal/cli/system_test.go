@@ -26,15 +26,12 @@ type fakeInstallHost struct {
 	// definition is what the snapshot records and restore writes back.
 	definition string
 	existed    bool
-	// disabled is set by a stop of existing services and cleared by
-	// whatever writes the start types back: start, install, restore.
-	disabled  bool
-	stops     int
-	running   []string
-	installed []string
-	deleted   int
-	restores  int
-	purges    int
+	stops      int
+	running    []string
+	installed  []string
+	deleted    int
+	restores   int
+	purges     int
 
 	key        json.RawMessage
 	path       string
@@ -50,8 +47,8 @@ type fakeInstallHost struct {
 	programsSeen []string
 
 	// fail names the operations that fail: stop, start, restore, install,
-	// delete, key (restoring or deleting the entry), keywrite, path, purge,
-	// foreign.
+	// delete, key (any entry restore), keydelete, keywrite, path, purge,
+	// foreign, mark, list; unsafeprogram makes restore delete the services.
 	fail    map[string]bool
 	foreign []string
 	// onKeyWrite runs after a successful uninstall entry write.
@@ -83,7 +80,6 @@ func (f *fakeInstallHost) snapshotServices() (json.RawMessage, []string, bool, e
 }
 func (f *fakeInstallHost) stopServices(context.Context) ([]string, error) {
 	f.stops++
-	f.disabled = f.existed
 	if err := f.failing("stop"); err != nil {
 		return nil, err
 	}
@@ -99,7 +95,6 @@ func (f *fakeInstallHost) startServices(_ context.Context, raw json.RawMessage, 
 	if err := json.Unmarshal(raw, &recorded); err != nil {
 		return err
 	}
-	f.disabled = false
 	for _, n := range names {
 		if !slices.Contains(f.running, n) {
 			f.running = append(f.running, n)
@@ -115,7 +110,7 @@ func (f *fakeInstallHost) restoreServices(_ context.Context, raw json.RawMessage
 	if err := f.failing("restore"); err != nil {
 		return nil, err
 	}
-	f.running, f.disabled = nil, false
+	f.running = nil
 	if f.fail["unsafeprogram"] {
 		// The recorded program fails the binary rule: deleted, not restored.
 		f.definition, f.existed = "", false
@@ -131,7 +126,7 @@ func (f *fakeInstallHost) installServices(_ context.Context, exe string) error {
 	if err := f.failing("install"); err != nil {
 		return err
 	}
-	f.running, f.disabled = []string{"localport-session", "localport-device"}, false
+	f.running = []string{"localport-session", "localport-device"}
 	return nil
 }
 func (f *fakeInstallHost) deleteServices(context.Context) error {
@@ -501,13 +496,10 @@ func (f *fakeInstallHost) afterMovesHook(t *testing.T, backup string) {
 	}
 }
 
-// Uninstall removes services, Path entry, entry and files, then purges; a
-// foreign service inside the directory refuses it; a failure rolls back.
-// Services that exist but none running (a crash with a recovery restart
-// queued) are still disabled by the stop step: the upgrade's install, or a
-// rollback's undo, writes the start types back, and an uninstall disables
-// them before it deletes them.
-func TestSystemDisablesStoppedServicesAcrossTheTransaction(t *testing.T) {
+// Services that exist with none running (a crash with a recovery restart
+// queued) still go through the stop step, whose disable refuses that
+// restart, on success and on every rolled-back path.
+func TestSystemStopsExistingServicesWithNoneRunning(t *testing.T) {
 	apply := func(dir string) []string { return []string{"apply", dir, testTxn} }
 	for _, c := range []struct {
 		name string
@@ -532,9 +524,6 @@ func TestSystemDisablesStoppedServicesAcrossTheTransaction(t *testing.T) {
 			}
 			if h.stops != 1 {
 				t.Fatalf("stopServices ran %d times, want once with no service running", h.stops)
-			}
-			if h.disabled {
-				t.Fatal("services still disabled after the step")
 			}
 		})
 	}

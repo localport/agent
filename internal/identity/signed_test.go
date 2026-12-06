@@ -230,35 +230,40 @@ func TestReplaceChecksVersionAndRoot(t *testing.T) {
 	}
 }
 
-// A repeat enrolment's set, verified from the join token's pin, replaces the
-// held one whatever its root or version: after a rotation older than the
-// chain window (a root the stored one never signed) and inside it (a lower
-// version). Later fetches verify from the new root, and an unchained root
-// is still refused there.
+// A repeat enrolment re-anchors the pin to a root the stored one never signed
+// (a rotation older than the chain window) but keeps the version order: a held
+// newer set stays. Later fetches verify from the new root.
 func TestReplaceAtEnrolmentReanchorsTheRoot(t *testing.T) {
 	ctx := context.Background()
 	keys := deviceTicketKeys(t).mustTicketKeys(deviceRef)
-	if err := keys.Replace(ctx, 0, verified(DeviceKeys{Version: 1 << 40, TicketKeys: []TicketKey{tk1}})); err != nil {
+	v := nextTestVersion() + 10
+	if err := keys.Replace(ctx, 0, verified(DeviceKeys{Version: v, TicketKeys: []TicketKey{tk1}})); err != nil {
 		t.Fatal(err)
 	}
-	if err := keys.ReplaceAtEnrolment(ctx, verified(DeviceKeys{Version: 1, TicketKeys: []TicketKey{tk2}})); err != nil {
+	if err := keys.ReplaceAtEnrolment(ctx, verified(DeviceKeys{Version: v - 1, TicketKeys: []TicketKey{tk2}})); !errors.Is(err, ErrKeySetStale) {
+		t.Fatalf("enrolment with an older set than the held one = %v, want ErrKeySetStale", err)
+	}
+	if _, ok := keys.Lookup("k1"); !ok {
+		t.Fatal("the held newer set was replaced by the enrolment's older one")
+	}
+	if err := keys.ReplaceAtEnrolment(ctx, verified(DeviceKeys{Version: v + 1, TicketKeys: []TicketKey{tk2}})); err != nil {
 		t.Fatalf("enrolment inside the window: %v", err)
 	}
 	if _, ok := keys.Lookup("k2"); !ok {
-		t.Fatal("the enrolment's lower-version set was not stored")
+		t.Fatal("the enrolment's set was not stored")
 	}
 	r1 := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{5}, 32)).Public().(ed25519.PublicKey)
-	if err := keys.ReplaceAtEnrolment(ctx, DeviceKeys{Version: 2, SigningRoot: encodeB64(r1), walkedFrom: Pin(r1)}); err != nil {
+	if err := keys.ReplaceAtEnrolment(ctx, DeviceKeys{Version: v + 2, SigningRoot: encodeB64(r1), walkedFrom: Pin(r1)}); err != nil {
 		t.Fatalf("enrolment after a rotation outside the window: %v", err)
 	}
 	if pin, err := keys.Pin(); err != nil || pin != Pin(r1) {
 		t.Fatalf("pin = %s, %v; want the new root's", pin, err)
 	}
-	if err := keys.Replace(ctx, 0, DeviceKeys{Version: 3, SigningRoot: encodeB64(r1), walkedFrom: Pin(r1)}); err != nil {
+	if err := keys.Replace(ctx, 0, DeviceKeys{Version: v + 3, SigningRoot: encodeB64(r1), walkedFrom: Pin(r1)}); err != nil {
 		t.Fatalf("a fetch verified from the new root: %v", err)
 	}
 	r2 := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{6}, 32)).Public().(ed25519.PublicKey)
-	if err := keys.Replace(ctx, 0, DeviceKeys{Version: 4, SigningRoot: encodeB64(r2), walkedFrom: Pin(r2)}); !errors.Is(err, ErrSigningRootUntrusted) {
+	if err := keys.Replace(ctx, 0, DeviceKeys{Version: v + 4, SigningRoot: encodeB64(r2), walkedFrom: Pin(r2)}); !errors.Is(err, ErrSigningRootUntrusted) {
 		t.Fatalf("a fetch with an unchained root: %v, want ErrSigningRootUntrusted", err)
 	}
 }
@@ -358,5 +363,30 @@ func TestMintSessionVerifiesTheSignedAnswer(t *testing.T) {
 		if !errors.Is(err, ErrSignedDocument) && !errors.Is(err, ErrSigningRootUntrusted) {
 			t.Errorf("%s: %+v, %v; want a verification refusal", name, got, err)
 		}
+	}
+}
+
+// A root_chain of maxRootChain rotations is walked; a longer one is refused
+// with AG193 before any document is read.
+func TestWalkBoundsTheRootChain(t *testing.T) {
+	const team = "01kpq7x2abcd34"
+	chainOf := func(n int) RootAnswer {
+		docs := make([]SignedDocument, 0, n)
+		signer, pub := testRootPriv, testRootPub
+		for range n {
+			nextPub, nextPriv, err := ed25519.GenerateKey(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			docs = append(docs, rotationDocument(signer, team, pub, nextPub))
+			signer, pub = nextPriv, nextPub
+		}
+		return RootAnswer{SigningRoot: encodeB64(pub), RootChain: docs}
+	}
+	if _, err := chainOf(maxRootChain).Walk(team, testRootPin, time.Now()); err != nil {
+		t.Fatalf("a chain of %d rotations: %v", maxRootChain, err)
+	}
+	if _, err := chainOf(maxRootChain+1).Walk(team, testRootPin, time.Now()); !errors.Is(err, ErrRootChainTooLong) {
+		t.Fatalf("a chain of %d rotations = %v, want ErrRootChainTooLong", maxRootChain+1, err)
 	}
 }

@@ -469,7 +469,7 @@ func installDefinition(ctx context.Context, d serviceDef, existing winService, c
 	}
 	// Restart on any exit, as systemd's Restart=always and launchd's
 	// KeepAlive do; reset the failure count after a day.
-	if err := s.SetRecoveryActions([]mgr.RecoveryAction{{Type: mgr.ServiceRestart, Delay: 5 * time.Second}}, 86400); err != nil {
+	if err := s.SetRecoveryActions([]mgr.RecoveryAction{{Type: mgr.ServiceRestart, Delay: recoveryRestartDelay}}, 86400); err != nil {
 		return errManager.With(err, "set recovery of service "+d.name)
 	}
 	if err := s.SetRecoveryActionsOnNonCrashFailures(true); err != nil {
@@ -592,24 +592,48 @@ func stop(ctx context.Context, name string, s winService) error {
 // commit, the launcher after the device service that uses it.
 var ownedServiceNames = []string{WindowsName, LauncherName}
 
-// StopOwned disables each owned service, stops each one that is not
-// stopped, waiting until it is, and returns the names it stopped. The
-// caller rewrites the start types on commit (Install) or restores them
-// (RestoreStartTypes, RestoreOwned) on rollback. A service missing is
-// skipped; one localport did not create under either name is refused.
-func StopOwned(ctx context.Context) ([]string, error) {
-	var stopped []string
+// recoveryRestartDelay is the delay of the owned services' recovery restart.
+const recoveryRestartDelay = 5 * time.Second
+
+// queuedRestartWait is how long StopOwned keeps the services disabled after
+// they stopped: past it, a recovery restart the SCM had queued has fired into
+// a disabled service and was refused.
+var queuedRestartWait = recoveryRestartDelay + time.Second
+
+// StopOwned stops each owned service that is not stopped, waiting until it is,
+// and returns the names it stopped. A recovery restart the SCM queued after a
+// crash cannot be canceled, only refused by a disabled service
+// (ChangeServiceConfig2 remarks), so each service is disabled before its query
+// and gets its start type back once all are stopped and queuedRestartWait has
+// passed. The wait is unconditional: the SCM status does not tell a crash from
+// a clean stop. A crash or power loss after StopOwned returns leaves the
+// services' own start types, so a reboot starts them. A failure to restore a
+// start type is returned; a missing service is skipped; one under either name
+// that localport did not create is refused.
+func StopOwned(ctx context.Context) (stopped []string, err error) {
+	var disabled []ServiceSnapshot
+	defer func() {
+		// Also on failure: a service left disabled would stay offline.
+		if len(disabled) > 0 {
+			sleepCtx(ctx, queuedRestartWait)
+		}
+		if restoreErr := RestoreStartTypes(disabled); restoreErr != nil {
+			err = errors.Join(err, restoreErr)
+		}
+	}()
 	for _, name := range ownedServiceNames {
-		err := openService(name, func(_ *mgr.Mgr, s *mgr.Service) error {
+		openErr := openService(name, func(_ *mgr.Mgr, s *mgr.Service) error {
 			if s == nil {
 				return nil
 			}
-			if _, err := ownedService(name, scmService{s}); err != nil {
+			cfg, err := ownedService(name, scmService{s})
+			if err != nil {
 				return err
 			}
 			if err := setStartType(s.Handle, windows.SERVICE_DISABLED); err != nil {
 				return markedForDelete(errManager.With(err, "disable service "+name))
 			}
+			disabled = append(disabled, ServiceSnapshot{Name: name, Existed: true, Config: cfg})
 			status, err := s.Query()
 			if err != nil {
 				return errManager.With(err, "query service "+name)
@@ -623,11 +647,21 @@ func StopOwned(ctx context.Context) ([]string, error) {
 			stopped = append(stopped, name)
 			return nil
 		})
-		if err != nil {
-			return stopped, err
+		if openErr != nil {
+			return stopped, openErr
 		}
 	}
 	return stopped, nil
+}
+
+// sleepCtx waits d or until ctx ends.
+func sleepCtx(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	}
 }
 
 // RestoreStartTypes sets each owned service that snaps records as existing

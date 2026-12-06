@@ -212,6 +212,11 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 	}
 	var stop []*tunnel.Tunnel
 	var ended []*servedDevice
+	// gone are the removed devices' board rows. Each row stays until its
+	// device ended (a.Apply ran s.end), since `identity remove` against the
+	// service deletes the device's files once its row is gone
+	// (awaitDeviceDropped).
+	var gone []string
 	// Sessions drain concurrently under one bound, so a reload waits
 	// reloadSessionWait at most, not per device.
 	waitCtx, cancelWait := context.WithTimeout(ctx, reloadSessionWait)
@@ -233,8 +238,8 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 		}
 		ended = append(ended, s)
 		delete(r.served, ref)
-		if _, ok := next[ref]; !ok && r.board != nil {
-			r.board.Remove(ref.Identity)
+		if _, ok := next[ref]; !ok {
+			gone = append(gone, ref.Identity)
 		}
 	}
 	draining.Wait()
@@ -268,6 +273,11 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 	if err != nil {
 		r.logEvent(fmt.Sprintf("reload: %v", err))
 		return
+	}
+	if r.board != nil {
+		for _, id := range gone {
+			r.board.Remove(id)
+		}
 	}
 	// started leaves out added devices that are paused or failed to build.
 	r.logEvent(fmt.Sprintf("reload: stopped %d device(s), started %d", len(ended), len(started)))

@@ -344,12 +344,14 @@ func (t *TicketKeys) Replace(ctx context.Context, hintMark uint64, set DeviceKey
 }
 
 // ReplaceAtEnrolment is Replace for the set an enrolment returned, verified
-// from the join token's pin: that pin is a new trust anchor, so the set
-// replaces the held one whatever its root or version. A repeat enrolment
-// after a rotation older than the root chain window otherwise keeps the old
-// root, from which no later set verifies. Only enrolment calls it.
+// from the join token's pin. That pin is a new trust anchor, so the set
+// replaces the held one whatever its root; otherwise a re-enrolment after a
+// rotation older than the root chain window would keep a root no later set
+// verifies from. Versions are per team and only increase across roots
+// (rollback protection, as in TUF), so a newer held set is kept and
+// ErrKeySetStale returned. Enrolment holds no hints, so it settles none.
 func (t *TicketKeys) ReplaceAtEnrolment(ctx context.Context, set DeviceKeys) error {
-	return t.replace(ctx, keysLockWait, t.HintMark(), set, true)
+	return t.replace(ctx, keysLockWait, 0, set, true)
 }
 
 // replace is Replace, or with anchor ReplaceAtEnrolment, waiting up to
@@ -394,7 +396,7 @@ func (t *TicketKeys) replace(ctx context.Context, lockWait time.Duration, hintMa
 			return ErrSigningRootUntrusted.With(nil, "the key set's signing root does not chain from the stored one")
 		}
 	}
-	if !anchor && set.Version < cur.Version {
+	if set.Version < cur.Version {
 		return ErrKeySetStale.With(nil, fmt.Sprintf("version %d is older than the stored %d", set.Version, cur.Version))
 	}
 	// Versions count content changes, so an equal version is the held set.

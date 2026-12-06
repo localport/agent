@@ -85,9 +85,10 @@ func (c DeviceCert) DERChain() [][]byte {
 	return chain
 }
 
-// DeviceCerts reads the public half of device ref's current credential and of
-// the pending renewal that belongs to it, nil when there is none. It reads no
-// private key.
+// DeviceCerts returns the public half of ref's current credential and of its
+// pending renewal, nil when there is none, without reading any private key.
+// A commit can delete a certificate between the metadata and certificate
+// reads; when the metadata then names other serials, it reads once more.
 func (s *Store) DeviceCerts(ref Ref) (cur DeviceCert, pending *DeviceCert, err error) {
 	if ref.Kind != KindDevice {
 		return DeviceCert{}, nil, fmt.Errorf("%w: %s", ErrNotDeviceIdentity, security.SanitizeDisplay(ref.String()))
@@ -96,18 +97,43 @@ func (s *Store) DeviceCerts(ref Ref) (cur DeviceCert, pending *DeviceCert, err e
 	if err != nil {
 		return DeviceCert{}, nil, errUnreadable.With(err, ref.String())
 	}
+	if s.afterLoadMeta != nil {
+		s.afterLoadMeta()
+	}
+	cur, pending, err = s.readDeviceCerts(ref, curMeta, pendingMeta)
+	if err == nil {
+		return cur, pending, nil
+	}
+	againCur, againPending, pairErr := s.readPair(ref)
+	if pairErr != nil || sameSerials(curMeta, pendingMeta, againCur, againPending) {
+		return DeviceCert{}, nil, err
+	}
+	return s.readDeviceCerts(ref, againCur, againPending)
+}
+
+// readDeviceCerts reads the certificates the metadata pair names.
+func (s *Store) readDeviceCerts(ref Ref, curMeta Meta, pendingMeta *Meta) (DeviceCert, *DeviceCert, error) {
 	dir := s.dir(ref)
-	if cur, err = readDeviceCert(dir, curMeta); err != nil {
+	cur, err := readDeviceCert(dir, curMeta)
+	if err != nil {
 		return DeviceCert{}, nil, errUnreadable.With(err, ref.String())
 	}
-	if pendingMeta != nil {
-		p, err := readDeviceCert(dir, *pendingMeta)
-		if err != nil {
-			return DeviceCert{}, nil, errUnreadable.With(err, "the renewed credential of "+ref.String())
-		}
-		pending = &p
+	if pendingMeta == nil {
+		return cur, nil, nil
 	}
-	return cur, pending, nil
+	p, err := readDeviceCert(dir, *pendingMeta)
+	if err != nil {
+		return DeviceCert{}, nil, errUnreadable.With(err, "the renewed credential of "+ref.String())
+	}
+	return cur, &p, nil
+}
+
+// sameSerials reports whether two reads of a metadata pair agree on every serial.
+func sameSerials(cur Meta, pending *Meta, againCur Meta, againPending *Meta) bool {
+	if cur.Serial != againCur.Serial || (pending == nil) != (againPending == nil) {
+		return false
+	}
+	return pending == nil || pending.Serial == againPending.Serial
 }
 
 func readDeviceCert(dir string, meta Meta) (DeviceCert, error) {

@@ -2519,7 +2519,9 @@ recording", request signatures and signed answers.
 
 The pin or fingerprint of a root is lowercase hex SHA-256 of its 32 key
 bytes. Answers carry `signing_root` (unpadded base64url) and `root_chain`,
-rotation documents oldest first. The walk starts at the pinned root: a
+rotation documents oldest first, at most 64 (a longer chain is refused
+AG193 before any document is read; the control plane caps the rotations in its
+90-day window at 16 routine and 48 marked as exposed). The walk starts at the pinned root: a
 document whose old key has the current pin is verified with that key and moves
 the pin to its new key; the walk must end at `signing_root`, else AG169. Pins
 come from the join token (devices, stored in `ticket_keys.json`), the setup
@@ -2551,7 +2553,9 @@ base64url, drawn when the enrolment is saved and kept by every renewal. The enro
 token's pin or chain from it, else the credential is refused (AG169) and
 nothing is stored; a renewal's set verifies from the root stored in
 `ticket_keys.json`. A verified set replaces the stored one; a kid absent from
-it or listed in `revoked_kids` is refused. A set with more than 64
+it or listed in `revoked_kids` is refused. `revoked_kids` lists the kids
+revoked in the last 24 hours (the control plane drops older ones, which are
+absent from `ticket_keys` too). A set with more than 64
 `ticket_keys`, 64 `receipt_keys` or 1024 `revoked_kids` is refused when
 received and when read back from `ticket_keys.json`. A lower `version` than the stored
 one is refused (AG170) and an equal one writes nothing. A stored set stays in

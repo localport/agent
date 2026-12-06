@@ -47,12 +47,8 @@ else
 	[ -x "$client" ] || { echo "the session client $client is missing; run make build" >&2; exit 1; }
 fi
 
-arch="${CONTAINER_UPGRADE_ARCH:-$(docker info -f '{{.Architecture}}')}"
-case "$arch" in
-x86_64 | amd64) arch=amd64 ;;
-aarch64 | arm64) arch=arm64 ;;
-*) echo "unsupported architecture $arch" >&2; exit 1 ;;
-esac
+platform="$(sh "$root/scripts/docker-platform.sh" "${CONTAINER_UPGRADE_ARCH:-}")" || exit 1
+arch="${platform#linux/}"
 
 id="localport-container-upgrade-$$"
 image="localport-agent-host-check"

@@ -36,6 +36,13 @@ var ErrSignedDocument = errcode.New(errcode.SignedDocumentInvalid)
 // is neither the pinned root nor reachable from it by a valid rotation chain.
 var ErrSigningRootUntrusted = errcode.New(errcode.SigningRootUntrusted)
 
+// ErrRootChainTooLong refuses a root_chain longer than maxRootChain.
+var ErrRootChainTooLong = errcode.New(errcode.RootChainTooLong)
+
+// maxRootChain is the most rotation documents an answer may carry, the
+// control plane's own cap.
+const maxRootChain = 64
+
 // SignedDocument is the wire envelope of a signed document: unpadded
 // base64url of the document bytes and of their Ed25519 signature. KID names
 // the receipt key that signed a recording receipt or refusal.
@@ -241,12 +248,13 @@ type RootAnswer struct {
 }
 
 // Walk returns the answer's signing root when it is the root pin names or a
-// chain of rotation documents leads from that root to it. Each document whose
-// old key matches the current pin is verified with that key and moves the pin
-// to its new key; other documents are skipped. A malformed or failing
-// document on the path, an empty pin and a walk that ends elsewhere refuse
-// with ErrSigningRootUntrusted or ErrSignedDocument.
+// rotation chain leads to it from that root. A document rotating away from the
+// walk's current root must verify and advances the walk; others are skipped.
+// Errors wrap ErrSigningRootUntrusted, ErrSignedDocument or ErrRootChainTooLong.
 func (a RootAnswer) Walk(team, pin string, now time.Time) (ed25519.PublicKey, error) {
+	if len(a.RootChain) > maxRootChain {
+		return nil, ErrRootChainTooLong.With(nil, fmt.Sprintf("%d rotation documents, more than %d", len(a.RootChain), maxRootChain))
+	}
 	root, err := ParseRootKey(a.SigningRoot)
 	if err != nil {
 		return nil, err

@@ -222,7 +222,7 @@ func awaitDeviceDropped(ctx context.Context, ref identity.Ref) error {
 				cause = fmt.Errorf("the device service still serves %s", ref)
 			}
 			return errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(cause, "the device service's reload"),
-				"the device service did not end the device within 30 s; check: localport status")
+				fmt.Sprintf("the device service did not end the device within %s; check: localport status", deviceDropWait))
 		}
 		select {
 		case <-ctx.Done():

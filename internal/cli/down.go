@@ -240,7 +240,7 @@ func applyConfig(start bool) (applyTarget, error) {
 		return appliedNowhere, nil
 	case errors.Is(err, launcher.ErrReloadNotApplied):
 		return appliedNowhere, errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(err, "the foreground run's reload"),
-			"the run did not apply the change within 30 s or could not read the config; check its terminal and: localport status")
+			fmt.Sprintf("the run did not apply the change within %s or could not read the config; check its terminal and: localport status", launcher.ControlReloadWait))
 	case errors.Is(err, errStartingRunCheck):
 		return appliedNowhere, startingRunUnknown(err)
 	case errors.Is(err, launcher.ErrControlUntrusted):

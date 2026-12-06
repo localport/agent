@@ -77,6 +77,35 @@ func TestLoadDuringACommitLoadsTheNewCredential(t *testing.T) {
 	}
 }
 
+// A commit between DeviceCerts' read of the metadata and of the certificates
+// (the holder's own renewal, or a cron `identity renew`) sweeps the files it
+// was about to read; DeviceCerts reads the metadata again and returns the new
+// certificate, so the holder never takes a renewal for a removed credential.
+func TestDeviceCertsDuringACommitReadsTheNewCredential(t *testing.T) {
+	ca := newTestCA(t)
+	now := time.Now()
+	store, _ := savedDevice(t, ca, now.Add(-time.Hour), now.Add(time.Hour))
+	committed := false
+	store.afterLoadMeta = func() {
+		if committed {
+			return
+		}
+		committed = true
+		savedDeviceIn(t, store, ca, now.Add(-time.Minute), now.Add(2*time.Hour))
+	}
+	cur, _, err := store.DeviceCerts(deviceRef)
+	if err != nil {
+		t.Fatalf("DeviceCerts across a commit = %v, want the new credential", err)
+	}
+	after, err := store.Load(deviceRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(cur.CertPEM) != string(after.CertPEM) {
+		t.Fatal("DeviceCerts returned another certificate than the committed one")
+	}
+}
+
 // A crash that leaves a new pair without meta.json keeps the previous credential loadable.
 func TestInterruptedSaveLeavesThePreviousCredentialLoadable(t *testing.T) {
 	store := &Store{Root: t.TempDir()}

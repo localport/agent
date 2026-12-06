@@ -18,6 +18,7 @@ import (
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/session"
+	"github.com/localport/agent/internal/status"
 )
 
 // set as root reloads the running device service; it never restarts it, and
@@ -297,4 +298,62 @@ func TestReloadEndsSessionsConcurrently(t *testing.T) {
 	if timedOut.Load() != 0 || started.Load() != int32(len(refs)) {
 		t.Fatalf("%d of %d session ends started, %d waited out the bound; want all together and none", started.Load(), len(refs), timedOut.Load())
 	}
+}
+
+// A removed device keeps its status row until it has ended: `identity remove`
+// against the service deletes the device's files once the row is gone, so
+// the row must outlive its sessions' drain and the device's end.
+func TestReloadRemovesTheRowOfAnEndedDeviceOnly(t *testing.T) {
+	ref := deviceRef("factory.gone")
+	listed := func(b *status.Board) bool {
+		doc, err := status.Decode(b.Latest())
+		if err != nil {
+			t.Fatalf("decode the status document: %v", err)
+		}
+		return slices.ContainsFunc(doc.Devices, func(d status.Device) bool { return d.Identity == ref.Identity })
+	}
+	board := status.NewBoard(os.Getpid())
+	board.Set(status.Device{Identity: ref.Identity, State: status.StateRunning})
+	prev := endSessionsForReload
+	t.Cleanup(func() { endSessionsForReload = prev })
+	var rowWhileDraining atomic.Bool
+	endSessionsForReload = func(*session.Server, context.Context) error {
+		rowWhileDraining.Store(listed(board))
+		return nil
+	}
+	lockDir := t.TempDir()
+	lock, err := session.LockSessions(lockDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &identity.Store{Root: t.TempDir()}
+	r := &deviceRunner{home: custodyHome(t, testHome(t, store)), logEvent: func(string) {}, probed: true, noMux: true,
+		board: board, served: map[identity.Ref]*servedDevice{
+			ref: {local: config.LocalDevice{Identity: ref}, sessions: &session.Server{}, lock: lock},
+		}}
+	a := agent.New(&config.Config{})
+	a.KeepIdle = true // as the device service: Apply needs a running agent
+	ctx, cancel := context.WithCancel(context.Background())
+	ran := make(chan error, 1)
+	go func() { ran <- a.Run(ctx, nil) }()
+	t.Cleanup(func() { cancel(); <-ran })
+	select {
+	case <-a.Started():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the agent did not start")
+	}
+
+	r.reload(ctx, a, nil)
+	if !rowWhileDraining.Load() {
+		t.Fatal("the removed device's row was gone while its sessions drained")
+	}
+	if listed(board) {
+		t.Fatal("the removed device's row is still listed after reload")
+	}
+	// The device ended: its sessions lock is free for the next holder.
+	again, err := session.LockSessions(lockDir)
+	if err != nil {
+		t.Fatalf("the removed device still holds its sessions lock: %v", err)
+	}
+	_ = again.Close()
 }

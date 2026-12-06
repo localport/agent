@@ -10,23 +10,23 @@ import (
 // Sign-in addresses must be https on the API's registrable domain; the user
 // code reaches the terminal without control characters.
 func TestLoginPromptRefusesForeignOrUnsafeAddresses(t *testing.T) {
-	c := &Client{BaseURL: "https://api.localport.io"}
+	c := &Client{BaseURL: "https://api.lp.example"}
 	start := func(uri, complete string) deviceStartResponse {
 		return deviceStartResponse{UserCode: "ABCD-EFGH", VerificationURI: uri, VerificationURIComplete: complete}
 	}
-	ok := "https://dashboard.localport.io/device"
+	ok := "https://dashboard.lp.example/device"
 	p, err := c.loginPrompt(start(ok, ok+"?code=ABCD-EFGH"))
 	if err != nil || p.VerificationURI != ok {
 		t.Fatalf("dashboard on the API's domain: %+v, %v", p, err)
 	}
 	for _, bad := range []string{
-		"http://dashboard.localport.io/device",
+		"http://dashboard.lp.example/device",
 		"https://evil.example/device",
-		"https://localport.io.evil.example/device",
-		"https://evillocalport.io/device",
-		"https://user@dashboard.localport.io/device",
-		"https://dashboard.localport.io/device" + string(rune(0x202e)),
-		"https://dashboard.localport.io/\x1b]8;;https://evil.example\x07x",
+		"https://lp.example.evil.example/device",
+		"https://evillp.example/device",
+		"https://user@dashboard.lp.example/device",
+		"https://dashboard.lp.example/device" + string(rune(0x202e)),
+		"https://dashboard.lp.example/\x1b]8;;https://evil.example\x07x",
 	} {
 		for _, s := range []deviceStartResponse{start(bad, ok), start(ok, bad)} {
 			var coded *errcode.Error

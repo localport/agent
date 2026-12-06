@@ -386,8 +386,10 @@ func storeEnrolledKeys(store *identity.Store, ref identity.Ref, set *identity.De
 	// a rotation replaces the held root.
 	err = keys.ReplaceAtEnrolment(context.Background(), *set)
 	switch {
+	case errors.Is(err, identity.ErrKeySetStale):
+		// A key fetch stored a newer set since the server drafted this one.
 	case errors.Is(err, identity.ErrTicketKeysUnreadable):
-		fmt.Fprintf(os.Stderr, "  warning: the device's session keys were not saved to %s: %s\n  the device accepts no session until that file loads; fix its mode to owner-only and the next key fetch or renewal writes the set; if it is malformed, owned by another user or not a regular file, remove it, %s and enrol the device again\n", keys.Path(), userText(err), errcode.NewJoinCommand)
+		fmt.Fprintf(os.Stderr, "  warning: the device's session keys were not saved to %s: %s\n  the device accepts no session until that file loads. Make it owner-only and the next key fetch or renewal writes it; if it is malformed, owned by another user or not a regular file, remove it, %s and enrol the device again\n", keys.Path(), userText(err), errcode.NewJoinCommand)
 	case err != nil:
 		fmt.Fprintf(os.Stderr, "  warning: the device's session keys were not saved to %s: %s\n", keys.Path(), userText(err))
 	}

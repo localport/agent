@@ -38,11 +38,7 @@ readonly cache=localport-openwrt-sdk-$openwrt
 readonly builder=localport-openwrt-builder:$openwrt-go$go_version
 readonly qemu=localport-openwrt-qemu:$openwrt
 
-case "$(docker info -f '{{.Architecture}}')" in
-x86_64 | amd64) host_platform=linux/amd64 ;;
-aarch64 | arm64) host_platform=linux/arm64 ;;
-*) echo "unsupported Docker host architecture" >&2; exit 1 ;;
-esac
+host_platform="$(sh "$root/scripts/docker-platform.sh")" || exit 1
 
 id="localport-openwrt-$$"
 work="$(mktemp -d)"

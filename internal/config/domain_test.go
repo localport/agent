@@ -44,14 +44,15 @@ func TestNoServicesURLOnTheTunnelDomain(t *testing.T) {
 	}
 }
 
-// productionAPIHost in a test could dial the production control plane;
-// tests use a refusing address such as https://127.0.0.1:0. textOnlyUses
-// lists the test files that name it only as text and never dial it.
+// productionAPIHost in a test, as a literal or as the identity.DefaultAPIURL
+// constant, could dial the production control plane; tests use a refusing
+// address such as https://127.0.0.1:0. textOnlyUses lists the test files
+// that name it only as text and never dial it.
 var (
-	productionAPIHost = regexp.MustCompile(`https?://api\.localport\.io\b`)
+	productionAPIHost = regexp.MustCompile(`https?://api\.localport\.io\b|\bDefaultAPIURL\b`)
 	textOnlyUses      = map[string]bool{
-		"internal/errcode/render_test.go":        true, // url.Error text in rendered messages
-		"internal/identity/login_prompt_test.go": true, // the API's registrable domain for sign-in addresses
+		"internal/errcode/render_test.go": true, // url.Error text in rendered messages
+		"internal/config/domain_test.go":  true, // this check's own pattern
 	}
 )
 

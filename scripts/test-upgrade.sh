@@ -48,11 +48,8 @@ if [ -n "$session" ]; then
 	[ -x "$client" ] || { echo "the session client $client is missing; run make build" >&2; exit 1; }
 fi
 
-case "$(docker info -f '{{.Architecture}}')" in
-x86_64 | amd64) arch=amd64 ;;
-aarch64 | arm64) arch=arm64 ;;
-*) echo "unsupported Docker host architecture" >&2; exit 1 ;;
-esac
+platform="$(sh "$root/scripts/docker-platform.sh")" || exit 1
+arch="${platform#linux/}"
 
 id="localport-upgrade-$$"
 work="$(mktemp -d)"
