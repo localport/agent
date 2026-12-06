@@ -29,7 +29,7 @@ func TestClientAddrReachesTheHelper(t *testing.T) {
 	}
 	for _, bad := range []HelperRequest{
 		{Kind: KindTerminal, Login: "pi", FullDiskAccess: "maybe"},
-		{Kind: KindForward, Login: "pi", FullDiskAccess: FullDiskAccessGranted},
+		{Kind: KindForward, Login: "pi", FullDiskAccess: "maybe"},
 	} {
 		buf.Reset()
 		if err := WriteHelperRequest(&buf, bad); err != nil {

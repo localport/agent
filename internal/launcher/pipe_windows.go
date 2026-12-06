@@ -304,12 +304,26 @@ func (l *PipeListener) Close() error {
 
 // withPipeClientToken calls read with the token of the client connected to
 // conn, opened by impersonating it at the level it allowed (identification).
-// The token is closed when read returns.
+// The token is closed when read returns. The handle is reached through
+// SyscallConn, not Fd: Fd takes it off the runtime poller, after which a
+// deadline cannot interrupt a pending read.
 func withPipeClientToken(conn *os.File, read func(windows.Token) error) error {
+	rc, err := conn.SyscallConn()
+	if err != nil {
+		return fmt.Errorf("impersonate the pipe client: %w", err)
+	}
 	runtime.LockOSThread()
-	if r, _, e := procImpersonateNamedPipeClient.Call(conn.Fd()); r == 0 {
+	var impersonateErr error
+	if err := rc.Control(func(h uintptr) {
+		if r, _, e := procImpersonateNamedPipeClient.Call(h); r == 0 {
+			impersonateErr = e
+		}
+	}); err != nil {
+		impersonateErr = err
+	}
+	if impersonateErr != nil {
 		runtime.UnlockOSThread()
-		return fmt.Errorf("impersonate the pipe client: %w", e)
+		return fmt.Errorf("impersonate the pipe client: %w", impersonateErr)
 	}
 	var tok windows.Token
 	openErr := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY, true, &tok)

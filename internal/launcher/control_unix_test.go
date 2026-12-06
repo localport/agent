@@ -53,7 +53,7 @@ func serveOn(t *testing.T, ctl *ControlListener) *atomic.Int32 {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ctl.Serve(ctx, ControlRequests{Reload: func() ReloadAnswer { reloads.Add(1); return ReloadApplied }}, t.Logf)
+		ctl.Serve(ctx, ControlRequests{Reload: func(context.Context) ReloadAnswer { reloads.Add(1); return ReloadApplied }}, t.Logf)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -104,7 +104,7 @@ func TestControlStatusChangesNothing(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				ctl.Serve(ctx, ControlRequests{Status: c.status, Reload: func() ReloadAnswer { reloads.Add(1); return ReloadApplied }}, t.Logf)
+				ctl.Serve(ctx, ControlRequests{Status: c.status, Reload: func(context.Context) ReloadAnswer { reloads.Add(1); return ReloadApplied }}, t.Logf)
 			}()
 			t.Cleanup(func() {
 				cancel()
@@ -143,7 +143,7 @@ func TestControlUpgradeRoundTrip(t *testing.T) {
 	var answer atomic.Int32
 	answer.Store(int32(UpgradeStarting))
 	reqs := ControlRequests{
-		Reload: func() ReloadAnswer { reloads.Add(1); return ReloadApplied },
+		Reload: func(context.Context) ReloadAnswer { reloads.Add(1); return ReloadApplied },
 		Upgrade: func(got FileID) UpgradeAnswer {
 			if got != want {
 				t.Errorf("upgrade named %+v, want %+v", got, want)
@@ -188,7 +188,7 @@ func TestControlMalformedUpgradeIsRefused(t *testing.T) {
 	}
 	var calls atomic.Int32
 	reqs := ControlRequests{
-		Reload:  func() ReloadAnswer { calls.Add(1); return ReloadApplied },
+		Reload:  func(context.Context) ReloadAnswer { calls.Add(1); return ReloadApplied },
 		Upgrade: func(FileID) UpgradeAnswer { calls.Add(1); return UpgradeQueued },
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -212,6 +212,53 @@ func TestControlMalformedUpgradeIsRefused(t *testing.T) {
 	}
 	if calls.Load() != 0 {
 		t.Fatalf("malformed requests reached a handler %d times", calls.Load())
+	}
+}
+
+// A status request is answered while a reload is pending, and ending Serve's
+// context ends the pending reload at once and Serve returns.
+func TestControlStatusAnswersDuringAPendingReload(t *testing.T) {
+	controlAt(t)
+	ctl, err := ListenControl()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctl.Close()
+	pending := make(chan struct{})
+	reqs := ControlRequests{
+		Status: func() bool { return true },
+		Reload: func(ctx context.Context) ReloadAnswer {
+			close(pending)
+			<-ctx.Done()
+			return ReloadNotApplied
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		ctl.Serve(ctx, reqs, t.Logf)
+	}()
+	reloaded := make(chan error, 1)
+	go func() { reloaded <- RequestReload(context.Background()) }()
+	<-pending
+	if err := RequestStatus(context.Background()); err != nil {
+		t.Fatalf("status during a pending reload: %v", err)
+	}
+	cancel()
+	select {
+	case <-served:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after its context ended with a reload pending")
+	}
+	select {
+	case err := <-reloaded:
+		if err == nil {
+			t.Fatal("the reload ended by the context was answered applied")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pending reload outlived Serve")
 	}
 }
 

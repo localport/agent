@@ -55,6 +55,22 @@ func TestBoardKeepsSinceForAnUnchangedState(t *testing.T) {
 	}
 }
 
+// A tunnel's report never replaces a removing row; the owner's Set does.
+func TestBoardSetLiveKeepsARemovingRow(t *testing.T) {
+	b := NewBoard(1)
+	b.Set(Device{Identity: "d", State: StateRemoving, Since: t0})
+	b.SetLive(Device{Identity: "d", State: StateRunning, Since: t0})
+	b.SetLive(Device{Identity: "e", State: StateRunning, Since: t0})
+	doc, err := Decode(b.Latest())
+	if err != nil || len(doc.Devices) != 2 || doc.Devices[0].State != StateRemoving || doc.Devices[1].State != StateRunning {
+		t.Fatalf("after SetLive: %+v, %v; want d removing, e running", doc, err)
+	}
+	b.Set(Device{Identity: "d", State: StateConnecting, Since: t0})
+	if doc, _ := Decode(b.Latest()); doc.Devices[0].State != StateConnecting {
+		t.Fatalf("Set after removing: %+v, want connecting", doc.Devices[0])
+	}
+}
+
 func TestDecodeRefusesInvalidDocuments(t *testing.T) {
 	for name, raw := range map[string]string{
 		"unknown field":   `{"version":1,"pid":1,"devices":[],"login":"root"}`,
@@ -86,8 +102,7 @@ func TestFullBoardFitsAFrame(t *testing.T) {
 	}
 }
 
-// A code not in the refusal code shape never reaches a row, and Decode refuses
-// one.
+// A malformed code never reaches a row, and Decode refuses it.
 func TestRowCodesHaveTheRefusalCodeShape(t *testing.T) {
 	b := NewBoard(1)
 	b.Set(Device{Identity: "a", State: StateWaiting, Code: strings.Repeat("A", 4096), Since: t0})

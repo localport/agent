@@ -4,6 +4,7 @@ package launcher
 
 import (
 	"context"
+	"fmt"
 	"net"
 )
 
@@ -18,14 +19,16 @@ func (p *InProcess) ServeStarts(s *Server) Client {
 	s.readyStarts()
 	s.monitor = p.svc
 	return Client{connect: func(context.Context) (*net.UnixConn, error) {
+		// A connection that cannot be made is ErrUnavailable, as Client.dial
+		// and a broker's request report it.
 		served, agent, err := s.brokerPair()
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 		}
 		conn, err := unixConnOf(agent)
 		if err != nil {
 			served.Close()
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 		}
 		s.wg.Go(func() {
 			defer served.Close()

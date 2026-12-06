@@ -543,9 +543,10 @@ func (s *Server) authorize(req Request, fullDiskAccess string) (HelperRequest, e
 	return authorize(s.LoadConfig, s.SessionAccount, req, fullDiskAccess)
 }
 
-// run starts one helper with channel on fd 3 and its control socket on fd
-// 4, relays its start answer, then reports its exit. A session started with
-// Full Disk Access granted is enrolled for revocation until its helper exits.
+// run starts one helper with channel on fd 3 and its control socket on fd 4,
+// relays its start answer, then reports its exit. A shell or files session
+// started with Full Disk Access granted stays enrolled for revocation while
+// its helper runs.
 func (s *Server) run(ctx context.Context, conn *net.UnixConn, req HelperRequest, channel *os.File) {
 	fda := req.FullDiskAccess
 	if s.helper.replaced(s.HelperPath) {
@@ -607,7 +608,9 @@ func (s *Server) run(ctx context.Context, conn *net.UnixConn, req HelperRequest,
 		// The closed channel carries no revocation end; the helper's own
 		// Full Disk Access check still ends the session.
 		s.Log("launcher: helper %d control channel: %v", cmd.Process.Pid, err)
-	} else if fda == FullDiskAccessGranted && s.revoke != nil {
+	} else if fda == FullDiskAccessGranted && s.revoke != nil && req.Kind != KindForward {
+		// A revoked grant does not end a forward session; forward helpers
+		// started after it get the new reading.
 		g := &grantedSession{control: ours}
 		s.revoke.add(ctx, g)
 		// Both run before the deferred close of ours: shut first, so an end

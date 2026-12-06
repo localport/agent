@@ -7,13 +7,17 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/localport/agent/internal/netdeadline"
 )
 
 func testPipeName(t *testing.T) string {
@@ -250,5 +254,164 @@ func TestSessionChannel(t *testing.T) {
 	// A second creator of the same name fails: the name is the first one's.
 	if _, err := createPipeInstance(pipe, "D:P(A;;GA;;;WD)", true, 1); err == nil {
 		t.Fatal("a second first instance of the session pipe must fail")
+	}
+}
+
+// A watch answers after readDuringWatch's stop, which interrupts the read
+// pending on the accepted pipe with a read deadline of now. On a real pipe the
+// read ends at once whether stop comes before or during it, also after
+// Server.handle's identity check (pipeClientSID) and bounded first read. The
+// connection then serves the next request.
+func TestWatchReadStopsOnAnAcceptedPipe(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		firstRequest  bool
+		pendingBefore time.Duration
+	}{
+		{"stop while the read waits", false, 200 * time.Millisecond},
+		{"stop at once", false, 0},
+		{"after the client check and a request read under a deadline, stop while the read waits", true, 200 * time.Millisecond},
+		{"after the client check and a request read under a deadline, stop at once", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			me := currentSID(t)
+			name := testPipeName(t)
+			l := listen(t, name, me)
+			accepted := make(chan *os.File, 1)
+			go func() {
+				conn, err := l.Accept()
+				if err != nil {
+					t.Error(err)
+				}
+				accepted <- conn
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			client, err := dialPipe(ctx, name, me)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			server := <-accepted
+			if server == nil {
+				t.FailNow()
+			}
+			defer server.Close()
+
+			var b [1]byte
+			if tc.firstRequest {
+				// As Server.handle does: the client's identity, then its request.
+				if sid, err := pipeClientSID(server); err != nil || !sid.Equals(me) {
+					t.Fatalf("pipeClientSID = %v, %v; want %v", sid, err, me)
+				}
+				if _, err := client.Write([]byte{1}); err != nil {
+					t.Fatal(err)
+				}
+				if err := readWithin(server, time.Second, func() error { _, err := io.ReadFull(server, b[:]); return err }); err != nil {
+					t.Fatal(err)
+				}
+				if err := netdeadline.Set(server, server.SetDeadline, time.Time{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := &monitorConn{conn: server}
+			watchCtx, watchCancel := context.WithCancel(context.Background())
+			defer watchCancel()
+			stop := c.readDuringWatch(watchCancel)
+			time.Sleep(tc.pendingBefore)
+			stopped := make(chan error, 1)
+			go func() { stopped <- stop() }()
+			select {
+			case err := <-stopped:
+				if err != nil {
+					t.Fatalf("stop = %v, want nil (the read only interrupted)", err)
+				}
+			case <-time.After(3 * time.Second):
+				_ = server.Close() // ends the read so the goroutine returns
+				t.Fatal("stop did not return within 3 s: the read deadline did not interrupt the pipe read")
+			}
+			if watchCtx.Err() != nil {
+				t.Fatal("an interrupted read cancelled the watch")
+			}
+			if _, err := client.Write([]byte{7}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadFull(server, b[:]); err != nil || b[0] != 7 {
+				t.Fatalf("read after the watch = %v, %v", b, err)
+			}
+		})
+	}
+}
+
+// The agent's watch, over an accepted pipe as the device service makes it, is
+// answered: at once for a version that differs, empty after the watch timeout
+// for the current one.
+func TestWatchIsAnsweredOverAPipe(t *testing.T) {
+	me := currentSID(t)
+	name := testPipeName(t)
+	l := listen(t, name, me)
+	accepted := make(chan *os.File, 1)
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			t.Error(err)
+		}
+		accepted <- conn
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := dialPipe(ctx, name, me)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := <-accepted
+	if server == nil {
+		t.FailNow()
+	}
+
+	h, keys := newStoreHolder(t)
+	h.watchWait = 300 * time.Millisecond
+	ref := anyKey(keys).Ref
+	svc := &monitorService{keys: h, store: h, clock: newFakeClock(), log: t.Logf}
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		defer server.Close()
+		svc.serve(context.Background(), server)
+	}()
+	m := newMonitor(client)
+	defer func() {
+		_ = m.Close()
+		<-served
+	}()
+
+	watch := func(what string, version []byte) []WatchedMaterial {
+		t.Helper()
+		type result struct {
+			got []WatchedMaterial
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			got, err := m.Watch([]WatchedDevice{{Device: ref.String(), Version: version}})
+			done <- result{got, err}
+		}()
+		select {
+		case r := <-done:
+			if r.err != nil {
+				t.Fatalf("%s: Watch = %v", what, r.err)
+			}
+			return r.got
+		case <-time.After(5 * time.Second):
+			_ = client.Close()
+			t.Fatalf("%s: no answer within 5 s (the watch waits %v)", what, h.watchWait)
+			return nil
+		}
+	}
+	if got := watch("a stale version", make([]byte, 32)); len(got) != 1 {
+		t.Fatalf("a stale version: %d changes, want 1", len(got))
+	}
+	if got := watch("the current version", currentVersion(t, h, ref)); len(got) != 0 {
+		t.Fatalf("the current version: %d changes, want an empty answer", len(got))
 	}
 }

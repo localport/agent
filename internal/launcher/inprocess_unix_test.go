@@ -3,7 +3,9 @@
 package launcher
 
 import (
+	"errors"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -65,5 +67,15 @@ func TestServeStartsAdmitsThroughTheInProcessMonitor(t *testing.T) {
 	}
 	if code := refused(admitted(s, terminalRequest("root"))); code != CodeLoginNotEnabled {
 		t.Fatalf("a start for another login = %s, want %s", code, CodeLoginNotEnabled)
+	}
+}
+
+// A connection the in-process service cannot make (a descriptor limit) is
+// ErrUnavailable, as a dial or a broker request reports it.
+func TestServeStartsConnectFailureIsUnavailable(t *testing.T) {
+	c, s := ownUIDStarts(t, config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal}, Logins: []string{"pi"}})
+	s.newPair = func() (*os.File, *os.File, error) { return nil, nil, syscall.EMFILE }
+	if _, err := c.Probe(ctx(t)); !errors.Is(err, ErrUnavailable) || !errors.Is(err, syscall.EMFILE) {
+		t.Fatalf("Probe over a failed connect = %v, want ErrUnavailable wrapping EMFILE", err)
 	}
 }

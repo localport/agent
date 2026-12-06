@@ -142,6 +142,62 @@ func TestWatchOverThePipeEndsOnTheAgentsClose(t *testing.T) {
 	}
 }
 
+// Over the launcher's pipe, from Client.OpenMonitor to Server.Serve, a watch
+// is answered: at once for a version that differs, empty after the watch
+// timeout for the current one.
+func TestWatchOverThePipeIsAnswered(t *testing.T) {
+	h, keys := newStoreHolder(t)
+	h.watchWait = 300 * time.Millisecond
+	ref := anyKey(keys).Ref
+	me := currentSID(t)
+	name := testPipeName(t)
+	l := listen(t, name, me)
+	s := &Server{AgentSID: me, Holder: h, Log: t.Logf}
+	sctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(sctx, l) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	}()
+	m, err := openMonitorPipe(t, name, me)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	watch := func(what string, version []byte) int {
+		t.Helper()
+		type result struct {
+			n   int
+			err error
+		}
+		answered := make(chan result, 1)
+		go func() {
+			got, err := m.Watch([]WatchedDevice{{Device: ref.String(), Version: version}})
+			answered <- result{len(got), err}
+		}()
+		select {
+		case r := <-answered:
+			if r.err != nil {
+				t.Fatalf("%s: Watch = %v", what, r.err)
+			}
+			return r.n
+		case <-time.After(5 * time.Second):
+			_ = m.Close()
+			t.Fatalf("%s: no answer within 5 s (the watch waits %v)", what, h.watchWait)
+			return 0
+		}
+	}
+	if n := watch("a stale version", make([]byte, 32)); n != 1 {
+		t.Fatalf("a stale version: %d changes, want 1", n)
+	}
+	if n := watch("the current version", currentVersion(t, h, ref)); n != 0 {
+		t.Fatalf("the current version: %d changes, want an empty answer", n)
+	}
+}
+
 // A pipe client whose SID is not the device service's gets no monitor.
 func TestMonitorServesOnlyTheDeviceService(t *testing.T) {
 	other, err := windows.CreateWellKnownSid(windows.WinLocalServiceSid)

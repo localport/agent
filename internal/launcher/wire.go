@@ -140,6 +140,11 @@ const (
 	// configuration where libpam does not load, so no session skips the
 	// host's PAM policy; the launcher logs AG191.
 	CodePAMUnavailable = "pam_unavailable"
+	// CodePAMConfigUnreadable refuses every session on a host where the
+	// launcher cannot tell whether a PAM configuration exists (a path it
+	// checks cannot be read), so no session skips a policy it could not see;
+	// the launcher logs AG195.
+	CodePAMConfigUnreadable = "pam_config_unreadable"
 )
 
 // contextNameLen is the length of an admission's name (AdmitRequest): 16
@@ -171,9 +176,10 @@ func validFullDiskAccess(s string) bool {
 }
 
 // sessionKind reports whether kind is one of the session kinds whose start
-// reads Full Disk Access on macOS: terminal, exec and sftp.
+// reads Full Disk Access on macOS: terminal, exec, sftp and forward (its
+// server refuses unix socket paths in protected folders without a grant).
 func sessionKind(kind string) bool {
-	return kind == KindTerminal || kind == KindExec || kind == KindSFTP
+	return kind == KindTerminal || kind == KindExec || kind == KindSFTP || kind == KindForward
 }
 
 // Request is the one message an agent sends per connection.

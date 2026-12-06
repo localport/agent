@@ -37,10 +37,14 @@ const (
 	// StateExpired: the certificate expired and its renewal was refused for
 	// good (AG188); only a new enrolment serves the device again.
 	StateExpired = "expired"
+	// StateRemoving: the run stopped serving the device (identity remove
+	// marked it, or it left the local config); the row stays until its
+	// sessions end and its state directory is deleted.
+	StateRemoving = "removing"
 )
 
 var validStates = []string{StateRunning, StateConnecting, StatePaused, StateDisconnected,
-	StateWaiting, StateDraining, StateParked, StateRemoved, StateExpired}
+	StateWaiting, StateDraining, StateParked, StateRemoved, StateExpired, StateRemoving}
 
 // Device is one device's row. Code is the refusal behind waiting,
 // disconnected, parked, removed and expired; NextRetry is set while waiting or
@@ -129,12 +133,21 @@ func NewBoard(pid int) *Board {
 
 // Set replaces the row of d.Identity. A row whose state and code are unchanged
 // keeps its Since. A code not in the refusal code shape is dropped.
-func (b *Board) Set(d Device) {
+func (b *Board) Set(d Device) { b.set(d, false) }
+
+// SetLive is Set for a state a device's tunnel reports. It leaves a
+// StateRemoving row alone: the tunnel keeps reporting until its sessions end.
+func (b *Board) SetLive(d Device) { b.set(d, true) }
+
+func (b *Board) set(d Device, live bool) {
 	if !validCode(d.Code) {
 		d.Code = ""
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if prev, ok := b.devices[d.Identity]; ok && live && prev.State == StateRemoving {
+		return
+	}
 	if prev, ok := b.devices[d.Identity]; ok && prev.State == d.State && prev.Code == d.Code {
 		d.Since = prev.Since
 		if equalTimes(prev.NextRetry, d.NextRetry) {

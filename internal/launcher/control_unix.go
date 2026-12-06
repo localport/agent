@@ -192,7 +192,7 @@ func (c *ControlSocket) ServeStarting(logf func(format string, args ...any)) (st
 		defer close(done)
 		l.Serve(ctx, ControlRequests{
 			Status:  func() bool { return false },
-			Reload:  func() ReloadAnswer { return ReloadStarting },
+			Reload:  func(context.Context) ReloadAnswer { return ReloadStarting },
 			Upgrade: func(FileID) UpgradeAnswer { return UpgradeStarting },
 		}, logf)
 	}()
@@ -204,34 +204,17 @@ func (c *ControlSocket) ServeStarting(logf func(format string, args ...any)) (st
 
 // Serve answers control requests until ctx ends or the listener is closed,
 // calling the handler in reqs for each one (answerControl). Only the owner
-// (root) is served; any other peer is closed without a byte. Requests are
-// served one at a time, each bounded by controlTimeout.
+// (root) is served; any other peer is closed without a byte. Up to
+// controlConcurrency requests are served at once, each bounded by
+// controlTimeout, a reload by ControlReloadWait or the end of ctx. It returns
+// once every request ended.
 func (l *ControlListener) Serve(ctx context.Context, reqs ControlRequests, logf func(format string, args ...any)) {
 	stop := context.AfterFunc(ctx, func() { _ = l.ln.Close() })
 	defer stop()
-	var delay time.Duration
-	for {
-		conn, err := l.ln.AcceptUnix()
-		if errors.Is(err, net.ErrClosed) {
-			return
-		}
-		if err != nil {
-			// EMFILE and the like are retried with a backoff, as ServeStatus does.
-			delay = min(max(2*delay, 5*time.Millisecond), time.Second)
-			logf("control endpoint: accept: %v; retrying in %v", err, delay)
-			select {
-			case <-time.After(delay):
-			case <-ctx.Done():
-				return
-			}
-			continue
-		}
-		delay = 0
-		l.serveConn(conn, reqs, logf)
-	}
+	serveControlConns(ctx, l.ln.AcceptUnix, func(conn *net.UnixConn) { l.serveConn(ctx, conn, reqs, logf) }, logf)
 }
 
-func (l *ControlListener) serveConn(conn *net.UnixConn, reqs ControlRequests, logf func(format string, args ...any)) {
+func (l *ControlListener) serveConn(ctx context.Context, conn *net.UnixConn, reqs ControlRequests, logf func(format string, args ...any)) {
 	defer conn.Close()
 	uid, pid, err := controlPeerCred(conn)
 	if err != nil {
@@ -247,7 +230,7 @@ func (l *ControlListener) serveConn(conn *net.UnixConn, reqs ControlRequests, lo
 		logf("control endpoint: refused uid %d (pid %d): not root", uid, pid)
 		return
 	}
-	if err := answerControl(conn, reqs); err != nil {
+	if err := answerControl(ctx, conn, reqs); err != nil {
 		logf("control endpoint: %v", err)
 	}
 }

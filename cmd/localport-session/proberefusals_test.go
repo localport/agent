@@ -85,3 +85,18 @@ func TestPAMUnavailableRefusesEverySession(t *testing.T) {
 		t.Fatalf("probe refusals %v, want %v", got, want)
 	}
 }
+
+// An unreadable PAM configuration (AG195) refuses every session
+// pam_config_unreadable, in the check and the probe.
+func TestPAMConfigUnreadableRefusesEverySession(t *testing.T) {
+	unreadable := errcode.New(errcode.PAMConfigUnreadable).With(errors.New("permission denied"), "look up /etc/pam.d")
+	check := pamServiceCheck(true, false, unreadable)
+	if code := launcher.CodeOf(check(launcher.PAMService)); code != launcher.CodePAMConfigUnreadable {
+		t.Fatalf("session check refusal %q, want %s", code, launcher.CodePAMConfigUnreadable)
+	}
+	got := probeRefusals("linux", true, unreadable, func(string) error { return nil }, func(context.Context) error { return nil })
+	want := []launcher.ProbeRefusal{{Code: launcher.CodePAMConfigUnreadable, Scope: launcher.RefusalScopeAll, Detail: unreadable.Error()}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("probe refusals %v, want %v", got, want)
+	}
+}

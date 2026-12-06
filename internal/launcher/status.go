@@ -55,9 +55,6 @@ var ErrStatusFrame = errcode.New(errcode.StatusFrame)
 // launcher holding the endpoint is of another release, as during an upgrade.
 var ErrStatusVersion = errors.New("the session launcher is of another version")
 
-// errStatusReply is a reply this version cannot read.
-var errStatusReply = errors.New("malformed status reply")
-
 // StatusFacts is what the launcher last found about itself: its Probe and
 // when it took it. A zero CheckedAt means its first probe has not finished.
 type StatusFacts struct {
@@ -97,18 +94,18 @@ func decodeStatusReply(raw []byte) (StatusReply, error) {
 		return StatusReply{}, nil
 	}
 	if len(raw) < 2 {
-		return StatusReply{}, fmt.Errorf("%w: %d bytes", errStatusReply, len(raw))
+		return StatusReply{}, ErrStatusFrame.With(nil, fmt.Sprintf("status reply of %d bytes", len(raw)))
 	}
 	if v := binary.BigEndian.Uint16(raw); v != StatusReplyVersion {
 		return StatusReply{}, fmt.Errorf("%w: reply version %d, this agent reads %d", ErrStatusVersion, v, StatusReplyVersion)
 	}
 	if len(raw) < statusReplyHeader {
-		return StatusReply{}, fmt.Errorf("%w: %d bytes", errStatusReply, len(raw))
+		return StatusReply{}, ErrStatusFrame.With(nil, fmt.Sprintf("status reply of %d bytes", len(raw)))
 	}
 	n := int(binary.BigEndian.Uint16(raw[2:]))
 	rest := raw[statusReplyHeader:]
 	if n > maxStatusFacts || n > len(rest) || len(rest)-n > MaxStatusFrame {
-		return StatusReply{}, fmt.Errorf("%w: facts of %d bytes in %d", errStatusReply, n, len(rest))
+		return StatusReply{}, ErrStatusFrame.With(nil, fmt.Sprintf("status reply facts of %d bytes in %d", n, len(rest)))
 	}
 	var reply StatusReply
 	if n > 0 {
@@ -116,7 +113,7 @@ func decodeStatusReply(raw []byte) (StatusReply, error) {
 		dec.DisallowUnknownFields()
 		var facts StatusFacts
 		if err := dec.Decode(&facts); err != nil {
-			return StatusReply{}, fmt.Errorf("%w: facts: %v", errStatusReply, err)
+			return StatusReply{}, ErrStatusFrame.With(err, "status reply facts")
 		}
 		reply.Facts = &facts
 	}

@@ -1,34 +1,39 @@
 package launcher
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 // The control endpoint of a foreground run. A privileged run that is not the
 // device service (`localport run`, `localport up --foreground`) serves it, so
-// `up`, `down` and `set` can make that run reload its config as the service
-// manager's reload makes the service do. Only root (Unix) or SYSTEM and
-// elevated Administrators (Windows) may connect. The exchange is one request,
-// controlStatus (whether a run serves, which changes nothing; `up` asks it
-// before it spends a join token), controlReload or an upgrade request (`service upgrade` asks the run to stop
-// and re-execute the installed binary; controlUpgradePrefix followed by the
-// installed file's FileID as "<dev>:<ino>\n"), answered by controlOK once the
-// request is queued, or by controlStarting while the run holds run.lock but
-// has not yet read the config (it reads the change with it, and a run still
-// starting already runs the binary it started from), or by controlOther when
-// an upgrade names a file the run does not run from (it keeps running), or by
-// controlRefused when the run cannot read the client's peer credentials
-// (Unix). The holder of run.lock opens the
-// endpoint right after taking the lock and keeps it until it releases the
-// lock. On Unix root takes run.lock, opens the listening socket, answers
-// controlStarting itself while it enrols, then passes the socket and the lock
-// to the agent-account child that serves the devices (socket activation); a
-// client that connects during the hand-off waits until the child accepts.
+// `up`, `down` and `set` can make it reload its config as a service manager
+// reload does. Only root (Unix) or SYSTEM and elevated Administrators
+// (Windows) may connect.
+//
+// An exchange is one request line and one answer line. Requests:
+// controlStatus (whether a run serves; `up` asks before it spends a join
+// token), controlReload, and an upgrade, controlUpgradePrefix and the
+// installed file's FileID as "<dev>:<ino>\n" (`service upgrade` asks the run
+// to stop and re-execute that file). Answers: controlOK once the request is
+// queued; controlStarting while the run holds run.lock but has not read the
+// config, which then includes the change (and a starting run already runs the
+// binary it started from); controlOther for an upgrade naming a file the run
+// does not run from; controlRefused when the run cannot read the client's
+// peer credentials (Unix).
+//
+// The run.lock holder serves the endpoint from right after taking the lock
+// until it releases the lock. On Unix root takes run.lock, opens the socket and
+// answers controlStarting while it enrols, then passes socket and lock to the
+// agent-account child. A client that connects during the hand-off waits for
+// the child to accept.
 const (
 	controlStatus        = "status\n"
 	controlReload        = "reload\n"
@@ -50,6 +55,9 @@ const (
 	ControlReloadWait = 30 * time.Second
 	// controlReloadAnswerWait is the client's wait for a reload's answer.
 	controlReloadAnswerWait = ControlReloadWait + controlTimeout + 3*time.Second
+	// controlConcurrency bounds the exchanges a run answers at once, so a
+	// pending reload never delays a status request.
+	controlConcurrency = 4
 )
 
 // ReloadAnswer is a run's answer to a reload request.
@@ -156,22 +164,61 @@ type deadlineConn interface {
 	SetDeadline(time.Time) error
 }
 
-// ControlRequests are a run's handlers of the control requests. Status
-// reports whether the run has read the config, with no other effect. Reload
-// applies the config change and answers once it is applied, within
-// ControlReloadWait (ReloadAnswer). Upgrade decides an upgrade request naming
-// the installed file. A nil handler refuses its request.
+// ControlRequests are a run's control request handlers, called concurrently;
+// a nil one refuses its request. Status reports whether the run has read the
+// config, with no other effect. Reload applies the config change and answers
+// once it is applied, within ControlReloadWait; it returns ReloadNotApplied
+// once ctx, Serve's context, ends. Upgrade decides an upgrade request naming
+// the installed file.
 type ControlRequests struct {
 	Status  func() bool
-	Reload  func() ReloadAnswer
+	Reload  func(ctx context.Context) ReloadAnswer
 	Upgrade func(installed FileID) UpgradeAnswer
 }
 
-// answerControl reads one request from an authorized client and calls its
-// handler in reqs; it answers controlOK, controlStarting or controlOther. An
-// unknown or malformed request, or one without a handler, is refused by
-// closing without an answer.
-func answerControl(conn deadlineConn, reqs ControlRequests) error {
+// serveControlConns accepts connections until accept returns net.ErrClosed or
+// ctx ends, and serves each on its own goroutine, at most controlConcurrency
+// at once: a further client waits for its accept. Other accept errors (EMFILE
+// and the like) are retried with a backoff. It returns once every connection's
+// goroutine ended; serve closes its connection.
+func serveControlConns[C any](ctx context.Context, accept func() (C, error), serve func(C), logf func(format string, args ...any)) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	slots := make(chan struct{}, controlConcurrency)
+	var delay time.Duration
+	for {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		conn, err := accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if err != nil {
+			<-slots
+			delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+			logf("control endpoint: accept: %v; retrying in %v", err, delay)
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				return
+			}
+			continue
+		}
+		delay = 0
+		wg.Go(func() {
+			defer func() { <-slots }()
+			serve(conn)
+		})
+	}
+}
+
+// answerControl reads one request from an authorized client, calls its handler
+// in reqs with ctx and writes the answer. An unknown or malformed request, or
+// one without a handler, is refused by closing without an answer.
+func answerControl(ctx context.Context, conn deadlineConn, reqs ControlRequests) error {
 	if err := conn.SetDeadline(time.Now().Add(controlTimeout)); err != nil {
 		return err
 	}
@@ -199,7 +246,7 @@ func answerControl(conn deadlineConn, reqs ControlRequests) error {
 		if err := conn.SetDeadline(time.Now().Add(ControlReloadWait + controlTimeout)); err != nil {
 			return err
 		}
-		switch reqs.Reload() {
+		switch reqs.Reload(ctx) {
 		case ReloadApplied:
 			answer = controlOK
 		case ReloadNotApplied:

@@ -32,7 +32,7 @@ import (
 var version = "dev"
 
 func main() {
-	logger := log.New(os.Stderr, "", 0)
+	logger := newLogger()
 	// The file server runs as the login: the helper passes the event pipe's
 	// inherited handle as the last argument.
 	if len(os.Args) == 6 && os.Args[1] == sessionhelper.FilesServerMode {
@@ -85,6 +85,15 @@ func main() {
 		logger.Printf("localport-session: unknown mode %q", os.Args[1])
 		os.Exit(2)
 	}
+}
+
+// newLogger returns the log package's standard logger without a prefix or
+// timestamps. It writes wherever log.SetOutput last pointed, so under the
+// service manager its lines reach the Event Log; a logger bound to os.Stderr
+// here would keep the handle the service manager discards.
+func newLogger() *log.Logger {
+	log.SetFlags(0)
+	return log.Default()
 }
 
 // stdio is the file server's connection: standard input and output.

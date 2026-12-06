@@ -143,7 +143,8 @@ func authorize(load func() (*config.LocalConfig, error), sessionAccount string, 
 	if err != nil {
 		return HelperRequest{}, fmt.Errorf("%w: %w", Refusal(CodeConfigUnreadable), err)
 	}
-	i := slices.IndexFunc(cfg.Devices, func(d config.LocalDevice) bool { return d.Identity.String() == req.Device })
+	// A device being removed is served no session, as one gone from the config.
+	i := slices.IndexFunc(cfg.Devices, func(d config.LocalDevice) bool { return d.Identity.String() == req.Device && !d.Removing })
 	if i < 0 {
 		return HelperRequest{}, Refusal(CodeDeviceUnknown)
 	}

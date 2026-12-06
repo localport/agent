@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/security"
 )
 
@@ -313,11 +314,12 @@ func TestDecodeStatusReply(t *testing.T) {
 	if _, err := decodeStatusReply(other); !errors.Is(err, ErrStatusVersion) {
 		t.Fatalf("another version = %v, want ErrStatusVersion", err)
 	}
-	if _, err := decodeStatusReply(raw[:3]); err == nil {
-		t.Fatal("a truncated header was accepted")
-	}
-	if _, err := decodeStatusReply(raw[:statusReplyHeader+2]); err == nil {
-		t.Fatal("truncated facts were accepted")
+	// Every unreadable reply carries AG190 for the status output.
+	for name, bad := range map[string][]byte{"truncated header": raw[:3], "truncated facts": raw[:statusReplyHeader+2], "one byte": raw[:1]} {
+		_, err := decodeStatusReply(bad)
+		if c, ok := errors.AsType[*errcode.Error](err); !ok || c.Code != errcode.StatusFrame {
+			t.Fatalf("%s = %v, want AG190", name, err)
+		}
 	}
 	if reply, err := decodeStatusReply(nil); err != nil || reply.Facts != nil || reply.Document != nil {
 		t.Fatalf("empty reply = %+v, %v; want nothing", reply, err)

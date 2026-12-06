@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net"
 	"os"
 	"time"
 
@@ -49,33 +48,18 @@ func ListenControl() (*ControlListener, error) {
 
 // Serve answers control requests until ctx ends or the listener is closed,
 // calling the handler in reqs for each one (answerControl). The pipe's DACL
-// admits only SYSTEM and elevated Administrators. Requests are served one at
-// a time, each bounded by controlTimeout.
+// admits only SYSTEM and elevated Administrators. Up to controlConcurrency
+// requests are served at once, each bounded by controlTimeout, a reload by
+// ControlReloadWait or the end of ctx. It returns once every request ended.
 func (l *ControlListener) Serve(ctx context.Context, reqs ControlRequests, logf func(format string, args ...any)) {
 	stop := context.AfterFunc(ctx, func() { _ = l.pl.Close() })
 	defer stop()
-	var delay time.Duration
-	for {
-		conn, err := l.pl.Accept()
-		if errors.Is(err, net.ErrClosed) {
-			return
-		}
-		if err != nil {
-			delay = min(max(2*delay, 5*time.Millisecond), time.Second)
-			logf("control endpoint: accept: %v; retrying in %v", err, delay)
-			select {
-			case <-time.After(delay):
-			case <-ctx.Done():
-				return
-			}
-			continue
-		}
-		delay = 0
-		if err := answerControl(conn, reqs); err != nil {
+	serveControlConns(ctx, l.pl.Accept, func(conn *os.File) {
+		defer conn.Close()
+		if err := answerControl(ctx, conn, reqs); err != nil {
 			logf("control endpoint: %v", err)
 		}
-		_ = conn.Close()
-	}
+	}, logf)
 }
 
 // Close stops Serve and releases the pipe.

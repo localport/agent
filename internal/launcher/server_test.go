@@ -281,7 +281,8 @@ func fakeTicks(s *Server, ticks chan time.Time) *revocation {
 // The launcher re-reads Full Disk Access while granted sessions run: granted
 // and unknown readings end nothing, a denied reading ends every granted
 // session with full_disk_access_revoked, and the watcher stops once they are
-// gone. Each response carries the reading taken for its request.
+// gone. Each response carries the reading taken for its request. A forward
+// session is never enrolled: a denied reading does not end it.
 func TestRevocationEndsGrantedSessions(t *testing.T) {
 	var reading atomic.Value
 	reading.Store(FullDiskAccessGranted)
@@ -290,7 +291,7 @@ func TestRevocationEndsGrantedSessions(t *testing.T) {
 	ticks := make(chan time.Time)
 	var r *revocation
 	var ends atomic.Int32
-	c, srv := serve(t, uint32(os.Getuid()), testConfig(t, config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal, config.CapabilityFiles}, Logins: []string{"granted"}}),
+	c, srv := serve(t, uint32(os.Getuid()), testConfig(t, config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal, config.CapabilityFiles, config.CapabilityForwarding}, Logins: []string{"granted"}}),
 		func(s *Server) {
 			s.FullDiskAccess = func() string {
 				v := reading.Load().(string)
@@ -312,6 +313,10 @@ func TestRevocationEndsGrantedSessions(t *testing.T) {
 			t.Fatalf("%s started with reading %q", req.Kind, sess.FullDiskAccess)
 		}
 		channels = append(channels, ch)
+	}
+	forward, forwardCh := startOn(t, c, admitted(srv, Request{Kind: KindForward, Device: testDevice, Login: "granted"}))
+	if forward.FullDiskAccess != FullDiskAccessGranted {
+		t.Fatalf("forward started with reading %q", forward.FullDiskAccess)
 	}
 	watching.Store(true)
 	// A tick is handled once the next one is taken: the ticks are unbuffered.
@@ -344,6 +349,10 @@ func TestRevocationEndsGrantedSessions(t *testing.T) {
 		if f, err := fr.ReadFrame(); !errors.Is(err, io.EOF) {
 			t.Fatalf("session %d: frame %+v, %v after the end; want the channel's EOF", i, f, err)
 		}
+	}
+	_ = forwardCh.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	if f, err := NewFrameReader(forwardCh).ReadFrame(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("forward session after the denied reading: frame %+v, %v; want no frame", f, err)
 	}
 	stopped := make(chan struct{})
 	go func() { r.watchers.Wait(); close(stopped) }()
@@ -422,6 +431,19 @@ func TestSessionAccountDeviceRefusedWithoutASessionAccount(t *testing.T) {
 		if _, err := s.authorize(terminalRequest(login), ""); CodeOf(err) != CodeLoginNotEnabled {
 			t.Errorf("authorize(%q) = %v, want %s", login, err, CodeLoginNotEnabled)
 		}
+	}
+}
+
+// A device whose entry identity remove marked removing is served no session:
+// the helper refuses it as an unknown device, as one gone from the config.
+func TestDeviceBeingRemovedIsRefused(t *testing.T) {
+	device := config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal}, Logins: []string{"bob"}}
+	if _, err := (&Server{LoadConfig: testConfig(t, device)}).authorize(terminalRequest("bob"), ""); err != nil {
+		t.Fatalf("authorize before the mark = %v, want it allowed", err)
+	}
+	device.Removing = true
+	if _, err := (&Server{LoadConfig: testConfig(t, device)}).authorize(terminalRequest("bob"), ""); CodeOf(err) != CodeDeviceUnknown {
+		t.Fatalf("authorize of a device being removed = %v, want %s", err, CodeDeviceUnknown)
 	}
 }
 
@@ -615,6 +637,11 @@ func TestAuthorizeForwardRequests(t *testing.T) {
 		Enable: []config.Capability{config.CapabilityTerminal, config.CapabilityForwarding}, Logins: []string{"pi"}})}
 	if h, err := s.authorize(fwd, ""); err != nil || h.Kind != KindForward || h.Login != "pi" {
 		t.Fatalf("authorize = %+v, %v", h, err)
+	}
+	// The forward server refuses protected unix socket paths without a grant
+	// (macOS), so the helper gets the launcher's reading.
+	if h, err := s.authorize(fwd, FullDiskAccessDenied); err != nil || h.FullDiskAccess != FullDiskAccessDenied {
+		t.Fatalf("authorize with a reading = %+v, %v", h, err)
 	}
 	s = &Server{LoadConfig: testConfig(t, config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal}, Logins: []string{"pi"}})}
 	if _, err := s.authorize(fwd, ""); CodeOf(err) != CodeKindNotEnabled {
