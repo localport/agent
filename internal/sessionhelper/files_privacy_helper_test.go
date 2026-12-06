@@ -29,16 +29,22 @@ func TestFilesServerArgsFollowFullDiskAccess(t *testing.T) {
 		{launcher.FullDiskAccessDenied, "/srv/data", "/srv/data", home, true},
 	}
 	for _, c := range cases {
-		args, err := filesServerArgs(access, c.root, home, c.fda)
+		args, env, err := filesServerArgs(access, c.root, home, c.fda)
 		if err != nil {
 			t.Fatalf("fda %q root %q: %v", c.fda, c.root, err)
 		}
-		want := []string{"localport-session", FilesServerMode, access.Arg(), c.wantRoot, c.wantHome, privacyArg(c.wantPrivacy)}
+		// The root and home are in the environment only: the command line is
+		// readable by every local account.
+		want := []string{"localport-session", FilesServerMode, access.Arg(), privacyArg(c.wantPrivacy)}
 		if !slices.Equal(args, want) {
 			t.Errorf("fda %q root %q: args %q, want %q", c.fda, c.root, args, want)
 		}
-		if on, ok := ParsePrivacyArg(args[5]); !ok || on != c.wantPrivacy {
-			t.Errorf("fda %q: ParsePrivacyArg(%q) = %v, %v; want %v", c.fda, args[5], on, ok, c.wantPrivacy)
+		wantEnv := []string{FilesRootEnvVar + "=" + c.wantRoot, FilesHomeEnvVar + "=" + c.wantHome}
+		if !slices.Equal(env, wantEnv) {
+			t.Errorf("fda %q root %q: env %q, want %q", c.fda, c.root, env, wantEnv)
+		}
+		if on, ok := ParsePrivacyArg(args[3]); !ok || on != c.wantPrivacy {
+			t.Errorf("fda %q: ParsePrivacyArg(%q) = %v, %v; want %v", c.fda, args[3], on, ok, c.wantPrivacy)
 		}
 	}
 	if _, ok := ParsePrivacyArg("yes"); ok {
@@ -53,14 +59,14 @@ func TestFilesSessionHomeInsideProtected(t *testing.T) {
 	privacyTop = top
 	t.Cleanup(func() { privacyTop = "/" })
 	home := filepath.Join(top, "Volumes/ext/u")
-	_, v, err := filesSession(FilesAccess{}, top, home, launcher.FullDiskAccessDenied)
+	_, _, v, err := filesSession(FilesAccess{}, top, home, launcher.FullDiskAccessDenied)
 	if err != nil || v.Home != "" {
 		t.Errorf("root %s: view %+v, err %v; want no home", top, v, err)
 	}
-	if _, _, err := filesSession(FilesAccess{}, "", home, launcher.FullDiskAccessDenied); !errors.Is(err, errProtectedRoot) {
+	if _, _, _, err := filesSession(FilesAccess{}, "", home, launcher.FullDiskAccessDenied); !errors.Is(err, errProtectedRoot) {
 		t.Errorf("no root: %v, want errProtectedRoot", err)
 	}
-	if _, _, err := filesSession(FilesAccess{}, top, "home", launcher.FullDiskAccessDenied); !errors.Is(err, errHomeNotAbsolute) {
+	if _, _, _, err := filesSession(FilesAccess{}, top, "home", launcher.FullDiskAccessDenied); !errors.Is(err, errHomeNotAbsolute) {
 		t.Errorf("relative home: %v, want errHomeNotAbsolute", err)
 	}
 }
@@ -70,13 +76,13 @@ func TestFilesSessionHomeInsideProtected(t *testing.T) {
 func TestFilesSessionRefusesAProtectedRoot(t *testing.T) {
 	home := privacyHome(t)
 	protected := filepath.Join(home, "Desktop", "proj")
-	if _, _, err := filesSession(FilesAccess{}, protected, home, launcher.FullDiskAccessDenied); !errors.Is(err, errProtectedRoot) {
+	if _, _, _, err := filesSession(FilesAccess{}, protected, home, launcher.FullDiskAccessDenied); !errors.Is(err, errProtectedRoot) {
 		t.Fatalf("denied, root in Desktop: err %v, want errProtectedRoot", err)
 	}
-	if _, v, err := filesSession(FilesAccess{}, filepath.Join(home, "Code"), home, launcher.FullDiskAccessDenied); err != nil || !v.Confined {
+	if _, _, v, err := filesSession(FilesAccess{}, filepath.Join(home, "Code"), home, launcher.FullDiskAccessDenied); err != nil || !v.Confined {
 		t.Fatalf("denied, root Code: view %+v, err %v; want confined", v, err)
 	}
-	if _, _, err := filesSession(FilesAccess{}, protected, home, launcher.FullDiskAccessGranted); err != nil {
+	if _, _, _, err := filesSession(FilesAccess{}, protected, home, launcher.FullDiskAccessGranted); err != nil {
 		t.Fatalf("granted, root in Desktop: %v", err)
 	}
 }

@@ -20,11 +20,11 @@ func filesPrivacy(fullDiskAccess string) bool {
 // root is inside or equal to a folder macOS gates.
 var errProtectedRoot = errors.New("files root is in a folder macOS protects")
 
-// filesSession returns the file server's command line and the client's view.
-// With the privacy guard, a root (else home) inside or equal to a protected
-// folder is refused with errProtectedRoot before any lookup; a home inside one
-// is left out of the view.
-func filesSession(access FilesAccess, root, home, fullDiskAccess string) ([]string, launcher.Started, error) {
+// filesSession returns the file server's command line, the environment
+// entries filesServerArgs names and the client's view. With the privacy guard
+// a root (else home) inside or equal to a protected folder is refused with
+// errProtectedRoot before any lookup, and a protected home stays out of the view.
+func filesSession(access FilesAccess, root, home, fullDiskAccess string) (args, env []string, view launcher.Started, err error) {
 	privacy := filesPrivacy(fullDiskAccess)
 	viewHome := home
 	if privacy {
@@ -32,41 +32,39 @@ func filesSession(access FilesAccess, root, home, fullDiskAccess string) ([]stri
 		if errors.Is(err, fs.ErrPermission) {
 			viewHome = ""
 		} else if err != nil {
-			return nil, launcher.Started{}, err
+			return nil, nil, launcher.Started{}, err
 		}
 		checked := root
 		if checked == "" {
 			checked = home
 		}
 		if _, err := guard.checkRoot(checked); errors.Is(err, fs.ErrPermission) {
-			return nil, launcher.Started{}, fmt.Errorf("%w: %w", errProtectedRoot, err)
+			return nil, nil, launcher.Started{}, fmt.Errorf("%w: %w", errProtectedRoot, err)
 		} else if err != nil {
-			return nil, launcher.Started{}, err
+			return nil, nil, launcher.Started{}, err
 		}
 	}
-	args, err := filesServerArgs(access, root, home, fullDiskAccess)
-	if err != nil {
-		return nil, launcher.Started{}, err
+	if args, env, err = filesServerArgs(access, root, home, fullDiskAccess); err != nil {
+		return nil, nil, launcher.Started{}, err
 	}
-	return args, filesView(root, viewHome, privacy), nil
+	return args, env, filesView(root, viewHome, privacy), nil
 }
 
-// filesServerArgs is the FilesServerMode command line. Without Full Disk
-// Access the session is confined to root, else home, with the guard on;
-// otherwise filesHome checks home.
-func filesServerArgs(access FilesAccess, root, home, fullDiskAccess string) ([]string, error) {
+// filesServerArgs is the FilesServerMode command line and the environment
+// entries (FilesRootEnvVar, FilesHomeEnvVar) the caller sets over the
+// login's (withEnv). Without Full Disk Access the session is confined to
+// root, else home, with the guard on; otherwise filesHome checks home.
+func filesServerArgs(access FilesAccess, root, home, fullDiskAccess string) (args, env []string, err error) {
 	privacy := filesPrivacy(fullDiskAccess)
 	if privacy {
 		if root == "" {
 			root = home
 		}
-	} else {
-		var err error
-		if home, err = filesHome(root, home); err != nil {
-			return nil, err
-		}
+	} else if home, err = filesHome(root, home); err != nil {
+		return nil, nil, err
 	}
-	return []string{"localport-session", FilesServerMode, access.Arg(), root, home, privacyArg(privacy)}, nil
+	return []string{"localport-session", FilesServerMode, access.Arg(), privacyArg(privacy)},
+		[]string{FilesRootEnvVar + "=" + root, FilesHomeEnvVar + "=" + home}, nil
 }
 
 // privacyArg is the FilesServerMode privacy argument ParsePrivacyArg reads.

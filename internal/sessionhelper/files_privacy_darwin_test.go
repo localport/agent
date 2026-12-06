@@ -24,7 +24,7 @@ func TestFilesSessionRefusesUsersHomeFolders(t *testing.T) {
 		filepath.Join(me, "Desktop", "x"),
 		filepath.Join("/System/Volumes/Data", me, "Desktop", "x"),
 	} {
-		if _, _, err := filesSession(FilesAccess{}, root, home, launcher.FullDiskAccessDenied); !errors.Is(err, errProtectedRoot) {
+		if _, _, _, err := filesSession(FilesAccess{}, root, home, launcher.FullDiskAccessDenied); !errors.Is(err, errProtectedRoot) {
 			t.Errorf("root %s: %v, want errProtectedRoot", root, err)
 		}
 	}

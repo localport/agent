@@ -61,18 +61,18 @@ func programInterpreter(root, name string) (string, error) {
 	return interpreter(f)
 }
 
-// HostPAM reports whether sessions on the host at root run with PAM: it has
-// a PAM configuration, and the first of the builds at paths its loader
-// loads also loads the host's libpam (as pickHostBuild picks that build).
-// Each failure is logged with its reason and counts as no PAM.
-func HostPAM(root string, paths []string, log func(string, ...any)) bool {
-	if !hostmode.HostHasPAM(root) {
-		return false
+// HostPAM reports whether sessions on the host at root run with PAM: the host
+// has a PAM configuration and the first build in paths that loads there, the
+// one pickHostBuild picks, also loads libpam. Builds that fail to load are
+// logged. An unreadable PAM configuration returns errcode.PAMConfigUnreadable.
+func HostPAM(root string, paths []string, log func(string, ...any)) (bool, error) {
+	if ok, err := hostmode.HostHasPAM(root); !ok || err != nil {
+		return false, err
 	}
 	loader, err := hostLoader(root)
 	if err != nil {
 		log("sessionhelper: %v", err)
-		return false
+		return false, nil
 	}
 	for _, p := range paths {
 		f, err := os.Open(p)
@@ -86,11 +86,11 @@ func HostPAM(root string, paths []string, log func(string, ...any)) bool {
 			if !pam {
 				log("sessionhelper: host build %s loads on this host without libpam", p)
 			}
-			return pam
+			return pam, nil
 		}
 		log("sessionhelper: host build %s does not load on this host: %v", p, err)
 	}
-	return false
+	return false, nil
 }
 
 // loadsOn reports whether the host's loader loads build and whether build then

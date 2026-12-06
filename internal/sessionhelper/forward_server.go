@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,16 +34,29 @@ func permitOpenVar(permitOpen []string) string {
 	return PermitOpenEnvVar + "=" + strings.Join(permitOpen, ",")
 }
 
-// forwardServerEnv is a copy of env with PermitOpenEnvVar set to permitOpen,
-// without any other entry of that name.
-func forwardServerEnv(env, permitOpen []string) []string {
-	out := make([]string, 0, len(env)+1)
+// FullDiskAccessEnvVar carries the launcher's Full Disk Access reading
+// (launcher.HelperRequest.FullDiskAccess) from the helper to a forward
+// server; on macOS any value but granted turns its privacy guard on.
+const FullDiskAccessEnvVar = "LOCALPORT_FULL_DISK_ACCESS"
+
+// forwardServerEnv is env with PermitOpenEnvVar set to permitOpen and
+// FullDiskAccessEnvVar to fullDiskAccess (withEnv).
+func forwardServerEnv(env, permitOpen []string, fullDiskAccess string) []string {
+	return withEnv(env, permitOpenVar(permitOpen), FullDiskAccessEnvVar+"="+fullDiskAccess)
+}
+
+// withEnv is a copy of env with the NAME=value entries of set appended and
+// every other entry of those names, compared without case, dropped: a
+// variable the login's environment or the client named cannot shadow them.
+func withEnv(env []string, set ...string) []string {
+	out := make([]string, 0, len(env)+len(set))
 	for _, kv := range env {
-		if name, _, _ := strings.Cut(kv, "="); !strings.EqualFold(name, PermitOpenEnvVar) {
+		name, _, _ := strings.Cut(kv, "=")
+		if !slices.ContainsFunc(set, func(s string) bool { n, _, _ := strings.Cut(s, "="); return strings.EqualFold(n, name) }) {
 			out = append(out, kv)
 		}
 	}
-	return append(out, permitOpenVar(permitOpen))
+	return append(out, set...)
 }
 
 // forwardServerPolicy is the policy the helper gave this forward server in
@@ -93,8 +107,11 @@ type forwardPeer interface {
 type forwardServer struct {
 	peer   forwardPeer
 	policy ports.PermitOpen
-	log    func(string, ...any)
-	ctx    context.Context
+	// guard, when set (macOS without Full Disk Access), refuses unix socket
+	// paths in the folders it protects.
+	guard *privacyGuard
+	log   func(string, ...any)
+	ctx   context.Context
 
 	mu          sync.Mutex
 	lastAgentID uint32
@@ -112,8 +129,14 @@ type forwardServer struct {
 // (removing its socket file) and every dial in progress is cancelled before
 // it returns. policy limits the destinations of tcp dials (permit_open).
 func ServeForwards(peer forwardPeer, policy ports.PermitOpen, log func(string, ...any)) error {
+	return serveForwards(peer, policy, nil, log)
+}
+
+// serveForwards is ServeForwards with guard, when set, refusing unix socket
+// paths in protected folders with permission_denied.
+func serveForwards(peer forwardPeer, policy ports.PermitOpen, guard *privacyGuard, log func(string, ...any)) error {
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &forwardServer{peer: peer, policy: policy, log: log, ctx: ctx, nextAccepted: 1, listeners: map[uint32]net.Listener{}}
+	s := &forwardServer{peer: peer, policy: policy, guard: guard, log: log, ctx: ctx, nextAccepted: 1, listeners: map[uint32]net.Listener{}}
 	var wg sync.WaitGroup
 	defer func() {
 		cancel()
@@ -182,6 +205,16 @@ func (s *forwardServer) handle(m launcher.FwdMsg, wg *sync.WaitGroup) error {
 	return fmt.Errorf("forward: message type %d from the agent", m.Type)
 }
 
+// protects reports whether the guard refuses path: it lies in a protected
+// folder, or the guard cannot resolve it.
+func (s *forwardServer) protects(path string) bool {
+	if s.guard == nil {
+		return false
+	}
+	_, err := s.guard.checkRoot(path)
+	return err != nil
+}
+
 func (s *forwardServer) refuse(id uint32, code byte) error {
 	return s.peer.send(launcher.FwdMsg{Type: launcher.FwdRefused, ID: id, Code: code}, nil)
 }
@@ -200,6 +233,11 @@ func (s *forwardServer) dial(m launcher.FwdMsg) {
 	}
 	if m.Network == launcher.FwdUnix && !unixForwardSupported {
 		_ = s.refuse(m.ID, launcher.FwdCodeUnsupported)
+		return
+	}
+	if m.Network == launcher.FwdUnix && s.protects(m.Path) {
+		s.log("forward: dial unix %q: in a folder macOS protects, without Full Disk Access", m.Path)
+		_ = s.refuse(m.ID, launcher.FwdCodePermissionDenied)
 		return
 	}
 	d := net.Dialer{Timeout: forwardDialTimeout}
@@ -224,6 +262,9 @@ func (s *forwardServer) listen(m launcher.FwdMsg, wg *sync.WaitGroup) error {
 	switch {
 	case m.Network == launcher.FwdUnix && !unixForwardSupported:
 		return s.refuse(m.ID, launcher.FwdCodeUnsupported)
+	case m.Network == launcher.FwdUnix && s.protects(m.Path):
+		s.log("forward: listen unix %q: in a folder macOS protects, without Full Disk Access", m.Path)
+		return s.refuse(m.ID, launcher.FwdCodePermissionDenied)
 	case m.Network == launcher.FwdUnix:
 		// The process umask (0177, set at start) makes the socket 0600.
 		ln, err = net.Listen("unix", m.Path)

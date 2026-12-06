@@ -136,11 +136,12 @@ func execHostBuild() error {
 	if err != nil {
 		return err
 	}
-	if !hostmode.HostHasPAM("/") {
+	hostPAM, err := hostmode.HostHasPAM("/")
+	if !hostPAM || err != nil {
 		for _, b := range builds {
 			_ = b.Close()
 		}
-		return nil
+		return err
 	}
 	loader, b, err := pickHostBuild("/", builds)
 	if err != nil {

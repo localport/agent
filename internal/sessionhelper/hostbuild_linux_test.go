@@ -322,8 +322,14 @@ func TestHostBuildSelection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := tc.root(t)
 			paths := []string{other, self.path}
-			pam := hostmode.HostHasPAM(root)
-			gotPAM := HostPAM(root, paths, t.Logf)
+			pam, err := hostmode.HostHasPAM(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotPAM, err := HostPAM(root, paths, t.Logf)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if wantPAM := pam && tc.want != "" && !tc.noLibPAM && pamAvailable(); gotPAM != wantPAM {
 				t.Errorf("HostPAM = %v, want %v", gotPAM, wantPAM)
 			}

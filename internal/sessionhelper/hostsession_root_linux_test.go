@@ -70,7 +70,9 @@ func testRootHostModeSession(t *testing.T, build string) {
 	if _, err := exec.LookPath("unshare"); err != nil {
 		testroot.Require(t, "needs util-linux unshare")
 	}
-	if !hostmode.HostHasPAM(hostmode.HostRoot) {
+	if hostPAM, err := hostmode.HostHasPAM(hostmode.HostRoot); err != nil {
+		t.Fatal(err)
+	} else if !hostPAM {
 		testroot.Require(t, "needs a PAM configuration on PID 1's root")
 	}
 	// The service the launcher would pass, from the host's chain.

@@ -77,7 +77,7 @@ func RunOwnUID(self []string, log func(string, ...any)) int {
 			return refuse(launcher.CodeSpawnFailed, err)
 		}
 		access := FilesAccess{Download: req.FilesDownload, Upload: req.FilesUpload}
-		args, v, err := filesSession(access, req.Root, a.Home, req.FullDiskAccess)
+		args, env, v, err := filesSession(access, req.Root, a.Home, req.FullDiskAccess)
 		if err != nil {
 			if errors.Is(err, errProtectedRoot) {
 				return refuse(launcher.CodeFullDiskAccessRequired, err)
@@ -86,6 +86,7 @@ func RunOwnUID(self []string, log func(string, ...any)) int {
 		}
 		// args[0] is localport-session's argv0; self replaces it.
 		plan.args = append(slices.Clone(self), args[1:]...)
+		plan.env = withEnv(plan.env, env...)
 		plan.events = true
 		reply.Confined, reply.Home, reply.WholeDisk = v.Confined, v.Home, v.WholeDisk
 	}

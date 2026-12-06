@@ -10,11 +10,11 @@ import (
 // of the name, and the server reads its policy only from it: no arguments,
 // and an absent variable refuses to serve.
 func TestForwardServerPolicyFromTheEnvironment(t *testing.T) {
-	env := forwardServerEnv([]string{"HOME=/home/pi", "LOCALPORT_PERMIT_OPEN=*:*"}, []string{"db.internal:5432", "*:443"})
-	if want := []string{"HOME=/home/pi", "LOCALPORT_PERMIT_OPEN=db.internal:5432,*:443"}; !slices.Equal(env, want) {
+	env := forwardServerEnv([]string{"HOME=/home/pi", "LOCALPORT_PERMIT_OPEN=*:*", "localport_full_disk_access=granted"}, []string{"db.internal:5432", "*:443"}, "denied")
+	if want := []string{"HOME=/home/pi", "LOCALPORT_PERMIT_OPEN=db.internal:5432,*:443", "LOCALPORT_FULL_DISK_ACCESS=denied"}; !slices.Equal(env, want) {
 		t.Fatalf("forwardServerEnv = %q, want %q", env, want)
 	}
-	if env := forwardServerEnv(nil, nil); !slices.Equal(env, []string{"LOCALPORT_PERMIT_OPEN="}) {
+	if env := forwardServerEnv(nil, nil, ""); !slices.Equal(env, []string{"LOCALPORT_PERMIT_OPEN=", "LOCALPORT_FULL_DISK_ACCESS="}) {
 		t.Fatalf("forwardServerEnv without entries = %q", env)
 	}
 

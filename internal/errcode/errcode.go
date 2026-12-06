@@ -239,6 +239,10 @@ const (
 	PAMUnavailable          Code = "AG191"
 	SessionGlibcFloor       Code = "AG192"
 	RootChainTooLong        Code = "AG193"
+	SessionRefused          Code = "AG194"
+	PAMConfigUnreadable     Code = "AG195"
+	DeviceRemovalPending    Code = "AG196"
+	DeviceEnrolledAgain     Code = "AG197"
 )
 
 // NewJoinCommand is the remedy for every lost or unusable device credential.
@@ -391,7 +395,11 @@ var registry = []Entry{
 	{ExpiredNotRenewed, "Certificate expired, renewal refused", "the device certificate expired and the control plane refused its renewal for good, so the device stopped and its renewal is not retried; " + NewJoinCommand + " and enrol the device again"},
 	{StatusUntrusted, "Status endpoint untrusted", "the device status endpoint is not the session launcher's (a link, not a socket or pipe, the wrong owner, open to others, or in a directory others may write), so its status is not read; another process may hold its path: stop that process, remove the path, and restart the device service with sudo localport service install (an elevated prompt on Windows)"},
 	{PAMUnavailable, "PAM unavailable", "the host has a PAM configuration but the session launcher cannot load libpam.so.0, so it refuses every session rather than run it without the host's PAM account and session policy; install or repair libpam (Debian, Ubuntu: libpam0g; Fedora, RHEL: pam; Alpine: linux-pam), then restart the device service"},
+	{PAMConfigUnreadable, "PAM configuration unreadable", "the session launcher cannot tell whether the host has a PAM configuration (/etc/pam.d, /usr/lib/pam.d or /etc/pam.conf exists but cannot be read, for example a directory on the path without search permission), so it refuses every session rather than skip the host's PAM policy; make those paths readable by root, then restart the device service"},
+	{DeviceRemovalPending, "Device removal pending", "the removal of this device has not finished"},
+	{DeviceEnrolledAgain, "Device enrolled again during removal", "the device was enrolled again while it was being removed"},
 	{RootChainTooLong, "Signing root chain too long", "the control plane's answer lists more team signing root rotations than the agent walks, which the control plane never sends; nothing from that answer is used; retry later, and contact support if it persists"},
+	{SessionRefused, "Session refused by the device", "the device's own settings refused the session"},
 	{SessionGlibcFloor, "glibc too old for the session launcher", "this 32-bit ARM host's glibc is older than the 2.36 the session launcher needs, so localport-session is not installed: fleet device sessions and root foreground runs are unavailable, tunnels work; upgrade the OS: Raspberry Pi OS 12 (bookworm) or later, Debian 12 or later, Ubuntu 24.04 or later, or Yocto Scarthgap (5.0) or later"},
 	{StatusFrame, "Status reply malformed", "the session launcher's status reply or the device service's status document is empty or over its size bound, so the status cannot be shown; restart the device service with sudo localport service install (an elevated prompt on Windows)"},
 	{AccountMissing, "System account missing", "a localport system account does not exist; run sudo localport service install"},

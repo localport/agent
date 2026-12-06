@@ -97,15 +97,28 @@ func TestFilesWithoutRootRefusesCrossDriveMoves(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Another drive this process can write at its root, so the only refusal
+	// left is the volume boundary: a drive it cannot reach (a mapped share an
+	// elevated process does not see, an empty optical drive) refuses with
+	// access denied first.
 	other := ""
 	for _, d := range drives {
-		if !strings.EqualFold("/"+d.Name(), start[:3]) {
-			other = "/" + d.Name()
-			break
+		if strings.EqualFold("/"+d.Name(), start[:3]) {
+			continue
 		}
+		probe, err := os.CreateTemp(d.Name()+`\`, "localport-cross-drive-probe-*")
+		if err != nil {
+			continue
+		}
+		probe.Close()
+		if err := os.Remove(probe.Name()); err != nil {
+			t.Fatal(err)
+		}
+		other = "/" + d.Name()
+		break
 	}
 	if other == "" {
-		t.Skip("one drive only")
+		t.Skip("no other drive this process can write")
 	}
 	if err := os.WriteFile(filepath.Join(h.dir, "a"), []byte("a"), 0o644); err != nil {
 		t.Fatal(err)

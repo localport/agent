@@ -108,6 +108,9 @@ func Run(log func(string, ...any)) int {
 	if hostPAMService != "" && !hostmode.ValidPAMService(hostPAMService) {
 		return refuse(launcher.CodeHostLoginUnavailable, fmt.Errorf("invalid host PAM service %q", hostPAMService))
 	}
+	if err := pamLoadRefusal(hostmode.HostHasPAM); err != nil {
+		return refuse(launcher.CodePAMFailed, err)
+	}
 	if req.Kind != launcher.KindTerminal && req.Kind != launcher.KindExec && req.Kind != launcher.KindSFTP && req.Kind != launcher.KindForward {
 		return refuse(launcher.CodeUnsupportedKind, errors.New(req.Kind))
 	}
@@ -216,13 +219,15 @@ func Run(log func(string, ...any)) int {
 		}
 		access := FilesAccess{Download: req.FilesDownload, Upload: req.FilesUpload}
 		var v launcher.Started
-		if plan.args, v, err = filesSession(access, req.Root, filesHome, req.FullDiskAccess); err != nil {
+		var env []string
+		if plan.args, env, v, err = filesSession(access, req.Root, filesHome, req.FullDiskAccess); err != nil {
 			pam.close()
 			if errors.Is(err, errProtectedRoot) {
 				return refuse(launcher.CodeFullDiskAccessRequired, err)
 			}
 			return refuse(launcher.CodeSpawnFailed, err)
 		}
+		plan.env = withEnv(plan.env, env...)
 		plan.events = true
 		reply.Confined, reply.Home, reply.WholeDisk = v.Confined, v.Home, v.WholeDisk
 	}
@@ -265,7 +270,7 @@ func Run(log func(string, ...any)) int {
 	if req.Kind == launcher.KindForward {
 		// The forward server takes the channel itself: it passes connected
 		// sockets to the agent as descriptors, so nothing is relayed here.
-		cmd, logDone, err := startForwardServer(channel, plan, req.Login, req.PermitOpen, log)
+		cmd, logDone, err := startForwardServer(channel, plan, req.Login, req.PermitOpen, req.FullDiskAccess, log)
 		if err != nil {
 			pam.close()
 			return refuse(launcher.CodeSpawnFailed, err)
@@ -291,13 +296,12 @@ func Run(log func(string, ...any)) int {
 		}, refuse, log)
 }
 
-// startForwardServer starts the forward server as plan's user with channel on
-// its descriptor 3 and the permit_open entries in its environment, set over
-// any variable of that name in the login's environment; the server
-// dials and listens as that user and passes each connected socket to the
-// agent over channel. Its stderr is relayed to log until logDone closes,
-// which the caller waits for before cmd.Wait.
-func startForwardServer(channel *os.File, plan spawnPlan, login string, permitOpen []string, log func(string, ...any)) (cmd *exec.Cmd, logDone <-chan struct{}, err error) {
+// startForwardServer starts the forward server as plan's user, with channel on
+// descriptor 3 and permitOpen and fullDiskAccess in its environment over any
+// login variables of the same names. The server dials and listens as the user
+// and passes each connected socket to the agent over channel. Its stderr goes
+// to log until logDone closes; wait for that before cmd.Wait.
+func startForwardServer(channel *os.File, plan spawnPlan, login string, permitOpen []string, fullDiskAccess string, log func(string, ...any)) (cmd *exec.Cmd, logDone <-chan struct{}, err error) {
 	exe, err := selfExecutable()
 	if err != nil {
 		return nil, nil, err
@@ -305,7 +309,7 @@ func startForwardServer(channel *os.File, plan spawnPlan, login string, permitOp
 	cmd = &exec.Cmd{
 		Path:        exe,
 		Args:        []string{"localport-session", ForwardServerMode},
-		Env:         forwardServerEnv(plan.env, permitOpen),
+		Env:         forwardServerEnv(plan.env, permitOpen, fullDiskAccess),
 		Dir:         plan.dir,
 		ExtraFiles:  []*os.File{channel},
 		SysProcAttr: &syscall.SysProcAttr{Setsid: true, Credential: plan.cred},
@@ -498,6 +502,23 @@ func notAgentAccount(a account) error {
 		return fmt.Errorf("%s resolves to the agent account %s", a.Name, launcher.AgentAccount)
 	}
 	return nil
+}
+
+// pamLoadRefusal is AG191 when this helper's libpam failed to load on a host
+// with a PAM configuration, and AG195 when that configuration cannot be read,
+// so a libpam broken since the launcher started never skips the host's policy.
+// It is nil without a PAM configuration or a libpam to load; the account
+// checks then apply.
+func pamLoadRefusal(hostHasPAM func(string) (bool, error)) error {
+	loadErr := PAMLoadError()
+	if loadErr == nil {
+		return nil
+	}
+	ok, err := hostHasPAM("/")
+	if err != nil || !ok {
+		return err
+	}
+	return errcode.New(errcode.PAMUnavailable).With(loadErr, "")
 }
 
 // loginAccountChecks runs check on a login's account unless PAM is loaded,

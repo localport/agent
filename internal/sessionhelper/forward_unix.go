@@ -4,8 +4,13 @@ package sessionhelper
 
 import (
 	"errors"
+	"fmt"
+	"io/fs"
 	"net"
 	"os"
+	"os/user"
+	"runtime"
+	"strconv"
 	"sync"
 	"syscall"
 
@@ -20,11 +25,40 @@ const unixForwardSupported = true
 // forward's socket is 0600, as OpenSSH's StreamLocalBindMask 0177.
 const forwardSocketMask = 0o177
 
+// forwardPrivacy is whether a forward server without Full Disk Access guards
+// the folders macOS protects: true on macOS; tests set it elsewhere.
+var forwardPrivacy = runtime.GOOS == "darwin"
+
+// forwardServerGuard is the privacy guard of a forward server whose
+// FullDiskAccessEnvVar is not granted (empty and unknown included), built for
+// its own uid's home; nil where forwardPrivacy is off or access is granted.
+func forwardServerGuard() (*privacyGuard, error) {
+	if !forwardPrivacy || os.Getenv(FullDiskAccessEnvVar) == launcher.FullDiskAccessGranted {
+		return nil, nil
+	}
+	u, err := user.LookupId(strconv.Itoa(os.Getuid()))
+	if err != nil {
+		return nil, fmt.Errorf("the home of uid %d: %w", os.Getuid(), err)
+	}
+	// A home inside a protected folder leaves its own folders out; the rest
+	// of the guard still applies.
+	g, err := systemPrivacyGuard(u.HomeDir)
+	if err != nil && !errors.Is(err, fs.ErrPermission) {
+		return nil, err
+	}
+	return &g, nil
+}
+
 // RunForwardServer is `localport-session forward-server`: it serves the
 // forward channel on descriptor 3 until the agent closes it, dialing only
-// what the permit_open entries in PermitOpenEnvVar allow.
+// what the permit_open entries in PermitOpenEnvVar allow and, on macOS
+// without Full Disk Access, no unix socket path in a protected folder.
 func RunForwardServer(args []string, log func(string, ...any)) error {
 	policy, err := forwardServerPolicy(args)
+	if err != nil {
+		return err
+	}
+	guard, err := forwardServerGuard()
 	if err != nil {
 		return err
 	}
@@ -44,7 +78,7 @@ func RunForwardServer(args []string, log func(string, ...any)) error {
 		return errors.New("the forward channel is not a unix socket")
 	}
 	defer uc.Close()
-	return ServeForwardSocket(uc, policy, log)
+	return serveForwards(&unixForwardPeer{conn: uc}, policy, guard, log)
 }
 
 // ServeForwardSocket serves a forward channel socket as the current user;
