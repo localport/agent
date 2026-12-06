@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/session"
+	"github.com/localport/agent/internal/status"
 	"github.com/localport/agent/internal/tunnel"
 )
 
@@ -32,6 +35,8 @@ type endHarness struct {
 	done   chan error
 	// reloaded is what a reload reads as the configured devices.
 	reloaded atomic.Pointer[[]config.LocalDevice]
+	// board receives the run's device rows.
+	board *status.Board
 }
 
 func serveOneDevice(t *testing.T, d config.LocalDevice, storeIt bool) *endHarness {
@@ -58,7 +63,10 @@ func serveOneDevice(t *testing.T, d config.LocalDevice, storeIt bool) *endHarnes
 	ctx, h.cancel = context.WithCancel(context.Background())
 	h.reloaded.Store(&[]config.LocalDevice{d})
 	reload := func() ([]config.LocalDevice, error) { return *h.reloaded.Load(), nil }
-	go func() { h.done <- serveDevices(ctx, "test", h.home, []config.LocalDevice{d}, true, false, reload) }()
+	h.board = status.NewBoard(os.Getpid())
+	go func() {
+		h.done <- serveDevicesOn(ctx, "test", h.home, []config.LocalDevice{d}, true, false, reload, nil, h.board)
+	}()
 	select {
 	case <-serving:
 	case err := <-h.done:
@@ -308,6 +316,40 @@ func TestRefusedDeviceIsParked(t *testing.T) {
 	h.alive(t)
 	if _, err := h.store.Load(h.ref); err != nil {
 		t.Fatalf("credential after parking: %v, want kept", err)
+	}
+}
+
+// A device whose expired certificate's renewal stands refused (AG188) stops
+// and is published expired with the renewal refusal's code, which status
+// describes as needing a new enrolment.
+func TestExpiredUnrenewedDeviceIsPublishedExpired(t *testing.T) {
+	h := serveOneDevice(t, config.LocalDevice{Identity: testDeviceRef()}, true)
+	tn := h.tunnel(t)
+	refusal := &identity.APIError{Status: http.StatusForbidden, Code: "SE042"}
+	h.runner.queueEnd(deviceEnd{identifier: h.ref.Identity, tunnel: tn, err: identity.ErrExpiredNotRenewed.With(refusal, h.ref.String())})
+	var row *status.Device
+	for deadline := time.Now().Add(10 * time.Second); row == nil || row.State != status.StateExpired; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("row %+v, want state expired", row)
+		}
+		doc, err := status.Decode(h.board.Latest())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range doc.Devices {
+			if doc.Devices[i].Identity == h.ref.Identity {
+				row = &doc.Devices[i]
+			}
+		}
+	}
+	if row.Code != "SE042" || deviceTunnel(h.agent.Tunnels(), h.ref.Identity) != nil {
+		t.Fatalf("row %+v with the tunnel still running = %t; want code SE042 and no tunnel", row, deviceTunnel(h.agent.Tunnels(), h.ref.Identity) != nil)
+	}
+	if text := describeRow(row); !strings.Contains(text, "enrol it again") || !strings.Contains(text, "SE042") {
+		t.Fatalf("status text %q, want the re-enrol remedy and the code", text)
+	}
+	if _, err := h.store.Load(h.ref); err != nil {
+		t.Fatalf("credential after the stop: %v, want kept", err)
 	}
 }
 

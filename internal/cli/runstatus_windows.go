@@ -18,6 +18,10 @@ import (
 	"github.com/localport/agent/internal/sessionhelper"
 )
 
+// systemConfigReaders names who may read the system config, for status
+// (the DACL of internal/security/systemfile_windows.go systemSDDL).
+const systemConfigReaders = "SYSTEM, Administrators and the device service"
+
 // Test seams: whether the device service is installed, and the pipe listener.
 var (
 	statusServiceInstalled = func() (bool, error) {

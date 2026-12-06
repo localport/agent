@@ -111,22 +111,10 @@ func (p procd) Upgrade(ctx context.Context, exe string) error {
 			return err
 		}
 	}
-	var steps [][]string
-	if agentRunning {
-		steps = append(steps, []string{p.script(ProcdService), "stop"})
-	}
-	if launcherRunning {
-		steps = append(steps, []string{p.script(ProcdLauncherService), "restart"})
-	}
-	if agentRunning {
-		steps = append(steps, []string{p.script(ProcdService), "start"})
-	}
-	for _, args := range steps {
-		if _, err := p.run(ctx, args[0], args[1:]...); err != nil {
-			return err
-		}
-	}
-	return nil
+	return restartAround(agentRunning, launcherRunning, func(name, verb string) error {
+		_, err := p.run(ctx, p.script(name), verb)
+		return err
+	}, ProcdService, ProcdLauncherService)
 }
 
 // Install writes both scripts, enables and starts them. procd restarts an

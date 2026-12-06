@@ -31,6 +31,7 @@ import (
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
+	"github.com/localport/agent/internal/netdeadline"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/session"
 )
@@ -120,13 +121,11 @@ func (t sshTarget) clientDir(root string) string {
 // (valid_ruser) plus $, which double quotes still expand.
 const sshLoginShellChars = "'`\";&<>|(){}$"
 
-// checkSSHLogin refuses a login that cannot name a client file or travel
-// through ssh_config's shell commands on a goos client: outside the login
-// grammar (config.ValidLogin), starting with '-', or holding a shell
-// character. A backslash is refused on Windows, where file names cannot
-// hold it, and elsewhere when it would escape the next backslash or the
-// closing quote. A Windows domain account is written in its UPN form,
-// alice@corp.example, which splitLoginHost keeps whole.
+// checkSSHLogin refuses a login that cannot name a client file or pass
+// through ssh_config's shell commands on a goos client: one outside
+// config.ValidLogin, starting with '-' or holding a shell character, and a
+// backslash on Windows or where it would escape a backslash or the closing
+// quote. A Windows domain account uses its UPN form (alice@corp.example).
 func checkSSHLogin(login, goos string) error {
 	bad := !config.ValidLogin(login) || login[0] == '-' || strings.ContainsAny(login, sshLoginShellChars)
 	if goos == "windows" {
@@ -375,9 +374,8 @@ func knownHostsHasAlias(data []byte, alias string) bool {
 }
 
 // sshResumableEnds are the edge close reasons after which ssh-proxy resumes
-// the connection on a new stream; a stream that ends without a close frame
-// (a network loss) resumes too. Any other reason (revocation, lock, kick,
-// wrong_host, a refusal, a reason added later) ends the session.
+// on a new stream, as it does when a stream ends without a close frame. Any
+// other reason ends the session.
 var sshResumableEnds = []string{"closed", "edge_shutdown", "edge_lost", "device_offline", "agent_closed",
 	"no_session_mux", "edge_full", "wrong_edge"}
 
@@ -389,8 +387,8 @@ const (
 	sshResumeBackoffMax = 15 * time.Second
 )
 
-// sessionStream is one session WebSocket as a byte stream; closeReason is
-// the edge's close reason once a read ended on a close frame, "" otherwise.
+// sessionStream is one session WebSocket as a byte stream. It records the
+// edge's close reason when a read ends on a close frame.
 type sessionStream struct {
 	net.Conn
 	ws *websocket.Conn
@@ -557,7 +555,7 @@ func (t sshTarget) proxy(ctx context.Context, login string, in io.Reader, out io
 var errSessionEnded = errors.New("ssh-proxy: session ended")
 
 // edgeEnd is the close reason the edge gave for a session stream, shown as
-// received (an errcode.Remote). reason is sanitized by endedByEdge.
+// received (an errcode.Remote). The caller sanitizes reason.
 type edgeEnd struct{ reason string }
 
 func (e edgeEnd) Error() string         { return "the edge ended the session stream: " + e.reason }
@@ -603,8 +601,12 @@ func openSession(ctx context.Context, edgeURL string, cert *ssh.Certificate, sig
 	if err != nil {
 		return nil, nil, "", err
 	}
-	_ = stream.SetDeadline(time.Now().Add(sshDialTimeout))
+	// A deadline that cannot be set closes the stream, so Hello fails.
+	_ = netdeadline.Set(stream, stream.SetDeadline, time.Now().Add(sshDialTimeout))
 	cr, err := session.Hello(stream, signer, hostKey)
+	if err == nil {
+		err = netdeadline.Set(stream, stream.SetDeadline, time.Time{})
+	}
 	if err != nil {
 		_ = stream.Close()
 		if reason, ok := stream.closeReason(); ok {
@@ -612,7 +614,6 @@ func openSession(ctx context.Context, edgeURL string, cert *ssh.Certificate, sig
 		}
 		return nil, nil, "", errcode.New(errcode.SessionConnectFailed).With(err, "session prelude")
 	}
-	_ = stream.SetDeadline(time.Time{})
 	return stream, cr, "", nil
 }
 
@@ -700,10 +701,12 @@ func (t sshTarget) resumeAttempt(ctx context.Context, deadline time.Time, cr *se
 	if err != nil {
 		return nil, 0, true, err
 	}
-	_ = stream.SetDeadline(time.Now().Add(sshDialTimeout))
+	// A deadline that cannot be set closes the stream, so Resume fails.
+	_ = netdeadline.Set(stream, stream.SetDeadline, time.Now().Add(sshDialTimeout))
 	if pos, err = cr.Resume(stream, signer); err == nil {
-		_ = stream.SetDeadline(time.Time{})
-		return stream, pos, false, nil
+		if err = netdeadline.Set(stream, stream.SetDeadline, time.Time{}); err == nil {
+			return stream, pos, false, nil
+		}
 	}
 	_ = stream.Close()
 	if final := finalResumeRefusal(err); final != nil {
@@ -751,11 +754,10 @@ func checkSSHConfigPath(p, goos string) error {
 	return nil
 }
 
-// sshCommandLine is `<exe> <command> --identity <ref> "%r" "%h"`, which
-// ssh_config runs through the shell in ProxyCommand and Match exec: exe,
-// the login and the host are double-quoted, which leaves only the
-// characters checkSSHConfigPath and checkSSHLogin refuse active, and every
-// literal % in exe is doubled.
+// sshCommandLine is `"<exe>" <command> --identity <ref> "%r" "%h"`, which
+// ssh_config runs through the shell in ProxyCommand and Match exec. The
+// double quotes leave active only the characters checkSSHConfigPath and
+// checkSSHLogin refuse; every % in exe is doubled.
 func sshCommandLine(exe, command, ref string) string {
 	return `"` + strings.ReplaceAll(exe, "%", "%%") + `" ` + command + " --identity " + ref + ` "%r" "%h"`
 }
@@ -963,9 +965,8 @@ device through Localport. Add them to ~/.ssh/config:
 	return err
 }
 
-// opensshNameFilterWarning returns the warning for an OpenSSH version older
-// than 9.6, which passes command-line user and host names to ProxyCommand and
-// Match exec unfiltered.
+// opensshNameFilterWarning warns that OpenSSH before 9.6 passes command-line
+// user and host names to ProxyCommand and Match exec unfiltered.
 func opensshNameFilterWarning(version string) string {
 	return fmt.Sprintf("localport: OpenSSH %s passes a user or host name given on its command line to ProxyCommand and Match exec unfiltered, "+
 		"so a program that runs ssh with an untrusted name (such as git) can run shell commands through these lines; "+

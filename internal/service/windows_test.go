@@ -16,9 +16,8 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
-// The device service accepts SERVICE_CONTROL_PARAMCHANGE once running and
-// hands each one to its reload; the launcher service, without one, does not
-// accept it.
+// The device service accepts SERVICE_CONTROL_PARAMCHANGE once running and hands
+// each one to its reload; the launcher service, which has none, does not.
 func TestExecuteDeliversParamChange(t *testing.T) {
 	for _, withReload := range []bool{true, false} {
 		reloads := make(chan struct{}, 1)
@@ -187,7 +186,7 @@ func TestInstallRecordsTheOwner(t *testing.T) {
 	if err := installService(context.Background(), `C:\l.exe`, nil, create); err == nil || !failed.deleted || slices.Contains(failed.calls, "start") {
 		t.Fatalf("create with a failed record = %v, deleted %v, calls %q; want an error and the service deleted unstarted", err, failed.deleted, failed.calls)
 	}
-	if _, err := installedState(&fakeService{owner: "someone-else"}); !errors.Is(err, ErrForeignUnit) {
+	if _, err := installedState(WindowsName, &fakeService{owner: "someone-else"}); !errors.Is(err, ErrForeignUnit) {
 		t.Fatalf("installed state with another owner = %v, want ErrForeignUnit", err)
 	}
 }
@@ -276,16 +275,16 @@ func TestMarkedForDeleteIsReported(t *testing.T) {
 	if err := installService(context.Background(), `C:\l.exe`, existing, nil); !errors.Is(err, ErrMarkedForDelete) {
 		t.Fatalf("update = %v, want ErrMarkedForDelete", err)
 	}
-	if installed, err := installedState(&fakeService{owner: ManagedBy, changeNothingErr: marked}); !installed || !errors.Is(err, ErrMarkedForDelete) {
+	if installed, err := installedState(WindowsName, &fakeService{owner: ManagedBy, changeNothingErr: marked}); !installed || !errors.Is(err, ErrMarkedForDelete) {
 		t.Fatalf("installed state = %v, %v, want true with ErrMarkedForDelete", installed, err)
 	}
-	if installed, err := installedState(&fakeService{owner: ManagedBy}); !installed || err != nil {
+	if installed, err := installedState(WindowsName, &fakeService{owner: ManagedBy}); !installed || err != nil {
 		t.Fatalf("installed state of a live service = %v, %v, want true", installed, err)
 	}
-	if _, err := installedState(&fakeService{owner: ManagedBy, changeNothingErr: windows.ERROR_ACCESS_DENIED}); err == nil || errors.Is(err, ErrMarkedForDelete) {
+	if _, err := installedState(WindowsName, &fakeService{owner: ManagedBy, changeNothingErr: windows.ERROR_ACCESS_DENIED}); err == nil || errors.Is(err, ErrMarkedForDelete) {
 		t.Fatalf("installed state on access denied = %v, want that error", err)
 	}
-	if installed, err := installedState(&fakeService{}); installed || !errors.Is(err, ErrForeignUnit) {
+	if installed, err := installedState(WindowsName, &fakeService{}); installed || !errors.Is(err, ErrForeignUnit) {
 		t.Fatalf("installed state of a foreign service = %v, %v, want ErrForeignUnit", installed, err)
 	}
 }

@@ -11,11 +11,14 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/service"
+	"github.com/localport/agent/internal/status"
 )
 
 // removeFixture is a device credential with agent state, listed in file
@@ -83,6 +86,9 @@ func TestIdentityRemoveOfADeviceAppliesBeforeItDeletes(t *testing.T) {
 				}
 				return launcher.ErrNoForegroundRun
 			}
+			// The service ends the device two status reads after its reload;
+			// nothing is deleted while it still lists the device.
+			polls := serviceDropsAfter(t, f, 2)
 			if err := removeGW01(); err != nil {
 				t.Fatal(err)
 			}
@@ -91,15 +97,52 @@ func TestIdentityRemoveOfADeviceAppliesBeforeItDeletes(t *testing.T) {
 			}
 			requireGone(t, f.state)
 			requireGone(t, f.home.store.Dir(gw01))
-			wantReloads := 1
+			wantReloads, wantPolls := 1, 3
 			if foreground {
-				wantReloads = 0
+				wantReloads, wantPolls = 0, 0
 			}
-			if asked != 1 || m.reloads != wantReloads {
-				t.Fatalf("asked the foreground run %d times, service reloads %d; want 1, %d", asked, m.reloads, wantReloads)
+			if asked != 1 || m.reloads != wantReloads || *polls != wantPolls {
+				t.Fatalf("asked the foreground run %d times, service reloads %d, status reads %d; want 1, %d, %d", asked, m.reloads, *polls, wantReloads, wantPolls)
 			}
 		})
 	}
+}
+
+// serviceDropsAfter makes the device service's status list gw01 for the
+// first n reads, each checking that its credential and state are still on
+// disk, and not after; it returns the read count.
+func serviceDropsAfter(t *testing.T, f removeFixture, n int) *int {
+	t.Helper()
+	reads := 0
+	prev := readDocument
+	t.Cleanup(func() { readDocument = prev })
+	readDocument = func(context.Context) (*status.Document, error) {
+		reads++
+		doc := &status.Document{Version: status.Version, Devices: []status.Device{{Identity: gw02.Identity, State: status.StateRunning}}}
+		if reads <= n {
+			f.credentialAndStateKept(t)
+			doc.Devices = append(doc.Devices, status.Device{Identity: gw01.Identity, State: status.StateRunning})
+		}
+		return doc, nil
+	}
+	return &reads
+}
+
+// When the device service still lists the device after the bound, or its
+// status cannot be read, identity remove refuses and deletes nothing.
+func TestIdentityRemoveRefusesWhileTheServiceStillServes(t *testing.T) {
+	m := &fakeManager{installed: true, mainPID: 1}
+	f := newRemoveFixture(t, asRoot(t, m))
+	requestReload = func(context.Context) error { return launcher.ErrNoForegroundRun }
+	prevWait := deviceDropWait
+	deviceDropWait = 300 * time.Millisecond
+	t.Cleanup(func() { deviceDropWait = prevWait })
+	serviceDropsAfter(t, f, 1<<30)
+	err := removeGW01()
+	if !errors.Is(err, errcode.New(errcode.SettingsNotApplied)) {
+		t.Fatalf("remove while the service serves = %v, want AG116", err)
+	}
+	f.credentialAndStateKept(t)
 }
 
 // A credential no config entry lists is removed with nothing applied.
@@ -158,8 +201,9 @@ func TestIdentityRemoveFailureAfterTheWriteNamesTheRemedy(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+	serviceDropsAfter(t, f, 0)
 	err := removeGW01()
-	if err == nil || !strings.Contains(err.Error(), "identity remove "+gw01.String()) {
+	if err == nil || !strings.Contains(err.Error(), "identity remove "+gw01.String()) || errors.Is(err, errcode.New(errcode.SettingsNotApplied)) {
 		t.Fatalf("identity remove = %v, want the remedy naming identity remove %s", err, gw01)
 	}
 	if slices.Contains(f.entries(t), gw01) {

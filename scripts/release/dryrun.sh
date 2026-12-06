@@ -48,11 +48,7 @@ make repo REPO_GPG_KEY_FILE="$keys/repo.asc"
 KEYS_DIR="$pub" make repo-apk APK_KEY_FILE="$keys/apk.rsa"
 scripts/release/repo-test.sh dist/repo "$pub"
 
-case "$(docker info -f '{{.Architecture}}')" in
-x86_64 | amd64) platform=linux/amd64 ;;
-aarch64 | arm64) platform=linux/arm64 ;;
-*) echo "unsupported Docker host architecture" >&2; exit 1 ;;
-esac
+platform="$("$root/scripts/docker-platform.sh")" || exit 1
 
 echo ">>> container image"
 image="localport-dryrun:$$"

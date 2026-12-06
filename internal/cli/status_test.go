@@ -73,8 +73,8 @@ func TestStatusPrintsTheLaunchersFacts(t *testing.T) {
 	}{
 		{"checked", checked, nil, known},
 		{"refusals", &launcher.StatusFacts{Probe: launcher.Probe{PAM: true, Refusals: []launcher.ProbeRefusal{
-			{Code: launcher.CodePAMServiceMissing, Detail: errcode.New(errcode.PAMServiceMissing).With(nil, "the PAM service localport is not defined").Error()},
-			{Code: launcher.CodeSessionAccountUnsafe, Detail: errcode.New(errcode.SystemAccountUnsafe).With(nil, "localport-session: member of wheel").Error()},
+			{Code: launcher.CodePAMServiceMissing, Scope: launcher.RefusalScopeAll, Detail: errcode.New(errcode.PAMServiceMissing).With(nil, "the PAM service localport is not defined").Error()},
+			{Code: launcher.CodeSessionAccountUnsafe, Scope: launcher.RefusalScopeSessionAccount, Detail: errcode.New(errcode.SystemAccountUnsafe).With(nil, "localport-session: member of wheel").Error()},
 		}}, CheckedAt: now.Add(-time.Second)}, nil, ""},
 		{"first check running", &launcher.StatusFacts{}, nil, "launcher   session auth unknown (the session launcher has not finished its first check)\n"},
 		{"no facts for this account", nil, nil, "launcher   session auth unknown (the session launcher sent no facts to this account)\n"},
@@ -87,10 +87,10 @@ func TestStatusPrintsTheLaunchersFacts(t *testing.T) {
 			if c.want == "" {
 				// Each refusal on its own line with its code, AG code and remedy.
 				for _, want := range []string{
-					"launcher   sessions refused pam_service_missing: ",
+					"launcher   all sessions refused pam_service_missing: ",
 					"sudo localport service install, or restart sudo localport run --system",
 					"the PAM service localport is not defined [AG185] (checked 1s ago)\n",
-					"launcher   sessions refused session_account_unsafe: ",
+					"launcher   session-account sessions refused session_account_unsafe: ",
 					"sudo localport service install: localport-session: member of wheel [AG147] (checked 1s ago)\n",
 				} {
 					if !strings.Contains(out.String(), want) {
@@ -103,6 +103,25 @@ func TestStatusPrintsTheLaunchersFacts(t *testing.T) {
 				t.Fatalf("printed\n%q\nwant\n%q", out.String(), c.want)
 			}
 		})
+	}
+}
+
+// A squatted status endpoint and a malformed reply print their AG code and
+// remedy, not a bare "status unavailable:".
+func TestStatusUnavailableNamesTheCodedCause(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want []string
+	}{
+		{launcher.ErrStatusUntrusted.With(nil, "/run/localport/status.sock"), []string{"[AG189]", "/run/localport/status.sock", "restart the device service"}},
+		{launcher.ErrStatusFrame.With(nil, "70000 bytes"), []string{"[AG190]", "70000 bytes", "restart the device service"}},
+	} {
+		got := statusUnavailable(c.err)
+		for _, want := range c.want {
+			if !strings.Contains(got, want) {
+				t.Errorf("statusUnavailable(%v) = %q, lacks %q", c.err, got, want)
+			}
+		}
 	}
 }
 
@@ -197,7 +216,7 @@ func TestStatusForAReaderWithoutTheConfig(t *testing.T) {
 		t.Fatalf("status = %v", err)
 	}
 	got := out.String()
-	if !strings.Contains(got, "readable by root and the agent account only") || !strings.Contains(got, "device     "+deviceRef("factory.gw-01").Identity+"\n  state    running") || strings.Contains(got, "logins") {
+	if !strings.Contains(got, "readable by "+systemConfigReaders+" only") || !strings.Contains(got, "device     "+deviceRef("factory.gw-01").Identity+"\n  state    running") || strings.Contains(got, "logins") {
 		t.Fatalf("status output:\n%s", got)
 	}
 }

@@ -23,15 +23,18 @@ type fakeInstallHost struct {
 	lockErr     error
 	locks       int
 
-	// services: the definition the snapshot records, which restore writes
-	// back, and the names running.
+	// definition is what the snapshot records and restore writes back.
 	definition string
 	existed    bool
-	running    []string
-	installed  []string
-	deleted    int
-	restores   int
-	purges     int
+	// disabled is set by a stop of existing services and cleared by
+	// whatever writes the start types back: start, install, restore.
+	disabled  bool
+	stops     int
+	running   []string
+	installed []string
+	deleted   int
+	restores  int
+	purges    int
 
 	key        json.RawMessage
 	path       string
@@ -39,10 +42,10 @@ type fakeInstallHost struct {
 	broadcasts int
 	queued     []string
 	warnings   []string
-	// marked is the open-transaction list.
+	// marked is the open-transaction record.
 	marked []string
-	// programPath is a program path whose mapping each restore records in
-	// programsSeen.
+	// programPath is the service program each restore maps through
+	// programAt, recording the result in programsSeen.
 	programPath  string
 	programsSeen []string
 
@@ -79,6 +82,8 @@ func (f *fakeInstallHost) snapshotServices() (json.RawMessage, []string, bool, e
 	return raw, slices.Clone(f.running), f.existed, nil
 }
 func (f *fakeInstallHost) stopServices(context.Context) ([]string, error) {
+	f.stops++
+	f.disabled = f.existed
 	if err := f.failing("stop"); err != nil {
 		return nil, err
 	}
@@ -86,10 +91,15 @@ func (f *fakeInstallHost) stopServices(context.Context) ([]string, error) {
 	f.running = nil
 	return stopped, nil
 }
-func (f *fakeInstallHost) startServices(_ context.Context, names []string) error {
+func (f *fakeInstallHost) startServices(_ context.Context, raw json.RawMessage, names []string) error {
 	if err := f.failing("start"); err != nil {
 		return err
 	}
+	var recorded string
+	if err := json.Unmarshal(raw, &recorded); err != nil {
+		return err
+	}
+	f.disabled = false
 	for _, n := range names {
 		if !slices.Contains(f.running, n) {
 			f.running = append(f.running, n)
@@ -105,7 +115,7 @@ func (f *fakeInstallHost) restoreServices(_ context.Context, raw json.RawMessage
 	if err := f.failing("restore"); err != nil {
 		return nil, err
 	}
-	f.running = nil
+	f.running, f.disabled = nil, false
 	if f.fail["unsafeprogram"] {
 		// The recorded program fails the binary rule: deleted, not restored.
 		f.definition, f.existed = "", false
@@ -121,7 +131,7 @@ func (f *fakeInstallHost) installServices(_ context.Context, exe string) error {
 	if err := f.failing("install"); err != nil {
 		return err
 	}
-	f.running = []string{"localport-session", "localport-device"}
+	f.running, f.disabled = []string{"localport-session", "localport-device"}, false
 	return nil
 }
 func (f *fakeInstallHost) deleteServices(context.Context) error {
@@ -186,7 +196,7 @@ func (f *fakeInstallHost) markClosed(dir string) error {
 	return nil
 }
 
-// installed is a machine running release v1 from dir with both services up.
+// installedHost is a machine running release v1 from dir with both services up.
 func installedHost(t *testing.T) (*fakeInstallHost, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -325,8 +335,7 @@ func TestSystemApplyRollsBackEveryAction(t *testing.T) {
 				op = "keywrite"
 			}
 			if op == "move" {
-				// The second file cannot be set aside: a directory holds its
-				// backup name.
+				// A directory at its backup path keeps the second file in place.
 				if err := os.MkdirAll(filepath.Join(dir, txnRoot, testTxn, "backup", productFiles[1], "x"), 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -384,8 +393,8 @@ func TestSystemRollbackFailureIsRetried(t *testing.T) {
 	assertNoTransaction(t, dir)
 }
 
-// writeJournal leaves transaction txn as a run killed at phase left it:
-// localport.exe already set aside and v2 in its place.
+// writeJournal leaves testTxn as a run killed in phase left it: localport.exe
+// set aside and v2 in its place.
 func writeJournal(t *testing.T, dir, phase string) {
 	t.Helper()
 	txnDir := filepath.Join(dir, txnRoot, testTxn)
@@ -494,6 +503,43 @@ func (f *fakeInstallHost) afterMovesHook(t *testing.T, backup string) {
 
 // Uninstall removes services, Path entry, entry and files, then purges; a
 // foreign service inside the directory refuses it; a failure rolls back.
+// Services that exist but none running (a crash with a recovery restart
+// queued) are still disabled by the stop step: the upgrade's install, or a
+// rollback's undo, writes the start types back, and an uninstall disables
+// them before it deletes them.
+func TestSystemDisablesStoppedServicesAcrossTheTransaction(t *testing.T) {
+	apply := func(dir string) []string { return []string{"apply", dir, testTxn} }
+	for _, c := range []struct {
+		name string
+		fail string
+		args func(dir string) []string
+	}{
+		{"upgrade", "", apply},
+		{"rolled back upgrade", "keywrite", apply},
+		{"rolled back upgrade after a failed install", "install", apply},
+		{"rolled back uninstall", "delete", func(dir string) []string { return []string{"uninstall", dir} }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, dir := installedHost(t)
+			h.running = nil
+			if c.args(dir)[0] == "apply" {
+				stageRelease(t, h, dir, "v2")
+			}
+			h.fail[c.fail] = c.fail != ""
+			err := runSystemSteps(context.Background(), h, "v2.0.0", c.args(dir))
+			if (err != nil) != (c.fail != "") {
+				t.Fatalf("step = %v, want a failure %v", err, c.fail != "")
+			}
+			if h.stops != 1 {
+				t.Fatalf("stopServices ran %d times, want once with no service running", h.stops)
+			}
+			if h.disabled {
+				t.Fatal("services still disabled after the step")
+			}
+		})
+	}
+}
+
 func TestSystemUninstall(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		h, dir := installedHost(t)
@@ -637,8 +683,7 @@ func TestSystemStepsTrustNoJournalInAnUnsafeDirectory(t *testing.T) {
 	}
 }
 
-// A journal naming a path outside the install directory is refused, not
-// replayed.
+// A journal naming a path outside the install directory is refused, not replayed.
 func TestSystemRefusesAJournalWithAForeignPath(t *testing.T) {
 	h, dir := installedHost(t)
 	writeJournal(t, dir, phaseApplying)
@@ -703,8 +748,7 @@ func TestSystemMovesAnUndeletableFileAside(t *testing.T) {
 	}
 }
 
-// A purge failing after the uninstall commits reports AG093; the uninstall
-// stands.
+// A purge failing after the uninstall commits reports AG093; the uninstall stands.
 func TestSystemUninstallPurgeFailureCarriesItsCode(t *testing.T) {
 	h, dir := installedHost(t)
 	h.fail["purge"] = true
@@ -716,8 +760,7 @@ func TestSystemUninstallPurgeFailureCarriesItsCode(t *testing.T) {
 	}
 }
 
-// A step's exit status is its code's number; an error without a code
-// exits 1.
+// A step's exit status is its code's number; an error without a code exits 1.
 func TestSystemExitStatusIsTheCodeNumber(t *testing.T) {
 	var exitErr *service.ExitError
 	if err := systemExitError(fmt.Errorf("%w: held", errServiceConfigBusy)); !errors.As(err, &exitErr) || exitErr.Code != 91 || !errors.Is(err, errServiceConfigBusy) {
@@ -843,8 +886,7 @@ func TestSystemOpenTransactionRecord(t *testing.T) {
 	})
 }
 
-// The record keeps a directory while another transaction in it is still
-// open.
+// The record keeps a directory while another transaction in it is still open.
 func TestSystemRecordKeepsADirectoryWithAnotherOpenTransaction(t *testing.T) {
 	h, dir := installedHost(t)
 	writeJournal(t, dir, phaseApplying)

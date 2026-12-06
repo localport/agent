@@ -27,11 +27,7 @@ SOURCE_DATE_EPOCH=0 go run ./scripts/release/zipdist "$work/dist/localport-windo
 	"$work/stage/LICENSE" "$work/stage/NOTICE" "$work/stage/THIRD_PARTY_NOTICES"
 cp "$work/stage/localport.exe" "$work/dist/localport-windows-amd64.exe"
 
-case "$(docker info -f '{{.Architecture}}')" in
-x86_64 | amd64) platform=linux/amd64 ;;
-aarch64 | arm64) platform=linux/arm64 ;;
-*) echo "unsupported Docker host architecture" >&2; exit 1 ;;
-esac
+platform="$("$root/scripts/docker-platform.sh")" || exit 1
 
 docker build --quiet --platform "$platform" -t "$image" - <packaging/windows/Dockerfile >/dev/null
 # The container sees the tracked files and the work directory only.

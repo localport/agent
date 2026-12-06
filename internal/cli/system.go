@@ -98,8 +98,14 @@ type installHost interface {
 	// snapshotServices records the owned services' definitions and state:
 	// running lists those running, existed whether any exists.
 	snapshotServices() (snap json.RawMessage, running []string, existed bool, err error)
+	// stopServices stops the running owned services, keeping every owned
+	// service disabled until a recovery restart queued after a crash can no
+	// longer start one, and returns the names it stopped; the services have
+	// their own start types again when it returns.
 	stopServices(ctx context.Context) ([]string, error)
-	startServices(ctx context.Context, names []string) error
+	// startServices sets the owned services back to snap's start types,
+	// then starts names.
+	startServices(ctx context.Context, snap json.RawMessage, names []string) error
 	// restoreServices writes snap's definitions back and leaves the owned
 	// services stopped. A service whose recorded program will fail the
 	// device service binary rule once the rollback is done is deleted
@@ -267,7 +273,9 @@ func applyInstall(ctx context.Context, host installHost, dir, txn, version strin
 	if err != nil {
 		return t.fail(ctx, errInstallNotCommitted.With(err, ""))
 	}
-	if len(running) > 0 {
+	// Whenever a service exists, running or not: a stopped one may have a
+	// recovery restart queued.
+	if existed {
 		if err := t.do(ctx, txnAction{Kind: actStop, Names: running}, errServicesNotStopped); err != nil {
 			return err
 		}
@@ -329,7 +337,7 @@ func runUninstall(ctx context.Context, host installHost, dir string, purge bool)
 		if err != nil {
 			return t.fail(ctx, errUninstallNotPrepared.With(err, ""))
 		}
-		if len(running) > 0 {
+		if existed {
 			if err := t.do(ctx, txnAction{Kind: actStop, Names: running}, errUninstallNotPrepared); err != nil {
 				return err
 			}
@@ -617,7 +625,7 @@ func (t *transaction) undo(ctx context.Context, a txnAction) error {
 				names = append(names, n)
 			}
 		}
-		return t.host.startServices(ctx, names)
+		return t.host.startServices(ctx, t.j.Services, names)
 	case actMove:
 		if !exists(a.To) || exists(a.From) {
 			return nil
@@ -734,11 +742,10 @@ func recoverTransactions(ctx context.Context, host installHost, dir string) erro
 	return nil
 }
 
-// programAfterRollback is the file that will be at program once every move
-// is undone, checked in its place because services are restored before the
-// files move back: it replays the move undos in reverse with the conditions
-// undo applies, and returns where that file is now, or "" when no file will
-// be at program.
+// programAfterRollback returns the current path of the file that will be at
+// program once every move is undone, or "" when none will be. Services are
+// restored before files move back, so the binary rule checks that file where
+// it is now.
 func (t *transaction) programAfterRollback(program string) string {
 	key := func(p string) string { return strings.ToLower(filepath.Clean(p)) }
 	// at maps a path, by key, to where the file that will be there is now.
@@ -776,11 +783,10 @@ func equalFoldPath(a, b string) bool {
 	return pathEntryMatches(a, b, func(s string) string { return s })
 }
 
-// refuseOtherOpenTransaction refuses while the open-transaction record
-// lists another directory, passing the admin-only rule, with a transaction
-// at phase applying: its rollback restores the service definitions, so
-// this step's changes would be undone. As Windows Installer, no new
-// transaction starts until that one is resolved.
+// refuseOtherOpenTransaction refuses while another admin-only directory in
+// the open-transaction record holds a transaction at phase applying: its
+// rollback restores the service definitions and would undo this step. As in
+// Windows Installer, no new transaction starts until that one is resolved.
 func refuseOtherOpenTransaction(host installHost, dir string) error {
 	dirs, err := host.listOpen()
 	if err != nil {
@@ -818,10 +824,8 @@ func (t *transaction) closeMarker() {
 }
 
 // openInstallTransaction names a transaction an interrupted installer or
-// uninstaller left applying in dir, or returns "". Its rollback restores the
-// service definitions from its snapshot, undoing any service change made
-// before it. The caller holds the service configuration lock and has checked
-// dir is admin-only.
+// uninstaller left applying in dir, or returns "". The caller holds the
+// service configuration lock and has checked dir is admin-only.
 func openInstallTransaction(dir string) string {
 	entries, err := os.ReadDir(filepath.Join(dir, txnRoot))
 	if err != nil {

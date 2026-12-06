@@ -3,9 +3,9 @@
 ; The installer only extracts files into a transaction's staging directory
 ; and runs the `localport system` steps (internal/cli/system.go) from a copy
 ; of the new localport.exe, checking each exit status; the steps make every
-; change to the machine as one transaction. It never enrols a device:
-; services are registered by an elevated `localport up` or `localport
-; service install`, and re-registered here on upgrade.
+; change to the machine as one transaction. It never enrols a device: an
+; elevated `localport up` or `localport service install` registers the
+; services, and an upgrade re-registers them here.
 ;
 ; makensis defines (scripts/release/windows-package.sh):
 ;   VERSION    release version, e.g. 1.4.0
@@ -46,8 +46,9 @@ SetCompressor /SOLID lzma
 
 Name "${APP}"
 OutFile "${OUTFILE}"
-InstallDir "$PROGRAMFILES64\Localport"
-InstallDirRegKey HKLM "${UNKEY}" "InstallLocation"
+; No InstallDir or InstallDirRegKey: the stub reads InstallDirRegKey before
+; .onInit from the 32-bit registry view, while the uninstall entry is in the
+; 64-bit one. ChooseInstallDir sets $INSTDIR instead.
 ShowInstDetails show
 ShowUninstDetails show
 
@@ -184,6 +185,19 @@ Var LogFile
   ${DisableX64FSRedirection}
 !macroend
 
+; ChooseInstallDir runs after Require64Bit (SetRegView 64). A /D= is already
+; in $INSTDIR and wins; without one, an earlier install's InstallLocation
+; upgrades it in place, else $PROGRAMFILES64\Localport. /D= is stripped from
+; $CMDLINE, so an empty $INSTDIR is the only sign that none was given.
+!macro ChooseInstallDir
+  ${If} $INSTDIR == ""
+    ReadRegStr $INSTDIR HKLM "${UNKEY}" "InstallLocation"
+  ${EndIf}
+  ${If} $INSTDIR == ""
+    StrCpy $INSTDIR "$PROGRAMFILES64\Localport"
+  ${EndIf}
+!macroend
+
 !macro ReadLogOption
   ${GetParameters} $R0
   ClearErrors
@@ -210,6 +224,7 @@ Var Txn
 
 Function .onInit
   !insertmacro Require64Bit
+  !insertmacro ChooseInstallDir
   !insertmacro RequireSingle
   !insertmacro ReadLogOption
 FunctionEnd

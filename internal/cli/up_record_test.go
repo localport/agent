@@ -38,6 +38,16 @@ func storedConfig(t *testing.T, stored config.LocalDevice) config.LocalConfigFil
 	return file
 }
 
+// loadedLocal is the config up reads under the config lock before the spend.
+func loadedLocal(t *testing.T, file config.LocalConfigFile) *config.LocalConfig {
+	t.Helper()
+	cfg, err := loadLocalOrEmpty(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
 func reload(t *testing.T, file config.LocalConfigFile) []config.LocalDevice {
 	t.Helper()
 	cfg, err := config.LoadLocal(file)
@@ -74,12 +84,37 @@ func asUnprivileged(t *testing.T) {
 	t.Cleanup(func() { privilegedProcess = saved })
 }
 
+// up reads the config once, under its lock and before the spend: an
+// unreadable config refuses with nothing spent, so no read failure after the
+// spend can orphan a new credential.
+func TestUnreadableConfigRefusesBeforeTheSpend(t *testing.T) {
+	asUnprivileged(t)
+	t.Setenv(identity.HomeEnv, t.TempDir())
+	file, err := config.UserLocalConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(file.Path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file.Path, []byte("devices: [unterminated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls := fakeEnrol(t, deviceRef("factory.gw-01"))
+	if err := runUp("test", upArgs); err == nil {
+		t.Fatal("up with an unreadable config succeeded")
+	}
+	if *calls != 0 {
+		t.Fatalf("%d enrolments with an unreadable config, want none", *calls)
+	}
+}
+
 // A re-enrolment without flags keeps the device's ports, capabilities and logins.
 func TestFlaglessReEnrolKeepsTheStoredSettings(t *testing.T) {
 	stored := storedDevice(t)
 	file := storedConfig(t, stored)
 	fs, flags := parseDeviceFlags(t)
-	inForce, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
+	inForce, err := recordDevice(file, loadedLocal(t, file), fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +131,7 @@ func TestReEnrolFlagsOverrideTheStoredSettings(t *testing.T) {
 	stored := storedDevice(t)
 	file := storedConfig(t, stored)
 	fs, flags := parseDeviceFlags(t, "--allow-ports", "80")
-	inForce, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
+	inForce, err := recordDevice(file, loadedLocal(t, file), fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +157,7 @@ func TestAnInvalidMergeKeepsTheStoredEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	fs, flags := parseDeviceFlags(t, "--enable", "terminal")
-	inForce, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
+	inForce, err := recordDevice(file, loadedLocal(t, file), fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
 	if kept, readErr := os.ReadFile(credential); readErr != nil || string(kept) != "saved" {
 		t.Fatalf("the saved credential was touched: %v", readErr)
 	}
@@ -147,7 +182,7 @@ func TestANewIdentityAppends(t *testing.T) {
 		t.Fatal(err)
 	}
 	newRef := deviceRef("factory.gw-02")
-	if _, err := recordDevice(file, fs, flags, piInvoker, newRef, fresh); err != nil {
+	if _, err := recordDevice(file, loadedLocal(t, file), fs, flags, piInvoker, newRef, fresh); err != nil {
 		t.Fatal(err)
 	}
 	got := reload(t, file)
@@ -177,8 +212,9 @@ func TestSetupAndLoginCheckTheStoreBeforeTheSpend(t *testing.T) {
 	}
 }
 
-// A merge whose write fails for another reason is not a flag conflict: it
-// prints the spent-token remedy.
+// A merge whose write fails for another reason is not a flag conflict. The
+// device runs with its new credential and stored settings, so the remedy
+// applies the flags with set, not a new join token.
 func TestAMergeWriteFailureIsNotAConflict(t *testing.T) {
 	stored := storedDevice(t)
 	file := storedConfig(t, stored)
@@ -186,9 +222,10 @@ func TestAMergeWriteFailureIsNotAConflict(t *testing.T) {
 	writeLocal = func(config.LocalConfigFile, *config.LocalConfig, identity.Ref) error { return failing }
 	t.Cleanup(func() { writeLocal = config.WriteLocal })
 	fs, flags := parseDeviceFlags(t, "--allow-ports", "80")
-	inForce, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
-	if errors.Is(err, errMergeConflict) || !errors.Is(err, failing) || !strings.Contains(err.Error(), joinTokenSpent) {
-		t.Fatalf("recordDevice = %v, want the write error with the spent-token remedy", err)
+	inForce, err := recordDevice(file, loadedLocal(t, file), fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
+	setRemedy := "apply the flags with: localport set " + stored.Identity.Identity + " [flags]"
+	if errors.Is(err, errMergeConflict) || !errors.Is(err, failing) || strings.Contains(err.Error(), joinTokenSpent) || !strings.Contains(err.Error(), setRemedy) {
+		t.Fatalf("recordDevice = %v, want the write error with the set remedy and no spent-token remedy", err)
 	}
 	if !sameDevice(inForce, stored) {
 		t.Fatalf("in force %+v, want the stored entry", inForce)
@@ -208,7 +245,7 @@ func TestAnAppendWriteFailureForgetsTheNewCredential(t *testing.T) {
 	t.Cleanup(func() { writeLocal = config.WriteLocal })
 	flagSet, flags := parseDeviceFlags(t)
 	newRef := deviceRef("factory.gw-02")
-	_, err := recordDevice(file, flagSet, flags, piInvoker, newRef, config.LocalDevice{})
+	_, err := recordDevice(file, loadedLocal(t, file), flagSet, flags, piInvoker, newRef, config.LocalDevice{})
 	if !isDeviceNotRecorded(err) || !errors.Is(err, failing) {
 		t.Fatalf("recordDevice = %v, want deviceNotRecorded wrapping the write error", err)
 	}
@@ -257,12 +294,12 @@ func TestAMissingStoredFilesRootIsNotAFlagConflict(t *testing.T) {
 	// Nothing changes: the config is not rewritten, so the missing root is
 	// not even checked.
 	fs, flags := parseDeviceFlags(t)
-	if _, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{}); err != nil {
+	if _, err := recordDevice(file, loadedLocal(t, file), fs, flags, piInvoker, stored.Identity, config.LocalDevice{}); err != nil {
 		t.Fatalf("an unchanged re-enrolment = %v, want no write and no error", err)
 	}
 
 	fs, flags = parseDeviceFlags(t, "--allow-ports", "80")
-	_, err := recordDevice(file, fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
+	_, err := recordDevice(file, loadedLocal(t, file), fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
 	if !errors.Is(err, config.ErrFilesRootMissing) || errors.Is(err, errMergeConflict) || strings.Contains(err.Error(), "flags conflict") ||
 		strings.Contains(err.Error(), joinTokenSpent) {
 		t.Fatalf("recordDevice = %v, want ErrFilesRootMissing, no flag conflict and no spent-token remedy", err)

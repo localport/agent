@@ -95,7 +95,7 @@ func runSet(args []string) (err error) {
 // run, which reads its config only at start.
 func applySettings(who invoker) error {
 	if !who.privileged {
-		fmt.Fprintf(os.Stderr, "  restart `localport run` to apply it\n")
+		fmt.Fprintf(os.Stderr, "  restart the `localport run` or `localport up` serving your devices to apply it\n")
 		return nil
 	}
 	_, err := applyConfig(false)

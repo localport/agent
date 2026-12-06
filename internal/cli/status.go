@@ -63,7 +63,7 @@ func printStatusDevices(ctx context.Context, w io.Writer) error {
 	cfg, err := config.LoadLocal(file)
 	switch {
 	case errors.Is(err, fs.ErrPermission):
-		fmt.Fprintf(w, "config     %s is readable by root and the agent account only\n", file.Path)
+		fmt.Fprintf(w, "config     %s is readable by %s only\n", file.Path, systemConfigReaders)
 		printReportedDevices(ctx, w)
 		return nil
 	case errors.Is(err, fs.ErrNotExist):
@@ -134,8 +134,21 @@ func printLauncherFacts(w io.Writer, facts *launcher.StatusFacts, readErr error,
 		fmt.Fprintf(w, "launcher   full disk access %s (%s)\n", p.fullDiskAccess, age)
 	}
 	for _, r := range facts.Probe.Refusals {
-		fmt.Fprintf(w, "launcher   sessions refused %s: %s (%s)\n", security.SanitizeDisplay(r.Code), security.SanitizeDisplay(r.Detail), age)
+		fmt.Fprintf(w, "launcher   %s refused %s: %s (%s)\n", refusedSessions(r.Scope), security.SanitizeDisplay(r.Code), security.SanitizeDisplay(r.Detail), age)
 	}
+}
+
+// refusedSessions names the sessions a probe refusal refuses.
+func refusedSessions(scope string) string {
+	switch scope {
+	case launcher.RefusalScopeAll:
+		return "all sessions"
+	case launcher.RefusalScopeLogin:
+		return "sessions as a named login"
+	case launcher.RefusalScopeSessionAccount:
+		return "session-account sessions"
+	}
+	return "sessions (" + security.SanitizeDisplay(scope) + ")"
 }
 
 // printReportedDevices prints each device the service's status document
@@ -267,6 +280,8 @@ func describeRow(row *status.Device) string {
 		return "waiting: " + refusal + "; it retries on its own" + retry
 	case status.StateParked:
 		return "stopped: " + refusal + "; fix the cause, then retry " + elevatedCommand("up")
+	case status.StateExpired:
+		return "expired: its certificate expired and its renewal was " + refusal + "; enrol it again " + elevatedCommand("up <join-token>")
 	case status.StateRemoved:
 		return "removed: " + refusal + " (removed or enrolled again); its registration retries on its own" + retry + "; to replace its credential, enrol it again " + elevatedCommand("up <join-token>")
 	}
@@ -286,6 +301,9 @@ func statusUnavailable(err error) string {
 	case errors.Is(err, launcher.ErrStatusVersion):
 		return "status unavailable: the running session launcher is from another localport release, as during an upgrade"
 	case errors.Is(err, launcher.ErrUnavailable):
+		if note := launcherFloorNote(); note != nil {
+			return "status unavailable: " + userText(note)
+		}
 		return "status unavailable: the session launcher is not running"
 	}
 	return "status unavailable: " + userText(err)

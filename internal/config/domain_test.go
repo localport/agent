@@ -43,3 +43,47 @@ func TestNoServicesURLOnTheTunnelDomain(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// productionAPIHost in a test could dial the production control plane;
+// tests use a refusing address such as https://127.0.0.1:0. textOnlyUses
+// lists the test files that name it only as text and never dial it.
+var (
+	productionAPIHost = regexp.MustCompile(`https?://api\.localport\.io\b`)
+	textOnlyUses      = map[string]bool{
+		"internal/errcode/render_test.go":        true, // url.Error text in rendered messages
+		"internal/identity/login_prompt_test.go": true, // the API's registrable domain for sign-in addresses
+	}
+)
+
+func TestNoTestNamesTheProductionAPI(t *testing.T) {
+	root := filepath.Join("..", "..")
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && path != root && strings.HasPrefix(d.Name(), ".") {
+			return filepath.SkipDir
+		}
+		if d.IsDir() || !strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if textOnlyUses[filepath.ToSlash(rel)] {
+			return nil
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if hit := productionAPIHost.Find(src); hit != nil {
+			t.Errorf("%s: %q names the production API; use a refusing address such as https://127.0.0.1:0", rel, hit)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

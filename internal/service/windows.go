@@ -186,9 +186,22 @@ func (c scm) Check() ([]string, error) {
 	return nil, nil
 }
 
-// StatusPathOwned is false: Windows serves no Unix status socket, and a
-// run's status pipe decides its owner by its first-instance flag.
-func (c scm) StatusPathOwned() (bool, error) { return false, nil }
+// StatusPathOwned reports whether the launcher service is there and ours,
+// with Installed's errors. A run's status pipe decides its owner by its
+// first-instance flag and never reads this; the purge gate does, so a
+// launcher service a failed uninstall left counts as installed.
+func (c scm) StatusPathOwned() (bool, error) {
+	owned := false
+	err := openService(LauncherName, func(_ *mgr.Mgr, s *mgr.Service) error {
+		if s == nil {
+			return nil
+		}
+		var err error
+		owned, err = installedState(LauncherName, scmService{s})
+		return err
+	})
+	return owned, err
+}
 
 // Installed returns true with ErrMarkedForDelete for a deleted service that
 // a handle still holds.
@@ -199,24 +212,24 @@ func (c scm) Installed() (bool, error) {
 			return nil
 		}
 		var err error
-		installed, err = installedState(scmService{s})
+		installed, err = installedState(WindowsName, scmService{s})
 		return err
 	})
 	return installed, err
 }
 
-// installedState judges an existing service: ErrForeignUnit when this
+// installedState judges the existing service name: ErrForeignUnit when this
 // package did not create it, true with ErrMarkedForDelete when it is
 // deleted but still held, and true otherwise.
-func installedState(s interface {
+func installedState(name string, s interface {
 	Config() (mgr.Config, error)
 	ManagedBy() (string, error)
 	ChangeNothing() error
 }) (bool, error) {
-	if _, err := ownedService(WindowsName, s); err != nil {
+	if _, err := ownedService(name, s); err != nil {
 		return false, err
 	}
-	return true, checkNotMarkedForDelete(WindowsName, s)
+	return true, checkNotMarkedForDelete(name, s)
 }
 
 // ChangeNothing calls ChangeServiceConfig with no change. It fails with
@@ -579,9 +592,11 @@ func stop(ctx context.Context, name string, s winService) error {
 // commit, the launcher after the device service that uses it.
 var ownedServiceNames = []string{WindowsName, LauncherName}
 
-// StopOwned stops each owned service that is not stopped, waiting until it
-// is, and returns the names it stopped. A service missing is skipped; one
-// localport did not create under either name is refused.
+// StopOwned disables each owned service, stops each one that is not
+// stopped, waiting until it is, and returns the names it stopped. The
+// caller rewrites the start types on commit (Install) or restores them
+// (RestoreStartTypes, RestoreOwned) on rollback. A service missing is
+// skipped; one localport did not create under either name is refused.
 func StopOwned(ctx context.Context) ([]string, error) {
 	var stopped []string
 	for _, name := range ownedServiceNames {
@@ -591,6 +606,9 @@ func StopOwned(ctx context.Context) ([]string, error) {
 			}
 			if _, err := ownedService(name, scmService{s}); err != nil {
 				return err
+			}
+			if err := setStartType(s.Handle, windows.SERVICE_DISABLED); err != nil {
+				return markedForDelete(errManager.With(err, "disable service "+name))
 			}
 			status, err := s.Query()
 			if err != nil {
@@ -610,6 +628,37 @@ func StopOwned(ctx context.Context) ([]string, error) {
 		}
 	}
 	return stopped, nil
+}
+
+// RestoreStartTypes sets each owned service that snaps records as existing
+// back to its recorded start type, undoing StopOwned's disable. A service
+// missing now is skipped.
+func RestoreStartTypes(snaps []ServiceSnapshot) error {
+	var errs []error
+	for _, snap := range snaps {
+		if !snap.Existed {
+			continue
+		}
+		errs = append(errs, openService(snap.Name, func(_ *mgr.Mgr, s *mgr.Service) error {
+			if s == nil {
+				return nil
+			}
+			if _, err := ownedService(snap.Name, scmService{s}); err != nil {
+				return err
+			}
+			if err := setStartType(s.Handle, snap.Config.StartType); err != nil {
+				return markedForDelete(errManager.With(err, "restore the start type of service "+snap.Name))
+			}
+			return nil
+		}))
+	}
+	return errors.Join(errs...)
+}
+
+// setStartType changes only the start type of service h.
+func setStartType(h windows.Handle, startType uint32) error {
+	ns := uint32(windows.SERVICE_NO_CHANGE)
+	return windows.ChangeServiceConfig(h, ns, startType, ns, nil, nil, nil, nil, nil, nil, nil)
 }
 
 // StartOwned starts names, or with none every owned service, the launcher
@@ -688,19 +737,17 @@ func imageInside(cmd, dir string) bool {
 	return len(cmd) >= len(prefix) && strings.EqualFold(cmd[:len(prefix)], prefix)
 }
 
-// RunUnderSCM reports whether the service control manager started this
-// process and, when it did, runs serve under the manager's control loop
-// until the manager stops the service or serve returns. serve does all the
-// work, config loading included, so a failure is reported to the manager as
-// a service-specific exit code rather than a start timeout (an ExitError's
-// Code, else 1). The service reports START_PENDING until serve calls running
-// and then SERVICE_RUNNING accepting Stop and Shutdown, which cancel serve's
-// context. Standard error and the log package's output go to the Event Log
-// under the source WindowsName while serve runs. The device service also
-// accepts SERVICE_CONTROL_PARAMCHANGE, delivered on ParamChanges. Before
-// serve, a fatal error of the previous run is kept and reported, and the Go
-// runtime's fatal output goes to the service's crash directory (CrashDir).
-// version is the agent version the crash report names.
+// RunUnderSCM reports whether the service control manager started this process
+// and, when it did, runs serve under the manager's control loop until the
+// manager stops the service or serve returns. serve does all the work, config
+// loading included, so a failure reaches the manager as a service-specific exit
+// code (exitCode) rather than a start timeout. The service reports
+// START_PENDING until serve calls running, then SERVICE_RUNNING accepting Stop
+// and Shutdown, which cancel serve's context; the device service also accepts
+// SERVICE_CONTROL_PARAMCHANGE (ParamChanges). While serve runs, standard error
+// and the log package write to the Event Log under source WindowsName. Before
+// serve, the previous run's fatal error is kept and reported under version, and
+// the Go runtime's fatal output goes to CrashDir.
 func RunUnderSCM(version string, serve func(ctx context.Context, running func()) error) (bool, error) {
 	return runUnderSCM(WindowsName, version, serve, notifyParamChange)
 }

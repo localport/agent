@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -219,12 +218,11 @@ func (l launchd) write(ctx context.Context, exe string, defs launchdDefinitions)
 	return nil
 }
 
-// Upgrade stops, swaps and starts: it reads which daemons launchd has
-// loaded, boots them out (the agent first), installs the bundle and plists
-// for exe, then bootstraps only the daemons that were loaded (the
-// launcher first). Nothing runs while the files change, so no launcher
-// starts a helper from a bundle being replaced. A daemon that was not loaded
-// stays unloaded.
+// Upgrade boots out the loaded daemons (agent first), installs the bundle and
+// plists for exe, then bootstraps only the daemons that were loaded (launcher
+// first). Nothing runs while the files change, so no launcher starts a helper
+// from a half-replaced bundle. A booted-out agent is bootstrapped again
+// whatever the launcher steps and the file swap returned.
 func (l launchd) Upgrade(ctx context.Context, exe string) error {
 	defs, err := l.render(exe)
 	if err != nil {
@@ -236,22 +234,36 @@ func (l launchd) Upgrade(ctx context.Context, exe string) error {
 			return err
 		}
 	}
-	jobs := l.jobs()
-	for _, j := range slices.Backward(jobs) {
-		if loaded[j.label] {
-			if _, err := l.bootoutIfLoaded(ctx, j.label); err != nil {
-				return err
-			}
+	launcher, agent := l.jobs()[0], l.jobs()[1]
+	if loaded[agent.label] {
+		if _, err := l.bootoutIfLoaded(ctx, agent.label); err != nil {
+			return err
+		}
+	}
+	swapErr := l.swap(ctx, exe, defs, launcher, loaded[launcher.label])
+	if loaded[agent.label] {
+		if _, err := l.run(ctx, launchctlPath, "bootstrap", "system", agent.plist); err != nil {
+			return errors.Join(err, swapErr)
+		}
+	}
+	return swapErr
+}
+
+// swap is Upgrade's step between the agent's bootout and its bootstrap:
+// the launcher is booted out when it was loaded, the files for exe are
+// written, and the launcher is bootstrapped again.
+func (l launchd) swap(ctx context.Context, exe string, defs launchdDefinitions, launcher job, wasLoaded bool) error {
+	if wasLoaded {
+		if _, err := l.bootoutIfLoaded(ctx, launcher.label); err != nil {
+			return err
 		}
 	}
 	if err := l.write(ctx, exe, defs); err != nil {
 		return err
 	}
-	for _, j := range jobs {
-		if loaded[j.label] {
-			if _, err := l.run(ctx, launchctlPath, "bootstrap", "system", j.plist); err != nil {
-				return err
-			}
+	if wasLoaded {
+		if _, err := l.run(ctx, launchctlPath, "bootstrap", "system", launcher.plist); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -300,23 +312,28 @@ func (l launchd) Uninstall(ctx context.Context) error {
 	if !installed {
 		return ErrNotInstalled
 	}
+	// Every job is booted out and the sockets removed before any plist, so a
+	// retry after a later failure still finds the launcher's plist and
+	// removes its sockets.
 	for _, j := range l.jobs() {
 		wasLoaded, err := l.bootoutIfLoaded(ctx, j.label)
 		if err != nil {
 			return err
 		}
 		launcherJob = launcherJob || j.label == LaunchdLauncherLabel && wasLoaded
+	}
+	if launcherJob {
+		if err := removeSockets(l.sockets); err != nil {
+			return err
+		}
+	}
+	for _, j := range l.jobs() {
 		if err := removeOwned(j.plist, plistMarker); err != nil && !errors.Is(err, ErrNotInstalled) {
 			return err
 		}
 	}
 	for _, p := range pamServicePaths(l.pamDir) {
 		if err := removeOwned(p, scriptMarker); err != nil && !errors.Is(err, ErrNotInstalled) {
-			return err
-		}
-	}
-	if launcherJob {
-		if err := removeSockets(l.sockets); err != nil {
 			return err
 		}
 	}

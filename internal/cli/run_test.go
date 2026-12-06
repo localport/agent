@@ -119,7 +119,7 @@ func writeDeviceCredential(t *testing.T, store *identity.Store, ref identity.Ref
 	meta := identity.Meta{
 		Identity: ref.Identity, Team: ref.Team, Kind: ref.Kind, SpiffeID: spiffe.String(),
 		Key:  identity.KeyRef{Backing: identity.BackingFile, File: "key-" + hex + ".pem"},
-		Cert: "cert-" + hex + ".pem", Source: identity.SourceToken, APIURL: "https://api.localport.io",
+		Cert: "cert-" + hex + ".pem", Source: identity.SourceToken, APIURL: "https://127.0.0.1:0",
 		Serial: hex, NotAfter: notAfter, UpdatedAt: time.Now().UTC(), RenewedFrom: renewedFrom,
 		Device: &identity.DeviceInfo{Host: "gw-01-factory.eu.localport.dev", Region: region},
 	}

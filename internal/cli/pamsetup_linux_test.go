@@ -127,6 +127,34 @@ func TestFailedStepWithTheServiceInPlaceWarnsWithoutTheMissingCode(t *testing.T)
 	}
 }
 
+// A symlinked service file is defined as sessions resolve it: a failed step
+// beside it warns without AG185.
+func TestFailedStepWithASymlinkedServiceWarnsWithoutTheMissingCode(t *testing.T) {
+	file := pamHost(t)
+	path := filepath.Join(pamRoot, pamservice.ServiceFile)
+	target := filepath.Join(pamRoot, "usr/share/localport-pam")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("#%PAM-1.0\n# kept elsewhere on this host\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Relative, so it resolves under the test root as on a host.
+	if err := os.Symlink("../../usr/share/localport-pam", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(file.Path), pamservice.RecordName), []byte("0000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path+".new", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStderr(t, func() { _ = readySessionPAM(file) })
+	if !strings.Contains(out, "warning: "+path) || strings.Contains(out, string(errcode.PAMServiceMissing)) {
+		t.Fatalf("warning %q: want the failure on %s without AG185", out, path)
+	}
+}
+
 // An edited file is kept with a warning naming it and its .new.
 func TestEditedPAMFileWarns(t *testing.T) {
 	file := pamHost(t)

@@ -60,6 +60,8 @@ diagnostics() {
 		systemctl --version | head -n 1 >&2 || true
 		# shellcheck disable=SC2086 # units is a word list
 		systemctl --no-pager status $units >&2 || true
+		# Names a start-limit-hit of the launcher: restarts against the limit.
+		systemctl show -p NRestarts,StartLimitBurst,StartLimitIntervalUSec localport-session.service >&2 || true
 		journalctl --no-pager -o short-precise -u localport-device.service -u localport-session.socket -u localport-status.socket -u localport-session.service >&2 || true
 	else
 		tail -n 40 /var/log/localport/*.log /var/log/localport-session.log >&2 2>/dev/null || true

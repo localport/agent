@@ -1729,16 +1729,25 @@ Every launcher connection, on the socket, the pipe or through a broker
 `connect`, must send its request within 5 s; at most 256 connections wait for
 their request at once per launcher, and one past that is refused
 `pending_limit` at once (logged with AG183), which the agent treats as the
-launcher being unavailable. A session that runs as the session account is
+launcher being unavailable. A broker `connect` or `monitor` request whose
+connection the launcher cannot make (a descriptor or memory limit) is
+refused `internal` and logged; the broker keeps serving. A session that runs as the session account is
 refused `session_account_unsafe` when that account fails its shape check
 (AG147, checked at each such start). On a Linux or macOS host install whose
 launcher loads libpam, every session is refused `pam_service_missing` (logged
 with AG185) when the PAM service it runs is not defined: `localport`, or on
 macOS `localport-session-account` for the session account; Linux looks in
 `/etc/pam.d`, `/usr/lib/pam.d`, then `/etc/pam.conf` as Linux-PAM does,
-macOS in `/etc/pam.d` only. The agent sends both refusals to the client as
-`kind_unavailable`. Host mode opens the host's own service and is not
-checked.
+macOS in `/etc/pam.d` only. On a host install whose host has a PAM
+configuration (those places) but whose launcher cannot load libpam, every
+session is refused `pam_unavailable` (logged with AG191) instead, so no
+session skips the host's PAM policy; a host without a PAM configuration
+(OpenWrt, BusyBox, Alpine without PAM) runs sessions with the no-PAM checks.
+The agent sends these refusals to the client as `kind_unavailable`. Host
+mode opens the host's own service and is not checked; its helper refuses
+the session (`host_login_unavailable`) when the host has a PAM
+configuration and no host build loads with the host's libpam, and its probe
+reports `pam_unavailable`.
 
 A monitor connection opens on the launcher socket (Unix) or pipe (Windows)
 with a launcher request of kind `monitor`, under the same peer check as every
@@ -1774,7 +1783,7 @@ SubjectPublicKeyInfo and must be the current or the pending credential's.
 | `hint` | `device`, `kids` | at most 256 kids | `material`, and `added` when the held key set took a hint |
 | `renew_pending` | `device`, `serial` | the pending credential's serial (`no_pending`, `pending_changed`) | empty; the launcher renews from the pending key of the latest serial asked for, one such run per device at a time (below) |
 | `refresh_keys` | `device` | a stored device credential | `fetch` (`instance`, `number`), the fetch to wait for: the one started or joined, the last one ended within 5 minutes of the last start or while no watch serves the device's sessions; empty when the device had no fetch in this launcher |
-| `watch` | `devices`: each `device`, `version` (at most 32 bytes, empty for none) and `sessions` | at most 64 devices; replaces the connection's earlier watch | `watched`: each changed device's `device`, `version` and `material`, empty after 25 s with no change; a watch of no device answers empty at once |
+| `watch` | `devices`: each `device`, `version` (at most 32 bytes, empty for none) and `sessions` | at most 64 devices; replaces the connection's earlier watch | `watched`: each changed device's `device`, `version` and `material`, empty after 25 s with no change; an answer carries only the changed devices that fit one monitor message, and the rest are answered at the next watch; a watch of no device answers empty at once; a device with no stored device credential is left out (no renewal or key refresh starts for it, it is never answered), and a credential removed under a watch ends its renewals and key refresh until a watch names it again with a credential |
 
 The store requests name a device credential as `<team>/device/<tunnel>.<prefix>`;
 `material`, `promote` and `hint` answer with its public material after the
@@ -1785,7 +1794,13 @@ request: `current` and, when a renewal is pending, `pending` (each `meta` and
 launcher's random instance id and its last ended key set fetch of the
 device, number 0 before the first), `refused` (the last definitive renewal
 refusal: `status`, `code`, `message`) and `removed` (a removal refusal, SE018
-or SE041, with the refused `serial`). A refusal is reported while the serial
+or SE041, with the refused `serial`), and `generation` (`epoch`, 32 hex
+digits, and `count`: the identity store generation the launcher read before
+the material, absent when the store has no readable generation file). The
+agent drops a reply older than the material it holds: one whose `fetched`
+has the same `instance` and a lower `number`, or whose `generation` has the
+same `epoch` and a lower `count`; a reply of another epoch (the store was
+purged) or without a generation is taken. A refusal is reported while the serial
 it refused is the device's current or pending one, until a renewal lands; a
 re-enrolled or replaced credential reports none. No request
 carries a control plane answer, and no store request waits on a lock: each
@@ -1819,7 +1834,8 @@ material whose `fetched` has the same `instance` and a `number` at least the
 one named; the agent ignores a material of the same instance with a lower
 `fetched` than the one it holds, so a reply read before a fetch ended never
 rolls its key set back. A watch's `version` is the
-SHA-256 of the device's material in its JSON encoding; the launcher answers
+SHA-256 of the device's material in its JSON encoding without `generation`,
+so a store write that leaves the material as it was is not a change; the launcher answers
 at once when it differs, else at its next own write or lifecycle change, else
 empty after 25 s, so a write by another process (the root CLI) is seen at the
 next answer. The watch's end (its connection's close, or a watch that no
@@ -1923,12 +1939,18 @@ in the reply's messages; the child then stops publishing for the run and
 logs it with AG184. Sessions are served either way. Each status
 reader gets one reply: a 2-byte big-endian version (1), a 2-byte big-endian
 facts length, the facts as JSON (`probe`: PAM, macOS Full Disk Access,
-Windows S4U, and `refusals`, a list of `{code, detail}` naming what refuses
-sessions when the probe ran: `pam_service_missing` per missing PAM service
-and `session_account_unsafe` for an unsafe session account, each detail the
-coded error with its remedy, which `localport status` prints; `checked_at`; only to root and the agent account, length 0
+Windows S4U, and `refusals`, a list of `{code, scope, detail}` naming what
+refuses sessions when the probe ran: `pam_service_missing` per missing PAM
+service (`scope` `all` when one service serves every session, else `login`
+for `localport` and `session_account` for macOS
+`localport-session-account`) and `session_account_unsafe` for an unsafe
+session account (`scope` `session_account`), each detail the coded error
+with its remedy, which `localport status` prints with the sessions it
+refuses; `checked_at`; only to root and the agent account, length 0
 otherwise), then the latest document. The launcher takes its facts at start,
-on a Full Disk Access change and every 60 s; a read never probes. On
+on a Full Disk Access change and every 60 s; a read never probes, except
+that on macOS each reply with facts reads Full Disk Access once, so a grant
+or revocation shows at the next read. On
 Windows an elevated Administrator's foreground run creates the status pipe
 as its first instance (owner Administrators; SYSTEM and Administrators may
 create further instances, the device service only connect) and serves its
@@ -1936,7 +1958,9 @@ own facts, only while the device service is not installed; when it is
 installed, or another server already holds the pipe name (logged as a
 warning naming the pipe), the run publishes to that pipe through its publish
 operation, which accepts only SYSTEM, Administrators and the device service
-account.
+account. The installed launcher retries its own listen (1 s doubling to
+1 min, each failure logged) while another server holds the name, so it
+serves the status pipe once that run ends.
 
 Any other request, or one with a descriptor attached, is refused
 `bad_request` and ends the broker. The child bounds each exchange at 5 s and
@@ -2167,10 +2191,23 @@ localport login
 
   POST /v1/mtls/device/token  { device_code, csr_pem }
        ← 428 { "error": "authorization_pending" }   ... keep polling
-       ← 200 { cert_pem, ca_chain_pem, identity, team_id, not_after }
+       ← 200 { state: "verify_root", team_id, identity, signing_root, root_chain }
+            nothing claimed; the agent walks root_chain from its pin
+  POST /v1/mtls/device/token  { device_code, csr_pem, root_pin }   same key, at once
+       ← 200 { cert_pem, ca_chain_pem, identity, team_id, not_after,
+               signing_root, root_chain }
 
   ~/.localport/identity/<team>/user-<username>/{cert-<serial>.pem,key-<serial>.pem,meta.json}
 ```
+
+The root is verified before the device code is spent. The pin the agent
+walks from is `--fingerprint` or `LOCALPORT_TEAM_FINGERPRINT` when set,
+otherwise the root stored for `<team>/user/<identity>`, otherwise none (the
+first sign-in trusts the answer). A root that does not chain is refused
+locally (AG169) with its fingerprint and `localport login --fingerprint
+<new>`, so a refused root never uses a slot of the live sign-in cap. Only the
+current root's pin claims; a rotation between polls answers `verify_root`
+again, and the agent accepts at most 3 in a row.
 
 `hostname` and `agent_os` describe the machine, not the person. The approval
 screen shows them beside the requesting address, so somebody signing in from a
@@ -2258,10 +2295,15 @@ of backups and configuration management.
                       device pins
 .store.lock           held shared by every holder of a lock below, exclusively
                       by `service uninstall --purge`
-.generation           one byte appended after every write (save, renewal,
-                      promotion, key set, remove, purge), under that write's
-                      lock; its identity and size tell a reader with one stat
-                      whether anything changed since it last read the store
+.generation           a 16-byte random store epoch, then one byte appended
+                      after every write (save, renewal, promotion, key set,
+                      remove, purge) under that write's lock; the first
+                      write creates the file with a new epoch and its byte
+                      in one step (written to a temporary file in .locks,
+                      then hard-linked into place). Epoch and count (size
+                      minus 16), read on one descriptor, tell a reader
+                      whether anything changed since it last read the store;
+                      a file recreated after a purge has another epoch
 .locks/<sha256 hex of "<team>/<kind>-<identity>">/
   .renew.lock         serializes the credential's writers (save, renewal,
                       promotion, remove)
@@ -2509,7 +2551,9 @@ base64url, drawn when the enrolment is saved and kept by every renewal. The enro
 token's pin or chain from it, else the credential is refused (AG169) and
 nothing is stored; a renewal's set verifies from the root stored in
 `ticket_keys.json`. A verified set replaces the stored one; a kid absent from
-it or listed in `revoked_kids` is refused. A lower `version` than the stored
+it or listed in `revoked_kids` is refused. A set with more than 64
+`ticket_keys`, 64 `receipt_keys` or 1024 `revoked_kids` is refused when
+received and when read back from `ticket_keys.json`. A lower `version` than the stored
 one is refused (AG170) and an equal one writes nothing. A stored set stays in
 use after its document's expiry. The set is written after the credential is
 stored; a failure to write or verify a renewal's set is reported and never

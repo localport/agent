@@ -36,7 +36,10 @@ const joinTokenEnv = "LOCALPORT_JOIN_TOKEN"
 // serves the device in this terminal. With --config it runs the tunnels of a
 // config file; without a join token or --config it resumes paused devices.
 func runUp(version string, args []string) (retErr error) {
-	if resumesDevices(args) {
+	// Taken before anything else runs, so no child (the upgrade re-exec, a
+	// service manager call) inherits the token variables.
+	envToken := security.TakeEnvToken(joinTokenEnv)
+	if resumesDevices(args, envToken.Given()) {
 		return runPause("up", args, false)
 	}
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
@@ -95,7 +98,7 @@ func runUp(version string, args []string) (retErr error) {
 	// config lock), so a restarted container serves the device it enrolled.
 	fromEnv := false
 	if joinToken == "" {
-		t, err := security.ResolveOptionalToken("", joinTokenEnv)
+		t, err := envToken.Resolve()
 		if err != nil {
 			return err
 		}
@@ -105,9 +108,15 @@ func runUp(version string, args []string) (retErr error) {
 		fs.Usage()
 		return errcode.New(errcode.JoinTokenRequired)
 	}
-	// A device name beside an enrolment flag lands here; it is no token, so it
-	// must not reach the control plane.
 	if !strings.HasPrefix(joinToken, joinTokenPrefix) {
+		// A value from the environment may be any mounted secret: name its
+		// variable, never echo it.
+		if fromEnv {
+			return errcode.WithRemedy(errNotJoinToken.With(nil, "the value of "+envToken.Source()),
+				"set "+envToken.Source()+" to a join token from the dashboard")
+		}
+		// A device name beside an enrolment flag lands here; it is no token,
+		// so it must not reach the control plane.
 		return errcode.WithRemedy(errNotJoinToken.With(nil, fmt.Sprintf("%q", security.SanitizeDisplay(joinToken))),
 			"enrolment flags apply only with a join token; resume a device "+elevatedCommand("up <device>"))
 	}
@@ -256,23 +265,26 @@ func runUp(version string, args []string) (retErr error) {
 	if err != nil {
 		return err
 	}
+	held, err := loadLocalOrEmpty(file)
+	if err != nil {
+		unlockConfig()
+		return err
+	}
 	if fromEnv {
-		held, err := loadLocalOrEmpty(file)
-		if err != nil {
-			unlockConfig()
-			return err
-		}
 		if len(held.Devices) > 0 {
 			unlockConfig()
 			fmt.Fprintf(os.Stderr, "  join token not used: this machine already holds device %s\n", held.Devices[0].Identity)
 			fmt.Fprintf(os.Stderr, "  settings   kept as enrolled; change them with localport set\n\n")
-			if svc != nil || intoRun {
-				return nil // the installed service or the foreground run serves them
+			if svc != nil {
+				return svc.ensureServing()
+			}
+			if intoRun {
+				return nil // the foreground run serves them
 			}
 			return serveAfterUp(held.Devices)
 		}
 	}
-	if err := refuseFullConfig(file); err != nil {
+	if err := refuseFullConfig(held); err != nil {
 		unlockConfig()
 		return err
 	}
@@ -283,7 +295,7 @@ func runUp(version string, args []string) (retErr error) {
 	}
 	ref := res.Ref
 
-	inForce, err := recordDevice(file, fs, device, who, ref, d)
+	inForce, err := recordDevice(file, held, fs, device, who, ref, d)
 	unlockConfig()
 	if isDeviceNotRecorded(err) {
 		return errors.Join(err, forgetUnrecorded(home, ref))
@@ -319,7 +331,9 @@ func runUp(version string, args []string) (retErr error) {
 		return err
 	}
 	fmt.Fprintln(os.Stderr)
-	return serveAfterUp([]config.LocalDevice{inForce})
+	// Every device of the config, as a run and the upgrade re-exec serve
+	// them; held holds the recorded entry.
+	return serveAfterUp(held.Devices)
 }
 
 // requestStatus asks the foreground run whether it serves; tests replace it.
@@ -338,13 +352,13 @@ func foregroundRunServes(file config.LocalConfigFile) (bool, error) {
 	if !errors.Is(err, config.ErrRunLocked) {
 		return false, err
 	}
-	switch err := askStartingRun(context.Background(), requestStatus); {
+	switch err := askStartingRun(context.Background(), requestStatus, nil); {
 	case err == nil, errors.Is(err, launcher.ErrRunStarting):
 		return true, nil
 	case errors.Is(err, launcher.ErrNoForegroundRun):
 		return false, nil
 	case errors.Is(err, errStartingRunCheck):
-		return false, err
+		return false, startingRunUnknown(err)
 	case errors.Is(err, launcher.ErrControlUntrusted):
 		return false, errcode.WithRemedy(errcode.New(errcode.ControlEndpointFailed).With(err, "reach the foreground run"),
 			untrustedControlRemedy)
@@ -368,11 +382,12 @@ func storeEnrolledKeys(store *identity.Store, ref identity.Ref, set *identity.De
 		fmt.Fprintf(os.Stderr, "  warning: the device's session keys were not saved: %s\n", userText(err))
 		return
 	}
-	// Enrolment runs before the device registers, so no hint is held yet.
-	err = keys.Replace(context.Background(), keys.HintMark(), *set)
+	// The join token's pin is the new trust anchor: a repeat enrolment after
+	// a rotation replaces the held root.
+	err = keys.ReplaceAtEnrolment(context.Background(), *set)
 	switch {
 	case errors.Is(err, identity.ErrTicketKeysUnreadable):
-		fmt.Fprintf(os.Stderr, "  warning: the device's session keys were not saved to %s: %s\n  the device accepts no session until that file loads. Make it owner-only and the next key fetch or renewal writes it; if it is malformed, owned by another user or not a regular file, remove it, %s and enrol the device again\n", keys.Path(), userText(err), errcode.NewJoinCommand)
+		fmt.Fprintf(os.Stderr, "  warning: the device's session keys were not saved to %s: %s\n  the device accepts no session until that file loads; fix its mode to owner-only and the next key fetch or renewal writes the set; if it is malformed, owned by another user or not a regular file, remove it, %s and enrol the device again\n", keys.Path(), userText(err), errcode.NewJoinCommand)
 	case err != nil:
 		fmt.Fprintf(os.Stderr, "  warning: the device's session keys were not saved to %s: %s\n", keys.Path(), userText(err))
 	}
@@ -518,16 +533,14 @@ const (
 	startingRunRetryMax = time.Second
 )
 
-// askStartingRun sends a control request to the root foreground run with ask.
-// When ask answers ErrNoForegroundRun while run.lock is held by a process
-// other than the running device service, that holder is a foreground run
-// between taking run.lock and binding its control endpoint, or a service
-// the manager is starting or stopping: ask is repeated with backoff for at
-// most startingRunWait, until it answers otherwise, run.lock is free or
-// held by the service, or the bound passes. It returns ask's last result, or
-// errStartingRunCheck wrapping the error that ended the wait, which is
-// neither no foreground run nor a failure of the run.
-func askStartingRun(ctx context.Context, ask func(context.Context) error) error {
+// askStartingRun sends ask to the root foreground run. While ask answers
+// ErrNoForegroundRun and a process other than the running device service
+// holds run.lock, that holder is a foreground run about to bind its endpoint
+// or a service being started or stopped, so ask is retried with backoff for up
+// to startingRunWait. It returns ask's last result, or errStartingRunCheck
+// wrapping the error that ended the wait. Service manager reads are recorded
+// in q when it is not nil.
+func askStartingRun(ctx context.Context, ask func(context.Context) error, q *serviceQuery) error {
 	err := ask(ctx)
 	if !errors.Is(err, launcher.ErrNoForegroundRun) {
 		return err
@@ -538,7 +551,7 @@ func askStartingRun(ctx context.Context, ask func(context.Context) error) error 
 	}
 	deadline := time.Now().Add(startingRunWait)
 	for delay := startingRunRetry; ; delay = min(2*delay, startingRunRetryMax) {
-		starting, checkErr := runLockHeldByOther(file)
+		starting, checkErr := runLockHeldByOther(ctx, file, q)
 		if checkErr != nil {
 			return fmt.Errorf("%w: %w", errStartingRunCheck, checkErr)
 		}
@@ -564,15 +577,22 @@ func askStartingRun(ctx context.Context, ask func(context.Context) error) error 
 // lock, its holder or the service manager failed, or ctx ended.
 var errStartingRunCheck = errors.New("check whether a foreground run is starting")
 
+// startingRunUnknown is errStartingRunCheck as the user sees it: coded AG186,
+// with the sentinel and its cause kept in the chain for errors.Is.
+func startingRunUnknown(err error) error {
+	return errcode.New(errcode.StartingRunUnknown).With(err, "")
+}
+
 // runLockHeldByOther reports whether run.lock of file is held by a process
-// that is not the running device service. It only tries run.lock and
-// releases it at once.
-func runLockHeldByOther(file config.LocalConfigFile) (bool, error) {
-	release, err := config.LockRun(file, 0)
-	if err == nil {
-		return false, release()
+// that is not the running device service. A missing run.lock has no holder;
+// none is created, so a service upgrade on a host that never enrolled leaves
+// no file. Service manager reads are recorded in q when it is not nil.
+func runLockHeldByOther(ctx context.Context, file config.LocalConfigFile, q *serviceQuery) (bool, error) {
+	held, err := config.RunLockHeld(file)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	if !errors.Is(err, config.ErrRunLocked) {
+	if err != nil || !held {
 		return false, err
 	}
 	m, err := newServiceManager()
@@ -582,8 +602,60 @@ func runLockHeldByOther(file config.LocalConfigFile) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, byService, err := runLockHolderIsService(file, m)
-	return !byService, err
+	installed, err := m.Installed()
+	// A service of another install runs another process.
+	ours := !errors.Is(err, service.ErrOtherInstall) && !errors.Is(err, service.ErrForeignUnit)
+	if err != nil && ours {
+		return false, err
+	}
+	if !installed || !ours {
+		if err == nil {
+			q.record(m, false, 0)
+		}
+		return true, nil
+	}
+	holder, err := config.RunLockHolder(file)
+	if err != nil {
+		return false, err
+	}
+	mainPID, err := m.MainPID(ctx)
+	if err != nil {
+		return false, err
+	}
+	q.record(m, true, mainPID)
+	return holder == 0 || holder != mainPID, nil
+}
+
+// serviceQuery is the device service's state as one command last read it:
+// the starting-run check (runLockHeldByOther) records each read, and
+// applyConfig acts on the last one instead of asking the manager again.
+type serviceQuery struct {
+	m         service.Manager
+	installed bool
+	mainPID   int
+	// read is set once the fields hold a read.
+	read bool
+}
+
+// record keeps a read; a nil q keeps nothing.
+func (q *serviceQuery) record(m service.Manager, installed bool, mainPID int) {
+	if q != nil {
+		*q = serviceQuery{m: m, installed: installed, mainPID: mainPID, read: true}
+	}
+}
+
+// state returns the last read, or reads the manager (installedDeviceService)
+// and, for an installed service, its main PID.
+func (q *serviceQuery) state(ctx context.Context) (m service.Manager, installed bool, mainPID int, err error) {
+	if q.read {
+		return q.m, q.installed, q.mainPID, nil
+	}
+	m, installed, err = installedDeviceService()
+	if err != nil || !installed {
+		return m, installed, 0, err
+	}
+	mainPID, err = m.MainPID(ctx)
+	return m, installed, mainPID, err
 }
 
 // serviceRunLockWait is how long `run --service` waits for run.lock before it
@@ -729,6 +801,38 @@ func (s *deviceService) install() error {
 	return s.installLocked()
 }
 
+// ensureServing makes the device service serve the devices the machine
+// already holds, with no enrolment: it installs the service when its
+// definition is missing (a failed install on an earlier start, or a service
+// uninstall), starts it when stopped and leaves a running one alone.
+func (s *deviceService) ensureServing() error {
+	installed, err := s.manager.Installed()
+	if err != nil {
+		return err
+	}
+	if !installed {
+		if err := s.install(); err != nil {
+			return errcode.WithRemedy(errcode.New(errcode.EnrolledNotInstalled).With(err, "service "+s.manager.Name()),
+				"fix the cause, then install the service without a new join token: "+serviceInstallCommand)
+		}
+		fmt.Fprintf(os.Stderr, "  service    %s, installed and running\n\n", s.manager.Name())
+		return nil
+	}
+	pid, err := s.manager.MainPID(context.Background())
+	if err != nil {
+		return err
+	}
+	if pid == 0 {
+		if err := s.manager.Restart(context.Background()); err != nil {
+			return notApplied(err)
+		}
+		fmt.Fprintf(os.Stderr, "  service    %s, started\n\n", s.manager.Name())
+		return nil
+	}
+	fmt.Fprintf(os.Stderr, "  service    %s, running\n\n", s.manager.Name())
+	return nil
+}
+
 // installLocked is install for a caller holding the lock.
 func (s *deviceService) installLocked() error {
 	return s.manager.Install(context.Background(), s.exe)
@@ -771,27 +875,23 @@ func forgetUnrecorded(home deviceHome, ref identity.Ref) error {
 
 // refuseFullConfig refuses an enrolment before the token is spent when the
 // config already lists config.MaxDevices devices.
-func refuseFullConfig(file config.LocalConfigFile) error {
-	local, err := loadLocalOrEmpty(file)
-	if err != nil || len(local.Devices) < config.MaxDevices {
-		return err
+func refuseFullConfig(local *config.LocalConfig) error {
+	if len(local.Devices) < config.MaxDevices {
+		return nil
 	}
 	return errcode.WithRemedy(errcode.New(errcode.DeviceLimit).With(nil, fmt.Sprintf("%d devices", config.MaxDevices)),
 		"remove a device from this machine in the dashboard, then run up again; enrolling a device this machine already serves again also needs a free place")
 }
 
 // recordDevice records an enrolled device in the local config. The caller
-// holds the config's lock (config.LockLocal). A stored entry with the same
-// identity takes the flags given as set does (each given flag overrides, the
-// rest keep their stored values); a new identity appends fresh, the entry the
-// flags alone describe. When the merge is invalid the config is left
-// unchanged and the error wraps errMergeConflict. It returns the entry in
-// force.
-func recordDevice(file config.LocalConfigFile, fs *flag.FlagSet, flags *deviceFlags, who invoker, ref identity.Ref, fresh config.LocalDevice) (config.LocalDevice, error) {
-	local, err := loadLocalOrEmpty(file)
-	if err != nil {
-		return config.LocalDevice{}, errcode.WithRemedy(err, joinTokenSpent)
-	}
+// holds the config's lock (config.LockLocal) since it read local, before the
+// spend, so nothing is read after the token is spent and local is the config
+// as it stands. A stored entry with the same identity takes the flags given as
+// set does (each given flag overrides, the rest keep their stored values); a
+// new identity appends fresh, the entry the flags alone describe. When the
+// merge is invalid the config is left unchanged and the error wraps
+// errMergeConflict. It returns the entry in force; local is changed in place.
+func recordDevice(file config.LocalConfigFile, local *config.LocalConfig, fs *flag.FlagSet, flags *deviceFlags, who invoker, ref identity.Ref, fresh config.LocalDevice) (config.LocalDevice, error) {
 	i := slices.IndexFunc(local.Devices, func(d config.LocalDevice) bool { return d.Identity == ref })
 	if i < 0 {
 		fresh.Identity = ref
@@ -821,7 +921,10 @@ func recordDevice(file config.LocalConfigFile, fs *flag.FlagSet, flags *deviceFl
 		return stored, errcode.WithRemedy(err, fmt.Sprintf("%s\n  mount or create its files root, or change it with: localport set %s --files-root DIR",
 			keptSettings(ref, stored), ref.Identity))
 	default:
-		return stored, errcode.WithRemedy(errcode.New(errcode.EnrolledNotRecorded).With(err, "device "+ref.String()), joinTokenSpent)
+		// The stored entry stays in force with the new credential: the flags
+		// are what was lost, not the token's work.
+		return stored, errcode.WithRemedy(errcode.New(errcode.EnrolledNotRecorded).With(err, "device "+ref.String()),
+			fmt.Sprintf("%s\n  apply the flags with: localport set %s [flags]", keptSettings(ref, stored), ref.Identity))
 	}
 }
 
@@ -944,12 +1047,12 @@ func runConfigFile(version, path string, noUI, noMux, noInspect, logRequests boo
 }
 
 // resumesDevices reports whether up's arguments resume enrolled devices
-// (`up [<device> | --all]`) rather than enrol with a join token or run a
-// config file: no join token and no flag other than --all. A bare up with
-// LOCALPORT_JOIN_TOKEN or LOCALPORT_JOIN_TOKEN_FILE set enrols instead.
-func resumesDevices(args []string) bool {
-	if len(args) == 0 && (os.Getenv(joinTokenEnv) != "" || os.Getenv(joinTokenEnv+"_FILE") != "") {
-		return false // a bare up with a token in the environment enrols
+// (up [<device> | --all]) rather than enrol or run a config file: no join
+// token and no flag other than --all. A bare up with a token in the
+// environment (envToken) enrols.
+func resumesDevices(args []string, envToken bool) bool {
+	if len(args) == 0 && envToken {
+		return false
 	}
 	for _, a := range args {
 		if strings.HasPrefix(a, joinTokenPrefix) {
@@ -981,7 +1084,8 @@ func usageUp(fs *flag.FlagSet) {
   machine-wide config, and up installs and starts the device service
   (systemd localport-device.service, launchd io.localport.device, Windows
   service localport-device), which runs every enrolled device at boot.
-  up is refused while a manual localport run serves the devices.
+  While a root foreground run (localport run, up --foreground) serves the
+  devices, up enrols the device into that run and installs no service.
 
   Without a join token, up resumes a device paused with localport down and
   retries one the agent stopped after a refusal, then reloads the device

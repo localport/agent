@@ -14,11 +14,7 @@ keys="$(cd "${2:-$root/release/keys}" && pwd)"
 apk_pub="$(cd "$keys" && ls ./*.rsa.pub)"
 apk_pub="${apk_pub#./}"
 
-case "$(docker info -f '{{.Architecture}}')" in
-x86_64 | amd64) platform=linux/amd64 ;;
-aarch64 | arm64) platform=linux/arm64 ;;
-*) echo "unsupported Docker host architecture" >&2; exit 1 ;;
-esac
+platform="$("$root/scripts/docker-platform.sh")" || exit 1
 
 net="localport-repo-test-$$"
 server="localport-repo-$$"

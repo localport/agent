@@ -230,18 +230,19 @@ const untrustedControlRemedy = "the foreground run's control endpoint must belon
 // left to apply the change when it starts. It prints what it did and returns
 // the run that applies the change now.
 func applyConfig(start bool) (applyTarget, error) {
-	// A foreground run that holds run.lock but has not bound its control
-	// endpoint yet is waited for (askStartingRun), so a stopped service is
-	// not started beside it.
-	switch err := askStartingRun(context.Background(), requestReload); {
+	var svc serviceQuery
+	switch err := askStartingRun(context.Background(), requestReload, &svc); {
 	case err == nil:
 		fmt.Fprintf(os.Stderr, "  reloaded the foreground run\n")
 		return appliedByForegroundRun, nil
 	case errors.Is(err, launcher.ErrRunStarting):
 		fmt.Fprintf(os.Stderr, "  saved; the foreground run applies it when it starts\n")
 		return appliedNowhere, nil
+	case errors.Is(err, launcher.ErrReloadNotApplied):
+		return appliedNowhere, errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(err, "the foreground run's reload"),
+			"the run did not apply the change within 30 s or could not read the config; check its terminal and: localport status")
 	case errors.Is(err, errStartingRunCheck):
-		return appliedNowhere, err
+		return appliedNowhere, startingRunUnknown(err)
 	case errors.Is(err, launcher.ErrControlUntrusted):
 		return appliedNowhere, errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(err, "ask the foreground run to reload"),
 			untrustedControlRemedy)
@@ -249,17 +250,14 @@ func applyConfig(start bool) (applyTarget, error) {
 		return appliedNowhere, errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(err, "ask the foreground run to reload"),
 			"stop the foreground run and start it again")
 	}
-	m, installed, err := installedDeviceService()
+	// Reuses the starting-run check's read of the service when it made one.
+	m, installed, pid, err := svc.state(context.Background())
 	if err != nil {
 		return appliedNowhere, err
 	}
 	if !installed {
 		fmt.Fprintf(os.Stderr, "  no device service is installed and no foreground run serves the devices; it applies when they next run (install the service with: %s)\n", serviceInstallCommand)
 		return appliedNowhere, nil
-	}
-	pid, err := m.MainPID(context.Background())
-	if err != nil {
-		return appliedNowhere, err
 	}
 	switch {
 	case pid == 0 && !start:

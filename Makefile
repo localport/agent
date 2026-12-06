@@ -233,13 +233,10 @@ test-root:
 # (hostmode.PAMService: login on both).
 GO_GLIBC_IMAGE = golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea
 GO_MUSL_IMAGE = golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf
-# The Docker daemon's own platform. Without --platform, `docker run` of a
-# multi-platform image runs whichever variant is stored locally, emulated when
-# only another architecture's was pulled; root and syscall tests then fail.
-# The daemon is asked, not uname, since DOCKER_HOST may name another machine.
-# Expanded on first use only, so targets without Docker never call docker.
-docker_platform_of = $(if $(filter x86_64 amd64,$1),linux/amd64,$(if $(filter aarch64 arm64,$1),linux/arm64,$(error docker info -f '{{.Architecture}}' answered "$1"; want x86_64, amd64, aarch64 or arm64 from a running Docker daemon)))
-DOCKER_HOST_PLATFORM = $(eval DOCKER_HOST_PLATFORM := $(call docker_platform_of,$(shell docker info -f '{{.Architecture}}' 2>/dev/null)))$(DOCKER_HOST_PLATFORM)
+# The Docker daemon's own platform (scripts/docker-platform.sh); root and
+# syscall tests fail under emulation. Expanded on first use only, so targets
+# without Docker never call docker.
+DOCKER_HOST_PLATFORM = $(eval DOCKER_HOST_PLATFORM := $(or $(shell sh scripts/docker-platform.sh),$(error no Docker host platform: see the message above)))$(DOCKER_HOST_PLATFORM)
 HOST_MODE_TEST = sh packaging/nfpm/postinstall.sh; \
 	LOCALPORT_TEST_LOGIN=lptest LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -v -tags pam \
 		-run "^(TestRootHostModeSession|TestHostSession|TestHostBuildSelection|TestHostLoaderReadsPID1First|TestLoadCheckOnTheRealRoot|TestLoadCheck)$$" ./internal/sessionhelper/

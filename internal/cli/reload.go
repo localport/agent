@@ -9,7 +9,6 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/localport/agent/internal/agent"
@@ -23,8 +22,8 @@ import (
 	"github.com/localport/agent/internal/tunnel"
 )
 
-// reloadSessionWait bounds how long a reload waits for the sessions of the
-// changed devices to end, all at once, before it stops their tunnels.
+// reloadSessionWait bounds how long a reload waits for the changed devices'
+// sessions to end, for all devices together, before it stops their tunnels.
 const reloadSessionWait = 5 * time.Second
 
 // endSessionsForReload ends a changed device's sessions with config_changed;
@@ -164,7 +163,7 @@ func (r *deviceRunner) build(d config.LocalDevice, waits int) (spec config.Devic
 	}
 	if err != nil {
 		// err names the device.
-		fmt.Fprintf(os.Stderr, "  skipped: %v\n", err)
+		fmt.Fprintf(os.Stderr, "  skipped: %s\n", userText(err))
 		return config.DeviceSpec{}, false
 	}
 	if d.UsesLogins() {
@@ -180,7 +179,7 @@ func (r *deviceRunner) build(d config.LocalDevice, waits int) (spec config.Devic
 	}
 	state, err := deviceSessions(r.home, device, &spec, r.uploads, r.notices, r.logEvent)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "  device %s: sessions disabled: %v\n", d.Identity, err)
+		fmt.Fprintf(os.Stderr, "  device %s: sessions disabled: %s\n", d.Identity, userText(err))
 	} else if state != nil {
 		served.lock, served.servesSessions = state.lock, true
 		served.sessions, _ = spec.SessionHandler.(*session.Server)
@@ -213,8 +212,8 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 	}
 	var stop []*tunnel.Tunnel
 	var ended []*servedDevice
-	// The changed devices' sessions end concurrently under one bound, so a
-	// reload of many devices waits reloadSessionWait at most, not per device.
+	// Sessions drain concurrently under one bound, so a reload waits
+	// reloadSessionWait at most, not per device.
 	waitCtx, cancelWait := context.WithTimeout(ctx, reloadSessionWait)
 	var draining sync.WaitGroup
 	for ref, s := range r.served {
@@ -371,6 +370,17 @@ func (r *deviceRunner) handleEnd(a *agent.Agent, ev deviceEnd) {
 		_, _ = a.Apply([]*tunnel.Tunnel{current}, nil)
 	}
 	s.end()
+	if errors.Is(ev.err, identity.ErrExpiredNotRenewed) {
+		// Parked as any refusal, but only a new enrolment serves it again.
+		if apiErr, ok := errors.AsType[*identity.APIError](ev.err); ok {
+			code = apiErr.Code
+		}
+		s.parked, s.code = true, code
+		r.logEvent(fmt.Sprintf("device %s: its certificate expired and its renewal was refused (%s); stopped, its credential and recordings are kept; enrol it again %s",
+			ref, code, elevatedCommand("up <join-token>")))
+		r.publish(ref, status.StateExpired, code)
+		return
+	}
 	if !removed {
 		s.parked, s.code = true, code
 		r.logEvent(fmt.Sprintf("device %s: stopped until a reload, `localport up` or a restart: %v", ref, ev.err))
@@ -526,31 +536,83 @@ func controlEndpointFailed(err error) error {
 	return errcode.WithRemedy(errcode.New(errcode.ControlEndpointFailed).With(err, ""), "start the run again; if it fails again, contact support with the output of localport --verbose run")
 }
 
-// controlReloads turns control requests into reload signals. Until the run
-// subscribes, right before it reads the config (serveHeldDevices), a request
-// is answered that the run is starting and queues nothing: the change is in
-// the config the run reads. Each later request queues a signal for the
-// devices' runner, coalescing those not yet handled.
+// controlReloads turns control requests into reload signals and answers each
+// once a reload that read the config after it has finished, so a command such
+// as identity remove acts on an applied change. Before the run subscribes,
+// just before it first reads the config, a request is answered ReloadStarting
+// and queues nothing: the run reads the change anyway. Later requests take a
+// ticket and queue one coalesced signal, the controlReloads itself. The runner
+// calls begin before it reads the config and finish after the reload, which
+// answers every ticket up to begin's.
 type controlReloads struct {
 	sig        chan os.Signal
 	subscribed atomic.Bool
+	requested  atomic.Uint64
+
+	mu sync.Mutex
+	// done is the last ticket a finished reload covered; applied, the last one
+	// an applied reload covered.
+	done, applied uint64
+	// changed is closed and replaced at each finish.
+	changed chan struct{}
 }
 
 func newControlReloads() *controlReloads {
-	return &controlReloads{sig: make(chan os.Signal, 1)}
+	return &controlReloads{sig: make(chan os.Signal, 1), changed: make(chan struct{})}
 }
 
-// request is the control endpoint's reload callback: it reports whether the
-// reload was queued.
-func (c *controlReloads) request() bool {
+// String and Signal make controlReloads an os.Signal, so the runner tells a
+// control request from a SIGHUP.
+func (c *controlReloads) String() string { return "control reload request" }
+
+func (c *controlReloads) Signal() {}
+
+// request is the control endpoint's reload callback: it queues a reload and
+// waits, up to launcher.ControlReloadWait, until a reload covering it
+// finished.
+func (c *controlReloads) request() launcher.ReloadAnswer {
 	if !c.subscribed.Load() {
-		return false
+		return launcher.ReloadStarting
 	}
+	ticket := c.requested.Add(1)
 	select {
-	case c.sig <- syscall.SIGHUP:
+	case c.sig <- c:
 	default:
 	}
-	return true
+	timeout := time.NewTimer(launcher.ControlReloadWait)
+	defer timeout.Stop()
+	for {
+		c.mu.Lock()
+		done, applied, changed := c.done, c.applied, c.changed
+		c.mu.Unlock()
+		switch {
+		case applied >= ticket:
+			return launcher.ReloadApplied
+		case done >= ticket:
+			return launcher.ReloadNotApplied
+		}
+		select {
+		case <-changed:
+		case <-timeout.C:
+			return launcher.ReloadNotApplied
+		}
+	}
+}
+
+// begin returns the last ticket taken, which the next config read covers.
+func (c *controlReloads) begin() uint64 { return c.requested.Load() }
+
+// finish answers every ticket up to upTo: applied when the reload read its
+// config and applied it.
+func (c *controlReloads) finish(upTo uint64, applied bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.done = max(c.done, upTo)
+	if applied {
+		c.applied = max(c.applied, upTo)
+	}
+	close(c.changed)
+	c.changed = make(chan struct{})
 }
 
 // subscribe is the reloadSource of the served devices; requests are queued
@@ -560,13 +622,14 @@ func (c *controlReloads) subscribe() (<-chan os.Signal, func()) {
 	return c.sig, func() {}
 }
 
-// serveControl serves ctl until stop, which then closes it, with the reload
-// requests delivered on the returned source (controlReloads). An upgrade
-// request naming the file at run's executable path triggers run's restart
-// (runStop.upgrade) once the run has subscribed; before that it is answered
-// that the run is starting, like a reload. One naming another file, or any
-// one where runs do not restart on upgrades (Windows), is answered that the
-// run runs another binary, and the run keeps serving.
+// serveControl serves ctl until stop and delivers reload requests on the
+// returned source. An upgrade request naming the file at the run's executable
+// path restarts the run once it has subscribed, and before that is answered
+// UpgradeStarting. One naming another file, or any upgrade on Windows, where
+// runs do not restart, is answered UpgradeOtherBinary and the run keeps
+// serving. stop answers every pending request, closes ctl and returns; the run
+// calls it after its devices ended, so a reload requested during that teardown
+// waits at most ControlReloadWait.
 func serveControl(ctl *launcher.ControlListener, run *runStop) (reloads reloadSource, stop func()) {
 	r := newControlReloads()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -623,19 +686,32 @@ func (r *deviceRunner) watchReload(ctx context.Context, a *agent.Agent, load fun
 	case <-a.Started():
 	}
 	for {
+		// ack is the control request behind this reload, nil for a SIGHUP.
+		var ack *controlReloads
 		select {
 		case <-ctx.Done():
 			return
 		case <-r.endWake:
 			r.handleEnds(a)
 			continue
-		case <-sig:
+		case s := <-sig:
+			ack, _ = s.(*controlReloads)
+		}
+		var upTo uint64
+		if ack != nil {
+			upTo = ack.begin()
 		}
 		devices, err := load()
 		if err != nil {
 			r.logEvent(fmt.Sprintf("reload: kept the running config: %v", err))
+			if ack != nil {
+				ack.finish(upTo, false)
+			}
 			continue
 		}
 		r.reload(ctx, a, devices)
+		if ack != nil {
+			ack.finish(upTo, true)
+		}
 	}
 }

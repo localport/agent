@@ -727,7 +727,7 @@ func openUploader(state *identity.AgentState, configured func(identifier string)
 	base, dir, follow := state.Spool()
 	spool, scan, err := recording.OpenSpool(base, dir, follow)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "  recording disabled: %v\n", err)
+		fmt.Fprintf(os.Stderr, "  recording disabled: %s\n", userText(err))
 		return nil
 	}
 	for _, d := range scan.Dropped {
@@ -790,8 +790,8 @@ func usageRun() {
   itself. A device whose credential is missing or unreadable is skipped.
   The device service runs it with --service. As root (Administrator), only
   one process serves the machine-wide devices: run holds run.lock in the
-  config directory while it runs and is refused at once while another
-  process holds it, naming the device service when it is installed. As root
+  config directory while it runs and is refused when another process
+  still holds it after a second, naming the device service when it is installed. As root
   the binary must also be replaceable only by root or Administrators.
 
 Flags:

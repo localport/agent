@@ -229,4 +229,22 @@ Assert-Uninstalled 'purge-failed'
 Assert (@(Get-PendingDeletes) -contains (Join-Path $dir 'uninstall.exe')) 'a failed purge still removes the uninstaller'
 Clear-InstallDirPending
 Remove-Item -LiteralPath $dir, $state -Recurse -Force -ErrorAction SilentlyContinue
+
+# An install to a /D= directory is upgraded in place by a run without /D=:
+# the installer reads InstallLocation from the 64-bit registry view.
+$default = $dir
+$dir = Join-Path $env:ProgramFiles 'LocalportCustom'
+$code = Invoke-Setup @('/S', "/LOG=$log", "/D=$dir")
+if ($code -ne 0) { Get-Content $log -ErrorAction SilentlyContinue; throw "FAIL: /D= install exited $code" }
+$code = Invoke-Setup @('/S', "/LOG=$log")
+if ($code -ne 0) { Get-Content $log -ErrorAction SilentlyContinue; throw "FAIL: upgrade without /D= exited $code" }
+Assert (Test-Path (Join-Path $dir 'localport.exe')) 'an upgrade without /D= installs into the earlier /D= directory'
+Assert (-not (Test-Path $default)) "an upgrade without /D= installs nothing in $default"
+Assert ((Get-ItemProperty -LiteralPath $key).InstallLocation -eq $dir) 'an upgrade without /D= keeps InstallLocation'
+Assert (@(Get-MachinePath | Where-Object { $_ -eq $dir -or $_ -eq $default }).Count -eq 1) 'an upgrade without /D= keeps one machine Path entry'
+$p = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList @('/S', "/LOG=$unlog", "_?=$dir") -Wait -PassThru
+if ($p.ExitCode -ne 0) { Get-Content $unlog -ErrorAction SilentlyContinue; throw "FAIL: uninstall exited $($p.ExitCode)" }
+Assert-Uninstalled '/D='
+Clear-InstallDirPending
+Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 [SetupMutex]::CloseHandle($squat) | Out-Null

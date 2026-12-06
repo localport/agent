@@ -33,6 +33,7 @@ type fakeManager struct {
 	mainPID                            int
 	installs, uninstalls, reloads      int
 	restarts                           int
+	installedCalls, mainPIDCalls       int
 	// upgrades records the executable of each Upgrade.
 	upgrades    []string
 	onInstalled func()
@@ -42,6 +43,7 @@ func (f *fakeManager) Name() string             { return "localport-device.servi
 func (f *fakeManager) StopCommand() string      { return "systemctl stop localport-device.service" }
 func (f *fakeManager) Check() ([]string, error) { return nil, f.checkErr }
 func (f *fakeManager) Installed() (bool, error) {
+	f.installedCalls++
 	if f.onInstalled != nil {
 		f.onInstalled()
 	}
@@ -51,6 +53,7 @@ func (f *fakeManager) StatusPathOwned() (bool, error) { return f.statusOwned, ni
 func (f *fakeManager) Restart(context.Context) error  { f.restarts++; return nil }
 func (f *fakeManager) Reload(context.Context) error   { f.reloads++; return nil }
 func (f *fakeManager) MainPID(context.Context) (int, error) {
+	f.mainPIDCalls++
 	return f.mainPID, nil
 }
 func (f *fakeManager) Install(context.Context, string) error {
@@ -346,21 +349,40 @@ func TestStartingRunWait(t *testing.T) {
 	t.Run("holder check fails", func(t *testing.T) {
 		file := asRoot(t, &fakeManager{})
 		holdRun(t, file)
-		checkFailed := errors.New("service manager unreachable")
+		// Coded, as the service manager's errors are: Render hides untyped text.
+		checkFailed := errcode.New(errcode.AccountNotChanged).With(nil, "service manager unreachable")
 		newServiceManager = func() (service.Manager, error) { return nil, checkFailed }
-		err := askStartingRun(context.Background(), requestStatus)
+		err := askStartingRun(context.Background(), requestStatus, nil)
 		if !errors.Is(err, checkFailed) || !errors.Is(err, errStartingRunCheck) || errors.Is(err, launcher.ErrNoForegroundRun) {
 			t.Fatalf("askStartingRun with a failed holder check = %v, want errStartingRunCheck with the check's error", err)
 		}
 		runRemedy := errcode.New(errcode.ControlEndpointFailed)
-		if _, err := foregroundRunServes(file); !errors.Is(err, checkFailed) || errors.Is(err, runRemedy) {
-			t.Fatalf("foregroundRunServes = %v, want the check's error without AG160", err)
+		unknown := errcode.New(errcode.StartingRunUnknown)
+		_, servesErr := foregroundRunServes(file)
+		if !errors.Is(servesErr, checkFailed) || !errors.Is(servesErr, errStartingRunCheck) || !errors.Is(servesErr, unknown) || errors.Is(servesErr, runRemedy) {
+			t.Fatalf("foregroundRunServes = %v, want AG186 with the check's error and without AG160", servesErr)
 		}
-		if _, err := applyConfig(false); !errors.Is(err, checkFailed) || errors.Is(err, errcode.New(errcode.SettingsNotApplied)) {
-			t.Fatalf("applyConfig = %v, want the check's error without AG116", err)
+		_, applyErr := applyConfig(false)
+		if !errors.Is(applyErr, checkFailed) || !errors.Is(applyErr, errStartingRunCheck) || !errors.Is(applyErr, unknown) || errors.Is(applyErr, errcode.New(errcode.SettingsNotApplied)) {
+			t.Fatalf("applyConfig = %v, want AG186 with the check's error and without AG116", applyErr)
+		}
+		for _, err := range []error{servesErr, applyErr} {
+			if text := userText(err); !strings.Contains(text, "AG186") || !strings.Contains(text, "service manager unreachable") {
+				t.Fatalf("the user sees %q, want AG186 and the cause %q", text, checkFailed)
+			}
 		}
 		if err := upgradeForegroundRun(); err != nil {
 			t.Fatalf("upgradeForegroundRun = %v, want a warning and no failure", err)
+		}
+	})
+	t.Run("upgrade on a host that never enrolled creates nothing", func(t *testing.T) {
+		file := asRoot(t, &fakeManager{})
+		requestUpgrade = func(context.Context, string) error { return launcher.ErrNoForegroundRun }
+		if err := upgradeForegroundRun(); err != nil {
+			t.Fatalf("upgradeForegroundRun = %v, want no run and no failure", err)
+		}
+		if _, err := os.Lstat(file.Base); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the starting-run check left %s (%v), want nothing created", file.Base, err)
 		}
 	})
 	t.Run("never answers", func(t *testing.T) {
@@ -382,8 +404,21 @@ func TestStartingRunWait(t *testing.T) {
 		holdRun(t, asRoot(t, m))
 		statuses := 0
 		requestStatus = func(context.Context) error { statuses++; return launcher.ErrNoForegroundRun }
-		if err := askStartingRun(context.Background(), requestStatus); !errors.Is(err, launcher.ErrNoForegroundRun) || statuses != 1 {
+		if err := askStartingRun(context.Background(), requestStatus, nil); !errors.Is(err, launcher.ErrNoForegroundRun) || statuses != 1 {
 			t.Fatalf("askStartingRun beside the service = %v after %d requests, want one ErrNoForegroundRun", err, statuses)
+		}
+	})
+	t.Run("applyConfig asks the service manager once", func(t *testing.T) {
+		// The test process holds run.lock as the running service's main process.
+		m := &fakeManager{installed: true, mainPID: os.Getpid()}
+		holdRun(t, asRoot(t, m))
+		requestReload = func(context.Context) error { return launcher.ErrNoForegroundRun }
+		target, err := applyConfig(false)
+		if err != nil || target != appliedByService || m.reloads != 1 {
+			t.Fatalf("applyConfig = %v, %v with %d reloads; want the service reloaded", target, err, m.reloads)
+		}
+		if m.installedCalls != 1 || m.mainPIDCalls != 1 {
+			t.Fatalf("Installed ran %d times, MainPID %d; want each once", m.installedCalls, m.mainPIDCalls)
 		}
 	})
 	t.Run("applyConfig beside a starting run", func(t *testing.T) {

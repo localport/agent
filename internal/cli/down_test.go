@@ -241,7 +241,7 @@ func TestResumesDevices(t *testing.T) {
 		"--foreground":      false,
 		"lpj_x --logins pi": false,
 	} {
-		if got := resumesDevices(strings.Fields(args)); got != want {
+		if got := resumesDevices(strings.Fields(args), false); got != want {
 			t.Errorf("resumesDevices(%q) = %v, want %v", args, got, want)
 		}
 	}
@@ -422,26 +422,48 @@ func TestUpAndDownLeaveAStartingForegroundRunToApply(t *testing.T) {
 	}
 }
 
-// A control request is answered that the run is starting, and queues nothing,
-// until the devices' runner subscribes; after it, each request queues one
-// coalesced reload.
-func TestControlReloadsAnswerStartingUntilSubscribed(t *testing.T) {
+// A control request is answered `starting` and queues nothing until the
+// devices' runner subscribes. After that, each request queues one coalesced
+// reload and is answered once a reload that read the config after it
+// finishes: applied, or not applied when the config failed to read. A request
+// taken during a reload's read waits for the next reload.
+func TestControlReloadsAnswerOnceApplied(t *testing.T) {
 	r := newControlReloads()
-	if r.request() {
-		t.Fatal("a request before the runner subscribed was queued")
+	if got := r.request(); got != launcher.ReloadStarting {
+		t.Fatalf("a request before the runner subscribed = %v, want starting", got)
 	}
 	sig, stop := r.subscribe()
 	defer stop()
 	if len(sig) != 0 {
 		t.Fatal("a request before the runner subscribed left a reload signal")
 	}
-	for range 2 {
-		if !r.request() {
-			t.Fatal("a request after the subscription was answered as starting")
-		}
+	answers := make(chan launcher.ReloadAnswer, 2)
+	ask := func() { answers <- r.request() }
+	go ask()
+	<-sig
+	upTo := r.begin() // the runner reads the config now
+	go ask()          // a request after the read
+	for r.requested.Load() < 2 {
+		time.Sleep(time.Millisecond)
 	}
-	if len(sig) != 1 {
-		t.Fatalf("requests after the subscription: %d signals queued, want 1", len(sig))
+	select {
+	case got := <-answers:
+		t.Fatalf("a request was answered %v before any reload finished", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+	r.finish(upTo, true)
+	if got := <-answers; got != launcher.ReloadApplied {
+		t.Fatalf("the first request = %v, want applied", got)
+	}
+	select {
+	case got := <-answers:
+		t.Fatalf("the request taken during the reload was answered %v by it", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+	<-sig
+	r.finish(r.begin(), false) // the next reload's config fails to read
+	if got := <-answers; got != launcher.ReloadNotApplied {
+		t.Fatalf("the second request = %v, want not applied", got)
 	}
 }
 
@@ -461,7 +483,7 @@ func TestHeldRunSubscribesBeforeItReadsTheConfig(t *testing.T) {
 	if err := serveHeldDevices(context.Background(), "test", currentInvoker(true), file, true, false, false, r.subscribe); err == nil {
 		t.Fatal("serveHeldDevices loaded a malformed config")
 	}
-	if !r.request() {
+	if !r.subscribed.Load() {
 		t.Fatal("the foreground run read the config before it queued requests")
 	}
 
@@ -480,8 +502,7 @@ func TestHeldRunSubscribesBeforeItReadsTheConfig(t *testing.T) {
 	}
 }
 
-// A control endpoint that refuses or is untrusted is AG116; the service is
-// not touched.
+// A control endpoint that refuses or is untrusted is AG116; the service is untouched.
 func TestAForegroundRunThatDoesNotAnswerIsNotApplied(t *testing.T) {
 	_, m := pauseFixture(t)
 	requestReload = func(context.Context) error { return launcher.ErrControlUntrusted }

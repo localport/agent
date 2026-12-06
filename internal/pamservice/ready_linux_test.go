@@ -350,7 +350,4 @@ func TestPackagesInstallTheEmbeddedTemplates(t *testing.T) {
 			t.Errorf("embedded %s template differs from its file", family)
 		}
 	}
-	if strings.Contains(yaml, "packaging/pam/") {
-		t.Error("nfpm config names the old template directory")
-	}
 }

@@ -168,22 +168,32 @@ func (o openrc) Upgrade(ctx context.Context, exe string) error {
 			return err
 		}
 	}
-	var steps [][]string
+	return restartAround(agentRunning, launcherRunning, func(name, verb string) error {
+		_, err := o.run(ctx, o.rcService, name, verb)
+		return err
+	}, OpenRCService, OpenRCLauncherService)
+}
+
+// restartAround runs Manager.Upgrade's restart order through step: a running
+// agent stops, a running launcher restarts, and the agent starts again
+// whatever the launcher restart returned; the error joins both failures. A
+// failed agent stop returns before anything else runs.
+func restartAround(agentRunning, launcherRunning bool, step func(name, verb string) error, agent, launcher string) error {
 	if agentRunning {
-		steps = append(steps, []string{OpenRCService, "stop"})
-	}
-	if launcherRunning {
-		steps = append(steps, []string{OpenRCLauncherService, "restart"})
-	}
-	if agentRunning {
-		steps = append(steps, []string{OpenRCService, "start"})
-	}
-	for _, args := range steps {
-		if _, err := o.run(ctx, o.rcService, args...); err != nil {
+		if err := step(agent, "stop"); err != nil {
 			return err
 		}
 	}
-	return nil
+	var launcherErr error
+	if launcherRunning {
+		launcherErr = step(launcher, "restart")
+	}
+	if agentRunning {
+		if err := step(agent, "start"); err != nil {
+			return errors.Join(err, launcherErr)
+		}
+	}
+	return launcherErr
 }
 
 // started reports whether name is started, counting a crashed service that

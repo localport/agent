@@ -88,13 +88,13 @@ func upgradeForegroundRun() error {
 	if err != nil {
 		return errcode.New(errcode.ExecutableUnknown).With(err, "")
 	}
-	err = askStartingRun(context.Background(), func(ctx context.Context) error { return requestUpgrade(ctx, exe) })
+	err = askStartingRun(context.Background(), func(ctx context.Context) error { return requestUpgrade(ctx, exe) }, nil)
 	switch {
 	case err == nil:
 		fmt.Fprintf(os.Stderr, "  asked the foreground run to restart on the upgraded binary\n")
 	case errors.Is(err, launcher.ErrNoForegroundRun):
 	case errors.Is(err, errStartingRunCheck):
-		fmt.Fprintf(os.Stderr, "  warning: %v; a foreground run starting now runs the release it started from until it is restarted\n", err)
+		fmt.Fprintf(os.Stderr, "  warning: %s; a foreground run starting now runs the release it started from until it is restarted\n", userText(startingRunUnknown(err)))
 	case errors.Is(err, launcher.ErrRunStarting):
 		fmt.Fprintf(os.Stderr, "  the foreground run is starting; it runs the release it started from until it is restarted\n")
 	case errors.Is(err, launcher.ErrOtherBinary):

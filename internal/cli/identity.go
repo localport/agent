@@ -77,7 +77,7 @@ func runIdentityList(args []string) error {
 		}
 		m, loadErr := store.Load(ref)
 		if loadErr != nil {
-			fmt.Fprintf(os.Stderr, "  %s: %v\n", ref, loadErr)
+			fmt.Fprintf(os.Stderr, "  %s: %s\n", ref, userText(loadErr))
 			continue
 		}
 		shown++
@@ -86,8 +86,7 @@ func runIdentityList(args []string) error {
 		if due, ok := m.Meta.NextRenewal(); ok {
 			renews = humanUntil(now, due)
 		}
-		// Identity and team name come from the certificate and control plane.
-		// Strip terminal escape sequences.
+		// Identity and team name come from the control plane.
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
 			security.SanitizeDisplay(ref.Identity), ref.Kind.Label(),
 			security.SanitizeDisplay(m.Meta.DisplayTeam()),
@@ -111,7 +110,7 @@ func runIdentityList(args []string) error {
 	// An unreadable directory is reported so it is not taken for a missing
 	// one; the exit status stays 0.
 	for _, s := range skipped {
-		fmt.Fprintf(os.Stderr, "  skipped %s: %v\n", s.Path, s.Reason)
+		fmt.Fprintf(os.Stderr, "  skipped %s: %s\n", s.Path, userText(s.Reason))
 	}
 	return nil
 }
@@ -202,11 +201,45 @@ func runIdentityRemove(args []string) error {
 	return nil
 }
 
+// deviceDropWait bounds awaitDeviceDropped like a foreground run's reload;
+// tests shorten it.
+var deviceDropWait = launcher.ControlReloadWait
+
+// awaitDeviceDropped waits, up to deviceDropWait, until the device service's
+// status does not list ref: the service has ended the device and released
+// its state directory. It refuses with SettingsNotApplied when the bound
+// passes or the status cannot be read.
+func awaitDeviceDropped(ctx context.Context, ref identity.Ref) error {
+	deadline := time.Now().Add(deviceDropWait)
+	for {
+		doc, err := readDocument(ctx)
+		if err == nil && rowOf(doc, ref) == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			cause := err
+			if cause == nil {
+				cause = fmt.Errorf("the device service still serves %s", ref)
+			}
+			return errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(cause, "the device service's reload"),
+				"the device service did not end the device within 30 s; check: localport status")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(awaitStatesEvery):
+		}
+	}
+}
+
 // removeDeviceIdentity removes device ref from this machine: its entry in the
 // invoker's local config, then its state directory and credential
 // (removeIdentity). For a privileged invoker the config change is applied
-// first, as down applies one (applyConfig), so a running server never writes
-// into a removed state directory; the command then survives the end of a
+// first and waited for: a foreground run answers once it ended the device,
+// and the device service is waited for until its status does not list the
+// device (awaitDeviceDropped), so a running server never writes into a
+// removed state directory; when that does not happen in time nothing is
+// deleted. The command then survives the end of a
 // terminal session the reload closes, as down does. An unprivileged run has
 // no control endpoint, so the command refuses while a run holds the user
 // config's run.lock, and holds that lock itself until it finishes so no run
@@ -244,8 +277,16 @@ func removeDeviceIdentity(ctx context.Context, who invoker, home deviceHome, ref
 	if dropped {
 		fmt.Fprintf(os.Stderr, "  removed %s from %s\n", ref, file.Path)
 		if who.privileged {
-			if _, err := applyConfig(false); err != nil {
+			target, err := applyConfig(false)
+			if err != nil {
 				return finish(err)
+			}
+			// A foreground run answers once it applied the change; the
+			// service only got SIGHUP, so wait for it to drop the device.
+			if target == appliedByService {
+				if err := awaitDeviceDropped(ctx, ref); err != nil {
+					return finish(err)
+				}
 			}
 		}
 	}

@@ -834,6 +834,33 @@ func TestLaunchdUninstallRemovesWhatIsLeft(t *testing.T) {
 	}
 }
 
+// An Uninstall that fails after booting out the launcher leaves its plist,
+// so the retry removes the sockets launchd left.
+func TestLaunchdRetriedUninstallRemovesTheSockets(t *testing.T) {
+	unixInitOnly(t)
+	r := &recorder{fail: notLoaded(LaunchdLabel, LaunchdLauncherLabel)}
+	l := newLaunchd(t, r)
+	if err := l.Install(context.Background(), testAppExe(t)); err != nil {
+		t.Fatal(err)
+	}
+	leaveSocket(t, l.sockets[1])
+	failure := errors.New("bootout failed")
+	r.next = map[string][]error{
+		printCmd(LaunchdLauncherLabel):                     {nil},
+		printCmd(LaunchdLabel):                             {nil},
+		launchctlPath + " bootout " + target(LaunchdLabel): {failure},
+	}
+	if err := l.Uninstall(context.Background()); !errors.Is(err, failure) {
+		t.Fatalf("first Uninstall = %v, want the bootout failure", err)
+	}
+	if err := l.Uninstall(context.Background()); err != nil {
+		t.Fatalf("retried Uninstall = %v", err)
+	}
+	if _, err := os.Lstat(l.sockets[1]); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("status socket after the retried Uninstall: %v, want removed", err)
+	}
+}
+
 func TestExecRunReturnsTypedErrors(t *testing.T) {
 	_, err := execRun(context.Background(), "localport-no-such-command")
 	var cmdErr *CommandError

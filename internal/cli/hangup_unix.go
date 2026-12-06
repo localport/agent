@@ -12,12 +12,10 @@ import (
 	"syscall"
 )
 
-// ignoreHangupSignals makes a command that restarts or stops the device
-// service safe to run from a terminal session that service serves: the
-// session's hangup (SIGHUP) and its closed terminal (SIGPIPE on a write) do
-// not stop the command halfway, and a failed write to stdout or stderr only
-// returns an error, which the command does not check. The service manager
-// commands it starts inherit the ignored dispositions across exec.
+// ignoreHangupSignals keeps a command that restarts or stops the device
+// service running when the session it was started from ends: SIGHUP and
+// SIGPIPE are ignored, so a write to the closed terminal only returns an
+// error. Service manager commands it starts inherit the dispositions.
 func ignoreHangupSignals() { signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE) }
 
 // syslogSockets are the sockets syslog.New tries, in its order, over
@@ -31,7 +29,7 @@ func writeSystemLog(failed bool, line string) {
 	w, err := syslog.New(syslog.LOG_USER|syslog.LOG_INFO, "localport")
 	if err != nil {
 		if cause := syslogDialError(syslogSockets, err); cause != nil {
-			fmt.Fprintf(os.Stderr, "  could not write to the system log: %v\n", cause)
+			fmt.Fprintf(os.Stderr, "  could not write to the system log: %s\n", userText(cause))
 		}
 		return
 	}

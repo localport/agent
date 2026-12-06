@@ -49,7 +49,7 @@ func runLogin(args []string) error {
 		fmt.Fprintf(os.Stderr, "\n  Open %s\n", p.VerificationURIComplete)
 		fmt.Fprintf(os.Stderr, "  or go to %s and enter  %s\n\n", p.VerificationURI, p.UserCode)
 		fmt.Fprintf(os.Stderr, "  Waiting for you to sign in...\n")
-	}, identity.RootPins{Fingerprint: pin, Store: store})
+	}, identity.RootPins{Fingerprint: pin, FingerprintVar: fingerprintVar(*fingerprint), Store: store})
 	if err != nil {
 		return err
 	}
@@ -81,6 +81,15 @@ func teamFingerprint(flagValue string) (string, error) {
 		return "", errcode.InvalidArgf("the team fingerprint must be 64 hex digits (--fingerprint or %s)", teamFingerprintEnv)
 	}
 	return value, nil
+}
+
+// fingerprintVar names teamFingerprintEnv when it, not the flag, supplies
+// the fingerprint; "" otherwise.
+func fingerprintVar(flagValue string) string {
+	if flagValue == "" && os.Getenv(teamFingerprintEnv) != "" {
+		return teamFingerprintEnv
+	}
+	return ""
 }
 
 func usageLogin() {

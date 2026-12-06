@@ -81,7 +81,14 @@ func (windowsInstallHost) stopServices(ctx context.Context) ([]string, error) {
 	return service.StopOwned(ctx)
 }
 
-func (windowsInstallHost) startServices(_ context.Context, names []string) error {
+func (windowsInstallHost) startServices(_ context.Context, raw json.RawMessage, names []string) error {
+	snaps, err := service.UnmarshalSnapshots(raw)
+	if err != nil {
+		return err
+	}
+	if err := service.RestoreStartTypes(snaps); err != nil {
+		return err
+	}
 	if len(names) == 0 {
 		return nil
 	}

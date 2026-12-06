@@ -1,7 +1,7 @@
 #!/bin/sh
 # Tests the package hook scripts (packaging/nfpm/*.sh and the OpenWrt
 # postinst and prerm in packaging/openwrt/localport/Makefile) for every
-# argument case of deb, rpm, apk and opkg, under the shell given as $1
+# argument case of deb, rpm, apk and OpenWrt apk, under the shell given as $1
 # (default sh; `make test-package-hooks` also runs BusyBox ash). Each script
 # runs a copy whose fixed paths point at a stub localport that records its
 # arguments and at a temporary device directory; a stub systemd-sysusers on
@@ -101,17 +101,17 @@ check "deb deconfigure prerm" 0 "" preremove deconfigure
 check "rpm erase" 0 "service uninstall" preremove 0
 check "rpm upgrade preun" 0 "" preremove 1
 check "apk pre-deinstall" 0 "service uninstall" preremove 1.2.0-r1
-check "opkg install postinst" 0 "" openwrt-postinst
-check "opkg remove prerm" 0 "service uninstall" openwrt-prerm
+check "openwrt apk install postinst" 0 "" openwrt-postinst
+check "openwrt apk remove prerm" 0 "service uninstall" openwrt-prerm
 
-# opkg passes its state in the environment.
+# OpenWrt's apk passes its state in the environment.
 export PKG_UPGRADE=1
-check "opkg upgrade postinst (PKG_UPGRADE)" 0 "service upgrade" openwrt-postinst
-check "opkg upgrade prerm" 0 "" openwrt-prerm
+check "openwrt apk upgrade postinst (PKG_UPGRADE)" 0 "service upgrade" openwrt-postinst
+check "openwrt apk upgrade prerm" 0 "" openwrt-prerm
 export IPKG_INSTROOT=/build/root
-check "opkg image build postinst" 0 "" openwrt-postinst
+check "openwrt apk image build postinst" 0 "" openwrt-postinst
 unset PKG_UPGRADE
-check "opkg image build prerm" 0 "" openwrt-prerm
+check "openwrt apk image build prerm" 0 "" openwrt-prerm
 unset IPKG_INSTROOT
 
 # A failed step fails the script, as a failed restart does.
@@ -119,7 +119,7 @@ write_stub 3
 check "deb upgrade, step fails" nonzero "service upgrade" postinstall configure 1.0.0
 check "apk post-upgrade, step fails" nonzero "service upgrade" postupgrade 1.2.0-r1 1.1.0-r1
 check "deb remove, uninstall fails" nonzero "service uninstall" preremove remove
-PKG_UPGRADE=1 check "opkg postinst, step fails" nonzero "service upgrade" openwrt-postinst
+PKG_UPGRADE=1 check "openwrt apk postinst, step fails" nonzero "service upgrade" openwrt-postinst
 
 # A missing binary is skipped.
 rm -f "$stub"

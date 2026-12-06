@@ -774,27 +774,27 @@ func (s systemd) Upgrade(ctx context.Context, exe string) error {
 		return err
 	}
 	launcherUnits := []string{SystemdLauncherSocket, SystemdStatusSocket, SystemdLauncherService}
-	// A digest that cannot be read restarts the sockets as a missing record
-	// does and records nothing. It and a failed record write leave the old
-	// record or none, which the next Upgrade handles, and are reported after
-	// the agent is started again.
-	var recordErr error
+	// Launcher and digest failures leave the old record or none, which the
+	// next Upgrade handles; they are reported after the agent starts again.
+	var launcherErr error
 	if !slices.ContainsFunc(launcherUnits, func(u string) bool { return masked[u] }) {
 		digest, err := s.socketDigest(ctx)
 		unchanged := err == nil && digest == s.recordedSocketDigest()
-		if err := s.sequence(ctx, launcherRestart(running, unchanged)...); err != nil {
-			return err
-		}
-		if recordErr = err; err == nil {
-			recordErr = s.recordSocketDigest(digest)
+		launcherErr = s.sequence(ctx, launcherRestart(running, unchanged)...)
+		switch {
+		case launcherErr != nil:
+		case err != nil:
+			launcherErr = err
+		default:
+			launcherErr = s.recordSocketDigest(digest)
 		}
 	}
 	if running[SystemdUnit] {
 		if err := s.sequence(ctx, []string{"start", SystemdUnit}); err != nil {
-			return errors.Join(err, recordErr)
+			return errors.Join(err, launcherErr)
 		}
 	}
-	return recordErr
+	return launcherErr
 }
 
 // launcherRestart returns the steps that restart the running launcher units,
