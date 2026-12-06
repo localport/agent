@@ -94,6 +94,13 @@ type timeouts struct {
 	strictBackpressure time.Duration
 }
 
+const defaultRecorderEnd = 3 * time.Second
+
+// ForcedEndBound bounds, at the default timeouts, how long a Server's
+// connections take to end after ForceClose: their transports are closed, so
+// only a channel's and the forwards' recorder waits remain.
+const ForcedEndBound = 2*defaultRecorderEnd + time.Second
+
 // withDefaults is t with each zero field set to its default.
 func (t timeouts) withDefaults() timeouts {
 	set := func(d *time.Duration, def time.Duration) {
@@ -106,7 +113,7 @@ func (t timeouts) withDefaults() timeouts {
 	set(&t.endWrite, 2*time.Second)
 	set(&t.closeFlush, 5*time.Second)
 	set(&t.strictOpen, 5*time.Second)
-	set(&t.recorderEnd, 3*time.Second)
+	set(&t.recorderEnd, defaultRecorderEnd)
 	set(&t.strictBackpressure, 5*time.Second)
 	return t
 }
@@ -719,14 +726,9 @@ func (s *Server) serveNew(h *handler, stream net.Conn, hello *prelude.Hello, raw
 	// localRefusal) is applied after the finish too: its refusal names a
 	// code, which only the key's holder may learn.
 	held := s.caKeys()
-	if adm, err := sessioncert.Verify(cert, cert.ValidPrincipals[0], held, device, serial, s.cfg.clock.Now()); sessioncert.SignedByCA(cert, held) {
-		if err == nil {
-			err = s.configRefusal(adm)
-		}
-		if err != nil {
-			refuse("%v", err)
-			return
-		}
+	if _, err := sessioncert.Verify(cert, cert.ValidPrincipals[0], held, device, serial, s.cfg.clock.Now()); err != nil && sessioncert.SignedByCA(cert, held) {
+		refuse("%v", err)
+		return
 	}
 	if !s.takeSlot(h) {
 		refuse("no session slot")
@@ -773,7 +775,7 @@ func (s *Server) serveNew(h *handler, stream net.Conn, hello *prelude.Hello, raw
 	adm, launcherContext, err := s.admitFinish(stream, host, cert, th, device, serial)
 	if err != nil {
 		s.log("session: first connect refused: %v", err)
-		_ = writePrelude(stream, prelude.FinishReply{Status: prelude.StatusRefused})
+		_ = writePrelude(stream, prelude.FinishReply{Status: prelude.StatusRefused, Reason: policyCode(err)})
 		return
 	}
 	if !s.endHandshake(h) {
@@ -842,6 +844,12 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw
 		s.log("session: resume refused: "+format, args...)
 		_ = writePrelude(stream, prelude.ResumeReply{Status: status})
 	}
+	// The resume's signature proved the certificate's key before the device's
+	// own config is applied, so that refusal names its code.
+	refusePolicy := func(err error) {
+		s.log("session: resume refused: %v", err)
+		_ = writePrelude(stream, prelude.ResumeReply{Status: prelude.StatusRefused, Reason: policyCode(err)})
+	}
 	_, device, err := s.hostIdentity()
 	if err != nil {
 		refuse(prelude.StatusRefused, "%v", err)
@@ -906,7 +914,7 @@ func (s *Server) serveResume(h *handler, stream net.Conn, m *prelude.Resume, raw
 	// The connection runs under this admission once installed, so it meets
 	// the local config as a first connect's does.
 	if err := s.localRefusal(adm); err != nil {
-		refuse(prelude.StatusRefused, "%v", err)
+		refusePolicy(err)
 		return
 	}
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
@@ -1444,6 +1452,11 @@ func (s *Server) serverConfig(host HostContext, serial uint64, admitted *ssh.Cer
 			adm, err := s.admit(admitted, meta.User(), device, serial)
 			if err != nil {
 				s.log("session: userauth refused: %v", err)
+				// The certificate verified, so the device's own refusal is
+				// told by its code, never its detail (the login list).
+				if banner := refusalBanner(err); banner != "" {
+					return nil, &ssh.BannerError{Err: err, Message: banner}
+				}
 				return nil, err
 			}
 			perms := permissionsOf(adm)
@@ -1501,9 +1514,46 @@ func (s *Server) localRefusal(adm *sessioncert.Admission) error {
 		return err
 	}
 	if adm.Rec != nil && !s.recordingKeyMatches(adm.Rec.PubSHA256) {
-		return sessioncert.Refuse("the recording key is not the held team key")
+		return refusePolicy(CodeRecordingUnavailable, "the recording key is not the held team key")
 	}
 	return nil
+}
+
+// policyRefusal is a refusal of a verified certificate by the device's own
+// config. Code is what the client is told (a userauth banner, `localport:
+// <code>`); the error's detail goes to the device log only.
+type policyRefusal struct {
+	Code string
+	err  error
+}
+
+func (r *policyRefusal) Error() string { return r.err.Error() }
+func (r *policyRefusal) Unwrap() error { return r.err }
+
+// refusePolicy returns a policyRefusal with code, wrapping
+// sessioncert.ErrRefused with the detail.
+func refusePolicy(code, format string, args ...any) error {
+	return &policyRefusal{Code: code, err: sessioncert.Refuse(format, args...)}
+}
+
+// policyCode is the code the client is told for err, given only once the
+// client proved the certificate's key: a policyRefusal's code, "" for any
+// other refusal (a certificate that does not verify, a desktop certificate's
+// malformed claims), which the client learns only as a refusal.
+func policyCode(err error) string {
+	if r, ok := errors.AsType[*policyRefusal](err); ok {
+		return r.Code
+	}
+	return ""
+}
+
+// refusalBanner is the userauth banner of err: `localport: <code>` for a
+// policyRefusal (policyCode), "" otherwise.
+func refusalBanner(err error) string {
+	if code := policyCode(err); code != "" {
+		return "localport: " + code + "\r\n"
+	}
+	return ""
 }
 
 // configRefusal applies the local config rules that need no key refresh: the
@@ -1512,7 +1562,7 @@ func (s *Server) localRefusal(adm *sessioncert.Admission) error {
 func (s *Server) configRefusal(adm *sessioncert.Admission) error {
 	switch {
 	case !s.kindEnabled(adm.Kind):
-		return sessioncert.Refuse("kind %q is not enabled on this device", adm.Kind)
+		return refusePolicy(CodeKindDisabled, "kind %q is not enabled on this device", adm.Kind)
 	case isDesktopKind(adm.Kind):
 		// The agent process dials the target: no login or launcher applies.
 		switch {
@@ -1523,11 +1573,11 @@ func (s *Server) configRefusal(adm *sessioncert.Admission) error {
 		}
 		return nil
 	case adm.Kind != "terminal" && adm.Kind != "ssh" && adm.Kind != "files":
-		return sessioncert.Refuse("kind %q is not served by this agent", adm.Kind)
+		return refusePolicy(CodeKindUnavailable, "kind %q is not served by this agent", adm.Kind)
 	case s.launcher == nil:
-		return sessioncert.Refuse("this build serves no session")
+		return refusePolicy(CodeKindUnavailable, "this build serves no session")
 	case !slices.Contains(s.cfg.Logins, adm.Login):
-		return sessioncert.Refuse("login %q is not enabled on this device", adm.Login)
+		return refusePolicy(CodeLoginNotAllowed, "login %q is not enabled on this device", adm.Login)
 	case s.cfg.OwnerOnly:
 		return s.ownerRefusal(adm)
 	}
@@ -1538,8 +1588,8 @@ func (s *Server) configRefusal(adm *sessioncert.Admission) error {
 // the device certificate names no single owner, or the certificate was
 // issued to another user.
 var (
-	errNoOwner  = fmt.Errorf("%w: no_owner: the device certificate names no single owner; sessions on an unprivileged device go only to its owner", sessioncert.ErrRefused)
-	errNotOwner = fmt.Errorf("%w: not_owner: the certificate's user is not the device's owner", sessioncert.ErrRefused)
+	errNoOwner  = &policyRefusal{Code: CodeNoOwner, err: sessioncert.Refuse("no_owner: the device certificate names no single owner; sessions on an unprivileged device go only to its owner")}
+	errNotOwner = &policyRefusal{Code: CodeNotOwner, err: sessioncert.Refuse("not_owner: the certificate's user is not the device's owner")}
 )
 
 // ownerRefusal refuses adm unless its user is the owner the current device
@@ -1780,9 +1830,40 @@ func (s *Server) Shutdown(ctx context.Context) error {
 }
 
 // ShutdownConfigChanged is Shutdown for a device whose local config entry
-// changed: connections end with CloseConfigChanged.
+// changed or was removed: connections end with CloseConfigChanged and every
+// later Serve call is refused. The Server is retired; a device that stays in
+// the config gets a new one.
 func (s *Server) ShutdownConfigChanged(ctx context.Context) error {
+	s.mu.Lock()
+	s.closing++ // never undone: the Server admits nothing after this
+	s.unlock()
 	return s.shutdown(ctx, CloseConfigChanged)
+}
+
+// ForceClose ends what a Shutdown whose wait expired left running: it closes
+// every live connection's transport and desktop target and channel, so end
+// writes to a client that stopped reading and blocked relays return at once.
+// It does not wait; a Shutdown called after it waits for the connections,
+// at most ForcedEndBound at the default timeouts.
+func (s *Server) ForceClose() {
+	s.mu.Lock()
+	var transports []*ResumableConn
+	var conns []*conn
+	for _, e := range s.conns {
+		transports = append(transports, e.rc)
+		if e.conn != nil {
+			conns = append(conns, e.conn)
+		}
+	}
+	s.unlock()
+	for _, rc := range transports {
+		rc.End(errConnEnded)
+	}
+	for _, c := range conns {
+		// A second end of the desktop channel closes it and the target
+		// without telling the client again.
+		c.endDesktop("")
+	}
 }
 
 func (s *Server) shutdown(ctx context.Context, reason string) error {

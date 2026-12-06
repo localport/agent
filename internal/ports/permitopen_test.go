@@ -26,7 +26,8 @@ func TestParsePermitOpenCanonicalForm(t *testing.T) {
 
 func TestParsePermitOpenRefusesBadEntries(t *testing.T) {
 	for _, bad := range []string{"", "db", "db:", ":22", "db:0", "db:70000", "db:23-22", "db:x", "*", "fd00::1:80",
-		"[fe80::1%eth0]:22", "10.0.0.0/33:22", "-db:22", "db..x:22", "db_x:22", "a b:22", "db:22:23"} {
+		"[fe80::1%eth0]:22", "10.0.0.0/33:22", "-db:22", "db..x:22", "db_x:22", "a b:22", "db:22:23",
+		"[::ffff:10.0.0.0/104]:22"} {
 		if _, err := ParsePermitOpen([]string{bad}); err == nil {
 			t.Errorf("accepted %q", bad)
 		}
@@ -53,6 +54,10 @@ func TestPermitOpenAllows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	nat64Listed, err := ParsePermitOpen([]string{"[64:ff9b::a9fe:a9fe]:80"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name   string
 		policy PermitOpen
@@ -71,6 +76,13 @@ func TestPermitOpenAllows(t *testing.T) {
 		{"default Alibaba metadata", nil, "100.100.100.200", "100.100.100.200", 80, false},
 		{"default link-local v6", nil, "fe80::1", "fe80::1", 22, false},
 		{"default mapped metadata", nil, "x", "::ffff:169.254.169.254", 80, false},
+		{"default NAT64 metadata", nil, "x", "64:ff9b::a9fe:a9fe", 80, false},
+		{"default NAT64 Alibaba metadata", nil, "x", "64:ff9b::6464:64c8", 80, false},
+		{"default NAT64 local-use metadata", nil, "x", "64:ff9b:1:a9fe:a9:fe00::", 80, false},
+		{"default NAT64 public", nil, "x", "64:ff9b::5db8:d70e", 22, true},
+		{"default NAT64 local-use public", nil, "x", "64:ff9b:1:5db8:d7:e00::", 22, true},
+		{"any destination is not NAT64 metadata", anyDest, "x", "64:ff9b::a9fe:a9fe", 80, false},
+		{"explicit NAT64 metadata address", nat64Listed, "x", "64:ff9b::a9fe:a9fe", 80, true},
 		{"name and port", list, "DB.internal.", "10.9.9.9", 5432, true},
 		{"name other port", list, "db.internal", "10.9.9.9", 5433, false},
 		{"other name", list, "db.other", "192.0.2.1", 5432, false},

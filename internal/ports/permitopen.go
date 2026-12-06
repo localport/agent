@@ -3,6 +3,7 @@ package ports
 import (
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/localport/agent/internal/errcode"
@@ -34,7 +35,8 @@ type Destination struct {
 // --permit-open). Nil permits every destination except link-local and cloud
 // metadata addresses; a list permits only its entries, and a link-local or
 // metadata address only through an entry naming its address or a CIDR that
-// holds it, never through `*` or a host name.
+// holds it, never through `*` or a host name. A NAT64 address embedding such
+// an address (nat64Embedded) is treated as one.
 type PermitOpen []Destination
 
 // ParsePermitOpenFlag reads a comma-separated list, the --permit-open value.
@@ -86,6 +88,9 @@ func parseDestination(entry string) (Destination, error) {
 		if err != nil || prefix.Addr().Zone() != "" {
 			return Destination{}, errcode.InvalidConfigf("permit_open %q: %q is not a CIDR", entry, host)
 		}
+		if prefix.Addr().Is4In6() {
+			return Destination{}, errcode.InvalidConfigf("permit_open %q: an IPv4-mapped CIDR never matches; write the IPv4 CIDR", entry)
+		}
 		d.prefix = prefix.Masked()
 	default:
 		if addr, err := netip.ParseAddr(host); err == nil {
@@ -129,9 +134,9 @@ func validHostName(name string) bool {
 // a link-local address) does not take part in the match.
 func (p PermitOpen) Allows(host string, ip netip.Addr, port uint16) bool {
 	ip = ip.Unmap().WithZone("")
-	special := ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
-	for _, m := range metadataAddrs {
-		special = special || ip == m
+	special := isSpecial(ip)
+	if v4, ok := nat64Embedded(ip); ok {
+		special = special || isSpecial(v4)
 	}
 	if p == nil {
 		return !special
@@ -151,6 +156,33 @@ func (p PermitOpen) Allows(host string, ip netip.Addr, port uint16) bool {
 		}
 	}
 	return false
+}
+
+// isSpecial reports whether ip is link-local or a cloud metadata address.
+func isSpecial(ip netip.Addr) bool {
+	return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || slices.Contains(metadataAddrs, ip)
+}
+
+var (
+	// nat64WellKnown is the RFC 6052 well-known prefix.
+	nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
+	// nat64LocalUse is the RFC 8215 local-use prefix.
+	nat64LocalUse = netip.MustParsePrefix("64:ff9b:1::/48")
+)
+
+// nat64Embedded returns the IPv4 address a NAT64 translator would reach for
+// ip under the well-known or local-use prefix, laid out as RFC 6052 section
+// 2.2 places it for a /96 and a /48 prefix (bits 64 to 71 are skipped).
+// Network-specific prefixes cannot be known on the device.
+func nat64Embedded(ip netip.Addr) (netip.Addr, bool) {
+	b := ip.As16()
+	switch {
+	case nat64WellKnown.Contains(ip):
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+	case nat64LocalUse.Contains(ip):
+		return netip.AddrFrom4([4]byte{b[6], b[7], b[9], b[10]}), true
+	}
+	return netip.Addr{}, false
 }
 
 // Strings is the canonical form of each entry, as ParsePermitOpen reads it.

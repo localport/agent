@@ -81,11 +81,15 @@ type Finish struct {
 	Sig []byte `sshtype:"166"`
 }
 
-// FinishReply answers a finish once the agent and the device root admitted
-// the connection (StatusOK) or refused it (StatusRefused); the client starts
-// SSH only after a StatusOK. Like a refused hello reply, it names no reason.
+// FinishReply admits (StatusOK) or refuses (StatusRefused) a first connect;
+// the client starts SSH only after StatusOK. Reason names a refusal by the
+// device's own config (login_not_allowed, kind_disabled, kind_unavailable,
+// recording_unavailable, no_owner, not_owner) and is empty otherwise. Only
+// the certificate's holder learns it, since the finish proved its key; a
+// refused hello reply names no reason.
 type FinishReply struct {
 	Status uint32 `sshtype:"167"`
+	Reason string
 }
 
 // Resume reconnects to the connection named by Handle.
@@ -102,12 +106,14 @@ type Resume struct {
 }
 
 // ResumeReply carries no position: the agent detaches the live stream only
-// after the proof verifies, and its received position then travels in the
-// proof reply under the token's MAC.
+// after the proof verifies, so its received position travels in the MAC'd
+// proof reply. Reason is set as in FinishReply, checked after the resume's
+// signature proved the certificate's key.
 type ResumeReply struct {
 	Status   uint32 `sshtype:"163"`
 	AgentKey []byte
 	Sig      []byte
+	Reason   string
 }
 
 // Proof is HMAC-SHA256 under the connection's resume token over the resume

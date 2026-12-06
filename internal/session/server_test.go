@@ -5,6 +5,7 @@ package session
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -34,6 +35,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/localport/agent/internal/launcher"
+	"github.com/localport/agent/internal/prelude"
 	"github.com/localport/agent/internal/recording"
 	"github.com/localport/agent/internal/sessioncert"
 )
@@ -491,6 +493,25 @@ func readFor(t *testing.T, r io.Reader, want string) {
 	}
 }
 
+// expectRefusal checks a channel start the agent accepted and then refused,
+// as sshd turns a session away with a message: stderr reads want, and the
+// session ends with exit-status RefusedExitStatus.
+func expectRefusal(t *testing.T, sess *ssh.Session, stderr io.Reader, want string) {
+	t.Helper()
+	readFor(t, stderr, want)
+	ended := make(chan error, 1)
+	go func() { ended <- sess.Wait() }()
+	select {
+	case err := <-ended:
+		var exit *ssh.ExitError
+		if !errors.As(err, &exit) || exit.ExitStatus() != RefusedExitStatus {
+			t.Fatalf("session end = %v, want exit-status %d", err, RefusedExitStatus)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the refused channel did not end")
+	}
+}
+
 // A terminal session: pty-req and shell start the launcher's terminal at the
 // requested size; bytes pass both ways; window-change resizes; the helper's
 // exit becomes exit-status, and the connection ends with its channel.
@@ -656,7 +677,10 @@ func TestExecOverSSH(t *testing.T) {
 	}
 }
 
-// Every certificate the local config or the notice does not admit fails userauth.
+// Every certificate the local config or the notice does not admit is refused
+// before SSH starts. A certificate the device's own config refuses is told its
+// code in the finish reply, after the finish proved its key; any other refusal
+// names no reason, and no refusal reaches userauth.
 func TestUserauthRefusals(t *testing.T) {
 	f := newSSHFixture(t, func(c *ServerConfig) {
 		c.Capabilities, c.Desktop = []string{"terminal", "files", "desktop"}, []string{"vnc"}
@@ -666,27 +690,28 @@ func TestUserauthRefusals(t *testing.T) {
 		name   string
 		edit   func(*certOpts)
 		serial uint64 // the notice's serial; 0 is the certificate's
+		code   string // the code the finish reply names; "" for none
 	}{
-		{"serial differs from the notice", nil, 43},
-		{"another device prefix", func(o *certOpts) { o.prefix = "gw-02" }, 0},
-		{"another device key", func(o *certOpts) { o.spki = "AAAA" }, 0},
-		{"signed by a key outside the set", func(o *certOpts) { o.signer = otherCA }, 0},
-		{"expired", func(o *certOpts) { o.after, o.before = time.Now().Add(-5*time.Minute), time.Now().Add(-time.Minute) }, 0},
-		{"not yet valid", func(o *certOpts) { o.after, o.before = time.Now().Add(time.Minute), time.Now().Add(2*time.Minute) }, 0},
-		{"unknown critical option", func(o *certOpts) { o.extraCO = true }, 0},
-		{"login not enabled", func(o *certOpts) { o.login = "root" }, 0},
-		{"kind not enabled", func(o *certOpts) { o.kind = "rdp" }, 0},
-		{"desktop certificate with a device login", func(o *certOpts) { o.kind = "vnc" }, 0},
-		{"recording key not held", func(o *certOpts) { o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: "AAAA"} }, 0},
-		{"files certificate without its files option", func(o *certOpts) { o.kind, o.noFiles = "files", true }, 0},
-		{"files option malformed", func(o *certOpts) { o.kind, o.files = "files", new("upload,download") }, 0},
-		{"terminal certificate with a files option", func(o *certOpts) { o.files = new("download") }, 0},
-		{"without the idle option", func(o *certOpts) { o.noIdle = true }, 0},
-		{"idle of zero", func(o *certOpts) { o.idle = new("0") }, 0},
-		{"idle with a leading zero", func(o *certOpts) { o.idle = new("01800") }, 0},
-		{"idle not in seconds", func(o *certOpts) { o.idle = new("30m") }, 0},
+		{"serial differs from the notice", nil, 43, ""},
+		{"another device prefix", func(o *certOpts) { o.prefix = "gw-02" }, 0, ""},
+		{"another device key", func(o *certOpts) { o.spki = "AAAA" }, 0, ""},
+		{"signed by a key outside the set", func(o *certOpts) { o.signer = otherCA }, 0, ""},
+		{"expired", func(o *certOpts) { o.after, o.before = time.Now().Add(-5*time.Minute), time.Now().Add(-time.Minute) }, 0, ""},
+		{"not yet valid", func(o *certOpts) { o.after, o.before = time.Now().Add(time.Minute), time.Now().Add(2*time.Minute) }, 0, ""},
+		{"unknown critical option", func(o *certOpts) { o.extraCO = true }, 0, ""},
+		{"login not enabled", func(o *certOpts) { o.login = "root" }, 0, CodeLoginNotAllowed},
+		{"kind not enabled", func(o *certOpts) { o.kind = "rdp" }, 0, CodeKindDisabled},
+		{"desktop certificate with a device login", func(o *certOpts) { o.kind = "vnc" }, 0, ""},
+		{"recording key not held", func(o *certOpts) { o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: "AAAA"} }, 0, CodeRecordingUnavailable},
+		{"files certificate without its files option", func(o *certOpts) { o.kind, o.noFiles = "files", true }, 0, ""},
+		{"files option malformed", func(o *certOpts) { o.kind, o.files = "files", new("upload,download") }, 0, ""},
+		{"terminal certificate with a files option", func(o *certOpts) { o.files = new("download") }, 0, ""},
+		{"without the idle option", func(o *certOpts) { o.noIdle = true }, 0, ""},
+		{"idle of zero", func(o *certOpts) { o.idle = new("0") }, 0, ""},
+		{"idle with a leading zero", func(o *certOpts) { o.idle = new("01800") }, 0, ""},
+		{"idle not in seconds", func(o *certOpts) { o.idle = new("30m") }, 0, ""},
 		// 2^55 + 1800 seconds: in nanoseconds it wraps to exactly 1800 s.
-		{"idle that overflows into range", func(o *certOpts) { o.idle = new("36028797018965768") }, 0},
+		{"idle that overflows into range", func(o *certOpts) { o.idle = new("36028797018965768") }, 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o := f.defaults()
@@ -698,8 +723,16 @@ func TestUserauthRefusals(t *testing.T) {
 			if tc.serial != 0 {
 				serial = tc.serial
 			}
-			if _, err := f.dial(t, serial, signer, nil); err == nil {
-				t.Fatal("userauth passed")
+			var banners []string
+			_, err := f.dial(t, serial, signer, func(c *ssh.ClientConfig) {
+				c.BannerCallback = func(m string) error { banners = append(banners, m); return nil }
+			})
+			var refused *ResumeError
+			if !errors.As(err, &refused) || refused.Code != CloseResumeRefused || refused.Reason != tc.code {
+				t.Fatalf("dial = %v, want a prelude refusal naming %q", err, tc.code)
+			}
+			if len(banners) != 0 {
+				t.Fatalf("banners %q: the refusal reached userauth", banners)
 			}
 		})
 	}
@@ -713,6 +746,80 @@ func TestUserauthRefusals(t *testing.T) {
 			t.Fatal("a plain key passed userauth")
 		}
 	})
+}
+
+// A certificate the device's own config refuses is told its code only after
+// the finish proved its key: a client that holds a copy of the certificate but
+// not its key gets a hello reply and a refusal that names no code, so it
+// learns nothing of the device's config.
+func TestConfigRefusalNamesNoCodeWithoutTheKey(t *testing.T) {
+	f := newSSHFixture(t, nil)
+	o := f.defaults()
+	o.login = "root" // not in the device's logins
+	signer, _ := f.mint(t, o)
+	cert := signer.PublicKey().(*ssh.Certificate)
+	srvSide, cliSide := tcpPair(t)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer srvSide.Close()
+		f.srv.Serve(srvSide, [16]byte{0x01, 0x9b}, o.serial, f.clientAddr)
+	}()
+	t.Cleanup(func() { _ = cliSide.Close(); <-done })
+	_ = cliSide.SetDeadline(time.Now().Add(5 * time.Second))
+	clientKey, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	hello := prelude.Hello{Version: prelude.Version, ClientKey: clientKey.PublicKey().Bytes(), Cert: cert.Marshal()}
+	if err := writePrelude(cliSide, hello); err != nil {
+		t.Fatal(err)
+	}
+	var reply prelude.HelloReply
+	if err := readPrelude(cliSide, &reply); err != nil || reply.Status != prelude.StatusOK {
+		t.Fatalf("hello reply %+v, %v: the hello must not apply the device's config", reply, err)
+	}
+	_, otherKey, _ := ed25519.GenerateKey(rand.Reader)
+	other, _ := ssh.NewSignerFromKey(otherKey)
+	finish := prelude.Finish{}
+	finish.Sig, _ = signPrelude(other, prelude.ClientSigContext, prelude.FirstTranscript(hello, reply))
+	if err := writePrelude(cliSide, finish); err != nil {
+		t.Fatal(err)
+	}
+	var refused prelude.FinishReply
+	if err := readPrelude(cliSide, &refused); err != nil {
+		t.Fatal(err)
+	}
+	if refused.Status != prelude.StatusRefused || refused.Reason != "" {
+		t.Fatalf("finish reply without the key = %+v, want a refusal naming no code", refused)
+	}
+}
+
+// Userauth applies the device's config again: a recording key replaced after
+// the finish admitted the connection fails userauth with the code in a banner.
+func TestUserauthRefusalAfterTheFinishSendsItsCodeAsABanner(t *testing.T) {
+	client := &captureClient{opens: make(chan capturedOpen, 1)}
+	f, keySum, _ := recordingFixture(t, client)
+	held := f.srv.cfg.RecordingKey
+	var reads atomic.Int32
+	f.srv.cfg.RecordingKey = func() ([]byte, [sha256.Size]byte, bool) {
+		// The finish's admission reads the key once; userauth's reads another.
+		if reads.Add(1) > 1 {
+			return []byte("replaced"), sha256.Sum256([]byte("replaced")), true
+		}
+		return held()
+	}
+	o := f.defaults()
+	o.kind = "ssh"
+	o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: keySum}
+	signer, _ := f.mint(t, o)
+	var banners []string
+	_, err := f.dial(t, o.serial, signer, func(c *ssh.ClientConfig) {
+		c.BannerCallback = func(m string) error { banners = append(banners, m); return nil }
+	})
+	if err == nil {
+		t.Fatal("userauth passed with a recording key the device replaced")
+	}
+	if want := []string{"localport: " + CodeRecordingUnavailable + "\r\n"}; !slices.Equal(banners, want) {
+		t.Fatalf("banners %q, want %q", banners, want)
+	}
 }
 
 // Userauth proves the key the prelude admitted; the admission (login, kind,
@@ -1162,18 +1269,20 @@ func TestConnReleasesItsSlotBeforeShutdownReturns(t *testing.T) {
 	}
 }
 
-// A launcher refusal fails the shell request and names the reason on stderr.
-func TestLauncherRefusalFailsTheRequest(t *testing.T) {
+// A launcher refusal accepts the shell request, then names the reason on
+// stderr and exits RefusedExitStatus, so OpenSSH's ssh prints the reason (it
+// exits on a failed request before printing stderr that came with it).
+func TestLauncherRefusalNamesItsCodeAndExits(t *testing.T) {
 	f := newSSHFixture(t, nil)
 	f.launcher.refuse = launcher.Refusal(launcher.CodeAccountRefused)
 	client := f.connect(t, f.defaults())
 	sess, _ := client.NewSession()
 	_ = sess.RequestPty("xterm", 24, 80, nil)
 	stderr, _ := sess.StderrPipe()
-	if err := sess.Shell(); err == nil {
-		t.Fatal("the shell started")
+	if err := sess.Shell(); err != nil {
+		t.Fatalf("shell request = %v, want accepted with the refusal on the channel", err)
 	}
-	readFor(t, stderr, "localport: "+CodeLoginNotAllowed+"\r\n")
+	expectRefusal(t, sess, stderr, "localport: "+CodeLoginNotAllowed+"\r\n")
 }
 
 // A Files or shell refusal for Full Disk Access names its own code, passes
@@ -1186,20 +1295,10 @@ func TestFullDiskAccessRefusalClosesTheChannel(t *testing.T) {
 	sess, _ := client.NewSession()
 	_ = sess.RequestPty("xterm", 24, 80, nil)
 	stderr, _ := sess.StderrPipe()
-	if err := sess.Shell(); err == nil {
-		t.Fatal("the shell started")
+	if err := sess.Shell(); err != nil {
+		t.Fatalf("shell request = %v, want accepted with the refusal on the channel", err)
 	}
-	readFor(t, stderr, "localport: "+CodeFullDiskAccessRequired+"\r\n")
-	ended := make(chan error, 1)
-	go func() { _, err := io.ReadAll(stderr); ended <- err }()
-	select {
-	case err := <-ended:
-		if err != nil {
-			t.Fatalf("stderr after the refusal: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the channel stayed open after the refusal")
-	}
+	expectRefusal(t, sess, stderr, "localport: "+CodeFullDiskAccessRequired+"\r\n")
 	if r := <-readings; r != launcher.FullDiskAccessDenied {
 		t.Fatalf("reading %q", r)
 	}
@@ -1267,10 +1366,10 @@ func TestPAMMessagesReachTheClient(t *testing.T) {
 		sess, _ := client.NewSession()
 		_ = sess.RequestPty("xterm", 24, 80, nil)
 		stderr, _ := sess.StderrPipe()
-		if err := sess.Shell(); err == nil {
-			t.Fatal("the shell started")
+		if err := sess.Shell(); err != nil {
+			t.Fatalf("shell request = %v, want accepted with the refusal on the channel", err)
 		}
-		readFor(t, stderr, "Your account has expired.\r\nlocalport: "+CodeLoginNotAllowed+"\r\n")
+		expectRefusal(t, sess, stderr, "Your account has expired.\r\nlocalport: "+CodeLoginNotAllowed+"\r\n")
 	})
 }
 
@@ -1310,6 +1409,54 @@ func TestShutdownIsBoundedByAClientThatStopsReading(t *testing.T) {
 	start := time.Now()
 	if err := f.srv.Shutdown(ctx); err != nil {
 		t.Fatalf("Shutdown = %v after %v, want it bounded by the end write", err, time.Since(start))
+	}
+}
+
+// A Server serves again after Shutdown but admits nothing after
+// ShutdownConfigChanged: a reload retires it while it drains, so a session to
+// a device leaving the config is refused instead of cut at its tunnel's stop.
+func TestShutdownConfigChangedAdmitsNothingAfter(t *testing.T) {
+	f := newSSHFixture(t, nil)
+	o := f.defaults()
+	if err := f.srv.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.connect(t, o).Close()
+	if err := f.srv.ShutdownConfigChanged(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	signer, _ := f.mint(t, o)
+	if client, err := f.dial(t, o.serial, signer, nil); err == nil {
+		client.Close()
+		t.Fatal("a session was admitted after ShutdownConfigChanged")
+	}
+}
+
+// A connection whose end write waits on a client that stopped reading
+// outlasts a Shutdown wait; ForceClose closes its transport, so the next
+// Shutdown finds it ended without waiting out the write bound.
+func TestForceCloseEndsWhatShutdownLeft(t *testing.T) {
+	f := newSSHFixture(t, nil)
+	f.srv.cfg.timeouts.endWrite = time.Minute
+	o := f.defaults()
+	o.kind = "ssh"
+	client := f.connect(t, o)
+	sess, _ := client.NewSession()
+	_, _ = sess.StdoutPipe()
+	if err := sess.Start("flood"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	short, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if err := f.srv.Shutdown(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown = %v, want its wait to expire on the blocked end write", err)
+	}
+	f.srv.ForceClose()
+	ctx, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel2()
+	if err := f.srv.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown after ForceClose = %v, want the connection ended", err)
 	}
 }
 
@@ -1816,10 +1963,10 @@ func TestRecordingOpenRefusedAsNotFound(t *testing.T) {
 			}
 			if policy == sessioncert.RecPolicyStrict {
 				stderr, _ := sess.StderrPipe()
-				if err := sess.Start("ls -l /tmp"); err == nil {
-					t.Fatal("a Strict channel ran with its recording refused")
+				if err := sess.Start("ls -l /tmp"); err != nil {
+					t.Fatalf("exec request = %v, want accepted with the refusal on the channel", err)
 				}
-				readFor(t, stderr, "localport: "+CodeRecordingUnavailable+"\r\n")
+				expectRefusal(t, sess, stderr, "localport: "+CodeRecordingUnavailable+"\r\n")
 				if len(f.launcher.requests) != 0 {
 					t.Fatal("a session started")
 				}
@@ -1856,10 +2003,10 @@ func TestStrictRecordingLateOpenRefusesTheChannel(t *testing.T) {
 			t.Fatalf("channel %d: %v", i+1, err)
 		}
 		stderr, _ := sess.StderrPipe()
-		if err := sess.Start("ls -l /tmp"); err == nil {
-			t.Fatalf("channel %d ran with its Strict recording not open", i+1)
+		if err := sess.Start("ls -l /tmp"); err != nil {
+			t.Fatalf("channel %d: exec request = %v, want accepted with the refusal on the channel", i+1, err)
 		}
-		readFor(t, stderr, "localport: "+CodeRecordingUnavailable+"\r\n")
+		expectRefusal(t, sess, stderr, "localport: "+CodeRecordingUnavailable+"\r\n")
 	}
 	if len(client.opens) != 2 {
 		t.Fatalf("opens %d, want one per channel", len(client.opens))

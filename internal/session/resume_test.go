@@ -415,26 +415,30 @@ func TestResumeReplacesTheClientAddr(t *testing.T) {
 	run("198.51.100.4:51000")
 }
 
+// Each resume the agent does not admit is refused and leaves the connection
+// resumable; only a refusal by the device's own config names its code (the
+// resume reply's reason), after the resume's signature proved the key.
 func TestResumeRefusals(t *testing.T) {
 	_, otherKey, _ := ed25519.GenerateKey(rand.Reader)
 	for _, tc := range []struct {
-		name string
-		edit func(*certOpts)
+		name   string
+		edit   func(*certOpts)
+		reason string
 	}{
-		{"another subject", func(o *certOpts) { o.subject = "user:bob" }},
-		{"another original serial", func(o *certOpts) { o.resumes = "2b" }},
-		{"a fresh certificate", func(o *certOpts) { o.resumes = "" }},
-		{"another kind", func(o *certOpts) { o.kind = "files" }},
-		{"another login", func(o *certOpts) { o.login = "ops" }},
+		{"another subject", func(o *certOpts) { o.subject = "user:bob" }, ""},
+		{"another original serial", func(o *certOpts) { o.resumes = "2b" }, ""},
+		{"a fresh certificate", func(o *certOpts) { o.resumes = "" }, ""},
+		{"another kind", func(o *certOpts) { o.kind = "files" }, ""},
+		{"another login", func(o *certOpts) { o.login = "ops" }, ""},
 		// The device holds no recording key: a first connect would refuse it.
 		{"a recording key not held", func(o *certOpts) {
 			o.rec = &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
-		}},
-		{"another key", func(o *certOpts) { o.key = otherKey }},
-		{"another notice serial", func(o *certOpts) { o.serial = 78 }},
-		{"expired", func(o *certOpts) { o.before = time.Now().Add(-time.Minute) }},
-		{"without the idle option", func(o *certOpts) { o.noIdle = true }},
-		{"an idle value of zero", func(o *certOpts) { o.idle = new("0") }},
+		}, CodeRecordingUnavailable},
+		{"another key", func(o *certOpts) { o.key = otherKey }, ""},
+		{"another notice serial", func(o *certOpts) { o.serial = 78 }, ""},
+		{"expired", func(o *certOpts) { o.before = time.Now().Add(-time.Minute) }, ""},
+		{"without the idle option", func(o *certOpts) { o.noIdle = true }, ""},
+		{"an idle value of zero", func(o *certOpts) { o.idle = new("0") }, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Both logins are enabled, so only the resume check refuses ops.
@@ -450,8 +454,10 @@ func TestResumeRefusals(t *testing.T) {
 				pub, _ := ssh.NewPublicKey(otherKey.Public())
 				rc.cr.key = pub.Marshal()
 			}
-			if err := rc.resume(t, tc.edit); resumeCode(err) != CloseResumeRefused {
-				t.Fatalf("resume = %v, want %s", err, CloseResumeRefused)
+			err := rc.resume(t, tc.edit)
+			var refused *ResumeError
+			if !errors.As(err, &refused) || refused.Code != CloseResumeRefused || refused.Reason != tc.reason {
+				t.Fatalf("resume = %v, want %s naming %q", err, CloseResumeRefused, tc.reason)
 			}
 			rc.cr.key = key
 			// The refusal leaves the connection detached and resumable.

@@ -70,6 +70,17 @@ const (
 	rdcpTagX224        = 6
 )
 
+// rdcleanpathSuccess is the RDCleanPath response sent after the target's TLS
+// handshake. The client tells it from an error by server_addr, so that field
+// is always encoded, empty: the target's address is not the client's to learn.
+// Strings are UTF8String, the only string type the client decodes.
+type rdcleanpathSuccess struct {
+	Version    int64    `asn1:"explicit,tag:0"`
+	X224       []byte   `asn1:"explicit,tag:6"`
+	CertChain  [][]byte `asn1:"explicit,tag:7"`
+	ServerAddr string   `asn1:"explicit,utf8,tag:9"`
+}
+
 // rdcleanpathResponse decodes either RDCleanPath response; the gateway
 // encodes only the negotiation error with it.
 type rdcleanpathResponse struct {
@@ -84,11 +95,10 @@ type rdcleanpathError struct {
 	Code int64 `asn1:"explicit,tag:0"`
 }
 
-// rdpKeyInfo is the desktop-key@localport.io payload of an rdp target: the
-// leaf certificate's SPKI SHA-256 (the pinned key) and whether it is pinned,
-// then what a person compares it with: the certificate's SHA-256 and SHA-1
-// thumbprints, subject and issuer (RFC 4514, at most rdpMaxCertName bytes),
-// whether it is self-signed, and its validity in Unix seconds.
+// rdpKeyInfo is the desktop-key@localport.io payload of an rdp target.
+// SHA256 is the leaf's SPKI hash, the value pinned; the other fields are what
+// a person compares: certificate thumbprints, subject and issuer (RFC 4514,
+// at most rdpMaxCertName bytes) and validity in Unix seconds.
 type rdpKeyInfo struct {
 	SHA256     string
 	Pinned     bool
@@ -180,7 +190,7 @@ func (g *rdpGateway) run(ctx context.Context) (string, error) {
 	for i, c := range certs {
 		chain[i] = c.Raw
 	}
-	pdu, err := asn1.Marshal(rdcleanpathResponse{Version: rdcleanpathVersion, X224: confirm, CertChain: chain, ServerAddr: g.addr})
+	pdu, err := asn1.Marshal(rdcleanpathSuccess{Version: rdcleanpathVersion, X224: confirm, CertChain: chain})
 	if err != nil {
 		return "", err
 	}

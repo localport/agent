@@ -5,6 +5,7 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -600,4 +601,17 @@ func assertLoopbackOnly(t *testing.T, port int) {
 		return
 	}
 	t.Log("no non-loopback IPv4 address on this host: the loopback-only bind is not checked")
+}
+
+// A forward error without a forward code reaches the client as
+// helper_failed, never as its text.
+func TestRefusalCodeHidesAnUncodedError(t *testing.T) {
+	err := errors.New("dial unix /home/alice/.secret/app.sock: connect: no such file or directory")
+	if got := refusalCode(fmt.Errorf("forward: %w", err)); got != CloseHelperFailed {
+		t.Fatalf("refusalCode = %q, want %q", got, CloseHelperFailed)
+	}
+	refused := &launcher.ForwardRefusal{Code: launcher.FwdCodeProhibited}
+	if got, want := refusalCode(refused), launcher.FwdCodeName(launcher.FwdCodeProhibited); got != want {
+		t.Fatalf("refusalCode(ForwardRefusal) = %q, want %q", got, want)
+	}
 }

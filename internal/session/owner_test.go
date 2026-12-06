@@ -60,6 +60,11 @@ func TestOwnerOnlyAdmission(t *testing.T) {
 			if err != nil && !errors.Is(err, sessioncert.ErrRefused) {
 				t.Fatalf("localRefusal = %v; want a certificate refusal", err)
 			}
+			if r, ok := tc.want.(*policyRefusal); ok {
+				if got, want := refusalBanner(err), "localport: "+r.Code+"\r\n"; got != want {
+					t.Fatalf("banner %q, want %q", got, want)
+				}
+			}
 		})
 	}
 }

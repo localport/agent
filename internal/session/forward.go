@@ -303,7 +303,7 @@ func (f *forwarder) recordingViolatedLocked(a *connAdmission) bool {
 
 // track registers a relayed connection of the remote or local direction, so
 // the helper's end or a resume that disallows the direction closes it; false
-// when the helper already ended or the direction is no longer allowed.
+// when the helper already ended or the direction is not allowed.
 func (f *forwarder) track(fc launcher.ForwardConn, remote bool) bool {
 	f.c.mu.Lock()
 	defer f.c.mu.Unlock()
@@ -314,8 +314,8 @@ func (f *forwarder) track(fc launcher.ForwardConn, remote bool) bool {
 	return true
 }
 
-// disallowedLocked removes and returns what the connection's admission no
-// longer allows: the relayed connections of a disallowed direction and, for
+// disallowedLocked removes and returns what the connection's admission does
+// not allow: the relayed connections of a disallowed direction and, for
 // remote, every listener, with the helper client that serves them. c.mu
 // held; the admission is stored under the same lock, so a track or listen
 // registration either sees it or is returned here.
@@ -400,7 +400,9 @@ func (f *forwarder) record(ev forwardEvent) {
 	}
 }
 
-// refusalCode is the code a failed forward reports to the client.
+// refusalCode is the code a failed forward reports to the client. An error
+// that carries no forward code reads helper_failed: its text can name local
+// paths or addresses the client has no claim to.
 func refusalCode(err error) string {
 	var r *launcher.ForwardRefusal
 	switch {
@@ -411,7 +413,7 @@ func refusalCode(err error) string {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return launcher.FwdCodeName(launcher.FwdCodeUnreachable)
 	}
-	return err.Error()
+	return CloseHelperFailed
 }
 
 // local serves a direct-tcpip or direct-streamlocal channel open. It never

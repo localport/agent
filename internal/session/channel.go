@@ -21,7 +21,9 @@ import (
 	"github.com/localport/agent/internal/sessioncert"
 )
 
-// Reasons a channel's start fails with, written to its stderr.
+// Reasons a channel's start is refused with (written to its stderr as
+// `localport: <code>`, then exit-status RefusedExitStatus) and the codes of a
+// userauth refusal's banner.
 const (
 	// CloseHelperFailed: the helper's channel ended without an exit frame.
 	CloseHelperFailed = "helper_failed"
@@ -44,7 +46,15 @@ const (
 	// CodeRecordingUnavailable: a Strict channel whose recording could not
 	// open is refused before its helper starts.
 	CodeRecordingUnavailable = "recording_unavailable"
+	// CodeNoOwner and CodeNotOwner refuse userauth on an owner-only device:
+	// its certificate names no single owner, or the user is not the owner.
+	CodeNoOwner  = "no_owner"
+	CodeNotOwner = "not_owner"
 )
+
+// RefusedExitStatus is the exit-status of a refused channel start, the
+// status OpenSSH's ssh exits with for its own errors.
+const RefusedExitStatus = 255
 
 const (
 	// maxTerminalSize bounds pty-req and window-change sizes.
@@ -109,9 +119,10 @@ type channel struct {
 	// (startRelay) once the start request is answered. Only serve's
 	// goroutine reads and writes it.
 	relayPending bool
-	// refused is set by refuse when a start failed; serve closes the channel
-	// once the request is answered. Only serve's goroutine reads and writes it.
-	refused bool
+	// refusal is the code refuse set when a start was refused; serve accepts
+	// the request, then sends the refusal and closes the channel
+	// (sendRefusal). Only serve's goroutine reads and writes it.
+	refusal string
 
 	// mu orders start's hand-off of helper, session, started and readerDone
 	// against end, which may run on another goroutine while the launcher
@@ -147,8 +158,8 @@ func (ch *channel) serve(reqs <-chan *ssh.Request) {
 		if ch.relayPending {
 			ch.startRelay()
 		}
-		if ch.refused {
-			ch.end("")
+		if ch.refusal != "" {
+			ch.sendRefusal()
 		}
 	}
 	ch.end("")
@@ -257,7 +268,9 @@ func validSize(cols, rows uint32) bool {
 
 // start opens the channel's recording on a recorded connection and asks the
 // launcher for the session; serve starts the relay once the request is
-// answered. A refusal goes to stderr and fails the request.
+// answered. A refusal accepts the request (refuse): a request reply carries no
+// reason, and OpenSSH's ssh exits on a failed start before it prints stderr
+// that came with the failure.
 func (ch *channel) start(kind, command string) bool {
 	s := ch.c.s
 	adm := ch.c.adm.Load()
@@ -276,14 +289,13 @@ func (ch *channel) start(kind, command string) bool {
 	termType, recCommand := recordedTerminal(kind, ch.pty, command)
 	rec, ok := ch.openRecording()
 	if !ok {
-		return false
+		return ch.refuse(CodeRecordingUnavailable)
 	}
 	ours, theirs, pipe, err := newSessionChannel()
 	if err != nil {
 		s.log("session: session channel: %v", err)
 		rec.abort()
-		ch.refuse(CodeKindUnavailable)
-		return false
+		return ch.refuse(CodeKindUnavailable)
 	}
 	req.Pipe = pipe
 	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
@@ -300,8 +312,7 @@ func (ch *channel) start(kind, command string) bool {
 			s.noteFullDiskAccess(r.FullDiskAccess)
 			ch.writeMessages(r.Messages)
 		}
-		ch.refuse(refusalReason(err))
-		return false
+		return ch.refuse(refusalReason(err))
 	}
 	s.noteFullDiskAccess(sess.FullDiskAccess)
 	ch.writeMessages(sess.Messages)
@@ -324,9 +335,9 @@ func (ch *channel) start(kind, command string) bool {
 		rec.abort()
 		switch {
 		case narrowed:
-			ch.refuse(CloseFilesNarrowed)
+			return ch.refuse(CloseFilesNarrowed)
 		case required:
-			ch.refuse(CloseRecordingRequired)
+			return ch.refuse(CloseRecordingRequired)
 		}
 		return false
 	}
@@ -392,7 +403,6 @@ func (ch *channel) openRecording() (*sessionRecorder, bool) {
 	}
 	if a.Rec.Policy == sessioncert.RecPolicyStrict {
 		c.s.log("session: %s: channel refused: %v", a.sessionID, err)
-		ch.refuse(CodeRecordingUnavailable)
 		return nil, false
 	}
 	c.s.log("session: %s: channel runs unrecorded: %v", a.sessionID, err)
@@ -416,12 +426,23 @@ func (ch *channel) watchRecording(rec *sessionRecorder) {
 	}
 }
 
-// refuse tells the client why its start request failed; serve closes the
-// channel once the request is answered, so a client waiting for the reason
-// reads it and then the channel's end.
-func (ch *channel) refuse(code string) {
-	_, _ = ch.ch.Stderr().Write([]byte("localport: " + code + "\r\n"))
-	ch.refused = true
+// refuse records the start's refusal code and returns true: the request is
+// accepted, and serve sends the refusal after the reply (sendRefusal).
+func (ch *channel) refuse(code string) bool {
+	ch.refusal = code
+	return true
+}
+
+// sendRefusal ends a refused channel as sshd ends a session it turns away:
+// `localport: <code>` on stderr, exit-status RefusedExitStatus, EOF and close.
+// A channel already stopped (a client close, idle, shutdown) only closes.
+func (ch *channel) sendRefusal() {
+	if !ch.stopped.Swap(true) {
+		_, _ = ch.ch.Stderr().Write([]byte("localport: " + ch.refusal + "\r\n"))
+		_, _ = ch.ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{RefusedExitStatus}))
+		_ = ch.ch.CloseWrite()
+	}
+	ch.end("")
 }
 
 // writeMessages writes the session setup's PAM messages to the channel's

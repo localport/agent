@@ -305,10 +305,12 @@ func TestAResumeDuringAChannelStartRefusesThatStart(t *testing.T) {
 		t.Fatalf("resume: %v", err)
 	}
 	close(f.launcher.hold)
-	if err := <-started; err == nil {
-		t.Fatal("a channel with no recording was handed off under a resume that names one")
+	if err := <-started; err != nil {
+		t.Fatalf("exec request = %v, want accepted with the refusal on the channel", err)
 	}
-	readFor(t, stderr, "localport: "+CloseRecordingRequired+"\r\n")
+	// A channel with no recording handed off under a resume that names one
+	// would run instead of this refusal.
+	expectRefusal(t, sess, stderr, "localport: "+CloseRecordingRequired+"\r\n")
 	select {
 	case <-f.launcher.helperDone:
 	case <-time.After(5 * time.Second):

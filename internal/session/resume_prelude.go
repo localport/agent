@@ -68,8 +68,11 @@ type ResumeError struct {
 }
 
 func (e *ResumeError) Error() string {
-	if e.Code == CloseResumeEnded {
+	switch {
+	case e.Code == CloseResumeEnded:
 		return "session ended: " + cmp.Or(e.Reason, "unknown reason")
+	case e.Reason != "":
+		return "session refused by the device: " + e.Reason
 	}
 	return "session resume refused: " + e.Code
 }
@@ -90,7 +93,9 @@ func endReason(reason string) string {
 	return reason
 }
 
-func statusError(status uint32) error {
+// statusError maps a prelude reply's status to an error, keeping a refusal's
+// reason when it is valid.
+func statusError(status uint32, reason string) error {
 	switch status {
 	case prelude.StatusOK:
 		return nil
@@ -99,7 +104,7 @@ func statusError(status uint32) error {
 	case prelude.StatusLost:
 		return &ResumeError{Code: CloseResumeLost}
 	}
-	return &ResumeError{Code: CloseResumeRefused}
+	return &ResumeError{Code: CloseResumeRefused, Reason: endReason(reason)}
 }
 
 func writePrelude(w io.Writer, msg any) error {
@@ -213,7 +218,8 @@ func Hello(stream io.ReadWriter, signer ssh.Signer, hostKey ssh.PublicKey) (*Cli
 	if err := readPrelude(stream, &reply); err != nil {
 		return nil, err
 	}
-	if err := statusError(reply.Status); err != nil {
+	// Before the finish proved the key, a refusal names no reason.
+	if err := statusError(reply.Status, ""); err != nil {
 		return nil, err
 	}
 	if len(reply.Handle) != prelude.HandleLen || len(reply.Nonce) != prelude.NonceLen {
@@ -237,7 +243,7 @@ func Hello(stream io.ReadWriter, signer ssh.Signer, hostKey ssh.PublicKey) (*Cli
 	if err := readPrelude(stream, &admitted); err != nil {
 		return nil, err
 	}
-	if err := statusError(admitted.Status); err != nil {
+	if err := statusError(admitted.Status, admitted.Reason); err != nil {
 		return nil, err
 	}
 	token, err := resumeToken(priv, reply.AgentKey, th)
@@ -282,7 +288,7 @@ func (c *ClientResumable) resume(stream io.ReadWriter, signer ssh.Signer, closeC
 	if err := readPrelude(stream, &reply); err != nil {
 		return 0, err
 	}
-	if err := statusError(reply.Status); err != nil {
+	if err := statusError(reply.Status, reply.Reason); err != nil {
 		return 0, err
 	}
 	th := prelude.Transcript(msg.NoSig(), reply.NoSig())
@@ -305,7 +311,7 @@ func (c *ClientResumable) resume(stream io.ReadWriter, signer ssh.Signer, closeC
 		c.Conn.End(ErrResumeLost)
 		return 0, &ResumeError{Code: CloseResumeEnded, Reason: endReason(done.Reason)}
 	}
-	if err := statusError(done.Status); err != nil {
+	if err := statusError(done.Status, ""); err != nil {
 		return 0, err
 	}
 	// The agent installed this stream on its side; a position outside this

@@ -33,9 +33,8 @@ func closedWithin(c io.Reader, d time.Duration) bool {
 	}
 }
 
-// A resume runs the connection under the resume certificate: a forwarding
-// direction it no longer allows ends that direction's forwarded connections
-// and listeners, and new forwards of it are refused.
+// A resume certificate without a forwarding direction ends that direction's
+// forwarded connections and listeners and refuses new forwards of it.
 func TestAResumeNarrowsForwarding(t *testing.T) {
 	f := forwardFixture(t, nil)
 	tcp := echoServer(t, "tcp", "127.0.0.1:0")
@@ -226,11 +225,10 @@ func TestAChannelAfterAResumeRecordsUnderTheResumeStream(t *testing.T) {
 	}
 }
 
-// A resume whose certificate narrows the files option ends the SFTP channels
-// started with more access; a channel started afterwards gets the narrowed
-// access, and a resume that keeps it leaves that channel running. An ssh
-// connection, which outlives its channels (a files connection ends with its
-// last channel).
+// A resume that narrows the files option ends SFTP channels started with more
+// access; later channels get the narrowed access, and a resume that keeps it
+// leaves them running. The connection is ssh because a files connection ends
+// with its last channel.
 func TestAResumeNarrowingFilesEndsSFTPChannels(t *testing.T) {
 	f := newSSHFixture(t, func(c *ServerConfig) { c.Capabilities = []string{"terminal", "files"} })
 	o := f.defaults()
@@ -320,6 +318,7 @@ func TestAResumeNarrowingFilesDuringLauncherStartRefusesTheChannel(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	stderr, _ := sess.StderrPipe()
 	subsystem := make(chan error, 1)
 	go func() { subsystem <- sess.RequestSubsystem("sftp") }()
 	select {
@@ -337,11 +336,17 @@ func TestAResumeNarrowingFilesDuringLauncherStartRefusesTheChannel(t *testing.T)
 	close(f.launcher.hold)
 	select {
 	case err := <-subsystem:
-		if err == nil {
-			t.Fatal("an SFTP server started with upload was handed off after a resume without it")
+		if err != nil {
+			t.Fatalf("sftp request = %v, want accepted with the refusal on the channel", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the sftp request got no answer")
+	}
+	// Without the refusal the server started with upload would serve here.
+	// x/crypto's Session does not wait on a subsystem, so read stderr.
+	readFor(t, stderr, "localport: "+CloseFilesNarrowed+"\r\n")
+	if !closedWithin(stderr, 5*time.Second) {
+		t.Fatal("the refused sftp channel stays open")
 	}
 	select {
 	case <-f.launcher.helperDone:

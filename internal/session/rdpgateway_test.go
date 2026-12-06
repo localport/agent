@@ -353,9 +353,16 @@ func readResponse(t *testing.T, r *bufio.Reader) rdcleanpathResponse {
 	if _, err := io.ReadFull(r, body); err != nil {
 		t.Fatal(err)
 	}
+	raw := append(head, body...)
 	var resp rdcleanpathResponse
-	if rest, err := asn1.Unmarshal(append(head, body...), &resp); err != nil || len(rest) != 0 {
+	if rest, err := asn1.Unmarshal(raw, &resp); err != nil || len(rest) != 0 {
 		t.Fatalf("decode response: %v", err)
+	}
+	// A response carries server_addr, empty; an error PDU does not carry it.
+	var success rdcleanpathSuccess
+	_, err := asn1.Unmarshal(raw, &success)
+	if hasAddr := err == nil; hasAddr != (resp.Error == rdcleanpathError{}) || success.ServerAddr != "" {
+		t.Fatalf("server_addr present %t (%q) in %+v", hasAddr, success.ServerAddr, resp)
 	}
 	return resp
 }
@@ -436,7 +443,7 @@ func TestRDPGatewayFirstUseAndMatch(t *testing.T) {
 		r := bufio.NewReader(ch)
 		resp := readResponse(t, r)
 		if resp.Version != rdcleanpathVersion || !bytes.Equal(resp.X224, x224Confirm(protocol)) || len(resp.CertChain) != 1 ||
-			!bytes.Equal(resp.CertChain[0], leaf.Raw) || resp.ServerAddr != addr || resp.Error != (rdcleanpathError{}) {
+			!bytes.Equal(resp.CertChain[0], leaf.Raw) || resp.Error != (rdcleanpathError{}) {
 			t.Fatalf("response %+v", resp)
 		}
 		if _, err := ch.Write(first[3:]); err != nil {
@@ -741,12 +748,11 @@ func TestDesktopClientEOFDuringHandshake(t *testing.T) {
 // extPSKKeyExchangeModes is the psk_key_exchange_modes extension, RFC 8446 4.2.9.
 const extPSKKeyExchangeModes = 45
 
-// tls13Target answers the X.224 request with a CredSSP confirm and runs a
-// TLS 1.3 server that refuses a ClientHello without psk_key_exchange_modes,
-// as the Windows RDP listener in effect does (it aborts such a session once
-// the client idles). It sends each connection's DidResume to resumed, then
-// echoes the plaintext. One config serves every connection, so a ticket the
-// target issued would resume a later connection that offered it.
+// tls13Target answers the X.224 request with a CredSSP confirm, then serves
+// TLS 1.3 and refuses a ClientHello without psk_key_exchange_modes; the
+// Windows RDP listener aborts such a session once the client idles. It sends
+// each connection's DidResume to resumed and echoes the plaintext. One config
+// serves every connection, so an issued ticket could resume a later one.
 func tls13Target(t *testing.T, cert tls.Certificate, resumed chan<- bool) *rdpTarget {
 	t.Helper()
 	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13,
