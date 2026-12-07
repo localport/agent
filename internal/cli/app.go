@@ -33,7 +33,7 @@ var verbose bool
 // the full chain under --verbose.
 func userText(err error) string {
 	if verbose {
-		return err.Error()
+		return errcode.Verbose(err)
 	}
 	text, _ := errcode.Render(err)
 	return text
@@ -42,7 +42,7 @@ func userText(err error) string {
 // ErrorText is userText for main, pointing to --verbose when a cause is hidden.
 func (a *App) ErrorText(err error) string {
 	if verbose {
-		return err.Error()
+		return errcode.Verbose(err)
 	}
 	text, hidden := errcode.Render(err)
 	if hidden {
@@ -55,8 +55,7 @@ func (a *App) ErrorText(err error) string {
 // stopped for an upgrade returns here with every lock released and re-executes.
 func (a *App) Run(args []string) error {
 	err := a.dispatch(args)
-	var restart *upgradeRestart
-	if errors.As(err, &restart) {
+	if restart, ok := errors.AsType[*upgradeRestart](err); ok {
 		return restart.finish()
 	}
 	return err
@@ -142,8 +141,8 @@ Commands:
   access    Reach a fleet device's ports through your client certificate
   ssh       Open an SSH session on a fleet device with the system ssh
   ssh-config  Print ssh_config lines so ssh, scp, sftp and rsync reach devices
-  setup     Redeem a setup token so this MACHINE can reach fleet devices
-  login     Sign in as YOURSELF and get a short-lived certificate
+  setup     Redeem a setup token so this machine can reach fleet devices
+  login     Sign in as yourself and get a short-lived certificate
   identity  List, renew and remove the credentials on this machine
   version   Print version and exit
 
@@ -179,7 +178,7 @@ Examples:
   localport ssh pi@gw-01-factory.eu.localport.dev
   localport ssh-config gw-01-factory.eu.localport.dev >> ~/.ssh/config
 
-  # Or set the machine up once and let the agent obtain and renew for you:
+  # Or set this machine up once; its credential renews itself:
   localport setup <TOKEN>
   localport access plc-01-factory.ap.localport.dev -L 502
 

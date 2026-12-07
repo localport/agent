@@ -270,7 +270,7 @@ func newServer(logger *log.Logger) (*launcher.Server, error) {
 		unavailable = hostPAMUnavailable("/", sessionhelper.PAMAvailable(), sessionhelper.PAMLoadError())
 		switch err := sessionhelper.PAMLoadError(); {
 		case unavailable != nil:
-			logger.Printf("launcher: refusing every session: %v", unavailable)
+			logger.Printf("launcher: refusing every session: %s", errcode.Line(unavailable))
 		case err != nil:
 			logger.Printf("launcher: sessions run without PAM (the host has no PAM configuration): %v", err)
 		}

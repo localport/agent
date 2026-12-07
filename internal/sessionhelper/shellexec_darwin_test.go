@@ -24,10 +24,9 @@ const shellExecChildEnv = "LOCALPORT_TEST_SHELL_EXEC"
 // only when ignored. macOS ps shows no sigmask, so it tests delivery.
 const shellExecProbe = `if /bin/sh -c 'kill -USR2 $$'; then echo usr2-blocked; else echo usr2-delivered; fi; if [ -e /dev/fd/3 ]; then echo fd3-open; else echo fd3-closed; fi; kill -HUP $$; echo survived`
 
-// runShellExecChild is the child: it ignores SIGHUP and blocks SIGUSR2, as
-// a caller of the mode could leave them, then runs the mode as a helper
-// starts it, its start log open as descriptor 3 (ExtraFiles); exec'd, the
-// probe reports what the shell got.
+// runShellExecChild ignores SIGHUP and blocks SIGUSR2, as a caller of the
+// mode could leave them, then runs the mode as a helper does, with the start
+// log on descriptor 3. The probe it execs reports what the shell got.
 func runShellExecChild() int {
 	runtime.LockOSThread()
 	signal.Ignore(syscall.SIGHUP)

@@ -16,12 +16,12 @@ import (
 	"github.com/localport/agent/internal/launcher"
 )
 
-// pipeSession is an exec session without a PTY: the command's stdin, stdout
-// and stderr are pipes. Two reader goroutines copy stdout to data frames and
-// stderr to stderr frames; a waiter observes the exit, drains the remaining
-// output for at most terminalDrainTimeout and sends the exit frame. The
-// command runs in its own process group (Setsid), which the end path signals
-// while the command is unreaped.
+// pipeSession is a session without a PTY (an exec without a size, the file
+// server): the command's stdin, stdout and stderr are pipes. Two readers copy
+// stdout to data frames and stderr to stderr frames; a waiter observes the
+// exit, drains the remaining output for at most terminalDrainTimeout and sends
+// the exit frame. The command runs in its own process group (Setsid), which
+// the end path signals while the command is unreaped.
 type pipeSession struct {
 	out    *frameWriter
 	cmd    *exec.Cmd
@@ -167,8 +167,8 @@ func (p *pipeSession) readOutput(r io.Reader, typ byte) {
 }
 
 // readEvents relays the child's event frames: each must be a valid file
-// event, else the session ends. The event pipe is the file server's own
-// account's, so nothing it sends is trusted unchecked.
+// event, else the session ends. The file server runs as the login, so nothing
+// it sends is trusted unchecked.
 func (p *pipeSession) readEvents(r io.Reader) {
 	fr := launcher.NewFrameReader(r)
 	for {

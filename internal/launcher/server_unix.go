@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/netdeadline"
 )
@@ -149,12 +150,10 @@ func (s *Server) ServeStatus(ctx context.Context, ln *net.UnixListener) error {
 			_ = conn.Close()
 			continue
 		}
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
+		s.wg.Go(func() {
 			defer s.status.leaveReader()
 			s.serveStatusReader(conn)
-		}()
+		})
 	}
 }
 
@@ -272,11 +271,7 @@ func (s *Server) Serve(ctx context.Context, ln *net.UnixListener) error {
 			}
 			return fmt.Errorf("launcher: accept: %w", err)
 		}
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			s.handle(ctx, conn)
-		}()
+		s.wg.Go(func() { s.handle(ctx, conn) })
 	}
 }
 
@@ -354,13 +349,11 @@ func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered 
 		req, channel, err = recvRequest(conn)
 		return err
 	})
-
 	if read != nil {
 		read()
 	}
 	if err != nil {
-		var r *RefusalError
-		if errors.As(err, &r) {
+		if r, ok := errors.AsType[*RefusalError](err); ok {
 			s.refuse(conn, r.Code)
 		}
 		return
@@ -415,14 +408,14 @@ func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered 
 	}
 	// No Unix monitor serves logons, so no admission holds a token.
 	if _, err := s.monitor.checkStart(req); err != nil {
-		s.Log("launcher: refused %s for device %q login %q: %v", req.Kind, req.Device, req.Login, err)
+		s.Log("launcher: refused %s for device %q login %q: %s", req.Kind, req.Device, req.Login, errcode.Line(err))
 		s.refuse(conn, CodeOf(err))
 		return
 	}
 	fda := s.readFullDiskAccess(req.Kind)
 	hreq, err := s.authorize(req, fda)
 	if err != nil {
-		s.Log("launcher: refused %s for device %q login %q: %v", req.Kind, req.Device, req.Login, err)
+		s.Log("launcher: refused %s for device %q login %q: %s", req.Kind, req.Device, req.Login, errcode.Line(err))
 		s.refuseWith(conn, CodeOf(err), fda)
 		return
 	}
@@ -437,7 +430,7 @@ func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered 
 		// Checked at each start, since the account can change while the
 		// launcher runs, and inside the helper slot to bound the checks.
 		if err := s.checkSessionAccount(ctx); err != nil {
-			s.Log("launcher: refused %s for device %q as the session account: %v", req.Kind, req.Device, err)
+			s.Log("launcher: refused %s for device %q as the session account: %s", req.Kind, req.Device, errcode.Line(err))
 			s.refuseWith(conn, CodeSessionAccountUnsafe, fda)
 			return
 		}
@@ -446,7 +439,7 @@ func (s *Server) serveRequest(ctx context.Context, conn *net.UnixConn, brokered 
 		// Every helper session opens PAM where libpam loads; a missing
 		// service would run on libpam's `other` stack.
 		if err := s.CheckPAMService(PAMServiceFor(runtime.GOOS, hreq.SessionAccount)); err != nil {
-			s.Log("launcher: refused %s for device %q login %q: %v", req.Kind, req.Device, req.Login, err)
+			s.Log("launcher: refused %s for device %q login %q: %s", req.Kind, req.Device, req.Login, errcode.Line(err))
 			code := CodePAMServiceMissing
 			if r, ok := errors.AsType[*RefusalError](err); ok {
 				code = r.Code

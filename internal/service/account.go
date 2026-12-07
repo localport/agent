@@ -137,8 +137,7 @@ type hostAccounts struct{}
 
 func (hostAccounts) lookup(name string) (int, int, bool, error) {
 	u, err := user.Lookup(name)
-	var unknown user.UnknownUserError
-	if errors.As(err, &unknown) {
+	if _, ok := errors.AsType[user.UnknownUserError](err); ok {
 		return 0, 0, false, nil
 	}
 	if err != nil {
@@ -165,8 +164,7 @@ type hostGroups struct{}
 
 func (hostGroups) lookupGroup(name string) (int, bool, error) {
 	g, err := user.LookupGroup(name)
-	var unknown user.UnknownGroupError
-	if errors.As(err, &unknown) {
+	if _, ok := errors.AsType[user.UnknownGroupError](err); ok {
 		return 0, false, nil
 	}
 	if err != nil {

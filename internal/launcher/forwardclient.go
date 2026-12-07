@@ -20,8 +20,7 @@ type ForwardConn interface {
 // Accepted is one connection a remote listener accepted.
 type Accepted struct {
 	Conn ForwardConn
-	// Host and Port are the connection's origin; empty and 0 for a unix
-	// socket.
+	// Host and Port are the origin; empty and 0 for a unix socket.
 	Host string
 	Port uint16
 }

@@ -5,10 +5,9 @@ linters:
 
   settings:
     errcheck:
-      # Close on a deferred cleanup, and a write to an already-failing or
-      # in-memory sink, have no answer a caller could act on. Everywhere the
-      # error does matter it is checked, so excluding these keeps `make lint`
-      # a real gate rather than a wall of noise a contributor learns to skip.
+      # A Close in a deferred cleanup, or a write to an already-failing or
+      # in-memory sink, has no error a caller could act on; every other error
+      # is checked.
       exclude-functions:
         - (io.Closer).Close
         - (net.Conn).Close
@@ -23,14 +22,11 @@ linters:
     presets:
       - std-error-handling
     rules:
-      # A test asserts on what it drives, and a helper's Close or Read there has
-      # nothing to report to.
+      # A test asserts on what it drives; a helper's Close or Read there has no caller to report to.
       - path: _test\.go
         linters:
           - errcheck
 
-# Formatting is part of the lint gate, so `make lint` fails on an unformatted
-# file.
 formatters:
   enable:
     - gofmt

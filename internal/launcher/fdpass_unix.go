@@ -13,13 +13,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// sendMessage writes v as one message on conn, with fd attached to its
-// first byte when fd is not nil.
+// sendMessage writes v as one message on conn, with fd attached unless nil.
 func sendMessage(conn *net.UnixConn, v any, fd *os.File) error {
 	b, err := encode(v)
 	if err != nil {
 		return err
 	}
+	return writeWithRights(conn, b, fd)
+}
+
+// writeWithRights writes b on conn with fd, unless nil, on its first byte.
+func writeWithRights(conn *net.UnixConn, b []byte, fd *os.File) error {
 	var oob []byte
 	if fd != nil {
 		oob = unix.UnixRights(int(fd.Fd()))
@@ -29,7 +33,7 @@ func sendMessage(conn *net.UnixConn, v any, fd *os.File) error {
 		return err
 	}
 	if oobn != len(oob) {
-		return fmt.Errorf("launcher: descriptor not sent")
+		return errors.New("launcher: descriptor not sent")
 	}
 	if n < len(b) {
 		_, err = conn.Write(b[n:])

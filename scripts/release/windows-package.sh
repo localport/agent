@@ -68,9 +68,9 @@ installer)
 	;;
 check)
 	out="$(mkdir -p "${3:?output directory required}" && cd "$3" && pwd)"
-	# Compiles both passes. The writer cannot run off Windows, so the second
-	# pass embeds a copy of the writer in place of uninstall.exe: this checks
-	# the script compiles, not the uninstaller.
+	# The writer cannot run off Windows, so the second pass embeds a copy of it
+	# in place of uninstall.exe: this checks the script compiles, not the
+	# uninstaller.
 	nsis "$out/uninstaller-writer.exe" -DWRITE_UNINSTALLER
 	work="$(mktemp -d)"
 	trap 'rm -rf "$work"' EXIT

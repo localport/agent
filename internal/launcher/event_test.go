@@ -39,10 +39,9 @@ func TestEventNameAlwaysYieldsAnEvent(t *testing.T) {
 	}
 }
 
-// Each operation carries its own fields: a path and a result always (exec
-// only a command), a target for rename, symlink and link, bytes for read and
-// write; anything else, an unknown operation or an out-of-bounds field is
-// refused.
+// Exec carries at most a command. Other operations carry a path and a result,
+// a target for rename, symlink and link, and a byte count for read and write.
+// Validate refuses an unknown operation, a field the operation does not carry or a bad value.
 func TestFileEventValidate(t *testing.T) {
 	for _, tc := range []struct {
 		name string

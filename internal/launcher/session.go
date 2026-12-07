@@ -9,10 +9,9 @@ import (
 // launcher ended the connection before answering.
 var ErrUnavailable = errors.New("launcher unavailable")
 
-// Session is a started session's request connection. The helper's exit frame
-// on the channel is the session's exit, and its end frame the reason it ended
-// the session; the launcher logs a helper that ended by a signal, and the
-// agent does not read the launcher's exit report.
+// Session is a started session's request connection. The session's exit and
+// end reason come from the helper's frames on the channel, not from the
+// launcher's exit report.
 type Session struct {
 	conn io.ReadWriteCloser
 	ID   string

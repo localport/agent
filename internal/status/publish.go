@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"time"
 
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/netdeadline"
 )
@@ -50,14 +51,14 @@ func Publish(ctx context.Context, b *Board, open Opener, logf func(format string
 				return
 			}
 			if errors.Is(err, ErrEndpointUnavailable) {
-				logf("status: not published for this run: %v", err)
+				logf("status: not published for this run: %s", errcode.Line(err))
 				return
 			}
 			if !unreachable {
 				if errors.Is(err, ErrEndpointPending) {
-					logf("status: the session launcher has not decided where status goes yet, so status shows the config only; retrying in the background")
+					logf("status: the session launcher has not decided where to serve status; localport status shows the config only, retrying")
 				} else {
-					logf("status: cannot reach the session launcher, so status shows the config only; retrying in the background: %v", err)
+					logf("status: cannot reach the session launcher; localport status shows the config only, retrying: %s", errcode.Line(err))
 				}
 				unreachable = true
 			}

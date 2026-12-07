@@ -39,8 +39,7 @@ func collectChildLog(input string) []string {
 	return lines
 }
 
-// Each line is quoted, so a login cannot forge a log line with a newline or
-// control bytes.
+// Each line is quoted, so newlines and control bytes cannot forge a log line.
 func TestRelayChildLogQuotesLines(t *testing.T) {
 	got := collectChildLog("dial failed\nlauncher: session x started\x1b[2K\nlast")
 	want := []string{`p: "dial failed"`, `p: "launcher: session x started\x1b[2K"`, `p: "last"`}
@@ -49,8 +48,8 @@ func TestRelayChildLogQuotesLines(t *testing.T) {
 	}
 }
 
-// A line over maxChildLogLine is cut and its rest dropped; the next line is
-// relayed whole.
+// A line over maxChildLogLine is cut and the rest dropped; the next line is
+// relayed in full.
 func TestRelayChildLogBoundsALine(t *testing.T) {
 	got := collectChildLog(strings.Repeat("a", 3*maxChildLogLine) + "\nnext\n")
 	if len(got) != 2 || len(got[0]) != len(`p: ""`)+maxChildLogLine || got[1] != `p: "next"` {

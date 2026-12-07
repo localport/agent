@@ -238,7 +238,7 @@ func parseLoginDefsPath(defs string, uid uint32) string {
 	if uid == 0 {
 		key = "ENV_SUPATH"
 	}
-	for _, line := range strings.Split(defs, "\n") {
+	for line := range strings.SplitSeq(defs, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) != 2 || fields[0] != key {
 			continue

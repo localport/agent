@@ -12,9 +12,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// winSource registers for iphlpapi NotifyIpInterfaceChange. The callback wakes
-// the monitor on any IP interface change, and the monitor's address diff
-// filters out irrelevant ones.
+// winSource wakes the monitor on each NotifyIpInterfaceChange callback.
 type winSource struct {
 	logger *slog.Logger
 
@@ -39,7 +37,6 @@ var (
 const afUnspec = 0 // AF_UNSPEC, watch both IPv4 and IPv6.
 
 func newSource(logger *slog.Logger) source {
-	// Return nil if the DLL or procedure is missing. The monitor then polls.
 	if err := procNotifyIPInterfaceChange.Find(); err != nil {
 		logger.Debug("NotifyIpInterfaceChange unavailable; using address poll", slog.Any("error", err))
 		return nil
@@ -72,7 +69,6 @@ func (s *winSource) watch(ctx context.Context, wake chan<- struct{}) {
 		uintptr(unsafe.Pointer(&handle)),
 	)
 	if r1 != 0 {
-		// Registration failed. The monitor's fallback poll still runs.
 		s.logger.Debug("NotifyIpInterfaceChange registration failed; relying on safety poll", slog.Uint64("code", uint64(r1)))
 		close(s.registered)
 		return

@@ -74,7 +74,7 @@ func TestRootHelperClosesUtmpAtTheEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, l := range strings.Split(string(who), "\n") {
+	for l := range strings.SplitSeq(string(who), "\n") {
 		if f := strings.Fields(l); len(f) > 1 && f[1] == m[1] {
 			t.Fatalf("who lists %s after the session ended: %q", m[1], l)
 		}

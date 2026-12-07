@@ -310,7 +310,8 @@ func TestSSHProxyEndsOnATerminalCloseReason(t *testing.T) {
 	}
 }
 
-// sshResumableEnds is the list docs/PROTOCOL.md names.
+// sshResumableEnds are the close reasons docs/PROTOCOL.md lists for a resumed
+// ssh-proxy stream.
 func TestSSHResumableEndsMatchTheProtocolDoc(t *testing.T) {
 	doc, err := os.ReadFile("../../docs/PROTOCOL.md")
 	if err != nil {
@@ -322,7 +323,7 @@ func TestSSHResumableEndsMatchTheProtocolDoc(t *testing.T) {
 	}
 	list, _, _ := strings.Cut(rest, ")")
 	var named []string
-	for _, f := range strings.Split(list, ",") {
+	for f := range strings.SplitSeq(list, ",") {
 		named = append(named, strings.Trim(strings.TrimSpace(f), "`"))
 	}
 	slices.Sort(named)
@@ -354,9 +355,8 @@ func TestResumeMintRetryable(t *testing.T) {
 	}
 }
 
-// A retryable refusal of the presented certificate before the connection runs
-// gets one new certificate and one more try (docs/PROTOCOL.md, "Native SSH
-// clients").
+// A retryable refusal of the certificate before the connection runs gets one
+// new certificate and one more try (docs/PROTOCOL.md "Native SSH clients").
 func TestSSHProxyRetriesARetryableRefusalOnce(t *testing.T) {
 	for _, reason := range []string{"edge_full", "no_session_mux", "wrong_edge", "edge_shutdown"} {
 		t.Run(reason, func(t *testing.T) {

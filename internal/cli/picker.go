@@ -46,7 +46,7 @@ func resolveCredential(store *identity.Store, raw string, interactive, consumer 
 	case 1:
 		return refs[0], nil
 	case 0:
-		return resolve(sel) // one place builds the "nothing here" message
+		return resolve(sel) // reports the empty store
 	}
 
 	if !interactive || !ui.IsTTY(os.Stdin) {
@@ -60,7 +60,7 @@ func resolveCredential(store *identity.Store, raw string, interactive, consumer 
 func ambiguous(refs []identity.Ref) error {
 	var b strings.Builder
 	for _, r := range refs {
-		b.WriteString("\n    --identity " + r.String())
+		fmt.Fprintf(&b, "\n    --identity %s", r)
 	}
 	b.WriteString("\n\n  (a bare name or <team>/<name> works too when it names only one)")
 	return errcode.New(errcode.CredentialsAmbiguous).With(nil, b.String())
@@ -90,8 +90,7 @@ func chooseCredential(in io.Reader, out io.Writer, store *identity.Store, refs [
 		fmt.Fprintf(out, "\n  Choose [1-%d]: ", len(refs))
 		line, err := reader.ReadString('\n')
 		if err != nil {
-			// EOF or a closed terminal. Abort rather than default to a principal
-			// nobody chose.
+			// EOF or a closed terminal: abort rather than pick a principal for them.
 			fmt.Fprintln(out)
 			return identity.Ref{}, errcode.New(errcode.NoCredentialChosen)
 		}
@@ -188,7 +187,7 @@ func ambiguousDevices(devices []config.LocalDevice, command string) error {
 	prefix := elevatedLocalport() + " " + command
 	var b strings.Builder
 	if note := elevatedNote(); note != "" {
-		b.WriteString(strings.TrimSpace(note) + ":")
+		fmt.Fprintf(&b, "%s:", strings.TrimSpace(note))
 	}
 	for _, d := range devices {
 		fmt.Fprintf(&b, "\n    %s %s", prefix, d.Identity)

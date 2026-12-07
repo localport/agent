@@ -57,8 +57,7 @@ func TestParseRightsClosesOnMalformedMessage(t *testing.T) {
 		if _, err := parseRights(oob); err == nil {
 			t.Fatal("a partial descriptor parsed")
 		}
-		// The message carries two whole descriptors; the cut third stays the
-		// test's.
+		// parseRights closes the two whole descriptors; the cut third is not its own.
 		for _, fd := range fds[:2] {
 			if fdOpen(fd) {
 				t.Fatalf("descriptor %d left open", fd)

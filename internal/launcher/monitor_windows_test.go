@@ -18,7 +18,7 @@ import (
 func serveMonitorPipe(t *testing.T, key HeldKey, clientSID func(*os.File) (*windows.SID, error)) (string, *windows.SID) {
 	t.Helper()
 	me := currentSID(t)
-	name := testPipeName(t)
+	name := testPipeName()
 	l := listen(t, name, me)
 	s := &Server{AgentSID: me, Keys: &testKeys{keys: []HeldKey{key}}, Log: t.Logf, clientSID: clientSID}
 	sctx, cancel := context.WithCancel(context.Background())
@@ -67,7 +67,7 @@ func TestMonitorOverThePipe(t *testing.T) {
 func TestMonitorEndsAtLauncherShutdown(t *testing.T) {
 	key := newHeldKey(t)
 	me := currentSID(t)
-	name := testPipeName(t)
+	name := testPipeName()
 	l := listen(t, name, me)
 	keys := &blockingKeys{testKeys: &testKeys{keys: []HeldKey{key}}, entered: make(chan struct{}), release: make(chan struct{})}
 	s := &Server{AgentSID: me, Keys: keys, Log: t.Logf}
@@ -105,7 +105,7 @@ func TestWatchOverThePipeEndsOnTheAgentsClose(t *testing.T) {
 	h, keys := newStoreHolder(t)
 	ref := anyKey(keys).Ref
 	me := currentSID(t)
-	name := testPipeName(t)
+	name := testPipeName()
 	l := listen(t, name, me)
 	s := &Server{AgentSID: me, Holder: h, Log: t.Logf}
 	sctx, cancel := context.WithCancel(context.Background())
@@ -150,7 +150,7 @@ func TestWatchOverThePipeIsAnswered(t *testing.T) {
 	h.watchWait = 300 * time.Millisecond
 	ref := anyKey(keys).Ref
 	me := currentSID(t)
-	name := testPipeName(t)
+	name := testPipeName()
 	l := listen(t, name, me)
 	s := &Server{AgentSID: me, Holder: h, Log: t.Logf}
 	sctx, cancel := context.WithCancel(context.Background())

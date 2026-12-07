@@ -199,7 +199,7 @@ func TestPrivilegedUpRefusesBeforeTheSpend(t *testing.T) {
 			if !errors.Is(err, c.want) {
 				t.Fatalf("up = %v, want %v", err, c.want)
 			}
-			if c.holdRun && !slices.Contains(c.extra, "--foreground") && !strings.Contains(err.Error(), fmt.Sprintf("process %d", os.Getpid())) {
+			if c.holdRun && !slices.Contains(c.extra, "--foreground") && !strings.Contains(errcode.Verbose(err), fmt.Sprintf("process %d", os.Getpid())) {
 				t.Fatalf("up = %v, want the refusal to name the holder PID %d", err, os.Getpid())
 			}
 			if *calls != 0 || m.installs != 0 {
@@ -563,7 +563,7 @@ func TestInstallFailureAfterTheSpendNamesServiceInstall(t *testing.T) {
 	ref := deviceRef("factory.gw-01")
 	calls := fakeEnrol(t, ref)
 	err := runUp("test", upArgs)
-	if err == nil || !strings.Contains(err.Error(), serviceInstallCommand) || strings.Contains(err.Error(), joinTokenSpent) {
+	if err == nil || !strings.Contains(errcode.Verbose(err), serviceInstallCommand) || strings.Contains(errcode.Verbose(err), joinTokenSpent) {
 		t.Fatalf("up = %v, want the service install remedy and no spent-token remedy", err)
 	}
 	if *calls != 1 || m.installs != 1 {
@@ -825,7 +825,7 @@ func TestPrivilegedRunHoldsRunLock(t *testing.T) {
 	}
 	notRunning := func() { t.Error("a run refused by the binary check reported running") }
 	err = runEnrolledDevices(context.Background(), "test", currentInvoker(false), false, true, false, func() {})
-	if !errors.Is(err, config.ErrRunLocked) || !strings.Contains(err.Error(), m.Name()) {
+	if !errors.Is(err, config.ErrRunLocked) || !strings.Contains(errcode.Verbose(err), m.Name()) {
 		t.Fatalf("run beside the holder = %v, want ErrRunLocked naming %s", err, m.Name())
 	}
 	var remedy *errcode.Remedy

@@ -10,9 +10,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// routeSource reads routing messages from a PF_ROUTE socket, such as interface
-// state, address and default route changes. The read blocks with no CPU cost
-// until a message arrives.
+// routeSource wakes the monitor on each PF_ROUTE message: interface state,
+// address and route changes.
 type routeSource struct {
 	f *os.File
 }
@@ -37,7 +36,6 @@ func newSource(logger *slog.Logger) source {
 func (s *routeSource) watch(ctx context.Context, wake chan<- struct{}) {
 	buf := make([]byte, 4096)
 	for {
-		// Blocks until a routing message arrives or Close interrupts it.
 		n, err := s.f.Read(buf)
 		if err != nil {
 			return

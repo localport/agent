@@ -8,23 +8,21 @@ import (
 	"strings"
 )
 
-// Forward messages ride the session channel of a forward request after the
-// launcher's start answer: the agent asks the networking helper (the forward
-// server, running as the login) to dial or listen, and the helper answers and
-// reports each connection a listener accepts. Every message is a 1-byte type,
-// a 4-byte big-endian payload length and a payload whose layout and bounds
-// the type fixes; a message outside them fails decoding, which ends the
-// helper.
+// Forward messages ride a forward request's session channel after the
+// launcher's start answer: the agent asks the forward server (the helper,
+// running as the login) to dial or listen, and the server answers and reports
+// each connection a listener accepts. A message is a 1-byte type, a 4-byte
+// big-endian payload length and a payload whose layout and bounds the type
+// fixes; anything else fails decoding, which ends the helper.
 //
 // The agent allocates even ids (dial, listen) and the helper odd ids
 // (accepted); each side's ids strictly increase, so none is reused within a
 // connection. On Linux and macOS an ok for a dial and every accepted carry the
-// connected socket as SCM_RIGHTS on the same channel, which the agent answers
-// with an ack of that id once it holds the socket; the helper keeps its own
-// copy until then, as a macOS socket whose only reference is in flight can
-// arrive dead. On Windows no descriptor crosses and each forward's bytes ride
-// the channel as data, eof, window and close messages under a credit window
-// (ForwardMux).
+// connected socket as SCM_RIGHTS, which the agent acks by id once it holds the
+// socket. The helper keeps its copy until then, since a macOS socket whose
+// only reference is in flight can arrive dead. On Windows no descriptor
+// crosses: each forward's bytes ride the channel as data, eof, window and
+// close messages under a credit window (ForwardMux).
 const (
 	FwdDial     byte = 1
 	FwdListen   byte = 2
@@ -179,8 +177,7 @@ func AppendForwardMsg(b []byte, m FwdMsg) ([]byte, error) {
 	}
 	start := len(b)
 	b = append(b, m.Type, 0, 0, 0, 0)
-	switch m.Type {
-	case FwdAccepted:
+	if m.Type == FwdAccepted {
 		b = binary.BigEndian.AppendUint32(b, m.ListenerID)
 	}
 	b = binary.BigEndian.AppendUint32(b, m.ID)
@@ -217,8 +214,7 @@ func AppendForwardMsg(b []byte, m FwdMsg) ([]byte, error) {
 	return b, nil
 }
 
-// ForwardReader decodes forward messages from a byte stream into one reused
-// buffer.
+// ForwardReader decodes forward messages from a stream into one reused buffer.
 type ForwardReader struct {
 	r   io.Reader
 	buf []byte

@@ -10,8 +10,8 @@ import (
 // It holds no descriptor.
 type ExitWatch struct{ pid int }
 
-// NewExitWatch returns a watch. Call it before spawning the child, as on
-// macOS, where it allocates.
+// NewExitWatch returns a watch. Call it before spawning the child, as the
+// macOS watch allocates a kqueue.
 func NewExitWatch() (*ExitWatch, error) { return &ExitWatch{}, nil }
 
 // Watch records the child pid, right after it started.

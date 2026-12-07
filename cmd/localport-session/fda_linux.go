@@ -2,6 +2,5 @@
 
 package main
 
-// sessionFullDiskAccess is nil: Full Disk Access is a macOS state, so Linux
-// session requests carry no reading and are not gated by one.
+// sessionFullDiskAccess is nil: Full Disk Access is a macOS setting.
 var sessionFullDiskAccess func() string

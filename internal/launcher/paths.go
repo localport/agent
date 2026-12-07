@@ -25,8 +25,8 @@ const (
 // a device's own logins on Linux and macOS. On macOS the session account's
 // sessions run PAMSessionAccountService, whose account stage skips only the
 // login-shell check, as Apple's su stack does; Linux runs PAMService for
-// them too. The packages write the Linux file, launchd's install the macOS
-// ones.
+// them too. The packages or the CLI's setup step write the Linux file, the
+// setup step the macOS ones.
 const (
 	PAMService               = "localport"
 	PAMSessionAccountService = "localport-session-account"

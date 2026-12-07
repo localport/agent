@@ -19,18 +19,16 @@ import (
 	"github.com/localport/agent/internal/service"
 )
 
-// `localport system <step>` is the Windows installer's internal command: the
-// NSIS installer and uninstaller run each step from a copy of the new
-// localport.exe and check its exit status. It is hidden from `localport
-// help`, refuses unless elevated, and is built on Windows only
-// (system_windows.go); the transaction logic here is platform-neutral so it
-// is tested on every platform.
+// `localport system <step>` is the Windows installer's hidden command: NSIS
+// runs each step from a copy of the new localport.exe and checks its exit
+// status. It refuses unless elevated and is built on Windows only
+// (system_windows.go); the transaction logic here is platform-neutral so
+// every platform tests it.
 //
-// An install or uninstall is one transaction, after Windows Installer's model:
-// a journal records each change before it is made, any failure undoes every
-// recorded change in reverse, an interrupted transaction is undone by the next
-// installer or uninstaller run, and backups of replaced files are kept until
-// the transaction commits.
+// An install or uninstall is one transaction, after Windows Installer's
+// model: a journal records each change before it is made, a failure undoes
+// every recorded change in reverse, the next installer or uninstaller run
+// undoes an interrupted one, and backups stay until the commit.
 
 var (
 	errInstallerNotElevated = errcode.New(errcode.InstallerNotElevated)
@@ -600,8 +598,8 @@ func (t *transaction) fail(ctx context.Context, cause error) error {
 // is removed: nothing is left to retry, but the machine is not as it was.
 func (t *transaction) rollback(ctx context.Context) error {
 	var errs []error
-	for i := len(t.j.Actions) - 1; i >= 0; i-- {
-		if err := t.undo(ctx, t.j.Actions[i]); err != nil {
+	for _, a := range slices.Backward(t.j.Actions) {
+		if err := t.undo(ctx, a); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -670,7 +668,6 @@ func (t *transaction) undo(ctx context.Context, a txnAction) error {
 func (t *transaction) commit() error {
 	t.j.Phase = phaseCommitted
 	if err := t.save(); err != nil {
-		// Not committed: the caller's error path rolls back.
 		return errInstallNotCommitted.With(err, "")
 	}
 	t.finish()
@@ -763,8 +760,7 @@ func (t *transaction) programAfterRollback(program string) string {
 	if exists(program) {
 		at[key(program)] = program
 	}
-	for i := len(t.j.Actions) - 1; i >= 0; i-- {
-		a := t.j.Actions[i]
+	for _, a := range slices.Backward(t.j.Actions) {
 		if a.Kind != actMove {
 			continue
 		}
@@ -845,12 +841,10 @@ func openInstallTransaction(dir string) string {
 }
 
 // removeOrQueue removes the transaction directory path and everything under
-// it. A file Windows refuses to delete (an image still running) is renamed
-// to a unique leftover name in the parent .localport-txn directory, which a
-// running image allows, and queued for deletion at reboot there, so the
-// transaction directory itself goes and its id is free for a later
-// transaction. What can be neither deleted nor moved is queued in place.
-// Failures only warn.
+// it. A file Windows will not delete (a running image) is renamed to a
+// leftover name in .localport-txn, which a running image allows, and queued
+// for deletion at reboot, so the transaction id is free again. What can be
+// neither deleted nor moved is queued in place. Failures only warn.
 func removeOrQueue(host installHost, path string) {
 	var paths []string
 	_ = filepath.WalkDir(path, func(p string, _ fs.DirEntry, err error) error {
@@ -859,8 +853,7 @@ func removeOrQueue(host installHost, path string) {
 		}
 		return nil
 	})
-	for i := len(paths) - 1; i >= 0; i-- {
-		p := paths[i]
+	for _, p := range slices.Backward(paths) {
 		if err := os.Remove(p); err == nil || errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -938,7 +931,7 @@ func pathEntryMatches(entry, dir string, expand func(string) string) bool {
 
 // pathWith is value with dir appended unless an entry already matches it.
 func pathWith(value, dir string, expand func(string) string) string {
-	for _, e := range strings.Split(value, ";") {
+	for e := range strings.SplitSeq(value, ";") {
 		if e != "" && pathEntryMatches(e, dir, expand) {
 			return value
 		}

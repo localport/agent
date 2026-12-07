@@ -30,8 +30,7 @@ func peerCred(conn *net.UnixConn) (uid uint32, pid int, err error) {
 
 // maxPeerGroups bounds the supplementary groups read (NGROUPS_MAX is 65536).
 // SO_PEERGROUPS never cuts a list short, so peerGroupsMax is one past the
-// longest list peerCredGroups returns (every supplementary group and the
-// primary gid).
+// longest list peerCredGroups returns, all supplementary groups and the gid.
 const (
 	maxPeerGroups = 65536
 	peerGroupsMax = maxPeerGroups + 2

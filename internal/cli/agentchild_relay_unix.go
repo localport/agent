@@ -172,7 +172,7 @@ func runWithSignals(cmd *exec.Cmd, r *ptyRelay, hangupIgnored bool, stop <-chan 
 			unobserved = true
 		}
 		exitMu.Unlock()
-		// Closed after the decision, so a closed watch implies it is recorded.
+		// Closed after exited or unobserved is set, so a closed watch implies one.
 		_ = watch.Close()
 		waitErr := cmd.Wait()
 		exitMu.Lock()
@@ -201,8 +201,7 @@ func runWithSignals(cmd *exec.Cmd, r *ptyRelay, hangupIgnored bool, stop <-chan 
 			_ = r.resume()
 		case <-stop:
 			group(syscall.SIGTERM)
-			// Once: a nil channel never fires again.
-			stop = nil
+			stop = nil // sent once
 		case err := <-done:
 			if r != nil {
 				r.finish()

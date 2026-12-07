@@ -20,7 +20,7 @@ import (
 	"github.com/localport/agent/internal/netdeadline"
 )
 
-func testPipeName(t *testing.T) string {
+func testPipeName() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return `\\.\pipe\localport-test-` + hex.EncodeToString(b[:])
@@ -72,7 +72,7 @@ func TestPipeListenerCloseReleasesItsHandles(t *testing.T) {
 	me := currentSID(t)
 	before := processHandleCount(t)
 	for i := range rounds {
-		l := listen(t, testPipeName(t), me)
+		l := listen(t, testPipeName(), me)
 		if err := l.prepare(); err != nil {
 			t.Fatal(err)
 		}
@@ -108,7 +108,7 @@ func TestPipeListenerCloseReleasesItsHandles(t *testing.T) {
 // instance with ERROR_NO_DATA: Accept resets it and serves the next client.
 func TestPipeAcceptSurvivesAClientGoneBeforeTheConnect(t *testing.T) {
 	me := currentSID(t)
-	name := testPipeName(t)
+	name := testPipeName()
 	l := listen(t, name, me)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -145,7 +145,7 @@ func TestPipeAcceptSurvivesAClientGoneBeforeTheConnect(t *testing.T) {
 
 func TestPipeClientAndOwnerChecks(t *testing.T) {
 	me := currentSID(t)
-	name := testPipeName(t)
+	name := testPipeName()
 	l := listen(t, name, me)
 	accepted := make(chan error, 1)
 	go func() {
@@ -275,7 +275,7 @@ func TestWatchReadStopsOnAnAcceptedPipe(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			me := currentSID(t)
-			name := testPipeName(t)
+			name := testPipeName()
 			l := listen(t, name, me)
 			accepted := make(chan *os.File, 1)
 			go func() {
@@ -348,7 +348,7 @@ func TestWatchReadStopsOnAnAcceptedPipe(t *testing.T) {
 // for the current one.
 func TestWatchIsAnsweredOverAPipe(t *testing.T) {
 	me := currentSID(t)
-	name := testPipeName(t)
+	name := testPipeName()
 	l := listen(t, name, me)
 	accepted := make(chan *os.File, 1)
 	go func() {

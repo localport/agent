@@ -33,7 +33,7 @@ func readySessionPAM(file config.LocalConfigFile) error {
 		// The service is defined; a record or .new write failed.
 		fmt.Fprintf(os.Stderr, "  warning: %s: %s\n", path, userText(err))
 	case err != nil:
-		fmt.Fprintf(os.Stderr, "  warning: %s: %s\n  the file localport writes there:\n%s", userText(errcode.New(errcode.PAMServiceMissing).With(nil, path+" was not written")), userText(err), pamservice.Choose(pamRoot))
+		fmt.Fprintf(os.Stderr, "  warning: %s\n  the file localport writes there:\n%s", userText(errcode.New(errcode.PAMServiceMissing).With(err, path+" was not written")), pamservice.Choose(pamRoot))
 	case outcome == pamservice.Edited:
 		fmt.Fprintf(os.Stderr, "  warning: %s has local edits and is kept; the current localport PAM service is in %s.new\n", path, path)
 	}

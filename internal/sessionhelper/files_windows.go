@@ -12,9 +12,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// openNonblock has no Windows counterpart; opens do not block on a pipe or
-// device name: inside a root os.Root resolves it as a file path, and without
-// one winPath refuses UNC and device paths and DOS device names.
+// openNonblock is 0 on Windows, where no open blocks on a pipe or device name:
+// os.Root resolves names inside a root as file paths, and winPath refuses UNC
+// paths, device paths and DOS device names.
 const openNonblock = 0
 
 // checkOpened refuses a handle that is not a disk file (a pipe, a console, a

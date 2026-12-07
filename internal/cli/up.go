@@ -670,7 +670,7 @@ var serviceRunLockWait = 30 * time.Second
 const standbyRetry = time.Hour
 
 // runLockedRemedy follows a refusal because another process serves the devices.
-const runLockedRemedy = "another localport run or up --foreground serves them"
+const runLockedRemedy = "stop the other localport run or up --foreground serving them"
 
 // holdRunLock takes run.lock for a process that serves a config's devices.
 // With asService (run --service) it stands by for the lock; any other caller
@@ -882,7 +882,7 @@ func refuseFullConfig(local *config.LocalConfig) error {
 		return nil
 	}
 	return errcode.WithRemedy(errcode.New(errcode.DeviceLimit).With(nil, fmt.Sprintf("%d devices", config.MaxDevices)),
-		"remove a device from this machine in the dashboard, then run up again; enrolling a device this machine already serves again also needs a free place")
+		fmt.Sprintf("remove a device from this machine with %s identity remove <device>, then run up again; re-enrolling a device it already holds also needs a free place", localportCommand()))
 }
 
 // recordDevice writes an enrolled device into local and returns the entry in
@@ -948,7 +948,6 @@ func keptSettings(ref identity.Ref, stored config.LocalDevice) string {
 		kept += fmt.Sprintf(", and stays paused until: %s up %s", elevatedLocalport(), ref.Identity)
 	}
 	return kept
-
 }
 
 // printDeviceSettings prints what a device allows.
@@ -1077,19 +1076,20 @@ func usageUp(fs *flag.FlagSet) {
        localport up --config localport.yaml
        %[1]s up [<device> | --all]%[2]s
 
-  Enrol this machine as a fleet device. Create the device in the dashboard;
-  it shows the command with a single-use join token. The machine keeps a
-  private key that never leaves it. The device's settings go to the local
-  config, which only its owner can change (localport set). A second up with
-  a new token for an enrolled device replaces its credential and resumes it
-  when paused.
+  Enrol this machine as a fleet device. Create the device in the dashboard,
+  which shows the command with a single-use join token. The private key is
+  generated here and never leaves the machine. The device's settings go to
+  the local config, which only its owner can change (localport set). Running
+  up with a new token for an enrolled device replaces its credential and
+  resumes it when paused.
 
   As root (Administrator on Windows), the device is recorded in the
-  machine-wide config, and up installs and starts the device service
-  (systemd localport-device.service, launchd io.localport.device, Windows
-  service localport-device), which runs every enrolled device at boot.
-  While a root foreground run (localport run, up --foreground) serves the
-  devices, up enrols the device into that run and installs no service.
+  machine-wide config, and up installs and starts the device service, which
+  runs every enrolled device at boot: systemd localport-device.service,
+  OpenRC or procd /etc/init.d/localport-device, launchd io.localport.device,
+  or the Windows service localport-device. While a root foreground run
+  (localport run, up --foreground) serves the devices, up enrols the device
+  into that run and installs no service.
 
   Without a join token, up resumes a device paused with localport down and
   retries one the agent stopped after a refusal, then reloads the device
@@ -1106,14 +1106,12 @@ func usageUp(fs *flag.FlagSet) {
   install.ps1, and call it by that absolute path. A Homebrew, Scoop, winget
   or user-profile install cannot run the device service.
 
-  --foreground runs the device in this terminal instead, and is refused while
-  another process (the device service or a manual run) serves the devices.
-  As root on Linux and macOS it runs every device in the machine-wide config,
-  as localport run --system does, under the agent account; --no-mux is
-  not available there. On Windows it also runs every device in the
-  machine-wide config. up, down and set reach that run through its control
-  endpoint: up with a join token beside it enrols the device into that run
-  and installs no service.
+  --foreground runs the devices in this terminal instead, and is refused
+  while the device service or a manual run serves them. As root or
+  Administrator it runs every device in the machine-wide config; on Linux and
+  macOS it runs them under the agent account, as localport run --system
+  does, and --no-mux is not available. up, down and set reach that run
+  through its control endpoint.
 
   Without root, the device is recorded in $LOCALPORT_HOME/agent.yaml and runs
   in the foreground, and --logins may name only the user running the command.
@@ -1123,8 +1121,8 @@ func usageUp(fs *flag.FlagSet) {
   machine and are refused with --host and on Windows. desktop needs --rdp or
   --vnc.
 
-  Every tunnel in a file. The file sets them all, so device flags are refused
-  beside it:
+  --config runs every tunnel in a file, which sets them all, so device flags
+  are refused beside it:
     localport up --config localport.yaml
 
 

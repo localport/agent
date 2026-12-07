@@ -11,10 +11,9 @@ import (
 )
 
 // osFS serves the real file system as the login, as OpenSSH's sftp-server
-// does: the OS permissions of the login are the only boundary, and symlinks,
-// absolute ones included, resolve as the OS resolves them. The platform hooks
-// map client paths: the identity on Unix, the drive grammar on Windows
-// (files_os_windows.go).
+// does: the login's OS permissions are the only boundary, and symlinks,
+// absolute ones included, resolve as the OS resolves them. Platform hooks map
+// client paths, unchanged on Unix and by drive on Windows (files_os_windows.go).
 type osFS struct{}
 
 // native maps name for a read (write false) or a change to the file system.
@@ -177,9 +176,10 @@ func (osFS) virtualDir(name string) ([]fs.FileInfo, bool, error) {
 	return entries, true, err
 }
 
-// filesHome is the home argument of FilesServerMode, checked by the spawning
-// helper so a bad home refuses the session before it starts: empty with a
-// files_root, else home, which must be a directory.
+// filesHome is the home a files server serves (LOCALPORT_FILES_HOME on Linux
+// and macOS, the home argument of FilesServerMode on Windows), checked by the
+// spawning helper so a bad home refuses the session before it starts: empty
+// with a files_root, else home, which must be a directory.
 func filesHome(root, home string) (string, error) {
 	if root != "" {
 		return "", nil

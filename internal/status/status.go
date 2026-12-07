@@ -97,8 +97,8 @@ func Decode(raw []byte) (*Document, error) {
 }
 
 // validCode reports whether code has the shape of a refusal code, two
-// uppercase letters and three digits (SE040). Codes arrive from the network,
-// so a row carries nothing else in their place, which also bounds its size.
+// uppercase letters and three digits (SE040). Codes come from the network;
+// the fixed shape keeps any other text out of a row and bounds its size.
 func validCode(code string) bool {
 	if len(code) != 5 {
 		return false

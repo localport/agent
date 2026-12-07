@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/session"
 )
@@ -36,7 +37,7 @@ func probeLauncher(ctx context.Context, l session.Launcher, logEvent func(string
 	}
 	p, err := ask(ctx)
 	if err != nil {
-		logEvent(fmt.Sprintf("session: the session launcher did not answer its probe: %v", err))
+		logEvent(fmt.Sprintf("session: the session launcher did not answer its probe: %s", errcode.Line(err)))
 		return sessionProbe{}
 	}
 	return sessionProbeOf(p)

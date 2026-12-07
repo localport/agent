@@ -14,12 +14,11 @@ import (
 	"time"
 )
 
-// configHolderEnv makes the test binary a child that takes the service
-// configuration lock, holds it until its stdin closes, and reports each step
-// on stdout: "waiting" once it holds the namespace and mutex handles,
-// "held" once it owns the mutex, "error: <text>" when the take fails. A
-// private namespace can be open only once per process, so another holder
-// must be another process, as the installer and the CLI are.
+// configHolderEnv makes the test binary a child that holds the service
+// configuration lock until its stdin closes, reporting on stdout "waiting"
+// with the namespace and mutex open, "held" once it owns the mutex, or
+// "error: <text>". A private namespace opens once per process, so a second
+// holder must be another process, as the installer and the CLI are.
 const configHolderEnv = "LOCALPORT_TEST_SERVICE_CONFIG_HOLDER"
 
 func TestMain(m *testing.M) {
@@ -91,6 +90,9 @@ func startConfigHolder(t *testing.T) *configHolder {
 		s := bufio.NewScanner(stdout)
 		for s.Scan() {
 			h.lines <- s.Text()
+		}
+		if err := s.Err(); err != nil {
+			h.lines <- "read: " + err.Error()
 		}
 	}()
 	var once sync.Once

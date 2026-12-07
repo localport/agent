@@ -1,10 +1,8 @@
 //go:build linux || darwin
 
-// Package logfile is a service process's own log file, rotated in process:
-// stdout and stderr point at the current file, a timer checks its size, and
-// past MaxSize the file is renamed through MaxBackups numbered copies and a
-// new one takes its place on both descriptors. launchd and OpenRC open a
-// service's output file once, so only the process itself can rotate it.
+// Package logfile points a service's stdout and stderr at its own log file
+// and rotates it in process: launchd and OpenRC open a service's output file
+// once, so only the process itself can rotate it.
 package logfile
 
 import (
@@ -21,12 +19,10 @@ import (
 )
 
 const (
-	// MaxSize is the size past which the file rotates.
+	// MaxSize is the size in bytes past which the file rotates.
 	MaxSize = 10 << 20
-	// MaxBackups is how many rotated copies are kept: path.1 (newest) to
-	// path.MaxBackups.
-	MaxBackups = 5
-	// checkInterval is how often the size is checked.
+	// MaxBackups is how many rotated copies are kept; path.1 is the newest.
+	MaxBackups    = 5
 	checkInterval = time.Minute
 )
 
@@ -40,8 +36,7 @@ type File struct {
 	f  *os.File
 }
 
-// Open opens path for appending (created 0600) and points stdout and stderr
-// at it.
+// Open points stdout and stderr at path, opened for appending and created 0600.
 func Open(path string) (*File, error) {
 	l := &File{path: path, max: MaxSize, keep: MaxBackups}
 	if err := l.reopen(); err != nil {
@@ -50,9 +45,9 @@ func Open(path string) (*File, error) {
 	return l, nil
 }
 
-// Run checks the file's size every minute and rotates it past MaxSize,
-// until ctx ends. A failed rotation is written to the current file and
-// retried at the next check.
+// Run rotates the file once it passes MaxSize, checking every minute until
+// ctx ends. A failed rotation is logged to the current file and retried at
+// the next check.
 func (l *File) Run(ctx context.Context) {
 	t := time.NewTicker(checkInterval)
 	defer t.Stop()
@@ -68,7 +63,7 @@ func (l *File) Run(ctx context.Context) {
 	}
 }
 
-// RotateIfLarge rotates the file when it is past its size cap.
+// RotateIfLarge rotates the file once it is past MaxSize.
 func (l *File) RotateIfLarge() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()

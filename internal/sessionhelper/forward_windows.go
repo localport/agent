@@ -19,7 +19,8 @@ import (
 const unixForwardSupported = false
 
 // forwardServerCommand is the forward server's command line: this binary in
-// ForwardServerMode, run as the login on pipes like any piped command.
+// ForwardServerMode, run as the login on pipes like any piped command, with
+// the permit_open entries in its environment (permitOpenVar).
 func forwardServerCommand() (app, cmdLine string, err error) {
 	if app, err = os.Executable(); err != nil {
 		return "", "", err

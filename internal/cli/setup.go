@@ -16,8 +16,7 @@ import (
 // and `ps` show it to every local account.
 const setupTokenEnv = "LOCALPORT_SETUP_TOKEN"
 
-// `localport setup <TOKEN>` redeems a single-use setup token and stores a
-// credential that renews itself. Run once per machine.
+// runSetup redeems a single-use setup token and stores its self-renewing credential.
 func runSetup(args []string) error {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -102,10 +101,10 @@ func usageSetup() {
   Redeem a setup token and keep the credential this machine presents to reach
   fleet devices with localport access.
 
-  An operator creates a setup token in the dashboard and gives you one string.
-  This machine spends it once, keeps a private key that never leaves it, and
-  renews itself from then on, so there is no long-lived secret to rotate and
-  no certificate file to copy around.
+  An operator creates the token in the dashboard. This machine spends it once,
+  generates a private key that never leaves it, and renews its certificate
+  from then on, so there is no long-lived secret to rotate and no certificate
+  file to copy.
 
     localport setup lps_...
     localport access gateway-warehouse.eu.localport.dev -L 5020:502
@@ -115,24 +114,23 @@ func usageSetup() {
 
     LOCALPORT_SETUP_TOKEN=lps_... localport setup
 
-  LOCALPORT_SETUP_TOKEN_FILE names a file to read it from instead, which is what
-  systemd LoadCredential= and docker secrets provide.
+  LOCALPORT_SETUP_TOKEN_FILE reads it from a file instead, such as a systemd
+  credential or a Docker secret.
 
   Credentials live under <root>/identity/<team>/, one directory per identity
-  (0700, keys 0600). Run as root or Administrator, <root> is the machine-wide
-  config directory (/etc/localport-device, /Library/Application Support/
-  localport-device or %ProgramData%\localport-device) and LOCALPORT_HOME is
-  ignored. Otherwise <root> is $LOCALPORT_HOME, or ~/.localport when it is
-  unset; an account with no home directory must set LOCALPORT_HOME.
+  (0700, keys 0600). As root or Administrator, <root> is the machine-wide
+  config directory and LOCALPORT_HOME is ignored:
+  /etc/localport-device, /Library/Application Support/localport-device or
+  %ProgramData%\localport-device. Otherwise <root> is $LOCALPORT_HOME, or
+  ~/.localport when it is unset; an account without a home directory must set
+  LOCALPORT_HOME.
 
-  --wait covers a box that boots before its network is ready. The command keeps
-  retrying an unreachable control plane for that long, with backoff. A refused
-  token is not retried at any setting, it fails immediately. Use --wait 0 in
-  CI to make exactly one attempt.
+  --wait keeps retrying an unreachable control plane for that long, for a
+  machine that boots before its network is up. A refused token fails at once.
+  Use --wait 0 for exactly one attempt.
 
-  --api and `+identity.APIURLEnv+` point the agent at a different control plane.
-  There is one in production and this is not something a customer needs, it
-  exists for development against a local build. The value is remembered, so
-  renewal needs it only once.
+  --api and `+identity.APIURLEnv+` point the agent at another control plane,
+  for development only. The value is stored with the credential, so renewal
+  reuses it.
 `)
 }

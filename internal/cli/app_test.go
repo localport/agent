@@ -2,7 +2,6 @@ package cli
 
 import (
 	"errors"
-	"fmt"
 	"net/url"
 	"strings"
 	"testing"
@@ -20,8 +19,8 @@ func TestAppVersionAndHelp(t *testing.T) {
 	}
 }
 
-// Without --verbose a command's error shows its message and code and points
-// at the flag when a cause was left out; with it, the full chain.
+// Without --verbose an error shows its message and code, and points at the
+// flag when a cause was left out; with it, the full chain and the remedy.
 func TestErrorTextAndVerbose(t *testing.T) {
 	t.Cleanup(func() { verbose = false })
 	app := New("1.2.3", "abc123", "2026-04-13")
@@ -31,8 +30,8 @@ func TestErrorTextAndVerbose(t *testing.T) {
 		t.Fatalf("ErrorText = %q", text)
 	}
 	verbose = true
-	if text := app.ErrorText(err); text != err.Error() {
-		t.Fatalf("verbose ErrorText = %q, want %q", text, err.Error())
+	if text, want := app.ErrorText(err), err.Error()+"\n  "+err.Remedy; text != want {
+		t.Fatalf("verbose ErrorText = %q, want %q", text, want)
 	}
 }
 
@@ -97,7 +96,7 @@ func TestAppRefusesAnUnknownCommand(t *testing.T) {
 		if !errors.Is(err, errcode.New(errcode.UnknownCommand)) {
 			t.Errorf("%v = %v, want %s", args, err, errcode.UnknownCommand)
 		}
-		if points := strings.Contains(fmt.Sprint(err), "localport up <join-token>"); points != (args[0] == "connect") {
+		if points := strings.Contains(errcode.Verbose(err), "localport up <join-token>"); points != (args[0] == "connect") {
 			t.Errorf("%v = %v; names up: %v", args, err, points)
 		}
 	}

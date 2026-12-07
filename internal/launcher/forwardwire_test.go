@@ -52,8 +52,8 @@ func TestForwardMsgRoundTrip(t *testing.T) {
 	}
 }
 
-// TestForwardMsgRefusesOutOfBounds checks every field bound on both sides:
-// the encoder refuses the message and the decoder refuses its bytes.
+// Every field bound holds on both sides: the encoder refuses the message and
+// the decoder its bytes.
 func TestForwardMsgRefusesOutOfBounds(t *testing.T) {
 	for name, m := range map[string]FwdMsg{
 		"dial odd id":          {Type: FwdDial, ID: 3, Network: FwdTCP, Host: "h", Port: 1},
@@ -166,8 +166,8 @@ func muxPair(t *testing.T) (a, b *ForwardMux) {
 	return a, b
 }
 
-// TestForwardMuxCreditWindow checks that a sender stops at ForwardWindow
-// unacknowledged bytes and resumes as the reader consumes them.
+// A sender stops at ForwardWindow unacknowledged bytes and resumes as the
+// reader consumes them.
 func TestForwardMuxCreditWindow(t *testing.T) {
 	a, b := muxPair(t)
 	sa, err := a.Open(1)
@@ -249,9 +249,8 @@ func TestForwardMuxLenCountsOnlyLiveStreams(t *testing.T) {
 	}
 }
 
-// TestForwardMuxPeerClose checks that bytes received before the peer's close
-// stay readable and the read then fails, and that a closed stream's writer
-// wakes.
+// Bytes received before the peer's close stay readable; after them reads and
+// writes fail and both muxes drop the stream.
 func TestForwardMuxPeerClose(t *testing.T) {
 	a, b := muxPair(t)
 	sa, _ := a.Open(1)

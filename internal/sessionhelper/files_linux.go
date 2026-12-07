@@ -9,7 +9,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// statVFS reports dir's file system.
 func statVFS(dir string) (*sftp.StatVFS, error) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(dir, &st); err != nil {

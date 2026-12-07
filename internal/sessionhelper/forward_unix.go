@@ -119,8 +119,7 @@ func (p *unixForwardPeer) send(m launcher.FwdMsg, conn net.Conn) error {
 		if err != nil {
 			return err
 		}
-		// Held before the write: the agent's ack may arrive before the write
-		// returns.
+		// Held before the write, which the agent's ack can overtake.
 		p.hmu.Lock()
 		closed := p.closed
 		if !closed {

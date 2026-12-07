@@ -140,7 +140,7 @@ func TestPauseNeedsRoot(t *testing.T) {
 		"down": func() error { return runDown([]string{"gw-01"}) },
 		"up":   func() error { return runUp("test", []string{"gw-01"}) },
 	} {
-		if err := run(); !errors.Is(err, config.ErrSystemNotRoot) || !strings.Contains(err.Error(), elevatedCommand(command)) {
+		if err := run(); !errors.Is(err, config.ErrSystemNotRoot) || !strings.Contains(errcode.Verbose(err), elevatedCommand(command)) {
 			t.Fatalf("unprivileged %s = %v, want %s naming %q", command, err, errcode.SystemNeedsRoot, elevatedCommand(command))
 		}
 	}

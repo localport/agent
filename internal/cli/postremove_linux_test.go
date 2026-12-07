@@ -13,12 +13,10 @@ import (
 	"github.com/localport/agent/internal/service"
 )
 
-// The deb purge script (packaging/nfpm/postremove.sh) deletes exactly the
-// Linux paths `service uninstall --purge` deletes (purgeSystemDevices): the
-// device directory, which holds the local config and the system store, the
-// systemd and OpenRC agent state directory and the agent log directory. On
-// Linux there is no crash root.
-func TestDebPurgeRemovesWhatServicePurgeRemoves(t *testing.T) {
+// The deb purge script (packaging/nfpm/postremove.sh) deletes the Linux
+// directories `service uninstall --purge` purges: the device directory, the
+// systemd and OpenRC state directory and the log directory.
+func TestDebPurgeRemovesServicePurgeDirectories(t *testing.T) {
 	file, err := config.SystemLocalConfig()
 	if err != nil {
 		t.Fatal(err)
@@ -52,6 +50,6 @@ func TestDebPurgeRemovesWhatServicePurgeRemoves(t *testing.T) {
 	}
 	slices.Sort(got)
 	if !slices.Equal(got, want) {
-		t.Fatalf("postremove.sh deletes %q, want the paths service uninstall --purge deletes %q", got, want)
+		t.Fatalf("postremove.sh deletes %q, want the directories service uninstall --purge purges %q", got, want)
 	}
 }

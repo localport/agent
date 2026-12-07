@@ -48,24 +48,17 @@ var retryAfter = func(d time.Duration, f func()) (stop func() bool) { return tim
 // servedDevice is the run's state for one configured device.
 type servedDevice struct {
 	local config.LocalDevice
-	// paused marks an entry `localport down` paused, removed a device refused
-	// with a removal code (its registration is retried by retry, a reload,
-	// `up` or a restart), parked a device refused for a reason only a reload,
-	// `up` or a restart retries; code is the refusal behind removed or parked,
-	// which may be empty. None of them runs a tunnel.
-	paused  bool
-	removed bool
-	parked  bool
-	code    string
+	// A paused, removed, parked or launcher-waiting entry runs no tunnel.
+	paused  bool   // down paused the entry
+	removed bool   // refused with a removal code; retry registers it again
+	parked  bool   // refused otherwise; a reload, up or a restart retries it
+	code    string // the refusal behind removed or parked, possibly empty
 	// launcherWait marks an entry whose credential read found no session
 	// launcher, which starts after the agent or restarts; retry builds it again.
 	launcherWait  bool
-	launcherWaits int
-	// removals counts the consecutive removal refusals of this entry with no
-	// registration between them; it sets the next retry's delay. registered
-	// is set once this run of the device registered with its edge.
-	removals   int
-	registered atomic.Bool
+	launcherWaits int         // consecutive launcher waits
+	removals      int         // consecutive removal refusals; sets the retry delay
+	registered    atomic.Bool // this run of the device registered with its edge
 	// retry stops the pending retry of a removed or launcher-waiting device.
 	retry    func() bool
 	sessions *session.Server
@@ -287,7 +280,7 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 		return specs
 	})
 	if err != nil {
-		r.logEvent(fmt.Sprintf("reload: %v", err))
+		r.logEvent(fmt.Sprintf("reload: %s", errcode.Line(err)))
 		return
 	}
 	for _, ref := range gone {
@@ -295,7 +288,7 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 			continue
 		}
 		if err := r.home.state.Remove(ref); err != nil {
-			r.logEvent(fmt.Sprintf("reload: %s is not served; its state was not deleted, so it stays removing until the next start: %v", ref, err))
+			r.logEvent(fmt.Sprintf("reload: %s: state not deleted, it stays removing until the next start: %v", ref, err))
 			continue
 		}
 		if r.board != nil {
@@ -432,14 +425,14 @@ func (r *deviceRunner) handleEnd(a *agent.Agent, ev deviceEnd) {
 			code = apiErr.Code
 		}
 		s.parked, s.code = true, code
-		r.logEvent(fmt.Sprintf("device %s: its certificate expired and its renewal was refused (%s); stopped, its credential and recordings are kept; enrol it again %s",
+		r.logEvent(fmt.Sprintf("device %s: certificate expired and renewal refused (%s); stopped, credential and recordings kept; enrol it again %s",
 			ref, code, elevatedCommand("up <join-token>")))
 		r.publish(ref, status.StateExpired, code)
 		return
 	}
 	if !removed {
 		s.parked, s.code = true, code
-		r.logEvent(fmt.Sprintf("device %s: stopped until a reload, `localport up` or a restart: %v", ref, ev.err))
+		r.logEvent(fmt.Sprintf("device %s: stopped until a reload, `localport up` or a restart: %s", ref, errcode.Line(ev.err)))
 		r.publish(ref, status.StateParked, code)
 		return
 	}
@@ -450,7 +443,7 @@ func (r *deviceRunner) handleEnd(a *agent.Agent, ev deviceEnd) {
 	delay := identity.RemovedRetryDelay(attempt)
 	s.removed, s.code, s.removals = true, code, attempt+1
 	s.retry = r.after(delay, func() { r.queueEnd(deviceEnd{identifier: ev.identifier, retry: s}) })
-	r.logEvent(fmt.Sprintf("device %s: certificate %s refused with %s (removed or enrolled again); stopped, its credential and recordings are kept. Registration is retried in %v; to replace the credential, enrol it again %s",
+	r.logEvent(fmt.Sprintf("device %s: certificate %s refused with %s (removed or enrolled again); stopped, credential and recordings kept; retrying registration in %v, or enrol it again %s",
 		ref, serial, code, delay.Round(time.Second), elevatedCommand("up <join-token>")))
 	if r.board != nil {
 		retry := time.Now().Add(delay).UTC()
@@ -499,7 +492,7 @@ func (r *deviceRunner) retryEntry(a *agent.Agent, ref identity.Ref, s *servedDev
 		return []config.DeviceSpec{spec}
 	})
 	if err != nil {
-		r.logEvent(fmt.Sprintf("device %s: %v", ref, err))
+		r.logEvent(fmt.Sprintf("device %s: %s", ref, errcode.Line(err)))
 	}
 }
 
@@ -529,7 +522,7 @@ func (r *deviceRunner) waitForLauncher(d config.LocalDevice, waits int, err erro
 	s.retry = r.after(delay, func() { r.queueEnd(deviceEnd{identifier: d.Identity.Identity, retry: s}) })
 	r.served[d.Identity] = s
 	if waits == 0 {
-		r.logEvent(fmt.Sprintf("%v; waiting for the session launcher, retrying in %v", err, delay.Round(time.Second)))
+		r.logEvent(fmt.Sprintf("%s; waiting for the session launcher, retrying in %v", errcode.Line(err), delay.Round(time.Second)))
 	}
 	if r.board != nil {
 		retry := time.Now().Add(delay).UTC()
@@ -584,10 +577,10 @@ func controlEndpointFailed(err error) error {
 	case errors.Is(err, launcher.ErrControlBusy):
 		// This process holds run.lock, so no run holds the pipe.
 		return errcode.WithRemedy(config.ErrRunLocked.With(err, ""),
-			"another process holds the control endpoint's pipe name; find and stop it, then start the run again")
+			"find and stop the process that holds the control pipe, then start the run again")
 	case errors.Is(err, launcher.ErrControlUntrusted):
 		return errcode.WithRemedy(errcode.New(errcode.ControlEndpointFailed).With(err, ""),
-			"the control endpoint's directory or socket is not root's or is open to others: find what created it, remove it, and start the run again")
+			"the control endpoint must be root's and closed to others; find what created it, remove it and start the run again")
 	}
 	return errcode.WithRemedy(errcode.New(errcode.ControlEndpointFailed).With(err, ""), "start the run again; if it fails again, contact support with the output of localport --verbose run")
 }
@@ -761,7 +754,7 @@ func (r *deviceRunner) watchReload(ctx context.Context, a *agent.Agent, load fun
 		}
 		devices, err := load()
 		if err != nil {
-			r.logEvent(fmt.Sprintf("reload: kept the running config: %v", err))
+			r.logEvent(fmt.Sprintf("reload: kept the running config: %s", errcode.Line(err)))
 			if ack != nil {
 				ack.finish(upTo, false)
 			}

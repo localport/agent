@@ -15,11 +15,10 @@ import (
 // fileLimitTestStage makes a re-executed test binary run runFileLimitStage.
 const fileLimitTestStage = "LOCALPORT_FILE_LIMIT_STAGE"
 
-// runFileLimitStage does what the helper does before and during PAM:
-// restoreStartFileLimit, then (stage "lower" or "raised") a limit set behind
-// the syscall package's back, as pam_limits sets it from C: 200, or the soft
-// limit the Go runtime had raised itself to. It prints the soft limit a
-// child sees, then the one set (or "start").
+// runFileLimitStage does what the helper and PAM do: restoreStartFileLimit,
+// then for stage "lower" or "raised" a limit set behind the syscall package,
+// as pam_limits sets it from C (200, or the soft limit Go raised itself to).
+// It prints the soft limit a child sees, then the one set (or "start").
 func runFileLimitStage() int {
 	var raised syscall.Rlimit
 	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &raised); err != nil {

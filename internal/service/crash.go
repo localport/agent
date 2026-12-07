@@ -28,16 +28,14 @@ const (
 	keptCrashes = 5
 )
 
-// captureCrashes runs at service start, before the service does any work. It
-// checks dir with trusted and, when that refuses it, calls warn and leaves
-// crash capture off. Otherwise it keeps a non-empty current.crash as
-// <UTC mtime>.crash (with a -N suffix on a name already taken), removes all
-// but the keptCrashes newest kept files, calls report once for the kept
-// crash with its time, the service, the agent version and the file (never
-// its text: the Application log is readable by every user), and arms crash
-// output on a fresh, empty current.crash. A crash it cannot keep turns
-// capture off for this run, so it is not truncated. A failing step calls
-// warn and the service still runs.
+// captureCrashes runs at service start, before any work. When trusted refuses
+// dir it calls warn and leaves capture off. Otherwise it keeps a non-empty
+// current.crash as <UTC mtime>.crash (-N on a taken name), prunes to the
+// keptCrashes newest, reports the kept crash once by time, service, agent
+// version and file (never its text: every user can read the Application log),
+// and arms crash output on a fresh current.crash. A crash it cannot keep turns
+// capture off for this run so it is not truncated. A failing step calls warn
+// and the service still runs.
 func captureCrashes(dir, service, version string, trusted func(string) error, warn, report func(string)) {
 	if err := trusted(dir); err != nil {
 		warn(fmt.Sprintf("%s: crash capture is off: %v", service, err))

@@ -626,8 +626,7 @@ func (c *monitorConn) storeOperation(req MonitorRequest) (MonitorReply, error) {
 		}
 	}
 	if err != nil {
-		reply, err := s.answer(nil, err)
-		return reply, err
+		return s.answer(nil, err)
 	}
 	return MonitorReply{Material: m, Added: added}, nil
 }
@@ -683,7 +682,7 @@ func (s *monitorService) answer(sig []byte, err error) (MonitorReply, error) {
 	case errors.As(err, &refusal):
 		return MonitorReply{Refused: &Refused{Code: refusal.Code}}, nil
 	}
-	s.log("launcher monitor: %v", err)
+	s.log("launcher monitor: %s", errcode.Line(err))
 	if r, ok := storeRefusal(err); ok {
 		return MonitorReply{Refused: r}, nil
 	}

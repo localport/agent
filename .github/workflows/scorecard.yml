@@ -1,7 +1,5 @@
 name: Scorecard
 
-# OpenSSF Scorecard supply-chain checks.
-
 on:
   push:
     branches: [main]

@@ -94,7 +94,7 @@ func upgradeForegroundRun() error {
 		fmt.Fprintf(os.Stderr, "  asked the foreground run to restart on the upgraded binary\n")
 	case errors.Is(err, launcher.ErrNoForegroundRun):
 	case errors.Is(err, errStartingRunCheck):
-		fmt.Fprintf(os.Stderr, "  warning: %s; a foreground run starting now runs the release it started from until it is restarted\n", userText(startingRunUnknown(err)))
+		fmt.Fprintf(os.Stderr, "  a foreground run starting now runs the release it started from until it is restarted\n  warning: %s\n", userText(startingRunUnknown(err)))
 	case errors.Is(err, launcher.ErrRunStarting):
 		fmt.Fprintf(os.Stderr, "  the foreground run is starting; it runs the release it started from until it is restarted\n")
 	case errors.Is(err, launcher.ErrOtherBinary):
@@ -361,14 +361,14 @@ const serviceUsage = `Usage: localport service install
 
   Each needs root: run it with sudo, or from an elevated prompt on Windows.
 
-  install installs or rewrites the device service (systemd
-  localport-device.service, OpenRC and OpenWrt procd
-  /etc/init.d/localport-device, launchd io.localport.device, Windows service
-  localport-device) for the devices already in the machine-wide local config,
-  and starts it. It needs no join token, and is refused when the config lists
-  no device, when someone other than root (Administrators) could replace the
-  localport binary, on macOS when Localport.app beside it is missing or not
-  signed by Localport, or while a manual localport run holds the devices.
+  install installs or rewrites the device service for the devices in the
+  machine-wide local config and starts it: systemd localport-device.service,
+  OpenRC or OpenWrt procd /etc/init.d/localport-device, launchd
+  io.localport.device, or the Windows service localport-device. It needs no
+  join token. It is refused when the config lists no device, when an account
+  other than root (Administrators) can replace the localport binary, on macOS
+  when Localport.app beside it is missing or not signed by Localport, and
+  while a manual localport run serves the devices.
 
   upgrade rewrites the installed device service for this binary after an
   upgrade replaced it, and restarts only the services that were running.
@@ -377,25 +377,23 @@ const serviceUsage = `Usage: localport service install
   serving the devices. On Windows the Localport installer upgrades the
   services instead.
 
-  uninstall stops and removes the device service. A service definition
-  localport did not write is refused. With no service installed it says so
-  and exits 0. The devices' credentials and local config stay, so up or
-  the service can use them again, unless --purge deletes them.
+  uninstall stops and removes the device service, and refuses a service
+  definition localport did not write. With no service installed it says so
+  and exits 0. The device credentials and local config stay for a later up or
+  install, unless --purge deletes them.
 
-  --purge waits up to 30 s for the stopped service to release run.lock and
-  is refused while another localport run holds it. It deletes agent.yaml,
-  the device credentials under identity/ and the recording spool
-  recordings/, with the recordings not yet uploaded. Machine credentials
-  from setup and sign-in credentials stay with their store lock
-  identity/.store.lock, as do the config lock (agent.yaml.lock.d on Linux
-  and macOS, agent.yaml.lock on Windows), run.lock and the directory. On Linux and macOS, when
-  identity/ is then empty, it and the agent's log directory
-  /var/log/localport are removed too. The agent account and group
-  always stay, since files elsewhere may belong to them; --purge prints the
-  commands that remove them. --purge does not revoke the devices: their
+  --purge waits up to 30 s for the stopped service to release run.lock and is
+  refused while another localport run holds it. It deletes agent.yaml, the
+  device credentials under identity/ and everything in the agent state
+  directory, recordings not yet uploaded included. Machine credentials from
+  setup, sign-in credentials, the config lock, run.lock and the directory
+  stay. On Linux and macOS it also removes an empty identity/, the emptied
+  state directory and the log directory /var/log/localport. The agent
+  account and group stay, since they may own files elsewhere; --purge prints
+  the commands that remove them. --purge does not revoke the devices: their
   certificates stay valid until the devices are removed in the dashboard.
 
 Flags (uninstall):
   --purge   also delete the machine-wide local config, the device credentials
-            and the recording spool
+            and the agent state, recordings included
 `

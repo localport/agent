@@ -17,6 +17,8 @@ import (
 
 const defaultP12PasswordEnv = "LOCALPORT_P12_PASSWORD"
 
+const credentialFileRemedy = "or pass a credential file with --pem or --p12 instead"
+
 func runAccess(args []string) error {
 	fs := flag.NewFlagSet("access", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -104,7 +106,7 @@ func runAccess(args []string) error {
 		}
 		chosen, err = resolveCredential(store, firstNonEmpty(*identityArg, os.Getenv(identityEnv)), true, true)
 		if err != nil {
-			return errcode.WithRemedy(err, "or pass a credential file with --pem / --p12")
+			return errcode.WithRemedy(err, credentialFileRemedy)
 		}
 	}
 
@@ -216,7 +218,7 @@ func identityTLSConfig(ctx context.Context, ref identity.Ref, remote, serverName
 	// and ambiguity are decided.
 	cred, err := identity.OpenRef(store, ref)
 	if err != nil {
-		return nil, "", errcode.WithRemedy(err, "or pass a credential file with --pem / --p12")
+		return nil, "", errcode.WithRemedy(err, credentialFileRemedy)
 	}
 	// A refused reload means the file holds another principal while the
 	// process keeps presenting the old one; show it.
@@ -395,12 +397,11 @@ func usageAccess(fs *flag.FlagSet) {
   --stdio  Carry one connection over stdin and stdout, for ssh:
         ssh -o ProxyCommand="localport access plc-01-factory.ap.localport.dev --stdio 22" user@plc-01
 
-  Credentials. With no flag, the identity this machine holds is used and
-  renewed in the background, so there is no file to copy and nothing that
-  expires while somebody is on holiday. Supply a file only for a credential
-  Localport did not issue.
-    (none)              the stored identity (localport setup <TOKEN>)
-    --audience          CI, the pipeline's own OIDC identity, no secret at all
+  Credentials. With no flag, the credential stored on this machine is used and
+  renewed in the background. Pass a file only for a credential Localport did
+  not issue.
+    (none)              the stored credential (localport setup or login)
+    --audience          CI: the pipeline's own OIDC identity, no stored secret
     --pem               PEM file with client cert + key + fleet CA
     --p12               PKCS#12 archive (password via --p12-pass-env / -file)
 
@@ -413,14 +414,18 @@ func usageAccess(fs *flag.FlagSet) {
       localport access plc-01-factory.ap.localport.dev --p12 client.p12 -L 502
     localport access --config access.yaml   # several devices at once
 
-  From CI, with nothing stored anywhere. On GitHub Actions add
-  "permissions: { id-token: write }" to the job, and the certificate is obtained
-  from the runner's own identity and kept in memory.
+  From CI nothing is stored: on GitHub Actions add
+  "permissions: { id-token: write }" to the job, and the certificate comes
+  from the runner's identity and stays in memory.
 
     localport access gw-01-factory.ap.localport.dev --audience lpa_... -L 2222:22
 
   Other platforms: put the token in LOCALPORT_OIDC_TOKEN and the audience in
   LOCALPORT_OIDC_AUDIENCE.
+
+  Set --fingerprint or LOCALPORT_TEAM_FINGERPRINT to the fingerprint in the
+  dashboard team settings: with nothing stored, a CI run has no other way to
+  check the team signing root.
 
 Flags:
 `)

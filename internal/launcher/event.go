@@ -10,8 +10,7 @@ import (
 	"unicode/utf8"
 )
 
-// File operations a FileEvent names: the SFTP operations, plus exec for a
-// command line.
+// File operations a FileEvent names: the SFTP operations and exec.
 const (
 	OpExec    = "exec"
 	OpRead    = "read"
@@ -54,8 +53,7 @@ var errBadEvent = errors.New("launcher: bad file event")
 
 var resultPattern = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 
-// Validate checks an event's operation, which fields it carries and their
-// bounds.
+// Validate checks an event's operation and which fields it carries, in bounds.
 func (e FileEvent) Validate() error {
 	switch {
 	case !utf8.ValidString(e.Path) || !utf8.ValidString(e.Target) || !utf8.ValidString(e.Command),
@@ -122,11 +120,10 @@ func (e FileEvent) Marshal() ([]byte, error) {
 // eventTruncated ends a name EventName shortened.
 const eventTruncated = "...(truncated)"
 
-// EventName is name as a FileEvent's Path or Target carries it: every byte
-// that is not valid UTF-8, every control character and the backslash
-// written as \xNN, so the escaping is unambiguous, and a result over
-// maxEventPath bytes cut at a rune boundary and ended with eventTruncated. A
-// file name the file system accepts always yields an event.
+// EventName is name as a FileEvent's Path or Target carries it. Invalid UTF-8,
+// control characters and the backslash are written as \xNN, so the escaping is
+// unambiguous; a result over maxEventPath bytes is cut at a rune boundary and
+// ends with eventTruncated. Any name the file system accepts yields an event.
 func EventName(name string) string {
 	var b strings.Builder
 	for i := 0; i < len(name); {

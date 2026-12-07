@@ -93,19 +93,5 @@ func WriteForwardMsg(conn *net.UnixConn, m FwdMsg, sock *os.File) error {
 	if err != nil {
 		return err
 	}
-	var oob []byte
-	if sock != nil {
-		oob = unix.UnixRights(int(sock.Fd()))
-	}
-	n, oobn, err := conn.WriteMsgUnix(b, oob, nil)
-	if err != nil {
-		return err
-	}
-	if oobn != len(oob) {
-		return errors.New("launcher: descriptor not sent")
-	}
-	if n < len(b) {
-		_, err = conn.Write(b[n:])
-	}
-	return err
+	return writeWithRights(conn, b, sock)
 }

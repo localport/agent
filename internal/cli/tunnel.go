@@ -14,8 +14,8 @@ import (
 	"github.com/localport/agent/internal/ui"
 )
 
-// tunnelUI is the renderer interface of the tunnel command, EventHandler plus
-// banner and shutdown hooks. display and ui both implement it.
+// tunnelUI renders a tunnel run: its events, the banner and the shutdown.
+// ui.Plain and ui.TUI implement it.
 type tunnelUI interface {
 	tunnel.EventHandler
 	Banner(version string, cfg *config.Config)
@@ -75,7 +75,6 @@ func runTunnel(version string, args []string) error {
 	if *noMux {
 		cfg.NoMux = true
 	}
-	// Build version from ldflags, sent on registration.
 	cfg.AgentVersion = version
 	mode := ui.DetectMode(*noUI, os.Stderr)
 	cfg.NoInspect = inspectDisabled(mode, *noInspect, *logRequests)
@@ -139,10 +138,8 @@ func warnNoPortCeiling(renderer tunnelUI, devices []config.DeviceSpec) {
 	}
 }
 
-// refuseBesideConfig reports the named flags given alongside --config. The file
-// describes everything that runs, so an endpoint flag would be ignored; it is
-// refused instead of dropped silently. Visit sees only flags actually passed,
-// so a default such as --proto=http is never mistaken for one.
+// refuseBesideConfig refuses the named flags when --config is given: the file
+// describes everything that runs, so they would be ignored.
 func refuseBesideConfig(fs *flag.FlagSet, configPath string, names ...string) error {
 	if configPath == "" {
 		return nil
@@ -216,7 +213,7 @@ Environment:
   LOCALPORT_TOKEN        tunnel token (alternative to --token)
   LOCALPORT_TOKEN_FILE   file to read the token from, for systemd LoadCredential=
                          and docker secrets
-  NO_COLOR          disable colored output
+  NO_COLOR               disable colored output
 
 Flags:
 `)
@@ -232,10 +229,8 @@ func isTunnelProto(word string) bool {
 	return false
 }
 
-// extractPositional consumes a leading "<proto> <port|host:port>" pair
-// when present so callers can write `localport tcp 18789 -t tok`. The
-// recognised protocols are http, https, tcp, tls; anything else leaves
-// args untouched so the regular flag parser sees them.
+// extractPositional takes a leading "<proto> <port|host:port>" pair, as in
+// `localport tcp 18789 -t tok`; otherwise it returns args unchanged.
 func extractPositional(args []string) (proto, local string, rest []string) {
 	if len(args) < 2 || strings.HasPrefix(args[0], "-") {
 		return "", "", args

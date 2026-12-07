@@ -22,11 +22,10 @@ import (
 	"github.com/localport/agent/internal/testroot"
 )
 
-// The tests here run builds through a real loader. Each host is a chroot
-// root holding a real loader and libraries (loaderRoot), with /proc mounted
-// so the loader resolves /proc/self/fd, as the launcher's /proc/1/root does.
-// They need root and CAP_SYS_ADMIN, which the privileged containers of
-// `make test-host-mode` give.
+// These tests run builds through a real loader in a chroot host root
+// (loaderRoot) with /proc mounted, so the loader resolves /proc/self/fd as
+// under the launcher's /proc/1/root. They need root and CAP_SYS_ADMIN, which
+// the privileged containers of `make test-host-mode` have.
 
 // selfBuild is this test binary as a host build: built with cgo, it is
 // dynamically linked, and TestMain answers a load check.

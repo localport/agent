@@ -72,11 +72,11 @@ func TestHelperRequestToken(t *testing.T) {
 	if err != nil || got.Token != 0x1a4 || buf.Len() != 0 {
 		t.Fatalf("read %+v, %v, %d bytes left", got, err, buf.Len())
 	}
-	var old bytes.Buffer
-	if err := writeMessage(&old, map[string]any{"kind": KindTerminal, "login": "alice", "password": true}); err != nil {
+	var withPassword bytes.Buffer
+	if err := writeMessage(&withPassword, map[string]any{"kind": KindTerminal, "login": "alice", "password": true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadHelperRequest(&old); err == nil {
+	if _, err := ReadHelperRequest(&withPassword); err == nil {
 		t.Fatal("a helper request with a password flag decoded")
 	}
 }
@@ -279,15 +279,15 @@ func TestReadWithinClearsTheDeadline(t *testing.T) {
 // Windows handle the completion port never took fails them all.
 type noDeadlineConn struct {
 	net.Conn
-	mu       sync.Mutex
-	setFails int
-	closed   bool
+	mu     sync.Mutex
+	okSets int
+	closed bool
 }
 
 func (c *noDeadlineConn) set(time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.setFails--; c.setFails < 0 {
+	if c.okSets--; c.okSets < 0 {
 		return errors.New("no deadline")
 	}
 	return nil
@@ -314,7 +314,7 @@ func TestReadWithinClosesWhenTheDeadlineFails(t *testing.T) {
 	for _, okSets := range []int{0, 1} {
 		server, client := net.Pipe()
 		defer client.Close()
-		conn := &noDeadlineConn{Conn: server, setFails: okSets}
+		conn := &noDeadlineConn{Conn: server, okSets: okSets}
 		read := false
 		err := readWithin(conn, time.Second, func() error { read = true; return nil })
 		if err == nil || !conn.isClosed() || read != (okSets == 1) {

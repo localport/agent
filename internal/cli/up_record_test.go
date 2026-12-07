@@ -224,7 +224,8 @@ func TestAMergeWriteFailureIsNotAConflict(t *testing.T) {
 	fs, flags := parseDeviceFlags(t, "--allow-ports", "80")
 	inForce, err := recordDevice(file, loadedLocal(t, file), fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
 	setRemedy := "apply the flags with: localport set " + stored.Identity.Identity + " [flags]"
-	if errors.Is(err, errMergeConflict) || !errors.Is(err, failing) || strings.Contains(err.Error(), joinTokenSpent) || !strings.Contains(err.Error(), setRemedy) {
+	text := errcode.Verbose(err)
+	if errors.Is(err, errMergeConflict) || !errors.Is(err, failing) || strings.Contains(text, joinTokenSpent) || !strings.Contains(text, setRemedy) {
 		t.Fatalf("recordDevice = %v, want the write error with the set remedy and no spent-token remedy", err)
 	}
 	if !sameDevice(inForce, stored) {
@@ -301,7 +302,7 @@ func TestAMissingStoredFilesRootIsNotAFlagConflict(t *testing.T) {
 	fs, flags = parseDeviceFlags(t, "--allow-ports", "80")
 	_, err := recordDevice(file, loadedLocal(t, file), fs, flags, piInvoker, stored.Identity, config.LocalDevice{})
 	if !errors.Is(err, config.ErrFilesRootMissing) || errors.Is(err, errMergeConflict) || strings.Contains(err.Error(), "flags conflict") ||
-		strings.Contains(err.Error(), joinTokenSpent) {
+		strings.Contains(errcode.Verbose(err), joinTokenSpent) {
 		t.Fatalf("recordDevice = %v, want ErrFilesRootMissing, no flag conflict and no spent-token remedy", err)
 	}
 }

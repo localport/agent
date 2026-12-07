@@ -681,7 +681,7 @@ func deviceSessions(home deviceHome, device *identity.HeldDevice, spec *config.D
 	if pins, err := home.state.DesktopPins(ref); err == nil {
 		desktopKeys = pins
 	} else {
-		logEvent(fmt.Sprintf("identity: no desktop key store for %s: %v", ref, err))
+		logEvent(fmt.Sprintf("identity: no desktop key store for %s: %s", ref, errcode.Line(err)))
 	}
 	spec.RecordingAnswers = &recording.AnswerKeys{Team: ref.Team, ReceiptKey: keys.ReceiptKey, Refresh: device.RefreshKeys}
 	sessions := home.custody.sessions
@@ -807,13 +807,13 @@ func usageRun() {
   localport-device/agent.yaml (macOS) or %ProgramData%\localport-device\
   agent.yaml (Windows) as root or Administrator, otherwise
   $LOCALPORT_HOME/agent.yaml (default ~/.localport/agent.yaml). Credentials
-  live in the identity directory beside it. Each device credential renews
-  itself. A device whose credential is missing or unreadable is skipped.
-  The device service runs it with --service. As root (Administrator), only
-  one process serves the machine-wide devices: run holds run.lock in the
-  config directory while it runs and is refused when another process
-  still holds it after a second, naming the device service when it is installed. As root
-  the binary must also be replaceable only by root or Administrators.
+  live in the identity directory beside it and renew themselves. A device
+  whose credential is missing or unreadable is skipped.
+
+  As root (Administrator) only one process serves the machine-wide devices:
+  run holds run.lock in the config directory and is refused when another
+  process still holds it after a second. The device service runs it with
+  --service. The binary must be replaceable only by root or Administrators.
 
 Flags:
   --noui      disable the live view and emit plain logs

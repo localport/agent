@@ -9,8 +9,7 @@ import (
 	"testing"
 )
 
-// RequireEnv is the variable that turns a missing precondition into a
-// failure.
+// RequireEnv=1 turns a missing precondition into a failure.
 const RequireEnv = "LOCALPORT_REQUIRE_ROOT_TESTS"
 
 // Require ends the test for a precondition it lacks, named for the reader

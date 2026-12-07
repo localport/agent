@@ -16,10 +16,8 @@ import (
 // The service configuration mutex serializes every writer of the device
 // service definitions: up, service install and uninstall, and the
 // installer's transaction steps. It lives in a private namespace whose
-// boundary requires the Administrators SID, so only an elevated
-// Administrator (or SYSTEM) can create or open it; no other account can
-// create the name first and hold it. The namespace's DACL admits SYSTEM and
-// Administrators only.
+// boundary requires the Administrators SID and whose DACL admits only SYSTEM
+// and Administrators, so no other account can take the name first.
 const (
 	serviceConfigNamespace = "LocalportServiceConfig"
 	serviceConfigMutex     = serviceConfigNamespace + `\ServiceConfig`
@@ -50,11 +48,11 @@ var (
 	procClosePrivateNamespace      = kernel32.NewProc("ClosePrivateNamespace")
 )
 
-// lockServiceConfig takes the service configuration mutex. A mutex its last
-// holder abandoned is taken like a released one: every step that replays
-// journals recovers them under the lock, and lockServiceDefinitions refuses
-// while one is open. The mutex belongs to the OS thread, so the calling
-// goroutine stays on its thread until unlock. Every failure carries AG091.
+// lockServiceConfig takes the service configuration mutex. An abandoned mutex
+// is taken like a released one: journal replays recover under the lock, and
+// lockServiceDefinitions refuses while a transaction is open. The mutex
+// belongs to the OS thread, so the caller stays on its thread until unlock.
+// Every failure carries AG091.
 func lockServiceConfig(ctx context.Context) (func(), error) {
 	runtime.LockOSThread()
 	release, err := takeServiceConfigMutex(ctx)
@@ -70,9 +68,8 @@ func lockServiceConfig(ctx context.Context) (func(), error) {
 
 // lockServiceDefinitions is lockServiceConfig for up and the service
 // commands. It refuses while an interrupted installer transaction is open in
-// any directory the open-transaction record lists: that transaction's
-// rollback restores the service definitions it recorded and would undo
-// this command's change.
+// any directory the open-transaction record lists, since its rollback would
+// undo this command's change.
 func lockServiceDefinitions(ctx context.Context) (func(), error) {
 	unlock, err := lockServiceConfig(ctx)
 	if err != nil {

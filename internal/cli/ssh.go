@@ -78,8 +78,8 @@ func (t sshTarget) mintWithAPI(ctx context.Context, req identity.SessionRequest)
 		return nil, err
 	}
 	if time.Now().After(cur.Meta.NotAfter) {
-		return nil, errcode.New(errcode.CredentialExpired).With(nil, fmt.Sprintf("%s expired at %s; an expired credential cannot be renewed: sign in again with: localport login, or for a setup-token credential run: localport setup with a new setup token",
-			t.ref, cur.Meta.NotAfter.Format(time.RFC3339)))
+		return nil, errcode.WithRemedy(errcode.New(errcode.CredentialExpired).With(nil, fmt.Sprintf("%s expired at %s", t.ref, cur.Meta.NotAfter.Format(time.RFC3339))),
+			"sign in again with localport login, or run localport setup with a new setup token")
 	}
 	client, err := identity.NewClient(firstNonEmpty(cur.Meta.APIURL, resolveAPIURL("")))
 	if err != nil {
@@ -401,8 +401,7 @@ type sessionStream struct {
 func (s *sessionStream) Read(p []byte) (int, error) {
 	n, err := s.Conn.Read(p)
 	if err != nil {
-		var ce websocket.CloseError
-		if errors.As(err, &ce) {
+		if ce, ok := errors.AsType[websocket.CloseError](err); ok {
 			s.mu.Lock()
 			if !s.closed {
 				s.reason, s.closed = ce.Reason, true
@@ -475,8 +474,7 @@ func (t sshTarget) proxy(ctx context.Context, login string, in io.Reader, out io
 		if errors.Is(err, fs.ErrNotExist) {
 			return errNoSessionCert.With(nil, fmt.Sprintf("%s@%s; run: localport ssh-cert --identity %s %s %s", login, t.host, t.ref, login, t.host))
 		}
-		var coded *errcode.Error
-		if errors.As(err, &coded) {
+		if _, ok := errors.AsType[*errcode.Error](err); ok {
 			return err
 		}
 		return errcode.New(errcode.SSHClientFiles).With(err, "")
@@ -983,9 +981,9 @@ device through Localport. Add them to ~/.ssh/config:
 // opensshNameFilterWarning warns that OpenSSH before 9.6 passes command-line
 // user and host names to ProxyCommand and Match exec unfiltered.
 func opensshNameFilterWarning(version string) string {
-	return fmt.Sprintf("localport: OpenSSH %s passes a user or host name given on its command line to ProxyCommand and Match exec unfiltered, "+
-		"so a program that runs ssh with an untrusted name (such as git) can run shell commands through these lines; "+
-		"OpenSSH 9.6 or later refuses such names (CVE-2023-51385)\n", version)
+	return fmt.Sprintf("localport: OpenSSH %s passes command-line user and host names unfiltered to the ProxyCommand and Match exec lines, "+
+		"so a program that runs ssh with an untrusted name (such as git) can run shell commands through them (CVE-2023-51385); "+
+		"upgrade to OpenSSH 9.6 or later\n", version)
 }
 
 // runSSH is `localport ssh [--identity <ref>] [login@]<device-host> [ssh

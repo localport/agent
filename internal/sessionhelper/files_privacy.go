@@ -10,8 +10,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/pkg/sftp"
 )
 
 // FilesServerMode privacy argument values.
@@ -299,6 +297,3 @@ func (p privacyFS) Chtimes(name string, atime, mtime time.Time) error {
 	}
 	return p.rootFS.Chtimes(name, atime, mtime)
 }
-
-// StatVFS answers for the root's file system, as rootFS does.
-func (p privacyFS) StatVFS(name string) (*sftp.StatVFS, error) { return p.rootFS.StatVFS(name) }

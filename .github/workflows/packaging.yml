@@ -1,9 +1,9 @@
 name: Packaging
 
-# An OpenWrt package build and ShellCheck. Every check here is required on
-# main. The OpenWrt build runs on a pull request only when it changes release
-# files, and a skipped job counts as passed. The release dry run is in ci.yml,
-# beside the session builds it consumes.
+# Every check here is required on main. The OpenWrt build runs on a pull
+# request only when it changes release files, and a skipped job counts as
+# passed. The release dry run is in ci.yml, beside the session builds it
+# consumes.
 
 on:
   push:

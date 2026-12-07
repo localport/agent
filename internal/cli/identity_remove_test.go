@@ -290,9 +290,9 @@ func TestIdentityRemoveOfAnUnlistedDeviceAppliesNothing(t *testing.T) {
 // A config write that fails changes nothing and applies nothing.
 func TestIdentityRemoveWriteFailureKeepsEverything(t *testing.T) {
 	f := newRemoveFixture(t, asRoot(t, &fakeManager{installed: true, mainPID: 1}))
-	prev := writeLocalConfig
-	t.Cleanup(func() { writeLocalConfig = prev })
-	writeLocalConfig = func(config.LocalConfigFile, *config.LocalConfig, identity.Ref) error {
+	prev := writeLocal
+	t.Cleanup(func() { writeLocal = prev })
+	writeLocal = func(config.LocalConfigFile, *config.LocalConfig, identity.Ref) error {
 		return errors.New("disk full")
 	}
 	requestReload = func(context.Context) error {
@@ -325,7 +325,7 @@ func TestIdentityRemoveFailureAfterTheWriteNamesTheRemedy(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
 	err := removeGW01()
-	if err == nil || !strings.Contains(err.Error(), "identity remove "+gw01.String()) || errors.Is(err, errcode.New(errcode.SettingsNotApplied)) {
+	if err == nil || !strings.Contains(errcode.Verbose(err), "identity remove "+gw01.String()) || errors.Is(err, errcode.New(errcode.SettingsNotApplied)) {
 		t.Fatalf("identity remove = %v, want the remedy naming identity remove %s", err, gw01)
 	}
 	f.marked(t)
@@ -359,7 +359,7 @@ func TestCommandsRefuseADeviceBeingRemoved(t *testing.T) {
 		"set":         func() error { return runSet([]string{gw01.String(), "--logins", "ops"}) },
 	} {
 		err := run()
-		if !errors.Is(err, errcode.New(errcode.DeviceRemovalPending)) || !strings.Contains(err.Error(), "identity remove "+gw01.String()) {
+		if !errors.Is(err, errcode.New(errcode.DeviceRemovalPending)) || !strings.Contains(errcode.Verbose(err), "identity remove "+gw01.String()) {
 			t.Errorf("%s = %v, want AG196 naming identity remove", name, err)
 		}
 	}
@@ -447,7 +447,7 @@ func TestIdentityRemoveRefusesWhileAUserRunServes(t *testing.T) {
 	f := userRemoveFixture(t)
 	holdServingRunLock(t, f.file)
 	err := removeGW01()
-	if !errors.Is(err, config.ErrRunLocked) || !strings.Contains(err.Error(), "pid "+strconv.Itoa(os.Getpid())) {
+	if !errors.Is(err, config.ErrRunLocked) || !strings.Contains(errcode.Verbose(err), "pid "+strconv.Itoa(os.Getpid())) {
 		t.Fatalf("identity remove = %v, want ErrRunLocked naming pid %d", err, os.Getpid())
 	}
 	if !slices.Contains(f.entries(t), gw01) {

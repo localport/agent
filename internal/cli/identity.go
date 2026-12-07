@@ -225,7 +225,7 @@ func awaitDeviceDropped(ctx context.Context, ref identity.Ref) error {
 				return errcode.New(errcode.DeviceRemovalPending).With(nil, fmt.Sprintf("%s after %s", ref, deviceDropWait))
 			}
 			return errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(err, "read the status of the run serving the devices"),
-				"stop the run serving the devices, then run the command again; with no run serving them it deletes the device's files itself")
+				"stop the run serving the devices and run the command again, which then deletes the device's files itself")
 		}
 		select {
 		case <-ctx.Done():
@@ -322,22 +322,18 @@ func markDeviceRemoving(file config.LocalConfigFile, ref identity.Ref) (bool, er
 		return true, nil
 	}
 	local.Devices[i].Removing = true
-	if err := writeLocalConfig(file, local, identity.Ref{}); err != nil {
+	if err := writeLocal(file, local, identity.Ref{}); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-// removeDeviceState ends with ref's agent state directory deleted, ref's
-// entry being one file does not serve (marked removing, or absent), on
-// every path: a first attempt or a retry, with the device service, a
-// foreground run or no run. A run that holds file's run.lock owns the
-// device's state: it is waited for until its status does not list ref
-// (awaitDeviceDropped), having deleted the state directory itself. A row
-// still listed at the bound is the device enrolled again (DeviceEnrolledAgain)
-// or a session that outlived the run's close (removalStuck). With run.lock
-// free no run serves the device, and the state directory is deleted while
-// this command holds the lock, so no run starts meanwhile.
+// removeDeviceState deletes the state directory of ref, whose entry is marked
+// removing or absent. A run holding run.lock owns the state: this waits until
+// its status drops ref, the run having deleted the directory. A row still
+// listed at the bound means ref was enrolled again (DeviceEnrolledAgain) or a
+// session outlived the run's close (removalStuck). With run.lock free the
+// directory is deleted under the lock, so no run starts meanwhile.
 func removeDeviceState(ctx context.Context, home deviceHome, file config.LocalConfigFile, ref identity.Ref) (retErr error) {
 	_, release, err := config.LockRunFile(ctx, file, 0)
 	switch {
@@ -346,7 +342,6 @@ func removeDeviceState(ctx context.Context, home deviceHome, file config.LocalCo
 		if !errors.Is(err, errcode.New(errcode.DeviceRemovalPending)) {
 			return err
 		}
-		// A row still listed may be the device enrolled again and served.
 		if again, checkErr := enrolledAgain(file, ref); checkErr != nil || again {
 			return cmp.Or(checkErr, errEnrolledAgain(ref))
 		}
@@ -391,7 +386,7 @@ func finishRemoval(ctx context.Context, home deviceHome, file config.LocalConfig
 		}
 		return true, nil
 	}
-	if err := writeLocalConfig(file, local, identity.Ref{}); err != nil {
+	if err := writeLocal(file, local, identity.Ref{}); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -452,9 +447,6 @@ func runServesConfig(file config.LocalConfigFile) string {
 	}
 	return "a localport run serves the devices of " + file.Path
 }
-
-// writeLocalConfig is config.WriteLocal; tests replace it.
-var writeLocalConfig = config.WriteLocal
 
 // removeIdentity deletes ref's credential and, for a device, its state
 // directory first, so a refused state removal leaves both for a retry.
@@ -542,12 +534,12 @@ func usageIdentity() {
 
   Inspect and manage the credentials this machine holds.
 
-  Credentials arrive from "localport setup <TOKEN>" (a machine, renews itself)
-  or "localport login" (you, short-lived). They live under
-  <root>/identity/<team>/, one directory per identity, 0700 with keys 0600.
-  Run as root or Administrator, <root> is the machine-wide config directory and
-  LOCALPORT_HOME is ignored; otherwise it is $LOCALPORT_HOME, or ~/.localport
-  when it is unset.
+  Credentials come from "localport up <join-token>" (a device), "localport
+  setup <TOKEN>" (a machine, renews itself) or "localport login" (you,
+  short-lived). They live under <root>/identity/<team>/, one directory per
+  identity, 0700 with keys 0600. As root or Administrator, <root> is the
+  machine-wide config directory and LOCALPORT_HOME is ignored; otherwise it is
+  $LOCALPORT_HOME, or ~/.localport when it is unset.
 
   A SELECTOR names one credential, in any of these forms:
 
@@ -556,15 +548,12 @@ func usageIdentity() {
     <team>/client/gw-01       fully qualified
 
   The shortest form that matches exactly one is enough; when several match, the
-  error lists the full form of each so it can be pasted back. `+identityEnv+` sets
-  a default.
+  error lists the full form of each. `+identityEnv+` sets a default.
 
-  list    every credential, with team, source, expiry and when it renews.
-          Prints to stdout so it can be piped.
-  renew   force a renewal now. Renewal normally happens on its own inside
-          "localport access"; run this from a daily timer for a machine that is
-          not always connected.
-  remove  delete a credential from this machine. It does not revoke anything.
-          The certificate stays valid until it is revoked in the dashboard.
+  list    every credential with its team, source, expiry and next renewal.
+  renew   renew now. "localport access" renews on its own; run this from a
+          daily timer on a machine that is not always connected.
+  remove  delete a credential from this machine. Its certificate stays valid
+          until it is revoked in the dashboard.
 `)
 }

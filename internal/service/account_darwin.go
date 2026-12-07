@@ -46,8 +46,8 @@ var stateDirOwner = lstatDirOwner
 
 // lstatDirOwner returns the owner of the directory at path, without following
 // a link. Any failure reads as no directory: createAccount then takes fresh
-// ids, and ensureIdentityDir adopts an empty directory owned by root and
-// refuses any other owner.
+// ids, and the CLI's ensureStateDir adopts an empty directory owned by root
+// and refuses any other owner.
 func lstatDirOwner(path string) (ownerIDs, bool) {
 	fi, err := os.Lstat(path)
 	if err != nil || !fi.IsDir() {

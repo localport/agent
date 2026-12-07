@@ -2,9 +2,9 @@
 # Regenerate THIRD_PARTY_NOTICES from the module graph.
 #
 # BSD and ISC dependencies require their copyright notice to travel with a
-# binary distribution, so the notices are generated from the actual license
-# texts rather than kept by hand. Run this whenever dependencies change; CI
-# checks that the committed file is up to date.
+# binary distribution, so the notices are generated from the license texts,
+# not kept by hand. Run this whenever dependencies change; CI checks that the
+# committed file is up to date.
 #
 # Needs github.com/google/go-licenses on PATH or GOBIN:
 #   go install github.com/google/go-licenses/v2@v2.0.1

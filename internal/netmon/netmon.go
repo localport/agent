@@ -1,17 +1,10 @@
-// Package netmon watches for host network changes (new WiFi, cellular
-// failover, VPN up/down, cable pull) and emits a debounced signal so the
-// agent can proactively re-probe its edge connections instead of waiting out
-// the ~75s control-link idle timeout.
+// Package netmon signals host network changes (Wi-Fi switch, cellular
+// failover, VPN up or down, cable pull) so the agent re-probes its edge links
+// instead of waiting out the control link's idle timeout.
 //
-// Detection is event-driven where the OS allows it: a netlink route socket on
-// Linux (every kernel, including embedded/edge devices) and a PF_ROUTE socket
-// on macOS/BSD, so the idle cost is zero: the watcher goroutine is parked in a
-// blocking kernel read until the kernel pushes an event. Platforms without an
-// event source (e.g. Windows) fall back to a light 10s address poll. Either
-// way the raw OS wake-up is fed through one portable filter, the set of
-// global-unicast IP addresses. Only a real change to that set emits; route
-// churn, link-local noise, and loopback are ignored, so consumers never get a
-// reconnect storm.
+// OS network events wake the monitor (netlink on Linux, PF_ROUTE on macOS and
+// BSD, NotifyIpInterfaceChange on Windows); other platforms poll. It signals
+// when the host's global unicast addresses change or the host wakes up.
 package netmon
 
 import (
@@ -24,44 +17,36 @@ import (
 )
 
 const (
-	// debounceWindow coalesces the burst of events a single network change
-	// produces (link down, addr removed, link up, addr added) into one signal.
+	// debounceWindow merges the events of one network change (link down,
+	// address removed, link up, address added) into one signal.
 	debounceWindow = 1500 * time.Millisecond
 
-	// pollInterval is the address-poll cadence on platforms with no event
-	// source. 10s trades a trivial amount of CPU for a much shorter detection
-	// window than the 75s control-link idle timeout.
+	// pollInterval paces the address poll on platforms without an event source.
 	pollInterval = 10 * time.Second
 
-	// pollSafetyInterval is a slow backstop poll kept even when an event source
-	// is active, so a source that dies silently (fd error, kernel quirk) still
-	// can't hide a change longer than this. One InterfaceAddrs() call per
-	// minute is negligible.
+	// pollSafetyInterval paces a slower poll kept beside an event source, in
+	// case the source stops delivering.
 	pollSafetyInterval = 60 * time.Second
 
-	// clockCheckInterval paces the sleep/wake detector: a wall-clock jump far
-	// beyond the tick interval means the host slept. After sleep every socket
-	// is presumed stale (peers reaped the silent connection, NAT state is
-	// gone) even when the address set is unchanged, so a wake emits
-	// unconditionally.
+	// clockCheckInterval paces the sleep detector. After a sleep the peer or
+	// a NAT has likely dropped every connection, so waking signals even when
+	// the addresses are unchanged.
 	clockCheckInterval = 10 * time.Second
 
-	// wakeJumpThreshold is the wall-clock gap between ticks that counts as a
-	// sleep. Well above scheduler jitter and routine NTP slew.
+	// wakeJumpThreshold is the wall-clock gap between clock checks that counts
+	// as a sleep, well above scheduler jitter and NTP slew.
 	wakeJumpThreshold = 30 * time.Second
 )
 
-// source is an OS-specific event trigger. watch blocks (parked in a kernel
-// read) until the kernel reports a network event, at which point it wakes the
-// monitor; it returns when ctx is done or the fd is closed. Close unblocks a
-// parked watch. newSource returns nil on platforms without an event source.
+// source wakes the monitor on OS network events. watch blocks until ctx ends
+// or Close is called. newSource returns nil where no event source exists.
 type source interface {
 	watch(ctx context.Context, wake chan<- struct{})
 	Close() error
 }
 
-// Monitor emits on Events() whenever the host's global-unicast address set
-// changes. Construct with New, drive with Run.
+// Monitor signals on Events when the host's global unicast addresses change
+// or the host wakes from sleep.
 type Monitor struct {
 	events chan struct{}
 	logger *slog.Logger
@@ -78,13 +63,11 @@ func New(logger *slog.Logger) *Monitor {
 	}
 }
 
-// Events delivers a signal per detected network change. The channel is
-// buffered depth 1 and coalescing: a consumer that is slow simply sees one
-// pending signal, never a backlog.
+// Events delivers one signal per change; changes that arrive before the
+// receiver reads merge into one.
 func (m *Monitor) Events() <-chan struct{} { return m.events }
 
-// Run blocks until ctx is cancelled, translating OS network events (or, as a
-// fallback, address polls) into debounced change signals. Call once.
+// Run watches until ctx ends. Call it once.
 func (m *Monitor) Run(ctx context.Context) {
 	wake := make(chan struct{}, 1)
 
@@ -121,9 +104,8 @@ func (m *Monitor) Run(ctx context.Context) {
 		signal()
 	}
 
-	// Round(0) strips the monotonic reading so Sub measures WALL time. The
-	// monotonic clock can freeze while the host sleeps, which is exactly the
-	// gap this detector needs to see.
+	// Round(0) drops the monotonic reading so Sub measures wall time: the
+	// monotonic clock may stop while the host sleeps.
 	wallLast := time.Now().Round(0)
 
 	for {
@@ -147,9 +129,7 @@ func (m *Monitor) Run(ctx context.Context) {
 	}
 }
 
-// debounce absorbs a burst of wake-ups: it waits debounceWindow, restarting the
-// timer on each further wake, so a flurry of kernel events collapses into a
-// single downstream emit.
+// debounce returns once no wake has arrived for debounceWindow.
 func (m *Monitor) debounce(ctx context.Context, wake <-chan struct{}) {
 	timer := time.NewTimer(debounceWindow)
 	defer timer.Stop()
@@ -158,9 +138,6 @@ func (m *Monitor) debounce(ctx context.Context, wake <-chan struct{}) {
 		case <-ctx.Done():
 			return
 		case <-wake:
-			if !timer.Stop() {
-				<-timer.C
-			}
 			timer.Reset(debounceWindow)
 		case <-timer.C:
 			return
@@ -179,9 +156,8 @@ func snapshotAddrs() string {
 	return addrKey(addrs)
 }
 
-// addrKey filters to routable (global-unicast) addresses and joins them into a
-// sorted, comparable key. Loopback, link-local, multicast, and unspecified
-// addresses are excluded because they never signal a real connectivity change.
+// addrKey joins the sorted global unicast addresses into one comparable key.
+// Loopback, link-local and multicast addresses say nothing about reachability.
 func addrKey(addrs []net.Addr) string {
 	ips := make([]string, 0, len(addrs))
 	for _, a := range addrs {

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
 )
 
@@ -248,7 +249,7 @@ func (h *StoreHolder) refreshLocked() error {
 		seen[ref] = true
 		cred, err := h.credentialLocked(ref)
 		if err != nil {
-			h.log("launcher monitor: device %s: %v", ref, err)
+			h.log("launcher monitor: device %s: %s", ref, errcode.Line(err))
 			continue
 		}
 		for _, k := range cred.keys {
@@ -517,9 +518,8 @@ func (h *StoreHolder) material(ref identity.Ref) (*identity.DeviceMaterial, *ide
 		case errors.Is(err, identity.ErrRecordingKeyDropped):
 			h.log("launcher: %s: %v; the next key fetch or renewal stores it again", ref, err)
 		case err != nil:
-			// Served as empty: the next key fetch stores a set and logs the
-			// remedy.
-			h.log("launcher: cannot read the session keys of %s: %v", ref, err)
+			// Served as empty; the next key fetch stores a set.
+			h.log("launcher: cannot read the session keys of %s: %s", ref, errcode.Line(err))
 		}
 		h.mu.Lock()
 		h.keysGen[ref] = gen
@@ -659,7 +659,7 @@ func (h *StoreHolder) endPendingAttempt(ref identity.Ref, serial string, err err
 		h.refuseLocked(ref, err)
 	case errors.Is(err, identity.ErrPendingChanged), errors.Is(err, identity.ErrNoPending), h.ctx.Err() != nil:
 	default:
-		h.log("launcher: renewing %s from its pending certificate %s failed: %v", ref, serial, err)
+		h.log("launcher: renewing %s from its pending certificate %s failed: %s", ref, serial, errcode.Line(err))
 	}
 	h.rotateLocked()
 	if latest := h.pendingRuns[ref]; latest != serial && !h.closed {
@@ -828,7 +828,7 @@ func (h *StoreHolder) changes(entries []WatchEntry) []WatchChange {
 	for _, e := range entries {
 		m, err := h.Material(e.Ref)
 		if err != nil {
-			h.log("launcher: watch of %s: %v", e.Ref, err)
+			h.log("launcher: watch of %s: %s", e.Ref, errcode.Line(err))
 			continue
 		}
 		v, size, err := materialVersion(m)
@@ -1000,7 +1000,7 @@ func (h *StoreHolder) startRefresherLocked(ref identity.Ref, l *deviceLife) {
 			onStart()
 		}
 		if _, err := l.device.Material(); err != nil {
-			h.log("launcher: key refresh of %s: %v", ref, err)
+			h.log("launcher: key refresh of %s: %s", ref, errcode.Line(err))
 		}
 		f.Run(l.ctx)
 	})

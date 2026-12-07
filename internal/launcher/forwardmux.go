@@ -214,8 +214,7 @@ func (s *ForwardStream) CloseWrite() error {
 	return s.m.send(FwdMsg{Type: FwdEOF, ID: s.id})
 }
 
-// Close ends the stream both ways and tells the peer, unless the peer closed
-// it first.
+// Close ends the stream both ways and tells the peer unless it closed first.
 func (s *ForwardStream) Close() error {
 	s.mu.Lock()
 	tell := !s.peerClosed && !s.closed

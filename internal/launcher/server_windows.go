@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/netdeadline"
 )
 
@@ -157,7 +158,6 @@ func (s *Server) serveStatusConn(ctx context.Context, conn *os.File) {
 		_, err := io.ReadFull(conn, op[:])
 		return err
 	})
-
 	if err != nil {
 		return
 	}
@@ -296,7 +296,6 @@ func (s *Server) handle(ctx context.Context, conn *os.File) {
 		body, err = readBody(conn)
 		return err
 	})
-
 	s.pending.leave()
 	if err != nil {
 		return
@@ -330,7 +329,7 @@ func (s *Server) handle(ctx context.Context, conn *os.File) {
 	}
 	token, err := s.monitor.checkStart(req)
 	if err != nil {
-		s.Log("launcher: refused %s for device %q login %q: %v", req.Kind, req.Device, req.Login, err)
+		s.Log("launcher: refused %s for device %q login %q: %s", req.Kind, req.Device, req.Login, errcode.Line(err))
 		s.refuse(conn, CodeOf(err))
 		return
 	}
@@ -345,7 +344,7 @@ func (s *Server) handle(ctx context.Context, conn *os.File) {
 	defer closeToken()
 	hreq, err := authorize(s.LoadConfig, "", req, "")
 	if err != nil {
-		s.Log("launcher: refused %s for device %q login %q: %v", req.Kind, req.Device, req.Login, err)
+		s.Log("launcher: refused %s for device %q login %q: %s", req.Kind, req.Device, req.Login, errcode.Line(err))
 		s.refuse(conn, CodeOf(err))
 		return
 	}

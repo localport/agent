@@ -376,7 +376,7 @@ func (l launchd) MainPID(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	pid, state := 0, ""
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		key, value, ok := strings.Cut(strings.TrimSpace(line), " = ")
 		if !ok {
 			continue
@@ -521,7 +521,7 @@ func launchdAgentPlist(exe string) ([]byte, error) {
   <true/>
   <key>ExitTimeOut</key>
   <integer>%d</integer>
-  <!-- A core dump would contain the device's private keys. -->
+  <!-- A core dump would hold TLS session keys and session traffic. -->
   <key>SoftResourceLimits</key>
   <dict>
     <key>Core</key>

@@ -19,9 +19,9 @@ type Agent struct {
 	// KeepIdle keeps Run running with no tunnel left until ctx ends, then
 	// returns nil instead of the tunnels' errors. Set before Run.
 	KeepIdle bool
-	// OnDeviceEnd, optional, receives each device tunnel whose Run returned an
-	// error, after it returned. It runs on that tunnel's goroutine and must
-	// not block or call back into the Agent. Set before Run.
+	// OnDeviceEnd, when set, receives each device tunnel whose Run returned an
+	// error. It runs on that tunnel's goroutine and must not block or call
+	// back into the Agent. Set before Run.
 	OnDeviceEnd func(t *tunnel.Tunnel, err error)
 
 	mu sync.Mutex

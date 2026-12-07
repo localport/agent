@@ -165,12 +165,9 @@ func (r *revocation) watch(ctx context.Context, stop <-chan struct{}) {
 				r.changed()
 			}
 			last = reading
-			switch reading {
-			case FullDiskAccessUnknown:
-				if !loggedUnknown {
-					loggedUnknown = true
-					r.log("launcher: Full Disk Access unreadable; granted sessions keep running")
-				}
+			if reading == FullDiskAccessUnknown && !loggedUnknown {
+				loggedUnknown = true
+				r.log("launcher: Full Disk Access unreadable; granted sessions keep running")
 			}
 		}
 	}

@@ -229,14 +229,11 @@ var requestReload = launcher.RequestReload
 // untrustedControlRemedy is the remedy for launcher.ErrControlUntrusted.
 const untrustedControlRemedy = "the foreground run's control endpoint must belong to root (SYSTEM or Administrators on Windows); find what created this one and remove it"
 
-// applyConfig makes the run serving the system devices apply a config change.
-// A foreground run is asked through its control endpoint first, so a stopped
-// service is never started beside it; one that holds run.lock but has not yet
-// read the config reads the change with it, so it applies when the run starts
-// serving (launcher.ErrRunStarting). Otherwise the installed device service
-// is reloaded; a stopped one is started when start is set (up) and otherwise
-// left to apply the change when it starts. It prints what it did and returns
-// the run that applies the change now.
+// applyConfig makes the run serving the system devices apply a config change,
+// prints what it did and returns the run that applied it. A foreground run,
+// including one still starting, is asked first, so a stopped service is never
+// started beside it. Otherwise the device service reloads; a stopped one is
+// started when start is set and otherwise applies the change when it starts.
 func applyConfig(start bool) (applyTarget, error) {
 	var svc serviceQuery
 	switch err := askStartingRun(context.Background(), requestReload, &svc); {
@@ -248,7 +245,7 @@ func applyConfig(start bool) (applyTarget, error) {
 		return appliedNowhere, nil
 	case errors.Is(err, launcher.ErrReloadNotApplied):
 		return appliedNowhere, errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(err, "the foreground run's reload"),
-			fmt.Sprintf("the run did not apply the change within %s or could not read the config; check its terminal and: localport status", launcher.ControlReloadWait))
+			"check the foreground run's terminal and localport status")
 	case errors.Is(err, errStartingRunCheck):
 		return appliedNowhere, startingRunUnknown(err)
 	case errors.Is(err, launcher.ErrControlUntrusted):
@@ -475,18 +472,17 @@ func usagePause(command string, fs *flag.FlagSet) {
 	verb := "Pause"
 	detail := "Its tunnel stops and it stays offline across restarts until `localport up`."
 	if command == "up" {
-		verb, detail = "Resume", "A paused device connects again, and a device the agent stopped after a refusal retries."
+		verb, detail = "Resume", "A paused device connects again; a device stopped after a refusal retries."
 	}
 	fmt.Fprintf(os.Stderr, `Usage: %[4]s %[1]s [<device> | --all]%[5]s
 
-  %[2]s an enrolled device and apply it at once: a localport run or up
-  --foreground in a terminal reloads, else the running device service does.
-  up starts a stopped service; down leaves it to apply the pause when it
-  starts.
+  %[2]s an enrolled device. The change applies at once: a foreground
+  localport run reloads, otherwise the device service does. up starts a
+  stopped service; a stopped service applies down when it starts.
   %[3]s
   With one device enrolled, it acts on that one. With several, name it by
-  its identity, <team>/<prefix>, or a unique prefix; in a terminal with no
-  argument, it asks which.
+  its identity, <team>/<prefix>, or a unique prefix; with no argument in a
+  terminal, it asks which.
 
 Flags:
 `, command, verb, detail, elevatedLocalport(), elevatedNote())

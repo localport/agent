@@ -44,23 +44,23 @@ func reservedIDs() (Reserved, error) {
 	for _, name := range []string{agentaccount.Name, agentaccount.Session} {
 		u, err := user.Lookup(name)
 		if err != nil {
-			return Reserved{}, errcode.New(errcode.HostModeUnreadable).With(err, "image account "+name)
+			return Reserved{}, unreadable(err, "image account "+name)
 		}
 		uid, err1 := strconv.ParseUint(u.Uid, 10, 32)
 		gid, err2 := strconv.ParseUint(u.Gid, 10, 32)
 		if err := errors.Join(err1, err2); err != nil {
-			return Reserved{}, errcode.New(errcode.HostModeUnreadable).With(err, "image account "+name)
+			return Reserved{}, unreadable(err, "image account "+name)
 		}
 		r.UIDs = append(r.UIDs, uint32(uid))
 		r.GIDs = append(r.GIDs, uint32(gid))
 	}
 	g, err := user.LookupGroup(agentaccount.Status)
 	if err != nil {
-		return Reserved{}, errcode.New(errcode.HostModeUnreadable).With(err, "image group "+agentaccount.Status)
+		return Reserved{}, unreadable(err, "image group "+agentaccount.Status)
 	}
 	gid, err := strconv.ParseUint(g.Gid, 10, 32)
 	if err != nil {
-		return Reserved{}, errcode.New(errcode.HostModeUnreadable).With(err, "image group "+agentaccount.Status)
+		return Reserved{}, unreadable(err, "image group "+agentaccount.Status)
 	}
 	r.GIDs = append(r.GIDs, uint32(gid))
 	return r, nil
@@ -212,7 +212,7 @@ func checkHostProcesses(proc, ownMnt string, r Reserved) error {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(proc, pid, "status"))
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errESRCH) {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 			continue // exited
 		}
 		if err != nil {
@@ -222,7 +222,7 @@ func checkHostProcesses(proc, ownMnt string, r Reserved) error {
 			continue
 		}
 		mnt, err := os.Readlink(filepath.Join(proc, pid, "ns", "mnt"))
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errESRCH) {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 			continue
 		}
 		if err != nil {
@@ -252,9 +252,6 @@ func usesReserved(status []byte, r Reserved) bool {
 	}
 	return false
 }
-
-// errESRCH is what reading a process that exited mid-read can return.
-var errESRCH = syscall.ESRCH
 
 // statusField returns the value of a "Name:\tvalue" line of a proc status file.
 func statusField(status []byte, name string) (string, bool) {

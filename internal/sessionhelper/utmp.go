@@ -61,8 +61,7 @@ func utmpHost(clientAddr string) string {
 	return "localport"
 }
 
-// utmpLogin writes the login record of user from host on tty (a /dev path)
-// for pid.
+// utmpLogin writes pid's login record of user from host on tty, a /dev path.
 func utmpLogin(tty, user, host string, pid int) *utmpEntry {
 	line := strings.TrimPrefix(tty, "/dev/")
 	id := line
@@ -79,7 +78,6 @@ func utmpLogin(tty, user, host string, pid int) *utmpEntry {
 	return e
 }
 
-// logout clears the record.
 func (e *utmpEntry) logout() {
 	if e == nil {
 		return

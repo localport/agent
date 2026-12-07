@@ -41,7 +41,7 @@ func requireElevated(t *testing.T) {
 func useTestStatusPipe(t *testing.T) {
 	t.Helper()
 	old := statusPipeName
-	statusPipeName = testPipeName(t)
+	statusPipeName = testPipeName()
 	t.Cleanup(func() { statusPipeName = old })
 }
 
@@ -204,7 +204,7 @@ func TestRunStatusPipeRefusesATakenName(t *testing.T) {
 // The session pipe refuses KindStatus, which belongs to the status pipe.
 func TestSessionPipeRefusesStatus(t *testing.T) {
 	me := currentSID(t)
-	name := testPipeName(t)
+	name := testPipeName()
 	l := listen(t, name, me)
 	s := &Server{AgentSID: me, Log: t.Logf}
 	sctx, cancel := context.WithCancel(context.Background())

@@ -212,8 +212,7 @@ func execRun(ctx context.Context, name string, args ...string) (string, error) {
 // with the command as detail. The account tools use execRun, under AG138.
 func managerRun(ctx context.Context, name string, args ...string) (string, error) {
 	out, err := execRun(ctx, name, args...)
-	var cmdErr *CommandError
-	if errors.As(err, &cmdErr) {
+	if cmdErr, ok := errors.AsType[*CommandError](err); ok {
 		return out, errManager.With(err, cmdErr.Command)
 	}
 	return out, err

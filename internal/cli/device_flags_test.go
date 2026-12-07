@@ -150,16 +150,16 @@ func TestTerminalAndFilesAreRefusedWithAHost(t *testing.T) {
 func TestDesktopNeedsATarget(t *testing.T) {
 	who := invoker{privileged: false, current: "pi", goos: "linux"}
 	fs, flags := parseDeviceFlags(t, "--enable", "desktop")
-	if _, err := prepareDevice(fs, flags, who); !errors.Is(err, config.ErrDesktopWithoutTarget) || !strings.Contains(err.Error(), "re-enrol without them") {
+	if _, err := prepareDevice(fs, flags, who); !errors.Is(err, config.ErrDesktopWithoutTarget) || !strings.Contains(errcode.Verbose(err), "re-enrol without them") {
 		t.Fatalf("desktop without --rdp or --vnc = %v, want ErrDesktopWithoutTarget with the re-enrol remedy", err)
 	}
 	root := invoker{privileged: true, current: "root", goos: "linux"}
 	fs, flags = parseDeviceFlags(t, "--enable", "terminal")
-	if _, err := prepareDevice(fs, flags, root); !errors.Is(err, errNoDefaultLogin) || !strings.Contains(err.Error(), "re-enrol without them") {
+	if _, err := prepareDevice(fs, flags, root); !errors.Is(err, errNoDefaultLogin) || !strings.Contains(errcode.Verbose(err), "re-enrol without them") {
 		t.Fatalf("terminal with no default login = %v, want errNoDefaultLogin with the re-enrol remedy", err)
 	}
 	fs, flags = parseDeviceFlags(t, "--enable", "terminal", "--logins", "root")
-	if _, err := prepareDevice(fs, flags, root); !errors.Is(err, config.ErrRootLoginNotAllowed) || !strings.Contains(err.Error(), "re-enrol without them") {
+	if _, err := prepareDevice(fs, flags, root); !errors.Is(err, config.ErrRootLoginNotAllowed) || !strings.Contains(errcode.Verbose(err), "re-enrol without them") {
 		t.Fatalf("--logins root without --allow-root-login = %v, want ErrRootLoginNotAllowed with the re-enrol remedy", err)
 	}
 	fs, flags = parseDeviceFlags(t, "--enable", "desktop", "--vnc=10.0.0.5:5901")

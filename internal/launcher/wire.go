@@ -575,8 +575,7 @@ func clientRefusal(code string, messages []string, fullDiskAccess string) error 
 
 // CodeOf returns the refusal code err carries, or CodeInternal.
 func CodeOf(err error) string {
-	var r *RefusalError
-	if errors.As(err, &r) {
+	if r, ok := errors.AsType[*RefusalError](err); ok {
 		return r.Code
 	}
 	return CodeInternal

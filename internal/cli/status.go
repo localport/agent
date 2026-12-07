@@ -153,15 +153,22 @@ var refusalCodes = map[string]errcode.Code{
 func refusalText(r launcher.ProbeRefusal) string {
 	detail := security.SanitizeDisplay(r.Detail)
 	code, ok := refusalCodes[r.Code]
-	switch {
-	case !ok && verbose:
-		return detail
-	case !ok:
+	if !ok {
+		if verbose {
+			return detail
+		}
 		return "run `localport --verbose status` for the cause"
-	case verbose:
-		return userText(errcode.New(code)) + "; launcher: " + detail
 	}
-	return userText(errcode.New(code))
+	e := errcode.New(code)
+	text := e.Msg
+	if e.Remedy != "" {
+		text += "; " + e.Remedy
+	}
+	text += " [" + string(e.Code) + "]"
+	if verbose {
+		text += "; launcher: " + detail
+	}
+	return text
 }
 
 // refusedSessions names the sessions a probe refusal refuses.

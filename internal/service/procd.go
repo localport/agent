@@ -22,9 +22,8 @@ const (
 // procd manages the device service and the session launcher.
 type procd struct {
 	initDir string
-	// ubus is the absolute path of ubus.
-	ubus string
-	run  runner
+	ubus    string
+	run     runner
 }
 
 func (p procd) Name() string { return ProcdService }

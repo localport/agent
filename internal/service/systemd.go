@@ -25,8 +25,7 @@ import (
 // SystemdUnit is the device service's systemd unit name.
 const SystemdUnit = "localport-device.service"
 
-// The session launcher's units, installed beside SystemdUnit: the sockets
-// systemd binds (the launcher socket and the status endpoint) and the root
+// The session launcher's units: two sockets systemd binds and the root
 // service it starts on the first connection to either.
 const (
 	SystemdLauncherSocket  = "localport-session.socket"
@@ -66,9 +65,8 @@ type systemd struct {
 	pkg  bool
 	// executable is the resolved running binary (Executable).
 	executable func() (string, error)
-	// systemctl is the absolute path of systemctl.
-	systemctl string
-	run       runner
+	systemctl  string
+	run        runner
 	// deviceDir holds the SocketDigestName record.
 	deviceDir string
 }
@@ -337,7 +335,7 @@ func (s systemd) Check() (dropIns []string, err error) {
 		}
 		// systemctl prints the properties in its own order: read all, then decide.
 		props := map[string]string{}
-		for _, line := range strings.Split(out, "\n") {
+		for line := range strings.SplitSeq(out, "\n") {
 			key, value, _ := strings.Cut(strings.TrimSpace(line), "=")
 			props[key] = value
 		}
@@ -517,7 +515,7 @@ func (s systemd) MainPID(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	pid, active := 0, false
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		key, value, _ := strings.Cut(strings.TrimSpace(line), "=")
 		switch key {
 		case "ActiveState":
@@ -1007,7 +1005,7 @@ RestartSec=5
 TimeoutStopSec=%[8]d
 UMask=0077
 
-# A core dump would contain the device's private keys.
+# A core dump would hold TLS session keys and session traffic.
 LimitCORE=0
 # Each forwarded port and session holds descriptors; the system call filter
 # below keeps Go from raising its own soft limit.
@@ -1054,7 +1052,7 @@ WantedBy=multi-user.target
 `, header, systemdDeviceDir, identityDir, exe, runLock, SystemdLauncherSocket, agentaccount.Linux, stopBudgetSeconds, agentOpenFiles,
 			varLibStateDir, filepath.Base(varLibStateDir)),
 
-		SystemdLauncherSocket: fmt.Appendf(nil, `# localport service uninstall stops and disables this service.
+		SystemdLauncherSocket: fmt.Appendf(nil, `# localport service uninstall stops and disables this socket.
 
 [Unit]
 %[1]s
@@ -1077,7 +1075,7 @@ RemoveOnStop=yes
 WantedBy=sockets.target
 `, header, launcher.LinuxSocketPath, agentaccount.Linux),
 
-		SystemdStatusSocket: fmt.Appendf(nil, `# localport service uninstall stops and disables this service.
+		SystemdStatusSocket: fmt.Appendf(nil, `# localport service uninstall stops and disables this socket.
 
 [Unit]
 %[1]s
