@@ -99,8 +99,8 @@ const (
 // MaxLogins bounds the logins one device accepts.
 const MaxLogins = 16
 
-// MaxDevices bounds the devices one machine runs, so the status document
-// and the devices child's output of a full config fit their 64 KiB frames.
+// MaxDevices bounds the devices one machine runs, so the status document of
+// a full config fits its 64 KiB frame.
 const MaxDevices = 64
 
 // MaxLoginLen bounds a login in bytes, as the control plane does.
@@ -147,6 +147,15 @@ type LocalDevice struct {
 	// Paused is set by `localport down`: the device service keeps the entry
 	// and holds no connection for it until `localport up` clears it.
 	Paused bool
+	// Removing marks an entry `localport identity remove` drops once the
+	// device's state and credential are deleted. A run treats it as gone
+	// (Serving); up, down, set and the session helper refuse it.
+	Removing bool
+}
+
+// Serving returns the entries a run serves: every one not being removed.
+func (c *LocalConfig) Serving() []LocalDevice {
+	return slices.DeleteFunc(slices.Clone(c.Devices), func(d LocalDevice) bool { return d.Removing })
 }
 
 // LocalConfigFile locates the local config and the private directory walk
@@ -223,6 +232,7 @@ type localDeviceFile struct {
 	PermitOpen     []string `yaml:"permit_open,omitempty"`
 	AllowRootLogin bool     `yaml:"allow_root_login,omitempty"`
 	Paused         bool     `yaml:"paused,omitempty"`
+	Removing       bool     `yaml:"removing,omitempty"`
 }
 
 // LoadLocal reads and validates the local config; a missing file wraps
@@ -326,6 +336,7 @@ func decodeLocal(raw []byte, goos string) (*LocalConfig, error) {
 			PermitOpen:     permitOpen,
 			AllowRootLogin: d.AllowRootLogin,
 			Paused:         d.Paused,
+			Removing:       d.Removing,
 		})
 	}
 	if err := cfg.validate(goos); err != nil {
@@ -448,6 +459,7 @@ func (c *LocalConfig) marshal() ([]byte, error) {
 			PermitOpen:     d.PermitOpen.Strings(),
 			AllowRootLogin: d.AllowRootLogin,
 			Paused:         d.Paused,
+			Removing:       d.Removing,
 		}
 	}
 	raw, err := yaml.Marshal(&lf)
@@ -589,7 +601,8 @@ func (d LocalDevice) Equal(o LocalDevice) bool {
 	return d.Identity == o.Identity && d.Host == o.Host && d.AllowPorts.String() == o.AllowPorts.String() &&
 		slices.Equal(d.Enable, o.Enable) && slices.Equal(d.Logins, o.Logins) &&
 		slices.Equal(d.PasswordLogins, o.PasswordLogins) && d.FilesRoot == o.FilesRoot && d.RDP == o.RDP && d.VNC == o.VNC && d.SessionAccount == o.SessionAccount &&
-		d.PermitOpen.String() == o.PermitOpen.String() && d.AllowRootLogin == o.AllowRootLogin && d.Paused == o.Paused
+		d.PermitOpen.String() == o.PermitOpen.String() && d.AllowRootLogin == o.AllowRootLogin && d.Paused == o.Paused &&
+		d.Removing == o.Removing
 }
 
 // UsesLogins reports whether d enables a session kind that runs as a login:
@@ -599,12 +612,9 @@ func (d LocalDevice) UsesLogins() bool {
 }
 
 // ValidLogin reports whether name follows the login grammar the control plane
-// also enforces: systemd's relaxed user-name rule (systemd.io/USER_NAMES;
-// user-util.c valid_user_group_name with VALID_USER_RELAX): not empty, valid
-// UTF-8, no control character, no ':' or '/', no leading or trailing space, not
-// all digits, not '-' followed only by digits, not "." or "..". It also refuses
-// ',', the --logins separator, and bounds the length. Whether the account
-// exists is the host's lookup to decide.
+// also enforces: systemd's relaxed user-name rule (systemd.io/USER_NAMES),
+// without ',' (the --logins separator) and at most MaxLoginLen bytes. Whether
+// the account exists is for the host to decide.
 func ValidLogin(name string) bool {
 	if name == "" || len(name) > MaxLoginLen || !utf8.ValidString(name) ||
 		name == "." || name == ".." || name[0] == ' ' || name[len(name)-1] == ' ' ||

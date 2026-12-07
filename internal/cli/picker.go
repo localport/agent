@@ -21,10 +21,9 @@ import (
 //
 //	--identity > LOCALPORT_IDENTITY > interactive choice > error
 //
-// A supplied selector matching zero or several is an error, never a prompt: a
-// typo must not open a menu that picks a principal. interactive is false for
-// --config and anywhere a person may not be watching. consumer excludes
-// device credentials.
+// A selector that matches none or several is an error, never a prompt, so a
+// typo cannot open a menu that picks a principal. interactive is false where
+// nobody may be watching, such as --config; consumer excludes device credentials.
 func resolveCredential(store *identity.Store, raw string, interactive, consumer bool) (identity.Ref, error) {
 	resolve, list := store.Resolve, store.List
 	if consumer {
@@ -35,7 +34,6 @@ func resolveCredential(store *identity.Store, raw string, interactive, consumer 
 		return identity.Ref{}, err
 	}
 
-	// A selector was supplied: it decides, or it fails. No prompt.
 	if raw != "" {
 		return resolve(sel)
 	}
@@ -57,9 +55,8 @@ func resolveCredential(store *identity.Store, raw string, interactive, consumer 
 	return chooseCredential(os.Stdin, os.Stderr, store, refs)
 }
 
-// ambiguous is the non-interactive answer to "several match". It prints the
-// exact --identity value per row, so the fix is a paste, and never reads stdin:
-// a CI job blocked on a hidden prompt is worse than one that fails.
+// ambiguous lists the --identity value of each match. It never prompts, so a
+// CI job fails instead of blocking.
 func ambiguous(refs []identity.Ref) error {
 	var b strings.Builder
 	for _, r := range refs {
@@ -69,9 +66,8 @@ func ambiguous(refs []identity.Ref) error {
 	return errcode.New(errcode.CredentialsAmbiguous).With(nil, b.String())
 }
 
-// chooseCredential asks. A numbered list off stdin: no raw-mode terminal
-// handling, and it works over SSH and inside `docker run -it`. The prompt goes
-// to STDERR so stdout stays pipeable.
+// chooseCredential prints a numbered list on out and reads the choice from in,
+// which works over SSH and in `docker run -it` without raw terminal mode.
 func chooseCredential(in io.Reader, out io.Writer, store *identity.Store, refs []identity.Ref) (identity.Ref, error) {
 	fmt.Fprintf(out, "\n  Several credentials can reach this tunnel. Which one?\n\n")
 
@@ -111,12 +107,11 @@ func chooseCredential(in io.Reader, out io.Writer, store *identity.Store, refs [
 // pickerTTY reports whether up and down may ask which device; tests replace it.
 var pickerTTY = func() bool { return ui.IsTTY(os.Stdin) && ui.IsTTY(os.Stderr) }
 
-// selectDevices returns the indexes of devices that command (up or down) acts
-// on: every one with all; the one selector names (identity, <team>/<prefix>,
-// <tunnel>.<prefix> or a unique prefix); with no selector the only device, or
-// with several and a terminal errChoiceNeeded (the caller asks with
-// chooseDevices once it holds no lock), or else an error listing each exact
-// command. No device at all is errNoDevice. It never reads stdin.
+// selectDevices returns the indexes of the devices command (up or down) acts
+// on: all of them with all, the one selector names, or the only device. With
+// several and a terminal it returns errChoiceNeeded, and the caller asks with
+// chooseDevices once it holds no lock; without a terminal the error lists each
+// exact command. It never reads stdin.
 func selectDevices(devices []config.LocalDevice, selector string, all bool, command string) ([]int, error) {
 	if len(devices) == 0 {
 		return nil, errNoDevice
@@ -145,8 +140,29 @@ func selectDevices(devices []config.LocalDevice, selector string, all bool, comm
 // errChoiceNeeded is selectDevices asking for a choice from the terminal.
 var errChoiceNeeded = errors.New("a choice of device is needed")
 
-// matchDevice is findDevice that also accepts <team>/<prefix>.
+// matchDevice is findDevice that also accepts <team>/<prefix>, and refuses a
+// device being removed.
 func matchDevice(devices []config.LocalDevice, selector string) (int, error) {
+	i, err := matchEntry(devices, selector)
+	if err != nil {
+		return -1, err
+	}
+	if devices[i].Removing {
+		return -1, removalPending(devices[i].Identity)
+	}
+	return i, nil
+}
+
+// removalPending refuses a command on ref while its removal is unfinished.
+func removalPending(ref identity.Ref) error {
+	return errcode.WithRemedy(
+		errcode.New(errcode.DeviceRemovalPending).With(nil, ref.Identity+" is being removed and is offline until that finishes"),
+		fmt.Sprintf("Finish the removal first:\n         %s identity remove %s\n"+
+			"  To keep the device instead, enrol it again with a join token from the dashboard:\n         %s up <join-token>",
+			localportCommand(), ref, localportCommand()))
+}
+
+func matchEntry(devices []config.LocalDevice, selector string) (int, error) {
 	if team, prefix, ok := strings.Cut(selector, "/"); ok && !strings.Contains(prefix, "/") {
 		found := -1
 		for i, d := range devices {
@@ -193,7 +209,10 @@ func chooseDevices(in io.Reader, out io.Writer, devices []config.LocalDevice, fa
 			target = "this machine"
 		}
 		state := "enabled"
-		if d.Paused {
+		switch {
+		case d.Removing:
+			state = "removing"
+		case d.Paused:
 			state = "paused"
 		}
 		fmt.Fprintf(tw, "    %d)\t%s\t%s\t%s\t%s (%s)\t%s\n", i+1, d.Identity.Identity, valueOrUnknown(f.Host),

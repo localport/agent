@@ -143,8 +143,7 @@ func runUp(version string, args []string) (retErr error) {
 	if err != nil {
 		return err
 	}
-	// Read without the lock, only so a config LoadLocal refuses stops
-	// up before the spend. recordDevice re-reads it under the lock.
+	// An early unlocked read stops up on an unreadable config before setup.
 	if _, err := loadLocalOrEmpty(file); err != nil {
 		return err
 	}
@@ -271,9 +270,10 @@ func runUp(version string, args []string) (retErr error) {
 		return err
 	}
 	if fromEnv {
-		if len(held.Devices) > 0 {
+		// A device being removed is not held: the token may enrol it again.
+		if serving := held.Serving(); len(serving) > 0 {
 			unlockConfig()
-			fmt.Fprintf(os.Stderr, "  join token not used: this machine already holds device %s\n", held.Devices[0].Identity)
+			fmt.Fprintf(os.Stderr, "  join token not used: this machine already holds device %s\n", serving[0].Identity)
 			fmt.Fprintf(os.Stderr, "  settings   kept as enrolled; change them with localport set\n\n")
 			if svc != nil {
 				return svc.ensureServing()
@@ -281,7 +281,7 @@ func runUp(version string, args []string) (retErr error) {
 			if intoRun {
 				return nil // the foreground run serves them
 			}
-			return serveAfterUp(held.Devices)
+			return serveAfterUp(serving)
 		}
 	}
 	if err := refuseFullConfig(held); err != nil {
@@ -331,9 +331,9 @@ func runUp(version string, args []string) (retErr error) {
 		return err
 	}
 	fmt.Fprintln(os.Stderr)
-	// Every device of the config, as a run and the upgrade re-exec serve
-	// them; held holds the recorded entry.
-	return serveAfterUp(held.Devices)
+	// Every device of the config, as run and the upgrade re-exec serve them;
+	// held includes the recorded entry.
+	return serveAfterUp(held.Serving())
 }
 
 // requestStatus asks the foreground run whether it serves; tests replace it.
@@ -885,19 +885,21 @@ func refuseFullConfig(local *config.LocalConfig) error {
 		"remove a device from this machine in the dashboard, then run up again; enrolling a device this machine already serves again also needs a free place")
 }
 
-// recordDevice records an enrolled device in the local config. The caller
-// holds the config's lock (config.LockLocal) since it read local, before the
-// spend, so nothing is read after the token is spent and local is the config
-// as it stands. A stored entry with the same identity takes the flags given as
-// set does (each given flag overrides, the rest keep their stored values); a
-// new identity appends fresh, the entry the flags alone describe. When the
-// merge is invalid the config is left unchanged and the error wraps
-// errMergeConflict. It returns the entry in force; local is changed in place.
+// recordDevice writes an enrolled device into local and returns the entry in
+// force; local is changed in place. The caller holds the config lock since it
+// read local before the spend. A stored entry of the same identity takes the
+// given flags as set does. A new identity, or an entry marked removing, gets
+// fresh, so the newer enrolment wins over a removal in progress. An invalid
+// merge leaves the config unchanged and wraps errMergeConflict.
 func recordDevice(file config.LocalConfigFile, local *config.LocalConfig, fs *flag.FlagSet, flags *deviceFlags, who invoker, ref identity.Ref, fresh config.LocalDevice) (config.LocalDevice, error) {
 	i := slices.IndexFunc(local.Devices, func(d config.LocalDevice) bool { return d.Identity == ref })
-	if i < 0 {
+	if i < 0 || local.Devices[i].Removing {
 		fresh.Identity = ref
-		local.Devices = append(local.Devices, fresh)
+		if i < 0 {
+			local.Devices = append(local.Devices, fresh)
+		} else {
+			local.Devices[i] = fresh
+		}
 		if err := writeLocal(file, local, ref); err != nil {
 			return config.LocalDevice{}, errcode.WithRemedy(errcode.New(errcode.EnrolledNotRecorded).With(&deviceNotRecorded{err}, "device "+ref.String()), joinTokenSpent)
 		}

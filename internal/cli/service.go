@@ -111,7 +111,7 @@ func upgradeForegroundRun() error {
 func upgradeServiceDefinitions(who invoker) error {
 	m, err := newServiceManager()
 	if errors.Is(err, service.ErrUnsupported) {
-		fmt.Fprintf(os.Stderr, "  no device service is installed; nothing to upgrade\n")
+		fmt.Fprintf(os.Stderr, "  %s; nothing to upgrade\n", userText(err))
 		return nil
 	}
 	if err != nil {

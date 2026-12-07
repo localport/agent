@@ -47,6 +47,7 @@ func TestLocalDeviceEqualSeesEveryField(t *testing.T) {
 		"PermitOpen":     func(d *LocalDevice) { d.PermitOpen = permitted },
 		"AllowRootLogin": func(d *LocalDevice) { d.AllowRootLogin = true },
 		"Paused":         func(d *LocalDevice) { d.Paused = true },
+		"Removing":       func(d *LocalDevice) { d.Removing = true },
 	}
 	if n := reflect.TypeFor[LocalDevice]().NumField(); n != len(edits) {
 		t.Fatalf("LocalDevice has %d fields, the test edits %d", n, len(edits))
@@ -57,6 +58,36 @@ func TestLocalDeviceEqualSeesEveryField(t *testing.T) {
 		if d.Equal(LocalDevice{}) {
 			t.Errorf("Equal misses a change to %s", name)
 		}
+	}
+}
+
+// A removing entry survives a write and a read, and a run does not serve it.
+func TestRemovingEntryIsKeptAndNotServed(t *testing.T) {
+	f := userLocalConfig(t)
+	gone, kept := testIdentity, "01kpq7x2abcd34/device/tun12345.gw-02"
+	var devices []LocalDevice
+	for _, s := range []string{gone, kept} {
+		ref, err := identity.ParseDeviceRef(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		devices = append(devices, LocalDevice{Identity: ref, Removing: s == gone})
+	}
+	if err := WriteLocal(f, &LocalConfig{Devices: devices}, identity.Ref{}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadLocal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Devices) != 2 || !cfg.Devices[0].Removing || cfg.Devices[1].Removing {
+		t.Fatalf("read back %+v, want the first entry removing", cfg.Devices)
+	}
+	if serving := cfg.Serving(); len(serving) != 1 || serving[0].Identity.String() != kept {
+		t.Fatalf("Serving = %+v, want only %s", serving, kept)
+	}
+	if len(cfg.Devices) != 2 {
+		t.Fatal("Serving changed the config's entries")
 	}
 }
 

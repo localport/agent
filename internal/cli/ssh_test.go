@@ -39,6 +39,8 @@ func TestFinalResumeRefusal(t *testing.T) {
 		{"ended idle", &session.ResumeError{Code: session.CloseResumeEnded, Reason: "idle"}, "the session ended: idle [AG109]"},
 		{"ended unknown", &session.ResumeError{Code: session.CloseResumeEnded}, "the session ended [AG109]"},
 		{"lost", &session.ResumeError{Code: session.CloseResumeLost}, "the session ended: resume_lost [AG109]"},
+		{"refused without a code", &session.ResumeError{Code: session.CloseResumeRefused}, "the session ended: resume_refused [AG109]"},
+		{"refused by the device's config", &session.ResumeError{Code: session.CloseResumeRefused, Reason: session.CodeNotOwner}, "the device's own settings refused the session: not_owner [AG194]"},
 		{"busy", &session.ResumeError{Code: session.CloseResumeBusy}, ""},
 		{"unverified proof reply", session.ErrProofReplyUnverified, ""},
 		{"transport", io.EOF, ""},

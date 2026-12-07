@@ -115,6 +115,14 @@ func elevatedStop(m service.Manager) string {
 	return "sudo " + m.StopCommand()
 }
 
+// elevatedRestart is how an administrator restarts the device service m.
+func elevatedRestart(m service.Manager) string {
+	if runtime.GOOS == "windows" {
+		return m.RestartCommand() + elevatedNote()
+	}
+	return "sudo " + m.RestartCommand()
+}
+
 // elevatedCommand names how to run command with the privilege this OS needs.
 func elevatedCommand(command string) string {
 	if runtime.GOOS == "windows" {
@@ -353,6 +361,13 @@ func pauseLocked(file config.LocalConfigFile, who invoker, selector string, all,
 	}
 	for _, i := range idx {
 		d := &local.Devices[i]
+		// A device being removed is refused alone and skipped among several.
+		if d.Removing {
+			if len(idx) == 1 {
+				return nil, nil, removalPending(d.Identity)
+			}
+			continue
+		}
 		if d.Paused == pause {
 			unchanged = append(unchanged, d.Identity)
 			continue

@@ -130,7 +130,7 @@ func runEnrolledDevices(ctx context.Context, version string, who invoker, asServ
 			return err
 		}
 		defer func() { retErr = errors.Join(retErr, release()) }()
-		cfg, err := config.LoadLocal(file)
+		devices, err := servedDevices(file)
 		if err != nil {
 			return err
 		}
@@ -141,8 +141,9 @@ func runEnrolledDevices(ctx context.Context, version string, who invoker, asServ
 		defer home.custody.close()
 		run := newRunStop(ctx, nil)
 		defer watchOwnExecutable(run)()
+		sweepOrphanState(home.state, devices)
 		return run.serve(func(ctx context.Context) error {
-			return serveDevicesOn(ctx, version, home, cfg.Devices, noUI, noMux, nil, nil, nil)
+			return serveDevicesOn(ctx, version, home, devices, noUI, noMux, nil, nil, nil)
 		})
 	}
 	var release func() error
@@ -205,7 +206,7 @@ func serveHeldDevices(ctx context.Context, version string, who invoker, file con
 	sig, stopReloads := reloads()
 	defer stopReloads()
 	subscribed := func() (<-chan os.Signal, func()) { return sig, func() {} }
-	cfg, err := config.LoadLocal(file)
+	devices, err := servedDevices(file)
 	if err != nil {
 		return err
 	}
@@ -221,14 +222,19 @@ func serveHeldDevices(ctx context.Context, version string, who invoker, file con
 	board := status.NewBoard(os.Getpid())
 	stopPublishing := startPublishing(ctx, board, home.custody.statusOpener())
 	defer stopPublishing()
-	load := func() ([]config.LocalDevice, error) {
-		cfg, err := config.LoadLocal(file)
-		if err != nil {
-			return nil, err
-		}
-		return cfg.Devices, nil
+	load := func() ([]config.LocalDevice, error) { return servedDevices(file) }
+	sweepOrphanState(home.state, devices)
+	return serveDevicesOn(ctx, version, home, devices, noUI, noMux, load, subscribed, board)
+}
+
+// servedDevices reads file and returns the entries a run serves, at its
+// start and on every reload: none marked removing (config.LocalConfig.Serving).
+func servedDevices(file config.LocalConfigFile) ([]config.LocalDevice, error) {
+	cfg, err := config.LoadLocal(file)
+	if err != nil {
+		return nil, err
 	}
-	return serveDevicesOn(ctx, version, home, cfg.Devices, noUI, noMux, load, subscribed, board)
+	return cfg.Serving(), nil
 }
 
 // deviceHome is where a run's devices keep their credentials (store) and
@@ -403,6 +409,21 @@ func startPublishing(ctx context.Context, board *status.Board, open status.Opene
 	return func() {
 		cancel()
 		<-done
+	}
+}
+
+// sweepOrphanState deletes the agent state directory of every device not in
+// devices, finishing a removal whose run ended first, an entry marked
+// removing, or one dropped while no run served the config. Callers hold
+// run.lock, so no other run writes there. A failure is logged and the next
+// start tries again.
+func sweepOrphanState(state *identity.AgentState, devices []config.LocalDevice) {
+	keep := make([]identity.Ref, len(devices))
+	for i, d := range devices {
+		keep[i] = d.Identity
+	}
+	if err := state.RemoveExcept(keep); err != nil {
+		logEventf("identity: the state of devices the run does not serve was not deleted: %v", err)
 	}
 }
 

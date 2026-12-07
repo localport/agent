@@ -41,6 +41,7 @@ type fakeManager struct {
 
 func (f *fakeManager) Name() string             { return "localport-device.service" }
 func (f *fakeManager) StopCommand() string      { return "systemctl stop localport-device.service" }
+func (f *fakeManager) RestartCommand() string   { return "systemctl restart localport-device.service" }
 func (f *fakeManager) Check() ([]string, error) { return nil, f.checkErr }
 func (f *fakeManager) Installed() (bool, error) {
 	f.installedCalls++
@@ -964,5 +965,18 @@ func TestPrivilegedRunChecksTheSessionLauncher(t *testing.T) {
 	defer cancel()
 	if err := runEnrolledDevices(ctx, "test", currentInvoker(true), true, true, false, running); !errors.Is(err, refusal) {
 		t.Fatalf("run --service with launcher refusal = %v, want %v", err, refusal)
+	}
+}
+
+// service upgrade on a system without a supported service manager says so
+// with its code, not that no service is installed, and changes nothing.
+func TestServiceUpgradeNamesAnUnsupportedServiceManager(t *testing.T) {
+	prev := newServiceManager
+	t.Cleanup(func() { newServiceManager = prev })
+	newServiceManager = func() (service.Manager, error) { return nil, service.ErrUnsupported }
+	var err error
+	out := captureStderr(t, func() { err = upgradeServiceDefinitions(currentInvoker(true)) })
+	if err != nil || !strings.Contains(out, "[AG043]") || strings.Contains(out, "no device service is installed") {
+		t.Fatalf("upgrade = %v, printed %q; want the AG043 text", err, out)
 	}
 }

@@ -72,6 +72,10 @@ func TestDeviceWatchReportsANewEnrolmentOnce(t *testing.T) {
 	}
 	w.apply(material(withSessions, "2a", built))
 	w.apply(material(withSessions, "2b", built))
+	// A material without an enrolment changes nothing: the next one with
+	// the same enrolment is not a replacement.
+	w.apply(material(withSessions, "2c", ""))
+	w.apply(material(withSessions, "2d", built))
 	w.apply(material(withSessions, "3a", next))
 	w.apply(material(withSessions, "3b", next))
 	w.apply(material(without, "3a", next))

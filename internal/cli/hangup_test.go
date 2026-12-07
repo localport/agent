@@ -10,8 +10,7 @@ import (
 	"github.com/localport/agent/internal/identity"
 )
 
-// hangupSentinelToken is a join token that an up system log record must
-// not hold.
+// hangupSentinelToken is a join token no up system log record may hold.
 const hangupSentinelToken = "lpj_hangup-sentinel"
 
 // recordSystemLog captures the system log records of the test's commands.
@@ -58,9 +57,19 @@ func TestHangupSafeCommandsLogOnlyAsRoot(t *testing.T) {
 	}
 }
 
-// The record of a privileged up that failed names the command and the
-// outcome only: neither the join token nor the error text, which can quote
-// the arguments.
+// A record holds no control character from the arguments or the cause, so
+// neither can forge another log line or a terminal escape.
+func TestOutcomeRecordIsSanitized(t *testing.T) {
+	lines := recordSystemLog(t)
+	t.Cleanup(func() { systemLog = writeSystemLog })
+	logOutcome([]string{"set", "gw\nlocalport up: completed"}, errors.New("bad\x1b[2J\rvalue"), true)
+	if len(*lines) != 1 || strings.ContainsAny((*lines)[0], "\n\r\x1b") {
+		t.Fatalf("system log %q, want one record without control characters", *lines)
+	}
+}
+
+// The record of a failed privileged up names only the command and outcome,
+// never the join token or the error text, which can quote the arguments.
 func TestUpRecordHoldsNoArgument(t *testing.T) {
 	asRoot(t, &fakeManager{})
 	lines := recordSystemLog(t)

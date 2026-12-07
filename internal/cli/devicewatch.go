@@ -159,7 +159,8 @@ func (w *deviceWatch) apply(ch launcher.WatchedMaterial) {
 			}
 		}
 		d.removal = removal
-		if e := ch.Material.Current.Meta.Enrolment; d.sessions && e != d.enrolment {
+		// A material without an enrolment names none; it never replaces one.
+		if e := ch.Material.Current.Meta.Enrolment; d.sessions && e != "" && e != d.enrolment {
 			d.enrolment, replaced = e, e
 		}
 	}

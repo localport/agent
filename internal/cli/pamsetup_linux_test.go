@@ -225,7 +225,9 @@ func TestRootSystemLayoutWritesThePAMService(t *testing.T) {
 	if os.Getenv(systemLayoutEnv) != "1" {
 		t.Skip("set " + systemLayoutEnv + "=1 on a throwaway host: it creates the localport accounts and writes /etc/pam.d/localport")
 	}
-	if hostmode.Enabled() || !hostmode.HasPAMDir("/") {
+	if hasDir, err := hostmode.HasPAMDir("/"); err != nil {
+		t.Fatal(err)
+	} else if hostmode.Enabled() || !hasDir {
 		testroot.Require(t, "a host with a PAM service directory, outside host mode")
 	}
 	if _, err := os.Lstat(pamservice.ServiceFile); !errors.Is(err, os.ErrNotExist) {
@@ -306,7 +308,9 @@ func requirePAMServiceAbsent(t *testing.T, env string) {
 	if os.Getenv(env) != "1" {
 		t.Skip("set " + env + "=1 on a throwaway host without " + pamservice.ServiceFile)
 	}
-	if hostmode.Enabled() || !hostmode.HasPAMDir("/") {
+	if hasDir, err := hostmode.HasPAMDir("/"); err != nil {
+		t.Fatal(err)
+	} else if hostmode.Enabled() || !hasDir {
 		testroot.Require(t, "a host with a PAM service directory, outside host mode")
 	}
 	if _, err := os.Lstat(pamservice.ServiceFile); !errors.Is(err, os.ErrNotExist) {

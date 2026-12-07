@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"runtime"
 	"slices"
@@ -356,4 +357,103 @@ func TestReloadRemovesTheRowOfAnEndedDeviceOnly(t *testing.T) {
 		t.Fatalf("the removed device still holds its sessions lock: %v", err)
 	}
 	_ = again.Close()
+}
+
+// A run that ends during a reload's drain forces nothing: its own shutdown
+// ends the sessions with CloseShutdown, and the drain reports them undrained.
+func TestDrainForcesNothingWhenTheRunEnds(t *testing.T) {
+	prevEnd, prevForce := endSessionsForReload, forceCloseSessions
+	t.Cleanup(func() { endSessionsForReload, forceCloseSessions = prevEnd, prevForce })
+	endSessionsForReload = func(_ *session.Server, ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	forced := false
+	forceCloseSessions = func(*session.Server) { forced = true }
+	r := &deviceRunner{logEvent: func(string) {}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if r.drainSessions(ctx, deviceRef("factory.ending"), &session.Server{}, ctx) {
+		t.Fatal("a drain the run's end cut short reported every session ended")
+	}
+	if forced {
+		t.Fatal("the drain force-closed connections while the run was ending")
+	}
+}
+
+// A gone device whose sessions outlive the reload's wait is force-closed; the
+// run deletes its state directory, then its row, only once the sessions ended.
+// Sessions that outlive the force close keep both, the row in state removing.
+func TestReloadDeletesAGoneDevicesStateAfterItsSessionsEnded(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		drained bool
+	}{{"drained after the force close", true}, {"still running after the force close", false}} {
+		t.Run(c.name, func(t *testing.T) {
+			ref := deviceRef("factory.gone")
+			board := status.NewBoard(os.Getpid())
+			board.Set(status.Device{Identity: ref.Identity, State: status.StateRunning})
+			store := &identity.Store{Root: t.TempDir()}
+			home := custodyHome(t, testHome(t, store))
+			dir, err := home.state.EnsureIdentityDir(ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prevEnd, prevForce := endSessionsForReload, forceCloseSessions
+			t.Cleanup(func() { endSessionsForReload, forceCloseSessions = prevEnd, prevForce })
+			var forced atomic.Bool
+			var stateWhileForcing, removingWhileForcing atomic.Bool
+			forceCloseSessions = func(*session.Server) {
+				forced.Store(true)
+				_, err := os.Stat(dir)
+				stateWhileForcing.Store(err == nil)
+				removingWhileForcing.Store(rowState(t, board, ref) == status.StateRemoving)
+			}
+			endSessionsForReload = func(*session.Server, context.Context) error {
+				if forced.Load() && c.drained {
+					return nil
+				}
+				return context.DeadlineExceeded
+			}
+			lock, err := session.LockSessions(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &deviceRunner{home: home, logEvent: func(string) {}, probed: true, noMux: true, board: board,
+				served: map[identity.Ref]*servedDevice{ref: {local: config.LocalDevice{Identity: ref}, sessions: &session.Server{}, lock: lock}}}
+			a := agent.New(&config.Config{})
+			a.KeepIdle = true
+			ctx, cancel := context.WithCancel(context.Background())
+			ran := make(chan error, 1)
+			go func() { ran <- a.Run(ctx, nil) }()
+			t.Cleanup(func() { cancel(); <-ran })
+			<-a.Started()
+
+			r.reload(ctx, a, nil)
+			if !forced.Load() || !stateWhileForcing.Load() || !removingWhileForcing.Load() {
+				t.Fatalf("force close ran %t, with the state directory %t and the row removing %t; want all", forced.Load(), stateWhileForcing.Load(), removingWhileForcing.Load())
+			}
+			_, statErr := os.Stat(dir)
+			state := rowState(t, board, ref)
+			switch {
+			case c.drained && (!errors.Is(statErr, fs.ErrNotExist) || state != ""):
+				t.Fatalf("after the drain: state directory %v, row %q; want both gone", statErr, state)
+			case !c.drained && (statErr != nil || state != status.StateRemoving):
+				t.Fatalf("with sessions left: state directory %v, row %q; want both kept, removing", statErr, state)
+			}
+		})
+	}
+}
+
+// rowState is ref's state on board, "" without a row.
+func rowState(t *testing.T, board *status.Board, ref identity.Ref) string {
+	t.Helper()
+	doc, err := status.Decode(board.Latest())
+	if err != nil {
+		t.Fatalf("decode the status document: %v", err)
+	}
+	if row := rowOf(doc, ref); row != nil {
+		return row.State
+	}
+	return ""
 }

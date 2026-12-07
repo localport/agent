@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/user"
@@ -186,7 +187,13 @@ func startShell(t *testing.T, h interface {
 	if err := s.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Shell(); err == nil {
-		t.Fatal("the shell started; the launcher refuses every start")
+	// The launcher refuses every start: the request is accepted and the
+	// session ends with the refusal's exit-status.
+	if err := s.Shell(); err != nil {
+		t.Fatalf("shell request = %v, want accepted with the refusal on the channel", err)
+	}
+	var exit *ssh.ExitError
+	if err := s.Wait(); !errors.As(err, &exit) || exit.ExitStatus() != session.RefusedExitStatus {
+		t.Fatalf("session end = %v, want exit-status %d", err, session.RefusedExitStatus)
 	}
 }

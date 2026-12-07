@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/service"
@@ -134,8 +135,33 @@ func printLauncherFacts(w io.Writer, facts *launcher.StatusFacts, readErr error,
 		fmt.Fprintf(w, "launcher   full disk access %s (%s)\n", p.fullDiskAccess, age)
 	}
 	for _, r := range facts.Probe.Refusals {
-		fmt.Fprintf(w, "launcher   %s refused %s: %s (%s)\n", refusedSessions(r.Scope), security.SanitizeDisplay(r.Code), security.SanitizeDisplay(r.Detail), age)
+		fmt.Fprintf(w, "launcher   %s refused %s: %s (%s)\n", refusedSessions(r.Scope), security.SanitizeDisplay(r.Code), refusalText(r), age)
 	}
+}
+
+// refusalCodes maps the launcher's probe refusal codes to the catalog codes
+// whose text and remedy status prints.
+var refusalCodes = map[string]errcode.Code{
+	launcher.CodePAMServiceMissing:    errcode.PAMServiceMissing,
+	launcher.CodePAMUnavailable:       errcode.PAMUnavailable,
+	launcher.CodePAMConfigUnreadable:  errcode.PAMConfigUnreadable,
+	launcher.CodeSessionAccountUnsafe: errcode.SystemAccountUnsafe,
+}
+
+// refusalText returns a probe refusal's catalog text and remedy; the launcher's
+// detail names local paths, so only --verbose shows it.
+func refusalText(r launcher.ProbeRefusal) string {
+	detail := security.SanitizeDisplay(r.Detail)
+	code, ok := refusalCodes[r.Code]
+	switch {
+	case !ok && verbose:
+		return detail
+	case !ok:
+		return "run `localport --verbose status` for the cause"
+	case verbose:
+		return userText(errcode.New(code)) + "; launcher: " + detail
+	}
+	return userText(errcode.New(code))
 }
 
 // refusedSessions names the sessions a probe refusal refuses.
@@ -246,6 +272,9 @@ func deviceState(doc *status.Document, d config.LocalDevice) string {
 			return describeRow(row)
 		}
 	}
+	if d.Removing {
+		return "being removed, not served; finish the removal " + elevatedCommand("identity remove "+d.Identity.String())
+	}
 	if d.Paused {
 		return describeRow(&status.Device{State: status.StatePaused})
 	}
@@ -275,13 +304,15 @@ func describeRow(row *status.Device) string {
 	case status.StateDraining:
 		return "disconnected by an admin, ending its sessions"
 	case status.StateDisconnected:
-		return "disconnected by an admin until an admin reconnects it in the dashboard" + retry
+		return "disconnected by an admin; reconnect it in the dashboard" + retry
 	case status.StateWaiting:
 		return "waiting: " + refusal + "; it retries on its own" + retry
 	case status.StateParked:
 		return "stopped: " + refusal + "; fix the cause, then retry " + elevatedCommand("up")
 	case status.StateExpired:
 		return "expired: its certificate expired and its renewal was " + refusal + "; enrol it again " + elevatedCommand("up <join-token>")
+	case status.StateRemoving:
+		return "being removed: its open sessions are ending"
 	case status.StateRemoved:
 		return "removed: " + refusal + " (removed or enrolled again); its registration retries on its own" + retry + "; to replace its credential, enrol it again " + elevatedCommand("up <join-token>")
 	}

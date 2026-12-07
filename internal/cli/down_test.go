@@ -429,7 +429,7 @@ func TestUpAndDownLeaveAStartingForegroundRunToApply(t *testing.T) {
 // taken during a reload's read waits for the next reload.
 func TestControlReloadsAnswerOnceApplied(t *testing.T) {
 	r := newControlReloads()
-	if got := r.request(); got != launcher.ReloadStarting {
+	if got := r.request(context.Background()); got != launcher.ReloadStarting {
 		t.Fatalf("a request before the runner subscribed = %v, want starting", got)
 	}
 	sig, stop := r.subscribe()
@@ -438,7 +438,7 @@ func TestControlReloadsAnswerOnceApplied(t *testing.T) {
 		t.Fatal("a request before the runner subscribed left a reload signal")
 	}
 	answers := make(chan launcher.ReloadAnswer, 2)
-	ask := func() { answers <- r.request() }
+	ask := func() { answers <- r.request(context.Background()) }
 	go ask()
 	<-sig
 	upTo := r.begin() // the runner reads the config now
@@ -464,6 +464,29 @@ func TestControlReloadsAnswerOnceApplied(t *testing.T) {
 	r.finish(r.begin(), false) // the next reload's config fails to read
 	if got := <-answers; got != launcher.ReloadNotApplied {
 		t.Fatalf("the second request = %v, want not applied", got)
+	}
+}
+
+// A pending reload request is answered not applied as soon as the control
+// endpoint's context ends (an upgrade or shutdown), before ControlReloadWait.
+func TestControlReloadEndsWithTheEndpoint(t *testing.T) {
+	r := newControlReloads()
+	_, stop := r.subscribe()
+	defer stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	answers := make(chan launcher.ReloadAnswer, 1)
+	go func() { answers <- r.request(ctx) }()
+	for r.requested.Load() < 1 {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case got := <-answers:
+		if got != launcher.ReloadNotApplied {
+			t.Fatalf("the request after the endpoint ended = %v, want not applied", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pending request outlived the endpoint's context")
 	}
 }
 

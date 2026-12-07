@@ -180,8 +180,8 @@ const (
 // pickCredentialSource resolves the credential flags to one source.
 func pickCredentialSource(pemFile, p12File, audience string) (credentialSource, error) {
 	fileNamed := pemFile != "" || p12File != ""
-	// Both flags name a credential. Picking one would present a principal the
-	// caller did not choose, so the combination is an error.
+	// Each names a credential; picking one would present a principal the
+	// caller did not choose.
 	if audience != "" && fileNamed {
 		return 0, errcode.InvalidArgf("--audience cannot be combined with --pem or --p12")
 	}
@@ -281,6 +281,9 @@ func workloadTLSConfig(ctx context.Context, audience, apiURL, fingerprint, remot
 	return cfg, "ci identity " + material.Meta.Identity, nil
 }
 
+// runProxy serves one config entry's forwards until ctx ends. Tests replace it.
+var runProxy = func(ctx context.Context, p *access.Proxy) error { return p.Run(ctx) }
+
 func runAccessFromConfig(path string) error {
 	cc, err := access.LoadAccessConfig(path)
 	if err != nil {
@@ -294,15 +297,16 @@ func runAccessFromConfig(path string) error {
 	ctx, cancel := signalContext(nil)
 	defer cancel()
 
-	var (
-		wg       sync.WaitGroup
-		firstErr error
-		errMu    sync.Mutex
-	)
+	// Every entry is built before any forward starts, so an invalid entry
+	// returns before a goroutine runs.
+	type named struct {
+		name  string
+		proxy *access.Proxy
+	}
+	proxies := make([]named, 0, len(cc.Access))
 	for _, entry := range cc.Access {
 		deviceHost, deviceAddr, parseErr := access.ParseDevice(entry.Device)
 		if parseErr != nil {
-			cancel()
 			return errcode.New(errcode.AccessConfigInvalid).With(parseErr, "device "+entry.Device)
 		}
 
@@ -310,7 +314,6 @@ func runAccessFromConfig(path string) error {
 		for _, raw := range entry.Forward {
 			f, forwardErr := access.ParseForward(raw, "127.0.0.1")
 			if forwardErr != nil {
-				cancel()
 				return errcode.New(errcode.AccessConfigInvalid).With(forwardErr, "device "+entry.Device)
 			}
 			forwards = append(forwards, f)
@@ -333,7 +336,6 @@ func runAccessFromConfig(path string) error {
 			}
 		}
 		if err != nil {
-			cancel()
 			return fmt.Errorf("device %q: %w", entry.Device, err)
 		}
 
@@ -352,21 +354,26 @@ func runAccessFromConfig(path string) error {
 			},
 			OnError: func(err error) { fmt.Fprintf(os.Stderr, "  [%s] [error] %s\n", name, userText(err)) },
 		}
+		proxies = append(proxies, named{name, proxy})
+	}
 
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if runErr := proxy.Run(ctx); runErr != nil {
+	var (
+		wg       sync.WaitGroup
+		firstErr error
+		errMu    sync.Mutex
+	)
+	for _, p := range proxies {
+		wg.Go(func() {
+			if runErr := runProxy(ctx, p.proxy); runErr != nil {
 				errMu.Lock()
 				if firstErr == nil {
 					firstErr = runErr
 				}
 				errMu.Unlock()
-				fmt.Fprintf(os.Stderr, "  [%s] error: %s\n", name, userText(runErr))
+				fmt.Fprintf(os.Stderr, "  [%s] error: %s\n", p.name, userText(runErr))
 			}
-		}()
+		})
 	}
-
 	wg.Wait()
 	return firstErr
 }

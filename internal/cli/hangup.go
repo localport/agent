@@ -1,6 +1,10 @@
 package cli
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/localport/agent/internal/security"
+)
 
 // ignoreHangup sets the hangup-safe dispositions for the rest of the process;
 // systemLog writes one line to the system log, at error priority when failed
@@ -11,17 +15,17 @@ var (
 	systemLog    = writeSystemLog
 )
 
-// logOutcome records how a hangup-safe command run as root ended in the
-// system log, where it stays readable after the terminal the command ran in
-// is gone. The record quotes the error only when withCause is set: up
-// <join-token> passes false, because its errors can quote the join token.
+// logOutcome records in the system log how a hangup-safe root command ended,
+// so the outcome outlives its terminal. The error is quoted only when
+// withCause is set; up <join-token> passes false because its errors can quote
+// the token. Arguments and cause are sanitized so neither can forge a line.
 func logOutcome(command []string, err error, withCause bool) {
-	line := "localport " + strings.Join(command, " ") + ": "
+	line := "localport " + security.SanitizeDisplay(strings.Join(command, " ")) + ": "
 	switch {
 	case err == nil:
 		systemLog(false, line+"completed")
 	case withCause:
-		systemLog(true, line+"failed: "+err.Error())
+		systemLog(true, line+"failed: "+security.SanitizeDisplay(err.Error()))
 	default:
 		systemLog(true, line+"failed")
 	}

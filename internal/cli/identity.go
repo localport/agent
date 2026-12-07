@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"slices"
 	"strings"
@@ -205,10 +207,12 @@ func runIdentityRemove(args []string) error {
 // tests shorten it.
 var deviceDropWait = launcher.ControlReloadWait
 
-// awaitDeviceDropped waits, up to deviceDropWait, until the device service's
-// status does not list ref: the service has ended the device and released
-// its state directory. It refuses with SettingsNotApplied when the bound
-// passes or the status cannot be read.
+// awaitDeviceDropped waits, up to deviceDropWait, until the status of the
+// run serving the devices does not list ref: the run ended the device's
+// sessions and deleted its agent state directory (deviceRunner.reload). A
+// row still listed at the bound refuses with DeviceRemovalPending; a status
+// that cannot be read, as from a foreground run that publishes none, with
+// SettingsNotApplied.
 func awaitDeviceDropped(ctx context.Context, ref identity.Ref) error {
 	deadline := time.Now().Add(deviceDropWait)
 	for {
@@ -217,12 +221,11 @@ func awaitDeviceDropped(ctx context.Context, ref identity.Ref) error {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			cause := err
-			if cause == nil {
-				cause = fmt.Errorf("the device service still serves %s", ref)
+			if err == nil {
+				return errcode.New(errcode.DeviceRemovalPending).With(nil, fmt.Sprintf("%s after %s", ref, deviceDropWait))
 			}
-			return errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(cause, "the device service's reload"),
-				fmt.Sprintf("the device service did not end the device within %s; check: localport status", deviceDropWait))
+			return errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(err, "read the status of the run serving the devices"),
+				"stop the run serving the devices, then run the command again; with no run serving them it deletes the device's files itself")
 		}
 		select {
 		case <-ctx.Done():
@@ -232,19 +235,15 @@ func awaitDeviceDropped(ctx context.Context, ref identity.Ref) error {
 	}
 }
 
-// removeDeviceIdentity removes device ref from this machine: its entry in the
-// invoker's local config, then its state directory and credential
-// (removeIdentity). For a privileged invoker the config change is applied
-// first and waited for: a foreground run answers once it ended the device,
-// and the device service is waited for until its status does not list the
-// device (awaitDeviceDropped), so a running server never writes into a
-// removed state directory; when that does not happen in time nothing is
-// deleted. The command then survives the end of a
-// terminal session the reload closes, as down does. An unprivileged run has
-// no control endpoint, so the command refuses while a run holds the user
-// config's run.lock, and holds that lock itself until it finishes so no run
-// starts meanwhile. Once the entry is gone, a failure names the command that
-// finishes the removal.
+// removeDeviceIdentity marks ref's entry in the invoker's config removing,
+// deletes the device's state directory, then deletes the credential and drops
+// the entry together. No run serves a removing entry, and up <device>, down,
+// set and the session helper refuse it. An up <join-token> that enrols ref
+// again clears the mark and wins: the removal stops with DeviceEnrolledAgain.
+// A failure after the mark keeps it and names the command to finish.
+//
+// An unprivileged run has no control endpoint, so as a user the command
+// refuses while a run holds run.lock, and holds the lock until it finishes.
 func removeDeviceIdentity(ctx context.Context, who invoker, home deviceHome, ref identity.Ref) (retErr error) {
 	file, err := who.localConfigFile()
 	if err != nil {
@@ -263,56 +262,49 @@ func removeDeviceIdentity(ctx context.Context, who invoker, home deviceHome, ref
 		}
 		defer func() { retErr = errors.Join(retErr, release()) }()
 	}
-	dropped, err := dropDeviceEntry(file, ref)
+	listed, err := markDeviceRemoving(file, ref)
 	if err != nil {
 		return err
 	}
-	finish := func(err error) error {
+	fail := func(err error) error {
+		// A stuck or overtaken removal carries its own steps.
+		if !listed || errors.Is(err, errcode.New(errcode.DeviceRemovalPending)) || errors.Is(err, errcode.New(errcode.DeviceEnrolledAgain)) {
+			return err
+		}
 		command := "localport"
 		if who.privileged {
 			command = elevatedLocalport()
 		}
-		return errcode.WithRemedy(err, fmt.Sprintf("%s is not in %s; once that change is applied, delete its credential with: %s identity remove %s", ref, file.Path, command, ref))
+		return errcode.WithRemedy(err, fmt.Sprintf("%s is partly removed and not served. Fix the problem above, then finish the removal:\n         %s identity remove %s",
+			ref.Identity, command, ref))
+	}
+	if listed && who.privileged {
+		if _, err := applyConfig(false); err != nil {
+			return fail(err)
+		}
+	}
+	if who.privileged {
+		err = removeDeviceState(ctx, home, file, ref)
+	} else {
+		// This unprivileged command holds run.lock, so no run serves the device.
+		err = home.state.Remove(ref)
+	}
+	if err != nil {
+		return fail(err)
+	}
+	dropped, err := finishRemoval(ctx, home, file, ref)
+	if err != nil {
+		return fail(err)
 	}
 	if dropped {
 		fmt.Fprintf(os.Stderr, "  removed %s from %s\n", ref, file.Path)
-		if who.privileged {
-			target, err := applyConfig(false)
-			if err != nil {
-				return finish(err)
-			}
-			// A foreground run answers once it applied the change; the
-			// service only got SIGHUP, so wait for it to drop the device.
-			if target == appliedByService {
-				if err := awaitDeviceDropped(ctx, ref); err != nil {
-					return finish(err)
-				}
-			}
-		}
-	}
-	if err := removeIdentity(ctx, home, ref); err != nil {
-		if dropped {
-			return finish(err)
-		}
-		return err
 	}
 	return nil
 }
 
-// runServesConfig names the process holding file's run.lock.
-func runServesConfig(file config.LocalConfigFile) string {
-	if pid, err := config.RunLockHolder(file); err == nil && pid != 0 {
-		return fmt.Sprintf("a localport run (pid %d) serves the devices of %s", pid, file.Path)
-	}
-	return "a localport run serves the devices of " + file.Path
-}
-
-// writeLocalConfig is config.WriteLocal; tests replace it.
-var writeLocalConfig = config.WriteLocal
-
-// dropDeviceEntry removes ref's entry from file under the config lock and
-// reports whether it had one. A missing config has none.
-func dropDeviceEntry(file config.LocalConfigFile, ref identity.Ref) (bool, error) {
+// markDeviceRemoving marks ref's entry in file removing under the config lock
+// and reports whether file lists ref. A missing config lists nothing.
+func markDeviceRemoving(file config.LocalConfigFile, ref identity.Ref) (bool, error) {
 	unlock, err := config.LockLocal(file)
 	if err != nil {
 		return false, err
@@ -326,12 +318,143 @@ func dropDeviceEntry(file config.LocalConfigFile, ref identity.Ref) (bool, error
 	if i < 0 {
 		return false, nil
 	}
-	local.Devices = slices.Delete(local.Devices, i, i+1)
+	if local.Devices[i].Removing {
+		return true, nil
+	}
+	local.Devices[i].Removing = true
 	if err := writeLocalConfig(file, local, identity.Ref{}); err != nil {
 		return false, err
 	}
 	return true, nil
 }
+
+// removeDeviceState ends with ref's agent state directory deleted, ref's
+// entry being one file does not serve (marked removing, or absent), on
+// every path: a first attempt or a retry, with the device service, a
+// foreground run or no run. A run that holds file's run.lock owns the
+// device's state: it is waited for until its status does not list ref
+// (awaitDeviceDropped), having deleted the state directory itself. A row
+// still listed at the bound is the device enrolled again (DeviceEnrolledAgain)
+// or a session that outlived the run's close (removalStuck). With run.lock
+// free no run serves the device, and the state directory is deleted while
+// this command holds the lock, so no run starts meanwhile.
+func removeDeviceState(ctx context.Context, home deviceHome, file config.LocalConfigFile, ref identity.Ref) (retErr error) {
+	_, release, err := config.LockRunFile(ctx, file, 0)
+	switch {
+	case errors.Is(err, config.ErrRunLocked):
+		err := awaitDeviceDropped(ctx, ref)
+		if !errors.Is(err, errcode.New(errcode.DeviceRemovalPending)) {
+			return err
+		}
+		// A row still listed may be the device enrolled again and served.
+		if again, checkErr := enrolledAgain(file, ref); checkErr != nil || again {
+			return cmp.Or(checkErr, errEnrolledAgain(ref))
+		}
+		return removalStuck(file, ref)
+	case err != nil:
+		return err
+	}
+	defer func() { retErr = errors.Join(retErr, release()) }()
+	return home.state.Remove(ref)
+}
+
+// finishRemoval deletes ref's credential and drops its marked entry under the
+// config lock, and reports whether an entry was dropped. An entry without the
+// mark means up enrolled ref again since the removal began; up writes the
+// credential and the entry under the same lock. The newer enrolment wins:
+// nothing is deleted and it returns DeviceEnrolledAgain. A user config without
+// devices is absent, so dropping its last entry deletes the file.
+func finishRemoval(ctx context.Context, home deviceHome, file config.LocalConfigFile, ref identity.Ref) (bool, error) {
+	unlock, err := config.LockLocal(file)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	local, err := loadLocalOrEmpty(file)
+	if err != nil {
+		return false, err
+	}
+	i := slices.IndexFunc(local.Devices, func(d config.LocalDevice) bool { return d.Identity == ref })
+	if i >= 0 && !local.Devices[i].Removing {
+		return false, errEnrolledAgain(ref)
+	}
+	if err := home.store.Remove(ctx, ref); err != nil {
+		return false, err
+	}
+	if i < 0 {
+		return false, nil
+	}
+	local.Devices = slices.Delete(local.Devices, i, i+1)
+	if len(local.Devices) == 0 && !file.System {
+		if err := os.Remove(file.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return false, errcode.New(errcode.LocalConfigNotWritten).With(err, file.Path)
+		}
+		return true, nil
+	}
+	if err := writeLocalConfig(file, local, identity.Ref{}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// enrolledAgain reports whether file lists ref without the removing mark.
+func enrolledAgain(file config.LocalConfigFile, ref identity.Ref) (bool, error) {
+	unlock, err := config.LockLocal(file)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	local, err := loadLocalOrEmpty(file)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(local.Devices, func(d config.LocalDevice) bool { return d.Identity == ref && !d.Removing }), nil
+}
+
+// errEnrolledAgain ends a removal that an up enrolling ref again overtook.
+func errEnrolledAgain(ref identity.Ref) error {
+	return errcode.WithRemedy(
+		errcode.New(errcode.DeviceEnrolledAgain).With(nil, ref.Identity+" was enrolled again while it was being removed, so it was kept"),
+		fmt.Sprintf("To remove it, run this command again:\n         %s identity remove %s", localportCommand(), ref))
+}
+
+// removalStuck refuses a removal of ref whose sessions outlasted the run's
+// wait, with the steps that finish it: restart what serves the devices, whose
+// start deletes the device's state, then run the command again.
+func removalStuck(file config.LocalConfigFile, ref identity.Ref) error {
+	restart := "Stop the localport run that serves your devices (Ctrl-C in its terminal),\n" +
+		"       then start it again. This ends every open session on this machine."
+	if foreground, err := foregroundRunServes(file); err == nil && !foreground {
+		if m, err := newServiceManager(); err == nil {
+			restart = "Restart the device service. This ends every open session on this machine:\n" +
+				"         " + elevatedRestart(m)
+		}
+	}
+	return errcode.WithRemedy(
+		errcode.New(errcode.DeviceRemovalPending).With(nil, ref.Identity+" still has an open session"),
+		fmt.Sprintf("To finish removing %s:\n    1. %s\n    2. Run this command again:\n         %s identity remove %s",
+			ref.Identity, restart, localportCommand(), ref))
+}
+
+// localportCommand is how the user who runs this process types localport for
+// the config it acts on: with sudo (elevated on Windows) when privileged.
+func localportCommand() string {
+	if privilegedProcess() {
+		return elevatedLocalport()
+	}
+	return "localport"
+}
+
+// runServesConfig names the process holding file's run.lock.
+func runServesConfig(file config.LocalConfigFile) string {
+	if pid, err := config.RunLockHolder(file); err == nil && pid != 0 {
+		return fmt.Sprintf("a localport run (pid %d) serves the devices of %s", pid, file.Path)
+	}
+	return "a localport run serves the devices of " + file.Path
+}
+
+// writeLocalConfig is config.WriteLocal; tests replace it.
+var writeLocalConfig = config.WriteLocal
 
 // removeIdentity deletes ref's credential and, for a device, its state
 // directory first, so a refused state removal leaves both for a retry.

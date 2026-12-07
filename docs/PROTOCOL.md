@@ -730,7 +730,11 @@ stream:
    another key is refused. Nothing in the presented certificate is used: the
    agent builds the identity from the admitted certificate and accepts it only
    when all of these hold for it; every refusal is a userauth failure and is
-   logged:
+   logged. The prelude already applied these checks, so userauth refuses only
+   what changed since (a recording key the agent dropped); a refusal by
+   the device's own config (the kind, login, recording key and owner rows)
+   first sends the userauth banner `localport: <code>` (RFC 4252 section 5.4;
+   the codes are the finish reply's, below), any other refusal no banner:
 
    | Check |
    | ----- |
@@ -821,14 +825,18 @@ stream:
    link) is, as OpenSSH `sftp-server -R`; listing, stat, readlink and realpath
    are always served, and each refusal is a file event with result
    `permission_denied`. A shell or exec on an `ssh` connection is not
-   restricted by it. A refusal fails the request, writes `localport: <code>` to
-   the channel's stderr (`login_not_allowed`, `root_login_not_allowed` for a
-   uid 0 login or, on Windows, a member of Administrators on a device without
-   `allow_root_login`, `kind_disabled`, `agent_busy`,
-   `kind_unavailable`, `launcher_unavailable`, `recording_unavailable` for a
-   Strict channel whose recording did not open, `full_disk_access_required` on
-   macOS, below) and then closes the channel, so a client reads the reason to
-   the end of stderr. The messages PAM gives the login's session setup (an
+   restricted by it. A refusal accepts the shell, exec or subsystem request,
+   then writes `localport: <code>` to the channel's stderr
+   (`login_not_allowed`, `root_login_not_allowed` for a uid 0 login or, on
+   Windows, a member of Administrators on a device without
+   `allow_root_login`, `kind_disabled`, `agent_busy`, `kind_unavailable`,
+   `launcher_unavailable`, `recording_unavailable` for a Strict channel whose
+   recording did not open, `full_disk_access_required` on macOS, below), sends
+   `exit-status` 255, EOF and closes the channel, as sshd ends a session it
+   turns away with a message: a failed request carries no reason, and
+   OpenSSH's `ssh` exits on one before it prints stderr that came with it. A
+   request that is malformed or not served (a bad payload, a second shell,
+   another subsystem) fails without a reason. The messages PAM gives the login's session setup (an
    expiry warning, the `/etc/nologin` text) are written to the channel's
    stderr, one line each ending in CRLF, before the session's output or the
    refusal line; a port forward has no stderr, so the agent logs them. Shell
@@ -843,8 +851,8 @@ stream:
 
    On macOS no session makes the agent's code or Apple's tools raise a privacy
    (TCC) dialog on the device's screen. The launcher reads its Full Disk Access
-   for every `shell`, `exec` and `sftp` request:
-   - `sftp` with it `granted` serves as on any Unix device. Otherwise the
+   for every `shell`, `exec`, `sftp` and port forwarding request:
+   - `sftp` with it `granted` works as on any Unix device. Otherwise the
      session is confined to `files_root`, else the login's home, and never
      looks inside the folders macOS gates: Desktop, Documents, Downloads and
      Library in each home under `/Users` and in the login's home, any
@@ -864,8 +872,16 @@ stream:
      start it that way refuses the request `full_disk_access_required`. When
      that start fails, the session's stderr gets `localport:
      session_start_failed` and it exits 127; no shell runs.
-   - A session started with it `granted` ends with `localport: session
-     ended: full_disk_access_revoked` when the grant is removed while it runs:
+   - Port forwarding with it `granted` works as on any Unix device.
+     Otherwise the networking helper, which gets the reading in its
+     environment (`LOCALPORT_FULL_DISK_ACCESS`), refuses a unix socket dial or
+     listen whose path lies inside one of the folders `sftp` never looks
+     into, resolved the same way against the login's home, with
+     `permission_denied`. A grant removed while forwards run does not end
+     them; the reading of the next networking helper applies.
+   - A shell or `sftp` session started with it `granted` ends with
+     `localport: session ended: full_disk_access_revoked` when the grant is
+     removed while it runs:
      the launcher and the session's own helper each re-read it every 30
      seconds. An unreadable state leaves the session running.
    - Every login, session-account sessions included, runs in its own BSM audit
@@ -890,10 +906,20 @@ stream:
    | remote | global `tcpip-forward`, `cancel-tcpip-forward`: bound on `127.0.0.1` (on `::1` when the client names `::1`) whatever address the client names; port 0 answers the bound port; each accepted connection opens a `forwarded-tcpip` channel | all |
    | remote | global `streamlocal-forward@openssh.com`, `cancel-streamlocal-forward@openssh.com`: socket created with mask 0177, an existing path refused; each accepted connection opens a `forwarded-streamlocal@openssh.com` channel | Linux, macOS |
 
-   A local forward whose dial fails is refused `connect failed` with the
-   helper's code (`connection_refused`, `unreachable`, `permission_denied`,
-   `address_in_use`, `path_exists`, `unsupported`, `invalid`, `limit`) as its
-   message.
+   A local forward channel is refused with an SSH reason and a code as its
+   message:
+
+   | Reason | Message | When |
+   | ------ | ------- | ---- |
+   | `prohibited` | `port forwarding is not permitted` | not an `ssh` session, the device does not serve forwarding, or the admission does not grant local forwards |
+   | `prohibited` | `unix socket forwarding is not served on this platform` | `direct-streamlocal@openssh.com` on Windows |
+   | `prohibited` | `prohibited` | `permit_open` refuses the destination |
+   | `resource shortage` | `forward limit reached` | the connection's or the device's forward channel limit is reached, or the connection is ending |
+   | `connect failed` | `invalid` | a malformed open, or a host or path out of bounds |
+   | `connect failed` | `connection_refused`, `unreachable`, `permission_denied`, `address_in_use`, `path_exists`, `unsupported`, `invalid`, `limit` | the networking helper's dial failed with that code |
+   | `connect failed` | `launcher_unavailable`, `login_not_allowed`, `root_login_not_allowed`, `kind_disabled`, `agent_busy`, `full_disk_access_required`, `kind_unavailable` | the networking helper did not start, with the session refusal of that name |
+   | `connect failed` | `recording_unavailable`, `recording_required` | a Strict recording could not start, or a resume requires one this connection lacks |
+   | `connect failed` | `helper_failed` | the networking helper failed or ended, or a dial failed without a code |
 
    `permit_open` in the device's `agent.yaml` entry (`--permit-open` on `up`
    and `set`, at most 64 entries) limits `direct-tcpip` destinations. Entries
@@ -911,7 +937,13 @@ stream:
    addresses fd00:ec2::254 and 100.100.100.200; with it, only its entries
    are, and those addresses only through an address or CIDR entry holding
    them, never through `*` or a host name, so a name that resolves to a
-   metadata address is refused. A refused destination answers the channel
+   metadata address is refused. An IPv6 address under the NAT64 well-known
+   prefix 64:ff9b::/96 (RFC 6052) or the local-use prefix 64:ff9b:1::/48
+   (RFC 8215) counts as one of those addresses when the IPv4 address it
+   embeds is one; a network-specific NAT64 prefix cannot be known on the
+   device and is not decoded. An IPv4-mapped CIDR entry (`::ffff:0:0/96`
+   and inside it) is refused at parse, since addresses are matched as IPv4.
+   A refused destination answers the channel
    `administratively prohibited` with the message `prohibited`, and the
    helper logs the destination. `direct-streamlocal@openssh.com` paths are
    not subject to it.
@@ -1048,7 +1080,8 @@ stream:
    notAfter (Unix seconds). After a true reply the agent sends the
    RDCleanPath response PDU (version 3390, the confirm as
    `x224_connection_pdu`, every peer certificate's DER leaf first as
-   `server_cert_chain`, the configured target as `server_addr`) and relays
+   `server_cert_chain`, an empty `server_addr`, which marks the PDU as a
+   response and keeps the target's address from the client) and relays
    the channel and the TLS plaintext through its RDP filter; nothing from
    the target reaches the client before then. A malformed request or
    confirm ends `desktop_handshake_invalid`.
@@ -1242,9 +1275,9 @@ agent refuses any other version). The edge relays them like any bytes.
 | first connect | client | hello: version, fresh X25519 key, the certificate the edge admitted; unsigned |
 | | agent | hello reply: status, the device root's fresh nonce, fresh X25519 key, a random 16-byte handle, its host key, its host-key signature |
 | | client | finish: the client's signature with its certificate key over the transcript of the hello and the hello reply, so over the nonce, sent only after it verified the reply under the pinned host key |
-| | agent | finish reply: status 0 once the agent and the device root admitted the connection, else 1, with no reason; the client starts SSH only after status 0 |
+| | agent | finish reply: status 0 once the agent and the device root admitted the connection, else 1; reason: the code of a refusal by the device's own config (`login_not_allowed`, `kind_disabled`, `kind_unavailable`, `recording_unavailable`, `no_owner`, `not_owner`), empty for any other refusal and for status 0; the client starts SSH only after status 0 |
 | resume | client | resume: version, handle, fresh X25519 key, bytes received, close (boolean), the resume certificate, the client's signature |
-| | agent | resume reply: status, fresh X25519 key, its host-key signature |
+| | agent | resume reply: status, fresh X25519 key, its host-key signature, reason (as the finish reply's, for a resume certificate the device's own config refuses) |
 | | client | proof: `HMAC-SHA256(token, transcript)`, sent only after it verified the reply under the pinned host key |
 | | agent | proof reply: status, bytes received (status 0 to a resume that is not a close, else 0), end reason (empty unless status 4), MAC: `HMAC-SHA256(token, transcript of resume and resume reply ‖ the proof reply encoded with an empty MAC)` |
 
@@ -1259,7 +1292,13 @@ agent refuses any other version). The edge relays them like any bytes.
   key signs, after one CA key refresh for the unknown key, is refused before
   the handle is claimed. A hello carries no signature; a certificate of an
   unknown CA key is refreshed for only after the finish proves its key.
-- The agent admits a hello as userauth admits a certificate (table above,
+- The agent verifies a hello's certificate signed by a held CA key at once
+  and refuses it without a reason. It applies the device's own config (kind,
+  login, recording key, owner) only after the finish proved the certificate's
+  key, so a reason goes only to the key's holder, never to a client holding a
+  copy of the certificate. A refusal reason is display only: like the status,
+  it is not signed.
+- The agent admits a connection as userauth admits a certificate (table above,
   serial the notice's), and binds the connection to the certificate's key. It
   admits a resume only for a live handle or an end record (below), with a
   resume certificate (critical options exactly those of the table above plus
@@ -1721,9 +1760,10 @@ the device's owner: the subject extension's `user_id` must equal the single
 RFC 4519 `uid` attribute (0.9.2342.19200300.100.1.1) in the current device
 certificate's Subject, which the server sets to the user whose join token
 enrolled the device and drops at a renewal after that user left the team. A
-certificate of another user is refused (`not_owner` in the log), and every
-certificate when the device certificate names no single owner (`no_owner`),
-as any certificate refusal: the client sees the userauth failure.
+certificate of another user is refused (`not_owner`), and every certificate
+when the device certificate names no single owner (`no_owner`); the client
+reads the code in the finish reply (see
+[Resumable connections](#resumable-connections)).
 
 Every launcher connection, on the socket, the pipe or through a broker
 `connect`, must send its request within 5 s; at most 256 connections wait for
@@ -1743,11 +1783,15 @@ configuration (those places) but whose launcher cannot load libpam, every
 session is refused `pam_unavailable` (logged with AG191) instead, so no
 session skips the host's PAM policy; a host without a PAM configuration
 (OpenWrt, BusyBox, Alpine without PAM) runs sessions with the no-PAM checks.
-The agent sends these refusals to the client as `kind_unavailable`. Host
-mode opens the host's own service and is not checked; its helper refuses
-the session (`host_login_unavailable`) when the host has a PAM
-configuration and no host build loads with the host's libpam, and its probe
-reports `pam_unavailable`.
+Only a path that does not exist counts as absent: when one of those places
+exists but cannot be looked up or read (permission denied, a symbolic link
+loop), every session is refused `pam_config_unreadable` (logged with
+AG195). The agent sends these refusals to the client as `kind_unavailable`.
+Host mode opens the host's own service and is not checked; its helper
+refuses the session (`host_login_unavailable`) when the host has a PAM
+configuration and no host build loads with the host's libpam, or its PAM
+configuration cannot be read, and its probe reports `pam_unavailable` or
+`pam_config_unreadable`.
 
 A monitor connection opens on the launcher socket (Unix) or pipe (Windows)
 with a launcher request of kind `monitor`, under the same peer check as every
@@ -1943,7 +1987,8 @@ Windows S4U, and `refusals`, a list of `{code, scope, detail}` naming what
 refuses sessions when the probe ran: `pam_service_missing` per missing PAM
 service (`scope` `all` when one service serves every session, else `login`
 for `localport` and `session_account` for macOS
-`localport-session-account`) and `session_account_unsafe` for an unsafe
+`localport-session-account`), `pam_unavailable` or `pam_config_unreadable`
+(`scope` `all`) in place of those, and `session_account_unsafe` for an unsafe
 session account (`scope` `session_account`), each detail the coded error
 with its remedy, which `localport status` prints with the sessions it
 refuses; `checked_at`; only to root and the agent account, length 0
@@ -2475,11 +2520,31 @@ Each directory is walked from the state directory without following links and
 must be owned by the agent's user; `desktop_pins.json` is opened with
 `O_NOFOLLOW` (`FILE_FLAG_OPEN_REPARSE_POINT` on Windows) and must be
 owner-only. The agent takes no lock in the store to serve a device.
-`localport identity remove` of a device first drops its entry from the
-invoker's local config and, as root, has the process serving the devices
-reload. It and the removal of an unrecorded enrolment then delete
-the device's state directory before its credential, so a refusal leaves both
-for a retry. A repeat enrolment of the same device deletes nothing: the new
+`localport identity remove` of a device first marks its entry in the
+invoker's local config `removing: true` and, as root, has the process serving
+the devices reload. A run serves no marked entry, the session helper refuses
+its sessions as an unknown device, and `up <device>`, `down` and `set`
+refuse it with `AG196`. An `up <join-token>` that enrols the same device
+again replaces the marked entry with a fresh, unmarked one and wins: the
+removal stops with `AG197` and deletes nothing more. The run that serves the config (it holds `run.lock`) owns the device's
+state directory and removes the device in two phases: its status row reads
+`removing` while the device's sessions end with `config_changed` and new
+sessions to it are refused, the connections left after that wait are
+closed, and once every session ended the run deletes the state directory
+and then the row. Sessions that outlast the close leave both until the run
+exits; a run's start deletes the state directory of every device it does
+not serve. The root command waits for the row to go; a row still listed at
+the wait's end refuses `AG196` with the state and credential kept (or
+`AG197` when the device was enrolled again). With no run serving the
+config, the command takes `run.lock` itself and deletes the state
+directory; an unprivileged command always does, as it refuses while a run
+holds the lock. Last, under the config lock, the command deletes the
+credential and drops the entry in one step, only while the entry still
+carries the mark; an enrolment that cleared it keeps its credential
+(`AG197`). A command that stops before then leaves the mark, and running
+`identity remove` again resumes from it. The removal
+of an unrecorded enrolment deletes the state directory before the
+credential too, so a refusal leaves both for a retry. A repeat enrolment of the same device deletes nothing: the new
 credential carries a new `enrolment`, and the process that serves the device,
 holding its sessions lock, resets a directory whose `enrolment` file names
 another enrolment, or none, before it serves sessions (every entry but the two

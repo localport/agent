@@ -30,6 +30,14 @@ const reloadSessionWait = 5 * time.Second
 // tests replace it.
 var endSessionsForReload = (*session.Server).ShutdownConfigChanged
 
+// forceCloseSessions closes the connections a reload's wait left running
+// (session.Server.ForceClose); tests replace it.
+var forceCloseSessions = (*session.Server).ForceClose
+
+// forceCloseWait bounds the wait for a device's sessions after
+// forceCloseSessions; tests replace it.
+var forceCloseWait = session.ForcedEndBound
+
 // buildDeviceSpec is deviceSpec; tests replace it.
 var buildDeviceSpec = deviceSpec
 
@@ -199,10 +207,16 @@ func (r *deviceRunner) build(d config.LocalDevice, waits int) (spec config.Devic
 	return spec, true
 }
 
-// reload applies devices, a re-read local config: a device whose entry
-// changed or is gone ends its sessions with close {config_changed}, stops its
-// tunnel and loops; a changed or added device then starts. Unchanged devices
-// and their sessions are left alone.
+// reload applies devices, the re-read local config. A device whose entry
+// changed or is gone ends its sessions with config_changed and stops its
+// tunnel; changed and added devices then start, unchanged ones keep running.
+//
+// The run owns a gone device's state: its status row reads removing while its
+// sessions drain, then the run deletes its state directory and only then the
+// row, which identity remove waits for before deleting the credential. When
+// sessions outlive the force close, the row stays removing and the next start
+// deletes the directory. Reloads run one at a time on the owner goroutine, so
+// a device added again under the same identity starts after the row is gone.
 func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []config.LocalDevice) {
 	// Full Disk Access or the launcher may have changed since the last probe.
 	r.probed = r.noMux
@@ -212,11 +226,10 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 	}
 	var stop []*tunnel.Tunnel
 	var ended []*servedDevice
-	// gone are the removed devices' board rows. Each row stays until its
-	// device ended (a.Apply ran s.end), since `identity remove` against the
-	// service deletes the device's files once its row is gone
-	// (awaitDeviceDropped).
-	var gone []string
+	var gone []identity.Ref
+	// undrained holds the devices whose sessions outlived the force close.
+	var undrainedMu sync.Mutex
+	undrained := map[identity.Ref]bool{}
 	// Sessions drain concurrently under one bound, so a reload waits
 	// reloadSessionWait at most, not per device.
 	waitCtx, cancelWait := context.WithTimeout(ctx, reloadSessionWait)
@@ -226,10 +239,16 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 		if d, ok := next[ref]; ok && d.Equal(s.local) && !s.parked && !s.removed && !s.launcherWait {
 			continue
 		}
+		if _, ok := next[ref]; !ok {
+			gone = append(gone, ref)
+			r.publish(ref, status.StateRemoving, "")
+		}
 		if s.sessions != nil {
 			draining.Go(func() {
-				if err := endSessionsForReload(s.sessions, waitCtx); err != nil {
-					r.logEvent(fmt.Sprintf("reload: the sessions of %s did not end in time: %v", ref, err))
+				if !r.drainSessions(ctx, ref, s.sessions, waitCtx) {
+					undrainedMu.Lock()
+					undrained[ref] = true
+					undrainedMu.Unlock()
 				}
 			})
 		}
@@ -238,9 +257,6 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 		}
 		ended = append(ended, s)
 		delete(r.served, ref)
-		if _, ok := next[ref]; !ok {
-			gone = append(gone, ref.Identity)
-		}
 	}
 	draining.Wait()
 	cancelWait()
@@ -274,13 +290,43 @@ func (r *deviceRunner) reload(ctx context.Context, a *agent.Agent, devices []con
 		r.logEvent(fmt.Sprintf("reload: %v", err))
 		return
 	}
-	if r.board != nil {
-		for _, id := range gone {
-			r.board.Remove(id)
+	for _, ref := range gone {
+		if undrained[ref] {
+			continue
+		}
+		if err := r.home.state.Remove(ref); err != nil {
+			r.logEvent(fmt.Sprintf("reload: %s is not served; its state was not deleted, so it stays removing until the next start: %v", ref, err))
+			continue
+		}
+		if r.board != nil {
+			r.board.Remove(ref.Identity)
 		}
 	}
 	// started leaves out added devices that are paused or failed to build.
 	r.logEvent(fmt.Sprintf("reload: stopped %d device(s), started %d", len(ended), len(started)))
+}
+
+// drainSessions ends srv's sessions with config_changed within waitCtx, then
+// force-closes the rest and waits forceCloseWait more. It reports whether all
+// ended. When the run's ctx ends first it forces nothing and reports false,
+// leaving the sessions to the run's shutdown.
+func (r *deviceRunner) drainSessions(ctx context.Context, ref identity.Ref, srv *session.Server, waitCtx context.Context) bool {
+	if endSessionsForReload(srv, waitCtx) == nil {
+		return true
+	}
+	if ctx.Err() != nil {
+		// The next start's sweep deletes the state.
+		return false
+	}
+	r.logEvent(fmt.Sprintf("reload: the sessions of %s did not end within %v; closing their connections", ref, reloadSessionWait))
+	forceCloseSessions(srv)
+	forceCtx, cancel := context.WithTimeout(ctx, forceCloseWait)
+	defer cancel()
+	if err := endSessionsForReload(srv, forceCtx); err != nil {
+		r.logEvent(fmt.Sprintf("reload: defect: the sessions of %s did not end %v after their connections were closed: %v", ref, forceCloseWait, err))
+		return false
+	}
+	return true
 }
 
 // storeConfigured sets the device list the uploader accepts recordings for.
@@ -320,7 +366,7 @@ func (r *deviceRunner) publishTunnel(identifier string, st tunnel.Status) {
 	default:
 		row.State = status.StateConnecting
 	}
-	r.board.Set(row)
+	r.board.SetLive(row)
 }
 
 // queueEnd hands ev to the owner goroutine. It never blocks: it runs on
@@ -577,10 +623,10 @@ func (c *controlReloads) String() string { return "control reload request" }
 
 func (c *controlReloads) Signal() {}
 
-// request is the control endpoint's reload callback: it queues a reload and
-// waits, up to launcher.ControlReloadWait, until a reload covering it
-// finished.
-func (c *controlReloads) request() launcher.ReloadAnswer {
+// request queues a reload and waits up to launcher.ControlReloadWait for one
+// covering it to finish. It answers ReloadNotApplied when ctx ends, so an
+// upgrade or shutdown never waits for the reload.
+func (c *controlReloads) request(ctx context.Context) launcher.ReloadAnswer {
 	if !c.subscribed.Load() {
 		return launcher.ReloadStarting
 	}
@@ -604,6 +650,8 @@ func (c *controlReloads) request() launcher.ReloadAnswer {
 		select {
 		case <-changed:
 		case <-timeout.C:
+			return launcher.ReloadNotApplied
+		case <-ctx.Done():
 			return launcher.ReloadNotApplied
 		}
 	}

@@ -458,14 +458,13 @@ func knownHostKey(path, alias string) (ssh.PublicKey, error) {
 	return nil, errNoSessionCert.With(nil, "known_hosts holds no entry for "+alias)
 }
 
-// proxy carries one SSH connection between in and out and the device over a
-// resumable connection (docs/PROTOCOL.md "Resumable connections"). It dials the
-// edge URL of the last mint with that certificate, runs the prelude against the
-// host key known_hosts holds now (kept in memory, so a later mint cannot change
-// the pin), then relays. When the stream drops for a resumable reason it mints
-// a resume certificate (never written to the certificate file, which OpenSSH
-// and later runs keep using) and resumes on a new stream within
-// sshResumeWindow. The end of in is a deliberate close.
+// proxy carries one SSH connection between in/out and the device over a
+// resumable connection (docs/PROTOCOL.md "Resumable connections"). It dials
+// the last mint's edge URL with its certificate and runs the prelude against
+// the host key known_hosts holds now, kept in memory so a later mint cannot
+// change the pin. When the stream drops for a resumable reason it resumes on
+// a new stream within sshResumeWindow, with a resume certificate it keeps in
+// memory. The end of in is a deliberate close.
 func (t sshTarget) proxy(ctx context.Context, login string, in io.Reader, out io.Writer, opts *websocket.DialOptions, mint sessionMinter) error {
 	if err := checkSSHLogin(login, runtime.GOOS); err != nil {
 		return err
@@ -578,7 +577,20 @@ func finalResumeRefusal(err error) error {
 	case refused.Code == session.CloseResumeEnded:
 		return endedByAgent(refused.Reason)
 	}
+	if denied := deviceRefusal(err); denied != nil {
+		return denied
+	}
 	return errcode.New(errcode.SessionEnded).With(nil, refused.Code)
+}
+
+// deviceRefusal is the AG error for a connect or resume the device's own
+// config refused with a code (session.ResumeError's Reason), otherwise nil.
+func deviceRefusal(err error) error {
+	var refused *session.ResumeError
+	if !errors.As(err, &refused) || refused.Code != session.CloseResumeRefused || refused.Reason == "" {
+		return nil
+	}
+	return errcode.New(errcode.SessionRefused).With(nil, refused.Reason)
 }
 
 // endedByAgent is the AG error for a resume the agent answered with the end
@@ -611,6 +623,9 @@ func openSession(ctx context.Context, edgeURL string, cert *ssh.Certificate, sig
 		_ = stream.Close()
 		if reason, ok := stream.closeReason(); ok {
 			return nil, nil, reason, endedByEdge(reason)
+		}
+		if denied := deviceRefusal(err); denied != nil {
+			return nil, nil, "", denied
 		}
 		return nil, nil, "", errcode.New(errcode.SessionConnectFailed).With(err, "session prelude")
 	}

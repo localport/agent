@@ -137,7 +137,7 @@ Commands:
   down      Pause an enrolled device until up
   run       Run every device enrolled on this machine
   set       Change what an enrolled device allows
-  service   Install or remove the device service (service install|uninstall)
+  service   Install, upgrade or remove the device service (service install|upgrade|uninstall)
   status    Show the device service and the state of its devices
   access    Reach a fleet device's ports through your client certificate
   ssh       Open an SSH session on a fleet device with the system ssh
