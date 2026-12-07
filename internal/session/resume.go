@@ -27,8 +27,7 @@ const (
 	// everything it had and the conn is over, so the peer ends instead of
 	// waiting for a resume. No real ack reaches it.
 	closeTag uint64 = math.MaxUint64
-	// closeLinger bounds the wait for the peer to close its end after a
-	// closeTag.
+	// closeLinger bounds the wait for the peer's close after a closeTag.
 	closeLinger = 2 * time.Second
 )
 
@@ -124,8 +123,8 @@ func (c *ResumableConn) Attached() bool {
 	return c.att != nil
 }
 
-// Attach is Install then the stream's run: it runs the conn over stream
-// until the stream ends and reports how, closing stream before it returns.
+// Attach runs the conn over stream (Install, then run) until the stream ends,
+// closes it and reports how it ended.
 func (c *ResumableConn) Attach(stream net.Conn, peerReceived uint64) AttachEnd {
 	run, end := c.Install(stream, peerReceived)
 	if run == nil {
@@ -134,15 +133,13 @@ func (c *ResumableConn) Attach(stream net.Conn, peerReceived uint64) AttachEnd {
 	return run()
 }
 
-// Install makes stream the conn's stream in one critical section: a stream
-// still attached is detached first, and Install waits under the conn lock until
-// its run is done, so the newest stream always takes over and no two run at
-// once. peerReceived is the position the peer reported in the prelude, and the
-// peer was told Received(). A position outside the send buffer ends the conn
-// with ErrResumeLost and sends closeTag; an ended conn, or one whose peer
-// closed it, refuses the stream; both close stream and return a nil run and
-// Ended. The caller must call a non-nil run, once: it serves the stream until
-// it ends (see Attach).
+// Install makes stream the conn's stream. A stream still attached is closed
+// first and Install waits for its run to finish, so the newest stream takes
+// over and no two run at once. peerReceived is the position the peer reported
+// in the prelude; the peer was told Received(). A position outside the send
+// buffer ends the conn with ErrResumeLost and sends closeTag; an ended or
+// remotely closed conn refuses the stream. Both close stream and return a nil
+// run and Ended. Otherwise the caller calls run once to serve the stream.
 func (c *ResumableConn) Install(stream net.Conn, peerReceived uint64) (run func() AttachEnd, end AttachEnd) {
 	c.mu.Lock()
 	for c.att != nil && c.ended == nil {

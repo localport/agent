@@ -81,8 +81,8 @@ func TestSpoolLayoutAndModes(t *testing.T) {
 		t.Fatalf("second CreateEntry = %v, want ErrEntryExists", err)
 	}
 	m = sealedMeta(sealedMeta(m, 1), 2)
-	for i := uint32(0); i < 2; i++ {
-		if err := s.WriteSegment(spoolID1, Segment{Index: i, Object: []byte(fmt.Sprintf("object-%d", i))}); err != nil {
+	for i := range uint32(2) {
+		if err := s.WriteSegment(spoolID1, Segment{Index: i, Object: fmt.Appendf(nil, "object-%d", i)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -476,7 +476,7 @@ func TestSpoolRemoveAndCount(t *testing.T) {
 		}
 	}
 	afterCreate := s.Used()
-	for i := uint32(0); i < 3; i++ {
+	for i := range uint32(3) {
 		if err := s.WriteSegment(spoolID1, Segment{Index: i, Object: make([]byte, 100)}); err != nil {
 			t.Fatal(err)
 		}
@@ -565,15 +565,13 @@ func TestSpoolConcurrentEntries(t *testing.T) {
 	ids := []string{spoolID1, spoolID2}
 	var wg sync.WaitGroup
 	for _, id := range ids {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			m := testMeta(id)
 			if err := s.CreateEntry(m); err != nil {
 				t.Error(err)
 				return
 			}
-			for i := uint32(0); i < 20; i++ {
+			for i := range uint32(20) {
 				m = sealedMeta(m, byte(i))
 				if err := s.WriteSegment(id, Segment{Index: i, Object: make([]byte, 64)}); err != nil {
 					t.Error(err)
@@ -587,7 +585,7 @@ func TestSpoolConcurrentEntries(t *testing.T) {
 					}
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	used := s.Used()

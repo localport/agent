@@ -21,9 +21,8 @@ const (
 	recordingDrainBound = 60 * time.Second
 )
 
-// Status is a tunnel's state for the status endpoint: Code is the refusal a
-// waiting tunnel retries after, NextRetry when it retries, Since when State
-// was entered.
+// Status is a tunnel's state for the status endpoint. Since is when State was
+// entered; a waiting tunnel's Code is its refusal, NextRetry its retry time.
 type Status struct {
 	State     State
 	Code      string
@@ -40,19 +39,17 @@ type kick struct {
 }
 
 // refusalWait is the wait before the n-th consecutive retry of a hinted
-// refusal. The hint is a minimum, as HTTP Retry-After is: the wait is the
-// hint plus a uniform random part in [0, backoff), so devices kicked together
-// do not retry together. Both are capped at maxRefusalWait; the backoff
-// doubles from refusalBackoffBase.
+// refusal: the hint, a minimum as with HTTP Retry-After, plus a uniform
+// jitter in [0, backoff) so devices kicked together spread out. Both parts
+// cap at maxRefusalWait; backoff doubles from refusalBackoffBase.
 func refusalWait(hint time.Duration, n int) time.Duration {
 	backoff := min(maxRefusalWait, refusalBackoffBase<<min(max(n-1, 0), 4))
 	return min(hint, maxRefusalWait) + rand.N(backoff)
 }
 
-// waitRefused records the refusal with code in the tunnel's status and waits
-// before the next registration. A network change does not end the wait: only
-// the control plane lifts the refusal. It returns false when the tunnel stops
-// first.
+// waitRefused records the refusal in the tunnel's status and waits before
+// the next registration. Only the control plane lifts a refusal, so a network
+// change does not end the wait. It returns false if the tunnel stops.
 func (t *Tunnel) waitRefused(ctx context.Context, code string, hint time.Duration, n int) bool {
 	d := refusalWait(hint, n)
 	t.setWaiting(code, t.now().Add(d))

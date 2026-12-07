@@ -21,9 +21,8 @@ import (
 )
 
 const (
-	// SpoolCap bounds the bytes every spool entry counts together: its segment
-	// files and its meta budget (see spoolEntry). Entry creation, a segment
-	// write or a hash reservation that would pass it is refused.
+	// SpoolCap bounds the bytes all entries count together: segment files plus
+	// each entry's meta budget (spoolEntry).
 	SpoolCap = 32 << 20
 	// MinFreeSpace is the free space below which segment writes are refused.
 	MinFreeSpace = 64 << 20
@@ -43,14 +42,11 @@ const (
 )
 
 var (
-	// ErrSpoolFull refuses an entry, a segment write or a hash reservation
-	// that would pass SpoolCap; a recording whose segment is refused completes
-	// with ReasonSpoolFull.
+	// ErrSpoolFull refuses an entry, segment write or hash reservation past
+	// SpoolCap. A recording whose segment it refuses completes with ReasonSpoolFull.
 	ErrSpoolFull = errcode.New(errcode.SpoolFull)
-	// ErrDiskLow refuses a segment write while the spool's filesystem has
-	// less than MinFreeSpace available, and wraps a segment write that found
-	// the filesystem or quota full; the recording completes with
-	// ReasonDiskLow.
+	// ErrDiskLow refuses a segment write below MinFreeSpace, and wraps one that
+	// found the disk or quota full. The recording completes with ReasonDiskLow.
 	ErrDiskLow = errcode.New(errcode.DiskLow)
 	// ErrNoEntry is returned for an id the spool holds no entry for.
 	ErrNoEntry = errors.New("recording: no spool entry")
@@ -84,8 +80,7 @@ type Meta struct {
 	// connection. Every open sends it: the open that finds no recording
 	// creates the recording from it.
 	Certificate []byte `json:"certificate,omitempty"`
-	// Sealed is the count of segments sealed.
-	Sealed uint32 `json:"sealed"`
+	Sealed      uint32 `json:"sealed"`
 	// Acked is the highest count of segments the server acknowledged, and
 	// AckedChain the chain value over those segments (empty while Acked is 0).
 	Acked      uint32 `json:"acked"`
@@ -190,11 +185,9 @@ type Spool struct {
 	entries map[string]*spoolEntry
 }
 
-// spoolEntry is one entry's accounting. metaBudget is what the entry's
-// meta.json counts: what metaBudget returns for its last written meta, plus
-// hashAllowance for each hash reserved since. Every meta write the uploader
-// makes after it reserved the hashes it adds therefore fits in the budget and
-// never needs room under SpoolCap.
+// spoolEntry is one entry's accounting. metaBudget is metaBudget of the last
+// written meta plus hashAllowance per hash reserved since, so a meta write
+// whose added hashes were reserved never needs room under SpoolCap.
 type spoolEntry struct {
 	mu         sync.Mutex
 	gone       bool
@@ -370,10 +363,9 @@ func (s *Spool) Used() int64 {
 	return s.used
 }
 
-// CreateEntry creates the entry for m.ID and writes its meta.json (fsync
-// before return). The entry's meta budget is reserved against SpoolCap, so
-// a full spool refuses it with ErrSpoolFull; the free-space guard applies to
-// segment writes only.
+// CreateEntry creates the entry for m.ID and writes its meta.json, synced
+// before return. A full spool refuses it with ErrSpoolFull; MinFreeSpace
+// applies to segment writes only.
 func (s *Spool) CreateEntry(m Meta) error {
 	data, err := marshalMeta(m)
 	if err != nil {

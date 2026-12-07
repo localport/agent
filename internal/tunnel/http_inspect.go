@@ -8,13 +8,11 @@ import (
 	"time"
 )
 
-// HTTP request inspection for the live TUI view, display only.
-//
-// For an http tunnel the forwarded bytes are a plaintext HTTP/1.x exchange, so
-// method, path and status are read off a copy inline as they forward. Bodies are
-// skipped by their framing (Content-Length or chunked), never stored. No
-// goroutine, no buffer past one message's headers. A scanner fault is recovered;
-// forwarding never waits on it. tcp and tls are opaque and not inspected.
+// HTTP request inspection for the live TUI view, display only. On an http
+// tunnel the forwarded bytes are plaintext HTTP/1.x, so method, path and
+// status are read off a copy as they pass. Bodies are skipped by their
+// framing, never stored; no goroutine and no buffer beyond one message's
+// headers. tcp and tls tunnels are opaque and not inspected.
 
 // The scanner stops on a connection that exceeds these limits.
 const (
@@ -56,9 +54,8 @@ func newHTTPInspector(emit func(RequestInfo)) *httpInspector {
 	return &httpInspector{emit: emit}
 }
 
-// wrapRequest and wrapResponse wrap the read side of each direction. The bytes
-// are forwarded unchanged; a copy is fed to the scanner under recover so a
-// scanner fault cannot break forwarding.
+// wrapRequest and wrapResponse forward the read side of each direction
+// unchanged and feed a copy to the scanner.
 func (in *httpInspector) wrapRequest(src io.Reader) io.Reader {
 	return &scanReader{src: src, feed: in.feedRequest}
 }
@@ -109,8 +106,7 @@ func (in *httpInspector) feedResponse(b []byte) {
 		if !ok {
 			return bodyPlan{mode: bodyDead}
 		}
-		// 1xx other than 101 is interim and has no body. Wait for the final
-		// response.
+		// An interim 1xx other than 101 has no body; the final response follows.
 		if status >= 100 && status < 200 && status != 101 {
 			return bodyPlan{mode: bodyNone}
 		}
@@ -204,10 +200,7 @@ func (d *dirScanner) feed(data []byte, onHeaders func(hdr []byte) bodyPlan) {
 				d.chunk = chunkSkipper{}
 			}
 		case bodyLen:
-			take := int64(len(data))
-			if d.remain < take {
-				take = d.remain
-			}
+			take := min(int64(len(data)), d.remain)
 			d.remain -= take
 			data = data[take:]
 			if d.remain == 0 {
@@ -255,10 +248,10 @@ func requestBodyPlan(hdr []byte) bodyPlan {
 	}
 }
 
-// responseBodyPlan decides how to skip a response body. Body presence follows
-// RFC 7230: 204, 304 and any response to HEAD carry none; 101 upgrades leave
-// HTTP entirely; a final response without Content-Length or chunked runs to the
-// connection close, which is the last message on it.
+// responseBodyPlan decides how to skip a response body (RFC 9112 section 6.3):
+// 204, 304 and any response to HEAD carry none; a 101 upgrade leaves HTTP; a
+// final response without Content-Length or chunked runs to the connection
+// close, so it is the last message on it.
 func responseBodyPlan(hdr []byte, status int, haveReq bool, method string) bodyPlan {
 	if status == 101 {
 		return bodyPlan{mode: bodyDead}
@@ -331,11 +324,7 @@ func parseStatusLine(hdr []byte) (status int, ok bool) {
 	if sp1 <= 0 {
 		return 0, false
 	}
-	rest := line[sp1+1:]
-	code := rest
-	if sp2 := bytes.IndexByte(rest, ' '); sp2 >= 0 {
-		code = rest[:sp2]
-	}
+	code, _, _ := bytes.Cut(line[sp1+1:], []byte(" "))
 	n, err := strconv.Atoi(string(code))
 	if err != nil || n < 100 || n > 599 {
 		return 0, false
@@ -344,15 +333,12 @@ func parseStatusLine(hdr []byte) (status int, ok bool) {
 }
 
 func firstLine(hdr []byte) []byte {
-	if i := bytes.Index(hdr, []byte("\r\n")); i >= 0 {
-		return hdr[:i]
-	}
-	return hdr
+	line, _, _ := bytes.Cut(hdr, []byte("\r\n"))
+	return line
 }
 
-// scanFraming reads the body-framing headers. Transfer-Encoding: chunked wins
-// over Content-Length (RFC 9112 section 6.3), so it is reported and the caller
-// prefers it.
+// scanFraming reads the body-framing headers; callers prefer chunked over
+// Content-Length, as RFC 9112 section 6.3 requires.
 func scanFraming(hdr []byte) (contentLen int64, hasCL, chunked bool) {
 	if i := bytes.Index(hdr, []byte("\r\n")); i >= 0 { // past the start line
 		hdr = hdr[i+2:]

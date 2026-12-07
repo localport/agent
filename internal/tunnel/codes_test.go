@@ -15,9 +15,8 @@ import (
 	"github.com/localport/agent/internal/transport"
 )
 
-// registerAnswers runs one connect attempt whose edges each read the
-// Register and send the answer the hop's function returns, and returns the
-// attempt's error.
+// registerAnswers runs one connect attempt in which each hop's edge reads the
+// Register and answers with that hop's function; it returns connect's error.
 func registerAnswers(t *testing.T, hops ...func(*fakeEdge)) error {
 	t.Helper()
 	tn, d := deviceTunnel(t, &fakeCredential{})
@@ -68,8 +67,7 @@ func TestRegisterFailuresAreCoded(t *testing.T) {
 	}
 }
 
-// The redirect target is edge text: it reaches --verbose and logs, not the
-// user text.
+// The redirect target is edge text: it reaches --verbose and logs, not user text.
 func TestUntrustedRedirectHidesTheAddress(t *testing.T) {
 	err := registerAnswers(t, redirectTo(t, "evil.example.com:443"))
 	text, hidden := errcode.Render(err)
@@ -84,8 +82,7 @@ func TestRegisterEdgeErrorIsARetryableRemoteRefusal(t *testing.T) {
 	err := registerAnswers(t, func(e *fakeEdge) {
 		e.send(t, proto.MsgError, &proto.ErrorPayload{Code: "RS001", Message: "no port available"})
 	})
-	var regErr *RegistrationError
-	if !errors.As(err, &regErr) || !regErr.Retryable {
+	if regErr, ok := errors.AsType[*RegistrationError](err); !ok || !regErr.Retryable {
 		t.Fatalf("connect = %v, want a retryable RegistrationError", err)
 	}
 	if text, _ := errcode.Render(err); text != "no port available [RS001]" {
@@ -93,7 +90,6 @@ func TestRegisterEdgeErrorIsARetryableRemoteRefusal(t *testing.T) {
 	}
 }
 
-// funcDialer dials with dial.
 type funcDialer struct {
 	dial func() (net.Conn, error)
 }

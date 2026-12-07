@@ -10,8 +10,7 @@ import (
 )
 
 // availableBytes returns the bytes this process can still use on the volume
-// holding path: GetDiskFreeSpaceEx's free bytes available to the caller,
-// which honors the caller's disk quota.
+// holding path, within its disk quota.
 func availableBytes(path string) (uint64, error) {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {

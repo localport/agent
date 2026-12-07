@@ -39,6 +39,8 @@ type SessionHandler interface {
 	// No stream of the stopping mux reaches Serve once Shutdown is called, but
 	// a Serve started just before may still be running.
 	Shutdown(ctx context.Context) error
+	// LiveSessions returns the sessions served now; a certificate rollover
+	// that is not forced waits while it is above zero.
 	LiveSessions() int
 	// RecordingClientUp is called each time the mux publishes a new conn's
 	// recording client. It must not block.
@@ -362,9 +364,8 @@ func (t *Tunnel) drainReadingControl(ctx context.Context, readerDone bool) *prot
 	}
 }
 
-// shutdownHandler runs Shutdown and waits for it at most shutdownTimeout. A
-// Shutdown still running past the bound is waited for by run once the conn
-// has closed.
+// shutdownHandler runs Shutdown and waits for it at most shutdownTimeout; run
+// waits for one still running once the conn has closed.
 func (m *sessionMux) shutdownHandler() {
 	ctx, cancel := context.WithTimeout(context.Background(), m.shutdownTimeout)
 	defer cancel()
@@ -507,12 +508,10 @@ func (m *sessionMux) serve(conn net.Conn) (bool, error) {
 		case <-connCtx.Done():
 			return true, connCtx.Err()
 		}
-		opens.Add(1)
-		go func() {
-			defer opens.Done()
+		opens.Go(func() {
 			defer func() { <-slots }()
 			m.openSession(connCtx, cc, conn, id, serial, clientAddr)
-		}()
+		})
 	}
 }
 
@@ -593,15 +592,13 @@ func (m *sessionMux) handOver(stream net.Conn, id [sessionIDLen]byte, serial uin
 	if m.stopping {
 		return false
 	}
-	m.served.Add(1)
-	go func() {
-		defer m.served.Done()
+	m.served.Go(func() {
 		defer stream.Close()
 		// A stream refused unread has nothing to deliver; it closes at once.
 		if !m.handler.Serve(stream, id, serial, clientAddr) {
 			flushSessionStream(stream)
 		}
-	}()
+	})
 	return true
 }
 

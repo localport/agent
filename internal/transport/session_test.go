@@ -13,8 +13,7 @@ import (
 	"time"
 )
 
-// tlsEchoServer serves TLS with the given ALPN and reports each connection's
-// resumption state.
+// tlsEchoServer serves TLS with alpn and reports whether each connection resumed.
 func tlsEchoServer(t *testing.T, alpn string) (addr string, resumed chan bool, roots *x509.CertPool) {
 	t.Helper()
 
@@ -74,9 +73,8 @@ func tlsEchoServer(t *testing.T, alpn string) (addr string, resumed chan bool, r
 	return ln.Addr().String(), states, pool
 }
 
-// A second connection to the same edge must resume the first one's session.
-// This is what turns a reconnect, a redirect and the mux dial into a one
-// round-trip handshake with no signature to compute on either side.
+// A reconnect, a redirect or a mux dial to the same edge resumes the first
+// session: one round trip and no signatures.
 func TestTLSSessionIsResumedOnReconnect(t *testing.T) {
 	addr, serverResumed, roots := tlsEchoServer(t, ALPNRaw)
 	host, port, err := net.SplitHostPort(addr)
@@ -106,8 +104,7 @@ func TestTLSSessionIsResumedOnReconnect(t *testing.T) {
 	if got := <-serverResumed; got {
 		t.Fatal("server reported the first connection as resumed")
 	}
-	// The ticket arrives after the handshake completes, so give the client a
-	// moment to file it before dialing again.
+	// The session ticket follows the handshake; reading makes crypto/tls cache it.
 	first.Read(make([]byte, 1))
 	first.Close()
 

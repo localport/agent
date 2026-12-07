@@ -31,7 +31,6 @@ const (
 	// minimum (RFC 9113 §6.5.2).
 	muxMaxReadFrameSize = 16 << 10
 
-	// Timeout for the bind exchange.
 	muxBindTimeout = 10 * time.Second
 
 	// muxIdleTimeout closes a connection the edge stopped using. It exceeds
@@ -39,9 +38,8 @@ const (
 	muxIdleTimeout = 5 * time.Minute
 )
 
-// startMux starts the multiplexed data connection for the current session in
-// the background and returns a function that stops it. The tunnel serves over
-// dial-back meanwhile.
+// startMux starts the current session's multiplexed data connection in the
+// background, dial-back serving until it binds, and returns its stop function.
 func (t *Tunnel) startMux(ctx context.Context) func() {
 	if t.opts.DisableMux {
 		return func() {}
@@ -73,7 +71,7 @@ func (t *Tunnel) startMux(ctx context.Context) func() {
 func (t *Tunnel) runMux(ctx context.Context, addr, session string, dialer transport.Dialer) {
 	conn, err := t.dialAndBindMux(ctx, addr, session, dialer, "")
 	if err != nil {
-		// Debug level. The tunnel still serves over dial-back.
+		// Debug only: the tunnel still serves over dial-back.
 		slog.Default().Debug("multiplexed transport unavailable, using dial-back",
 			slog.String("tunnel", t.opts.Label),
 			slog.Any("error", err))
@@ -109,10 +107,8 @@ func (t *Tunnel) runMux(ctx context.Context, addr, session string, dialer transp
 	}
 }
 
-// serveConnUntilClosed serves the connection and guarantees it is closed on the
-// way out, including when the session is torn down while it sits idle. Closing
-// is what ends serveMux, so teardown runs through the connection rather
-// than through the server.
+// serveConnUntilClosed serves conn and closes it on return, or when ctx ends
+// while it sits idle. Closing conn is what ends serveMux.
 func (t *Tunnel) serveConnUntilClosed(ctx context.Context, conn net.Conn) {
 	stopped := make(chan struct{})
 	go func() {
@@ -128,9 +124,8 @@ func (t *Tunnel) serveConnUntilClosed(ctx context.Context, conn net.Conn) {
 	conn.Close()
 }
 
-// muxRetryBackoff spaces re-establishment attempts. It stays short because the
-// tunnel serves over dial-back meanwhile, so the only cost of waiting is the
-// optimisation being off a little longer.
+// muxRetryBackoff spaces re-establishment attempts. It stays short: dial-back
+// serves meanwhile, so waiting only delays the faster path.
 func muxRetryBackoff(attempt int) time.Duration {
 	const (
 		base = 500 * time.Millisecond
@@ -160,19 +155,16 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// dialAndBindMux opens and binds the multiplexed data connection for a
+// dialAndBindMux opens and binds the multiplexed data connection of a
 // registered session through the dialer that registered it. A tunnel
-// authenticates with its token, a device with the client certificate that
-// dialer presents; both send the RegisterAck session id. purpose is empty for
-// the port mux and proto.MuxBindPurposeSession for the session mux. Errors are
-// not fatal to the tunnel.
+// authenticates with its token, a device with that dialer's client
+// certificate; both send the RegisterAck session id. purpose is empty for the
+// port mux and proto.MuxBindPurposeSession for the session mux.
 func (t *Tunnel) dialAndBindMux(ctx context.Context, edgeAddr, sessionID string, dialer transport.Dialer, purpose string) (net.Conn, error) {
 	if sessionID == "" {
 		return nil, errors.New("mux bind: edge did not issue a session id")
 	}
 
-	// The control connection's transport, raw TLS or WebSocket. The MuxBind
-	// frame identifies the connection to the edge.
 	if dialer == nil {
 		return nil, errors.New("mux dial: control connection has not selected a transport")
 	}
@@ -278,9 +270,8 @@ func (t *Tunnel) serveMux(conn net.Conn) {
 			}
 		},
 	}
-	// Serve returns once the listener is exhausted. The connection is served
-	// on its own goroutine until it closes. Any other error means it was
-	// never accepted.
+	// Serve returns errMuxListenerDone once its one connection is accepted,
+	// which it serves until it closes; any other error means it never was.
 	if err := server.Serve(&muxListener{conn: plainConn{conn}}); !errors.Is(err, errMuxListenerDone) {
 		_ = conn.Close()
 		return
@@ -313,9 +304,8 @@ func (l *muxListener) Accept() (net.Conn, error) {
 func (l *muxListener) Close() error   { return nil }
 func (l *muxListener) Addr() net.Addr { return l.conn.LocalAddr() }
 
-// newStreamID labels a stream in the live connection view. The dial-back path
-// takes its id from the edge's NewConnection frame; a stream has no such frame,
-// so the agent mints one. It is display-only and never leaves the process.
+// newStreamID labels a stream in the live connection view, as NewConnection
+// labels a dial-back connection. The label never leaves the process.
 func newStreamID() string {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {

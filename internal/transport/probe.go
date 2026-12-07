@@ -10,13 +10,9 @@ import (
 	"time"
 )
 
-// Probe walks dialers in priority order. The first one whose TLS
-// handshake plus ALPN negotiation succeeds within the per-attempt budget
-// wins; the caller caches that dialer and reuses it for data dial-backs
-// in the same session.
-//
-// Probing is single-attempt. Callers that need retries should drive
-// them from a reconnect loop.
+// Probe tries each dialer once, in order, with budget per attempt, and
+// returns the first connection whose TLS handshake and ALPN succeed, with its
+// dialer. Retries belong to the caller.
 func Probe(
 	ctx context.Context,
 	edgeAddr string,
@@ -66,8 +62,7 @@ func Probe(
 	return nil, nil, ErrNoTransport.With(errors.Join(failures...), "tried "+strings.Join(tried, ", "))
 }
 
-// DefaultDialers returns the priority-ordered set of dialers: raw first
-// (lowest overhead), then ws (firewall-tolerant fallback).
+// DefaultDialers returns raw, then ws for networks where raw fails.
 func DefaultDialers(opts Options) []Dialer {
 	timeout := opts.DialTimeout
 	if timeout == 0 {

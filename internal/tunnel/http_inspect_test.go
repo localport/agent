@@ -151,11 +151,10 @@ func TestScanReaderForwardStaysExact(t *testing.T) {
 }
 
 func TestInspectorPendingCapped(t *testing.T) {
-	// Requests with no responses (a dead response scanner) must not grow pending
-	// without bound.
+	// Requests without responses (a dead response scanner) keep pending bounded.
 	in := newHTTPInspector(func(RequestInfo) {})
 	var reqs strings.Builder
-	for i := 0; i < maxPending*3; i++ {
+	for range maxPending * 3 {
 		reqs.WriteString(req("GET", "/a", "", ""))
 	}
 	in.feedRequest([]byte(reqs.String()))
@@ -182,7 +181,7 @@ func TestRecentRequestsRingIsBounded(t *testing.T) {
 	}
 }
 
-func TestNewRequestInspectorGating(t *testing.T) {
+func TestTunnelInspectorGating(t *testing.T) {
 	cases := []struct {
 		proto    string
 		disabled bool
@@ -196,7 +195,7 @@ func TestNewRequestInspectorGating(t *testing.T) {
 	}
 	for _, tc := range cases {
 		tn := &Tunnel{opts: Options{Protocol: tc.proto, DisableInspect: tc.disabled}}
-		if got := tn.newRequestInspector() != nil; got != tc.want {
+		if got := tn.newInspectorFor("", 0) != nil; got != tc.want {
 			t.Errorf("proto=%s disabled=%v: present=%v want=%v", tc.proto, tc.disabled, got, tc.want)
 		}
 	}

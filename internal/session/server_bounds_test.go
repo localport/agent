@@ -41,8 +41,7 @@ func TestShutdownEndsAKeyRefresh(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			entered := make(chan struct{})
 			finished := make(chan error, 1)
-			var s *Server
-			cfg := ServerConfig{
+			s := NewServer(ServerConfig{
 				RecordingKey: func() ([]byte, [sha256.Size]byte, bool) { return nil, [sha256.Size]byte{}, false },
 				RefreshKeys: func(ctx context.Context) error {
 					close(entered)
@@ -50,8 +49,7 @@ func TestShutdownEndsAKeyRefresh(t *testing.T) {
 					finished <- ctx.Err()
 					return ctx.Err()
 				},
-			}
-			s = NewServer(cfg)
+			})
 			done := make(chan struct{})
 			go func() { tc.refresh(s); close(done) }()
 			<-entered

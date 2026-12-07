@@ -131,7 +131,7 @@ func TestHintedRefusalKeepsADeviceRetrying(t *testing.T) {
 	cred := &fakeCredential{presentation: &identity.Presentation{Serial: "aa"}}
 	r := startRefusalRun(t, Options{Kind: proto.KindDevice, Credential: cred, DisableMux: true})
 
-	r.register(t, proto.RegisterAckPayload{Error: "plan is paused", ErrorCode: "BL012", Retryable: boolPtr(false), RetryAfter: 60})
+	r.register(t, proto.RegisterAckPayload{Error: "plan is paused", ErrorCode: "BL012", Retryable: new(false), RetryAfter: 60})
 	if d := r.nextWait(t); d < time.Minute || d >= time.Minute+refusalBackoffBase {
 		t.Fatalf("first wait %v, want the 60 s hint plus under 30 s", d)
 	}
@@ -157,7 +157,7 @@ func TestHintedRefusalKeepsADeviceRetrying(t *testing.T) {
 // An interactive tunnel prints a hinted non-retryable refusal and exits.
 func TestHintedRefusalEndsAnInteractiveTunnel(t *testing.T) {
 	r := startRefusalRun(t, Options{Kind: proto.KindTunnel, Token: "tok", Local: "127.0.0.1:1"})
-	r.register(t, proto.RegisterAckPayload{Error: "plan is paused", ErrorCode: "BL012", Retryable: boolPtr(false), RetryAfter: 60})
+	r.register(t, proto.RegisterAckPayload{Error: "plan is paused", ErrorCode: "BL012", Retryable: new(false), RetryAfter: 60})
 	select {
 	case err := <-r.result:
 		var regErr *RegistrationError
@@ -175,7 +175,7 @@ func TestHintedRefusalEndsAnInteractiveTunnel(t *testing.T) {
 func TestUnhintedRefusalEndsADeviceWithTheSerial(t *testing.T) {
 	cred := &fakeCredential{presentation: &identity.Presentation{Serial: "aa"}}
 	r := startRefusalRun(t, Options{Kind: proto.KindDevice, Credential: cred})
-	r.register(t, proto.RegisterAckPayload{Error: "not on the fleet", ErrorCode: "SE018", Retryable: boolPtr(false)})
+	r.register(t, proto.RegisterAckPayload{Error: "not on the fleet", ErrorCode: "SE018", Retryable: new(false)})
 	select {
 	case err := <-r.result:
 		var regErr *RegistrationError
@@ -202,7 +202,7 @@ func TestRemovalShutdownEndsADeviceWithTheSerial(t *testing.T) {
 			}
 		}
 	}()
-	edge.send(t, proto.MsgShutdown, proto.ShutdownPayload{Reason: "revoked", Code: "SE041", Retryable: boolPtr(false)})
+	edge.send(t, proto.MsgShutdown, proto.ShutdownPayload{Reason: "revoked", Code: "SE041", Retryable: new(false)})
 	select {
 	case err := <-r.result:
 		var regErr *RegistrationError
@@ -231,7 +231,7 @@ func TestDisconnectShutdownDrainsThenWaits(t *testing.T) {
 			}
 		}
 	}()
-	edge.send(t, proto.MsgShutdown, proto.ShutdownPayload{Reason: "disconnected", Code: "SE040", Retryable: boolPtr(true), RetryAfter: 60})
+	edge.send(t, proto.MsgShutdown, proto.ShutdownPayload{Reason: "disconnected", Code: "SE040", Retryable: new(true), RetryAfter: 60})
 	r.nextWait(t)
 	if !r.sawState(StateDraining) || !r.sawWaiting("SE040") {
 		t.Fatal("the device did not drain, then wait with SE040")
@@ -363,8 +363,8 @@ func TestDrainReadingControlEndsOnATerminalShutdown(t *testing.T) {
 
 	got := make(chan *proto.ShutdownPayload, 1)
 	go func() { got <- tn.drainReadingControl(t.Context(), true) }()
-	edge.send(t, proto.MsgShutdown, proto.ShutdownPayload{Code: "SE040", Retryable: boolPtr(true), RetryAfter: 60})
-	edge.send(t, proto.MsgShutdown, proto.ShutdownPayload{Reason: "tunnel has been deleted", Code: "SE018", Retryable: boolPtr(false)})
+	edge.send(t, proto.MsgShutdown, proto.ShutdownPayload{Code: "SE040", Retryable: new(true), RetryAfter: 60})
+	edge.send(t, proto.MsgShutdown, proto.ShutdownPayload{Reason: "tunnel has been deleted", Code: "SE018", Retryable: new(false)})
 	select {
 	case sd := <-got:
 		if sd == nil || sd.Code != "SE018" {
@@ -376,8 +376,7 @@ func TestDrainReadingControlEndsOnATerminalShutdown(t *testing.T) {
 }
 
 // A draining device answers the edge's heartbeats: the edge drops a control
-// connection that stays silent past its read deadline, which would cut the
-// recording flush short.
+// connection silent past its read deadline, which would end the flush early.
 func TestDrainReadingControlAnswersHeartbeats(t *testing.T) {
 	sessEdge := newFakeSessionEdge(t)
 	d := &pipeSessionDial{edge: sessEdge}

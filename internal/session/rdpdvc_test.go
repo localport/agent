@@ -25,7 +25,7 @@ const (
 	dvcForward dvcOutcome = iota + 1
 	dvcDrop
 	dvcAnswer
-	dvcRefuse
+	dvcViolation
 )
 
 func (o dvcOutcome) String() string {
@@ -57,8 +57,8 @@ func dvcReach(t *testing.T, st dvcState) *rdpDVC {
 	return s
 }
 
-// Every state, every PDU from each side: the outcome and the next state of
-// the table on rdpDVC.
+// Each row gives a state's outcome and next state for every PDU in pdus order,
+// as the table on rdpDVC does.
 func TestRDPDVCStateTable(t *testing.T) {
 	type pdu struct {
 		name string
@@ -79,7 +79,7 @@ func TestRDPDVCStateTable(t *testing.T) {
 		out  dvcOutcome
 		next dvcState
 	}
-	f, d, a, v := dvcForward, dvcDrop, dvcAnswer, dvcRefuse
+	f, d, a, v := dvcForward, dvcDrop, dvcAnswer, dvcViolation
 	none, pend, open, sc, cc := dvcNone, dvcPending, dvcOpen, dvcServerClosing, dvcClientClosed
 	table := map[dvcState][]row{
 		none: {{f, pend}, {a, cc}, {v, none}, {d, none}, {v, none}, {v, none}, {v, none}, {d, none}},
@@ -97,7 +97,7 @@ func TestRDPDVCStateTable(t *testing.T) {
 				got := dvcForward
 				switch {
 				case errors.Is(err, errRDPViolation):
-					got = dvcRefuse
+					got = dvcViolation
 				case err != nil:
 					t.Fatal(err)
 				case len(frames) == 0:
@@ -108,7 +108,7 @@ func TestRDPDVCStateTable(t *testing.T) {
 				if got != want.out {
 					t.Fatalf("outcome %v, want %v", got, want.out)
 				}
-				if got != dvcRefuse && s.states[3] != want.next {
+				if got != dvcViolation && s.states[3] != want.next {
 					t.Fatalf("next state %d, want %d", s.states[3], want.next)
 				}
 			})
@@ -153,8 +153,7 @@ func TestRDPDVCClientClosedBound(t *testing.T) {
 }
 
 // A server-closing id still owes the client's answer, so it counts toward
-// rdpMaxDVCChannels and is never evicted: past the bound a Create ends the
-// connection.
+// rdpMaxDVCChannels and is never evicted; past the bound a Create ends the connection.
 func TestRDPDVCServerClosingCountsLive(t *testing.T) {
 	s := &rdpDVC{}
 	s.init()

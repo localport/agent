@@ -840,8 +840,8 @@ func (d *stallingBindDialer) Dial(context.Context, string, string) (net.Conn, er
 	return agentSide, nil
 }
 
-// An edge that stalls before MuxBindAck holds stop no longer than the
-// Shutdown bound: stop closes the conn of the bind in flight.
+// An edge that stalls before MuxBindAck delays stop at most by the Shutdown
+// bound: stop closes the conn of the bind in flight.
 func TestSessionMuxStopEndsAStalledBind(t *testing.T) {
 	before := runtime.NumGoroutine()
 	d := &stallingBindDialer{binds: make(chan struct{}, 1)}
@@ -1271,7 +1271,7 @@ func TestRegisterAckHandsRevokedTicketKidsToTheHook(t *testing.T) {
 	calls := make(chan []string, 4)
 	tn.opts.HintRevoked = func(kids []string) { calls <- kids }
 
-	if err := connectWithAck(t, tn, d, proto.RegisterAckPayload{Success: false, Error: "unavailable", ErrorCode: "ED001", Retryable: boolPtr(true), RevokedTicketKids: []string{"refused"}}); err == nil {
+	if err := connectWithAck(t, tn, d, proto.RegisterAckPayload{Success: false, Error: "unavailable", ErrorCode: "ED001", Retryable: new(true), RevokedTicketKids: []string{"refused"}}); err == nil {
 		t.Fatal("a refused registration returned success")
 	}
 	if err := connectWithAck(t, tn, d, proto.RegisterAckPayload{Success: true, SessionID: "s"}); err != nil {

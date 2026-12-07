@@ -14,7 +14,7 @@ import (
 	"github.com/localport/agent/internal/netdeadline"
 )
 
-// Reasons a desktop connection's handshake ends it with, both kinds.
+// Close reasons of a VNC or RDP handshake.
 const (
 	CloseDesktopKeyChanged     = "desktop_key_changed"
 	CloseDesktopKeyDowngraded  = "desktop_key_downgraded"

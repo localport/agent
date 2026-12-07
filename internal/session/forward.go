@@ -476,7 +476,7 @@ func (f *forwarder) local(nc ssh.NewChannel) {
 			ev.Result = refusalCode(err)
 			f.record(ev)
 			reason := ssh.ConnectionFailed
-			if r := (*launcher.ForwardRefusal)(nil); errors.As(err, &r) && r.Code == launcher.FwdCodeProhibited {
+			if r, ok := errors.AsType[*launcher.ForwardRefusal](err); ok && r.Code == launcher.FwdCodeProhibited {
 				reason = ssh.Prohibited
 			}
 			_ = nc.Reject(reason, ev.Result)

@@ -4,7 +4,6 @@ package session
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"io"
 	"net"
@@ -39,13 +38,6 @@ func TestAResumeNarrowsForwarding(t *testing.T) {
 	f := forwardFixture(t, nil)
 	tcp := echoServer(t, "tcp", "127.0.0.1:0")
 	rc := f.connectResumableAs(t, f.forwardOpts(true, true))
-	// The forward helpers end with the connection, before serveForwards
-	// waits for them.
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = f.srv.Shutdown(ctx)
-	})
 	local, err := rc.client.Dial("tcp", tcp.Addr().String())
 	if err != nil {
 		t.Fatal(err)
@@ -110,11 +102,6 @@ func TestAResumeNarrowsOneDirectionAndWidensAgain(t *testing.T) {
 	f := forwardFixture(t, nil)
 	tcp := echoServer(t, "tcp", "127.0.0.1:0")
 	rc := f.connectResumableAs(t, f.forwardOpts(true, true))
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = f.srv.Shutdown(ctx)
-	})
 	ln, err := rc.client.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

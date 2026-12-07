@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
 	"time"
@@ -234,9 +235,9 @@ func (c *RecordingClient) PutSegment(ctx context.Context, id string, seg recordi
 }
 
 // PutSpooledSegment sends the segment load reads back from the spool. At most
-// one such request is in flight per conn, so a live segment always finds one
-// of the two segment slots free of spool drain, and load runs only inside
-// that place, so waiting requests hold no segment in memory.
+// one such request is in flight per conn, which leaves a segment slot for
+// live segments, and load runs only once it holds its place, so waiting
+// requests hold no segment in memory.
 func (c *RecordingClient) PutSpooledSegment(ctx context.Context, id string, load func() (recording.Segment, error)) (recording.Result, error) {
 	release, err := c.acquire(ctx, c.drain)
 	if err != nil {
@@ -283,9 +284,7 @@ func (c *RecordingClient) sendControl(ctx context.Context, slots chan struct{}, 
 	if err != nil {
 		return recording.Result{}, err
 	}
-	for name, values := range headers {
-		req.Header[name] = values
-	}
+	maps.Copy(req.Header, headers)
 	req.Header.Set(recordingIDHeader, want.id)
 	return c.roundTrip(req, want)
 }

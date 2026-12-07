@@ -7,15 +7,13 @@ import (
 	"github.com/localport/agent/internal/proto"
 )
 
-// FullDiskAccessState is the session launcher's latest Full Disk Access
+// FullDiskAccessState holds the session launcher's latest Full Disk Access
 // reading (macOS), shared by every device tunnel of one run. Each
-// registration carries the current value; a change wakes every running
-// device tunnel, whose report loop sends it as a device_report. The zero
-// reading (empty, off macOS) is never stored.
+// registration carries it, and a change wakes each running device tunnel to
+// send it as a device_report. An empty reading is never stored.
 type FullDiskAccessState struct {
-	mu    sync.Mutex
-	value string
-	// tunnels are the running device tunnels to wake on a change.
+	mu      sync.Mutex
+	value   string
 	tunnels map[*Tunnel]struct{}
 }
 

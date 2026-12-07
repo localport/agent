@@ -2,8 +2,7 @@
 //
 // Both carriers end on the edge HTTPS port, which routes them by SNI and ALPN.
 //
-//   - "raw" sends the wire protocol directly over TLS with the lowest
-//     overhead.
+//   - "raw" sends the wire protocol directly over TLS, with the least overhead.
 //   - "ws" sends the same bytes in binary WebSocket frames, which pass DPI
 //     and TLS-inspecting proxies.
 //
@@ -29,11 +28,10 @@ const (
 	ALPNWS  = "localport-ws/1"
 )
 
-// DefaultPort is used when an edge address omits an explicit port. The
-// agent only ever speaks through the HTTPS-friendly port.
+// DefaultPort is used when an edge address has no port.
 const DefaultPort = "443"
 
-// DefaultWSPath is the HTTP path used for the WebSocket upgrade.
+// DefaultWSPath is the HTTP path of the WebSocket upgrade.
 const DefaultWSPath = "/v1/control"
 
 // Kind identifies one transport flavor.
@@ -58,8 +56,8 @@ type Dialer interface {
 // failed within the probe budget.
 var ErrNoTransport = errcode.New(errcode.NoTransport)
 
-// SplitHostPort splits an edge address into host and port. When the port
-// is missing, DefaultPort is used.
+// SplitHostPort splits an edge address into host and port, DefaultPort when
+// it has none.
 func SplitHostPort(addr string) (host, port string) {
 	if h, p, err := net.SplitHostPort(addr); err == nil {
 		return h, p

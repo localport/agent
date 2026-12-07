@@ -24,7 +24,7 @@ func openSFTP(t *testing.T, client *ssh.Client) []*ssh.Request {
 	if err != nil || !ok {
 		t.Fatalf("subsystem: %v %v", ok, err)
 	}
-	// Requests are queued in arrival order before the reply is returned.
+	// SendRequest returns after the reply, so earlier requests are already queued.
 	var got []*ssh.Request
 	for {
 		select {

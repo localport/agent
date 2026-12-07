@@ -8,8 +8,7 @@ import (
 	"time"
 )
 
-// waitArmed waits until an idle timer is armed for which ok holds and returns
-// its duration.
+// waitArmed returns the duration of the first armed idle timer ok accepts.
 func (c *idleClock) waitArmed(t *testing.T, ok func(time.Duration) bool, why string) time.Duration {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -93,9 +92,7 @@ func TestIdleEndsAtTheCertificateTimeout(t *testing.T) {
 	})
 }
 
-// A resume runs the connection under the resume certificate's idle timeout at
-// once: the timer is re-armed for the new value, and idle past it ends the
-// connection.
+// A resume re-arms the idle timer for the resume certificate's timeout at once.
 func TestResumeAppliesTheNewIdleTimeout(t *testing.T) {
 	clock := &idleClock{}
 	f := newSSHFixture(t, func(c *ServerConfig) { c.clock = clock })

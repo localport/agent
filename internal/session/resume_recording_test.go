@@ -3,6 +3,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -109,11 +110,6 @@ func TestAResumeNamingARecordingEndsANeverRecordedForward(t *testing.T) {
 			f.cfg.Capabilities = []string{"terminal", "forwarding"}
 			f.srv = NewServer(*f.cfg)
 			serveForwards(t, f.launcher)
-			t.Cleanup(func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				_ = f.srv.Shutdown(ctx)
-			})
 			tcp := echoServer(t, "tcp", "127.0.0.1:0")
 			rc := f.connectResumableAs(t, f.forwardOpts(true, false))
 			fc, err := rc.client.Dial("tcp", tcp.Addr().String())
@@ -326,11 +322,6 @@ func TestAResumeDuringEnsureRefusesOnlyThatForward(t *testing.T) {
 	f.cfg.Capabilities = []string{"terminal", "forwarding"}
 	f.srv = NewServer(*f.cfg)
 	serveForwards(t, f.launcher)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = f.srv.Shutdown(ctx)
-	})
 	f.launcher.hold, f.launcher.starting = make(chan struct{}), make(chan struct{}, 2)
 	tcp := echoServer(t, "tcp", "127.0.0.1:0")
 	rc := f.connectResumableAs(t, f.forwardOpts(true, false))
@@ -375,11 +366,6 @@ func TestAForwardAfterAResumeRecordsUnderTheResumeStream(t *testing.T) {
 	f.cfg.Capabilities = []string{"terminal", "forwarding"}
 	f.srv = NewServer(*f.cfg)
 	serveForwards(t, f.launcher)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = f.srv.Shutdown(ctx)
-	})
 	tcp := echoServer(t, "tcp", "127.0.0.1:0")
 	rec := &sessioncert.Rec{Policy: sessioncert.RecPolicyStrict, PubSHA256: keySum}
 	o := f.forwardOpts(true, false)
@@ -396,15 +382,13 @@ func TestAForwardAfterAResumeRecordsUnderTheResumeStream(t *testing.T) {
 	pingPong(t, fc)
 	select {
 	case got := <-client.opens:
-		if got.sessionID != uuidText(streamID(77)) || !bytesEqual(got.cert, rc.resumeCert) {
+		if got.sessionID != uuidText(streamID(77)) || !bytes.Equal(got.cert, rc.resumeCert) {
 			t.Fatalf("open session %s, want the resume stream's", got.sessionID)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the forward opened no recording")
 	}
 }
-
-func bytesEqual(a, b []byte) bool { return string(a) == string(b) }
 
 // narrowingChannel is an ssh.Channel whose stderr write blocks.
 type narrowingChannel struct {
@@ -544,7 +528,7 @@ func TestAViolationDoesNotTouchTheChannels(t *testing.T) {
 // A stream handler released while a resume holds the connection arms no detach timer.
 func TestAStreamReleaseUnderAResumeArmsNoTimer(t *testing.T) {
 	f := newSSHFixture(t, func(c *ServerConfig) { c.clock = &manualClock{} })
-	rc := f.connectResumable(t)
+	f.connectResumable(t)
 	e := onlyConn(t, f.srv)
 	if got, _, status := f.srv.beginResume(&handler{}, e.handle); got != e || status != prelude.StatusOK {
 		t.Fatalf("beginResume = %v, %d", got, status)
@@ -567,7 +551,6 @@ func TestAStreamReleaseUnderAResumeArmsNoTimer(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	f.srv.endAttempt(e, true)
-	_ = rc
 }
 
 // endAttempt clears the claim and releases the hold in one critical section:

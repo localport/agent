@@ -482,8 +482,8 @@ func (t *Tunnel) dialTarget(port uint16) (net.Conn, int, error) {
 }
 
 // Run runs the connect, register and serve loop until Stop or ctx
-// cancellation. It returns nil on a clean stop, or the registration error when
-// the edge refuses the tunnel permanently.
+// cancellation. It returns nil on a clean stop, or an error holding a
+// RegistrationError when the edge refuses the tunnel permanently.
 func (t *Tunnel) Run(ctx context.Context) error {
 	defer t.closeConn()
 	if s := t.opts.FullDiskAccess; s != nil && t.IsDevice() {
@@ -518,8 +518,8 @@ func (t *Tunnel) Run(ctx context.Context) error {
 			if t.cancelled(ctx) {
 				return t.consumeTerminalError()
 			}
-			var regErr *RegistrationError
-			if errors.As(err, &regErr) && t.IsDevice() && regErr.RetryAfter > 0 {
+			regErr, isRegErr := errors.AsType[*RegistrationError](err)
+			if isRegErr && t.IsDevice() && regErr.RetryAfter > 0 {
 				// The control plane lifts this refusal without local action:
 				// the device keeps retrying at its pace and never parks.
 				t.emitError(err)
@@ -529,10 +529,10 @@ func (t *Tunnel) Run(ctx context.Context) error {
 				}
 				continue
 			}
-			if errors.As(err, &regErr) && !regErr.Retryable {
+			if isRegErr && !regErr.Retryable {
 				t.setState(StateStopped)
 				t.emitShutdown(regErr.Message, regErr.Code, regErr.LimitType, false)
-				return regErr
+				return err
 			}
 
 			// The assigned edge failed past the fallback window. Return to the
@@ -774,7 +774,8 @@ func (t *Tunnel) connect(ctx context.Context, attempt int) error {
 		var err error
 		if presented, err = t.opts.Credential.Present(); err != nil {
 			if errors.Is(err, identity.ErrPendingLost) {
-				return &RegistrationError{Message: identity.ErrPendingLost.Msg, Code: string(identity.ErrPendingLost.Code)}
+				lost := identity.ErrPendingLost
+				return errcode.WithRemedy(&RegistrationError{Message: lost.Msg, Code: string(lost.Code)}, lost.Remedy)
 			}
 			return fmt.Errorf("device credential: %w", err)
 		}
@@ -1075,8 +1076,7 @@ func (t *Tunnel) receiveLoop(sessionDone <-chan struct{}) {
 		}
 		msgType, body, err := pc.Recv()
 		if err != nil {
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
+			if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
 				// Deadline reached by expiry or interrupt. The probe window
 				// counts from arming, so silence before it is ignored.
 				if at := t.fastProbeAt.Load(); at != 0 && time.Since(time.Unix(0, at)) > netChangeProbeWindow {
@@ -1185,7 +1185,7 @@ func (t *Tunnel) dispatch(msgType proto.MessageType, body []byte, sessionDone <-
 		}
 
 	case proto.MsgHeartbeatAck, proto.MsgSetActive:
-		// Edge liveness and dispatch hints. No action.
+		// Liveness and fanout hints; the edge routes fanout itself.
 
 	case proto.MsgShutdown:
 		sd, _ := proto.ParseShutdown(body)
@@ -1260,24 +1260,17 @@ func isHTTPProto(proto string) bool {
 	return proto == "http" || proto == "https"
 }
 
-// newRequestInspector returns nil unless this is an http tunnel with inspection on.
-func (t *Tunnel) newRequestInspector() *httpInspector {
-	return t.newInspectorFor(t.opts.Protocol, 0)
-}
-
-// newInspectorFor returns the request inspector for one stream. A device passes
-// the port protocol.
+// newInspectorFor returns the request inspector for one stream, nil when
+// inspection is off or the protocol is not HTTP. A device inspects by the
+// port's protocol; a tunnel by its own, with port 0.
 func (t *Tunnel) newInspectorFor(protocolName string, port uint16) *httpInspector {
-	if t.IsDevice() {
-		if t.opts.DisableInspect || !isHTTPProto(protocolName) {
-			return nil
-		}
-		return t.buildInspector(port)
+	if !t.IsDevice() {
+		protocolName, port = t.opts.Protocol, 0
 	}
-	if t.opts.DisableInspect || !isHTTPProto(t.opts.Protocol) {
+	if t.opts.DisableInspect || !isHTTPProto(protocolName) {
 		return nil
 	}
-	return t.buildInspector(0)
+	return t.buildInspector(port)
 }
 
 func (t *Tunnel) buildInspector(port uint16) *httpInspector {
@@ -1496,8 +1489,7 @@ func ignoreClosed(err error) error {
 		errors.Is(err, syscall.EPIPE) {
 		return nil
 	}
-	var streamErr http2.StreamError
-	if errors.As(err, &streamErr) {
+	if streamErr, ok := errors.AsType[http2.StreamError](err); ok {
 		switch streamErr.Code {
 		case http2.ErrCodeCancel, http2.ErrCodeNo, http2.ErrCodeStreamClosed:
 			return nil
@@ -1735,13 +1727,13 @@ func backoffFor(attempt int) time.Duration {
 	return base + jitter(base/4)
 }
 
-func jitter(max time.Duration) time.Duration {
-	if max <= 0 {
+func jitter(limit time.Duration) time.Duration {
+	if limit <= 0 {
 		return 0
 	}
 	var b [1]byte
 	_, _ = rand.Read(b[:])
-	return time.Duration(int(b[0])) * max / 256
+	return time.Duration(int(b[0])) * limit / 256
 }
 
 // RegistrationError is in Run's error when the edge refuses the tunnel, or

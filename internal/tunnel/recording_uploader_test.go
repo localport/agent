@@ -63,7 +63,7 @@ func signatureOf(t *testing.T, r recordingRequest) string {
 // open and complete signed with the new certificate's key.
 func TestRecordingUploaderResumesAfterRenewal(t *testing.T) {
 	edge := newFakeSessionEdge(t)
-	rec := newRecordingEdge(newHonestAtlas(t))
+	rec := newRecordingEdge(newHonestControlPlane(t))
 	edge.recording = rec.serve
 	oldKey, oldPresented := testDeviceKey(t)
 	newKey, newPresented := testDeviceKey(t)

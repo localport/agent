@@ -71,6 +71,7 @@ func (l *clipboardLog) want(t *testing.T, want ...clipDecision) {
 // Every VNC CutText is reported once with its direction, length and outcome,
 // whatever the grant, under the connection's session id.
 func TestRFBReportsEveryCutTextDecision(t *testing.T) {
+	const sessionID = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
 	text := []byte("clip")
 	for _, tc := range []struct {
 		access     sessioncert.ClipboardAccess
@@ -84,14 +85,14 @@ func TestRFBReportsEveryCutTextDecision(t *testing.T) {
 	} {
 		r := newFilterRun(tc.access, rfbV38, rfbSecNone,
 			cutText(rfbClientCutText, 4, text), cutText(rfbServerCutText, 4, text))
-		r.c.adm.Load().sessionID = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
+		r.c.adm.Load().sessionID = sessionID
 		var log clipboardLog
 		log.reportTo(r.c.s)
 		wantClosed(t, r.serverMessages())
 		wantClosed(t, r.clientMessages())
 		log.mu.Lock()
 		for _, d := range log.decisions {
-			if d.SessionID != "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b" || d.At.IsZero() {
+			if d.SessionID != sessionID || d.At.IsZero() {
 				t.Fatalf("decision %+v lacks its session or time", d)
 			}
 		}

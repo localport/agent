@@ -841,10 +841,9 @@ func (f *rfbFilter) setEncodings() error {
 	return nil
 }
 
-// cutText forwards a CutText moving text in direction when allowed and
-// within the size bound, and consumes it otherwise, reporting the decision; a
-// negative length is the extended format, which the rewritten SetEncodings
-// never requests.
+// cutText forwards a CutText in direction when allowed and within the size
+// bound, otherwise consumes it, and reports the decision. A negative length is
+// the extended format, never requested by the rewritten SetEncodings.
 func (f *rfbFilter) cutText(s *rfbStream, direction string, allowed bool) error {
 	b, err := s.need(8)
 	if err != nil {

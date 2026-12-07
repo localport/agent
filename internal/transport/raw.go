@@ -8,13 +8,11 @@ import (
 	"time"
 )
 
-// RawDialer establishes a TLS connection to the edge with ALPN
-// localport-raw/1 and returns the TLS conn as-is, so wire protocol bytes write
-// straight onto it. TLS 1.3 minimum, full server-cert verification, no insecure
-// escape hatch.
+// RawDialer dials the edge over TLS 1.3 with ALPN localport-raw/1 and carries
+// the wire protocol directly on the TLS connection.
 type RawDialer struct {
 	DialTimeout time.Duration
-	ServerName  string // SNI override; empty = derive from dial host
+	ServerName  string // empty uses the dial host
 	ClientCert  ClientCert
 }
 

@@ -2,7 +2,7 @@ package proto
 
 import "fmt"
 
-// MaxMessageSize is the upper bound on a single framed message (1 MiB).
+// MaxMessageSize bounds one frame's type byte and payload.
 const MaxMessageSize = 1 << 20
 
 // MessageType is the type byte of a frame.
@@ -113,10 +113,9 @@ type RegisterPayload struct {
 	FullDiskAccess string `json:"full_disk_access,omitempty"`
 }
 
-// DeviceReportPayload is a device's change to what it reported on Register,
-// sent on the control connection when the session launcher's Full Disk Access
-// reading (macOS) differs from the last value this connection reported.
-// Display only, like the Register fields.
+// DeviceReportPayload updates what a device reported on Register, sent when the
+// session launcher's Full Disk Access reading (macOS) changes. Display only,
+// like the Register fields.
 type DeviceReportPayload struct {
 	FullDiskAccess string `json:"full_disk_access"`
 }

@@ -310,7 +310,7 @@ func TestRecordingRequestsOnTheWire(t *testing.T) {
 // presented; the next control session's mux signs with the new key.
 func TestRecordingSignerFollowsTheConnCertificate(t *testing.T) {
 	edge := newFakeSessionEdge(t)
-	rec := newRecordingEdge(newHonestAtlas(t))
+	rec := newRecordingEdge(newHonestControlPlane(t))
 	edge.recording = rec.serve
 	oldKey, oldPresented := testDeviceKey(t)
 	newKey, newPresented := testDeviceKey(t)
@@ -406,7 +406,7 @@ func TestRecordingClientWithoutAMuxIsATypedError(t *testing.T) {
 func startHeldRecordingClient(t *testing.T) (*recordingEdge, *RecordingClient, func()) {
 	t.Helper()
 	edge := newFakeSessionEdge(t)
-	rec := newRecordingEdge(newHonestAtlas(t))
+	rec := newRecordingEdge(newHonestControlPlane(t))
 	rec.hold = true
 	edge.recording = rec.serve
 	_, presented := testDeviceKey(t)

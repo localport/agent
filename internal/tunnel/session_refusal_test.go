@@ -27,8 +27,7 @@ func (h *refusingHandler) Shutdown(context.Context) error { return nil }
 func (h *refusingHandler) LiveSessions() int              { return 0 }
 func (h *refusingHandler) RecordingClientUp()             {}
 
-// streamHookHandler runs serve on each stream; refusedUnread is what Serve
-// reports.
+// streamHookHandler runs serve on each stream; Serve reports refusedUnread.
 type streamHookHandler struct {
 	serve         func(net.Conn)
 	refusedUnread bool
@@ -98,8 +97,7 @@ func TestARefusedUnreadStreamSkipsTheFlush(t *testing.T) {
 	}
 }
 
-// An expired deadline ends a session stream for good, and the failure is the
-// deadline's.
+// An expired deadline ends a session stream for good, with the deadline's error.
 func TestSessionStreamDeadlineIsFinal(t *testing.T) {
 	edge := newFakeSessionEdge(t)
 	d := &pipeSessionDial{edge: edge}

@@ -105,10 +105,9 @@ func (w *Writer) Exit(at time.Time, status uint32) [][]byte {
 	return append(lines, eventLine(w.interval(at), 'x', jsonString(strconv.AppendUint(nil, uint64(status), 10))))
 }
 
-// File returns the "f" line of one files-log event at at: an asciicast v3
-// extension event whose data is the event's JSON object as a string. The
-// caller passes a validated event (launcher.FileEvent); players that do not
-// know the code skip it, as asciicast v3 requires.
+// File returns the "f" line of a validated files-log event
+// (launcher.FileEvent), its JSON carried as a string. Players skip extension
+// codes they do not know.
 func (w *Writer) File(at time.Time, event []byte) []byte {
 	return eventLine(w.interval(at), 'f', jsonString(event))
 }
@@ -119,9 +118,7 @@ func (w *Writer) Forward(at time.Time, event []byte) []byte {
 	return eventLine(w.interval(at), 'p', jsonString(event))
 }
 
-// Marker returns the "m" line of an asciicast v3 marker labelled label: the
-// session recorder marks a connection's detach and attach, and the close of
-// a recording whose shell did not exit ("end"), with it.
+// Marker returns the "m" line of a marker labelled label.
 func (w *Writer) Marker(at time.Time, label string) []byte {
 	return eventLine(w.interval(at), 'm', jsonString([]byte(label)))
 }

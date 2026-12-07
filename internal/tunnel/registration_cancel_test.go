@@ -61,7 +61,7 @@ func TestStopEndsTheHandlingOfARefusal(t *testing.T) {
 	t.Cleanup(func() { _ = edgeSide.Close() })
 	edge := &fakeEdge{conn: proto.NewConn(edgeSide)}
 	edge.expect(t, proto.MsgRegister)
-	edge.send(t, proto.MsgRegisterAck, proto.RegisterAckPayload{Error: "refused", ErrorCode: "SE031", Retryable: boolPtr(false)})
+	edge.send(t, proto.MsgRegisterAck, proto.RegisterAckPayload{Error: "refused", ErrorCode: "SE031", Retryable: new(false)})
 	for {
 		if _, refused := cred.counts(); refused > 0 {
 			break

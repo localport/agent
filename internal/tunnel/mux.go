@@ -31,16 +31,13 @@ type muxServer struct {
 	totalIn  *atomic.Int64
 	totalOut *atomic.Int64
 
-	// newInspector returns an inspector for the stream's protocol and port, or
-	// nil.
+	// newInspector returns an inspector for the stream's protocol and port, or nil.
 	newInspector func(protocol string, port uint16) *httpInspector
 }
 
-// muxTracker reports mux streams the same way proxyData reports dial-back
-// connections.
+// muxTracker reports mux streams as proxyData reports dial-back connections.
 type muxTracker interface {
-	// local is the dialed target. Closing it cuts the stream when its port
-	// closes.
+	// Closing local, the dialed target, cuts the stream when its port closes.
 	Begin(remote string, target connTarget, local net.Conn) *activeConn
 	End(ac *activeConn, err error)
 }

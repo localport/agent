@@ -285,7 +285,7 @@ func (r *sessionRecorder) start(at time.Time, cols, rows uint16, termType string
 
 // output queues a copy of p. When the queue holds recorderQueueBytes, a
 // Best effort recording fails at once and a Strict tap waits for space, at
-// most strictBackpressure, then fails the recording. The wait also ends when
+// most r.backpressure, then fails the recording. The wait also ends when
 // halt closes (the session is ending) or the recording closes.
 func (r *sessionRecorder) output(p []byte, halt <-chan struct{}) {
 	r.tap(evOutput, p, halt)

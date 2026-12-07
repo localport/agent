@@ -42,9 +42,11 @@ type Result struct {
 // edge reads it from the first WebSocket message.
 const MaxCertificate = 8 << 10
 
-// Client sends recording requests on one session mux conn and signs open and
-// complete with the key of the certificate that conn presented. Errors are
-// ErrNoSessionMux, an error wrapping ErrTransport, or a *Refusal.
+// Client sends recording requests on one session mux conn, signs each with
+// the key of the certificate that conn presented, and returns a Result only
+// from a verified receipt for that request. Errors are ErrNoSessionMux, an
+// error wrapping ErrTransport (no answer, including an unsigned or
+// unverifiable one), or a *Refusal.
 type Client interface {
 	// Open sends the open of recording id of connection sessionID with the
 	// connection's certificate (Meta.SessionID, Meta.Certificate). channels,

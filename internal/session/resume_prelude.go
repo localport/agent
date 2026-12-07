@@ -19,6 +19,15 @@ import (
 	"github.com/localport/agent/internal/prelude"
 )
 
+// The prelude runs on a session stream before any frame (docs/PROTOCOL.md
+// "Resumable connections"). A first connect binds the connection to the
+// client's certificate key and derives a resume token from an X25519
+// exchange; the token never crosses the wire. A resume proves the token with
+// an HMAC over a transcript holding the agent's fresh key, after the client
+// verified the agent's host-key signature, so a relay learns nothing to replay
+// (the TLS 1.3 PSK binder model). The agent MACs its received position with
+// the same token. Messages and transcripts are in package prelude.
+
 const resumeTokenLabel = "localport-resume-v1"
 
 // Close reasons of a resumable connection and refusal codes of a resume.

@@ -340,7 +340,7 @@ func TestRFBRectangleStreams(t *testing.T) {
 	serverSide, filterSide := net.Pipe()
 	defer serverSide.Close()
 	defer filterSide.Close()
-	var out syncBuffer
+	var out countingWriter
 	r := newFilterRun(sessioncert.ClipboardAccess{}, rfbV38, rfbSecNone, nil, nil)
 	r.toClient.r = bufio.NewReader(filterSide)
 	r.toClient.w.Reset(&out)
@@ -358,10 +358,9 @@ func TestRFBRectangleStreams(t *testing.T) {
 	}
 }
 
-// syncBuffer counts what was written to it.
-type syncBuffer struct{ n atomic.Int64 }
+type countingWriter struct{ n atomic.Int64 }
 
-func (b *syncBuffer) Write(p []byte) (int, error) {
+func (b *countingWriter) Write(p []byte) (int, error) {
 	b.n.Add(int64(len(p)))
 	return len(p), nil
 }

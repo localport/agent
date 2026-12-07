@@ -1,10 +1,9 @@
-// Prints, one per line as `<name> <hex>`, the RDP PDUs the rdp filter tests
-// replay. A session `<variant>.<nn>.<c|s>` is the post-security-upgrade
-// transcript of an IronRDP client connecting to an IronRDP server, one line
-// per step, `c` for client to server and `s` for server to client. Every
-// other name is one static channel message encoded for the `base` session's
-// channel ids: `c.` lines as the client encodes them, `s.` lines as the
-// server does.
+//! Prints the RDP PDUs the rdp filter tests replay, one `<name> <hex>` line each.
+//!
+//! `<variant>.<nn>.<c|s>` lines are the steps of an IronRDP client connecting to an
+//! IronRDP server after the security upgrade, `c` client to server, `s` server to
+//! client. Other names are single static channel messages for the `base` session's
+//! channel ids, `c.` as the client encodes them and `s.` as the server does.
 use std::any::Any;
 use std::borrow::Cow;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -46,8 +45,8 @@ fn line(name: &str, b: &[u8]) {
     println!("{name} {}", hex(b));
 }
 
-// A static channel that only makes the client ask for its name, or the
-// server accept it.
+/// Defines a static channel that does nothing but make the client request it
+/// and the server accept it.
 macro_rules! named_channel {
     ($t:ident, $name:literal) => {
         #[derive(Debug)]
@@ -73,8 +72,8 @@ named_channel!(Rdpsnd, "rdpsnd");
 #[allow(dead_code)]
 fn _any(_: &dyn Any) {}
 
-// The browser client's connector configuration (ironrdp-web build_config,
-// non-legacy graphics), with fixed credentials.
+/// Returns the browser client's connector configuration (ironrdp-web `build_config`,
+/// non-legacy graphics) with fixed credentials.
 fn client_config() -> Config {
     Config {
         credentials: Credentials::UsernamePassword {
@@ -126,8 +125,8 @@ fn client_config() -> Config {
     }
 }
 
-// The server's capability sets of ironrdp-server (capabilities.rs) that the
-// client needs, with the given Virtual Channel Capability Set.
+/// Returns the ironrdp-server capability sets (capabilities.rs) the client needs,
+/// with `chunk_size` in the Virtual Channel Capability Set.
 fn server_capabilities(chunk_size: Option<u32>) -> Vec<CapabilitySet> {
     vec![
         CapabilitySet::General(capability_sets::General {
@@ -188,8 +187,13 @@ struct Ids {
     drdynvc: u16,
 }
 
-// Feeds one side the PDUs the other wrote, one PDU per step as the driver of
-// a real connection does, and records every write after the security upgrade.
+/// Connects a client to a server in memory and prints every write after the
+/// security upgrade, returning the session's channel ids. Each side gets the
+/// other's PDUs one per step, as a real connection's driver feeds them.
+///
+/// # Panics
+///
+/// When neither side makes progress or the server does not accept the session.
 fn session(variant: &str, channels: Channels, chunk_size: Option<u32>) -> Ids {
     let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 33899));
     let mut client = ClientConnector::new(client_config(), addr);
@@ -271,8 +275,13 @@ fn session(variant: &str, channels: Channels, chunk_size: Option<u32>) -> Ids {
     }
 }
 
-// One step of seq: the next whole PDU from inbox when it waits for one, or a
-// step without input. None when it waits for bytes not written yet.
+/// Runs one step of `seq` on the next whole PDU in `inbox`, or without input when
+/// `seq` expects none, and returns what it wrote. Returns `None` while the PDU it
+/// expects is incomplete.
+///
+/// # Panics
+///
+/// When `seq` rejects the step or the PDU's size cannot be read.
 fn step(seq: &mut dyn Sequence, inbox: &mut Vec<u8>) -> Option<Vec<u8>> {
     let mut out = WriteBuf::new();
     match seq.next_pdu_hint() {

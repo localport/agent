@@ -288,8 +288,7 @@ func TestSessionMuxFlushesClipboardNoticesBeforeItsConnCloses(t *testing.T) {
 	}
 }
 
-// The mux's connection window covers its 22 streams, the clipboard batch's
-// included.
+// The mux's connection window covers its 22 streams, clipboard batch included.
 func TestSessionMuxWindowCoversTheClipboardStream(t *testing.T) {
 	if sessionMuxConnWindow != (1+maxSessionOpens+recordingSegmentSlots+recordingOpenSlots+recordingBackgroundSlots+clipboardSlots)*sessionMuxStreamWindow {
 		t.Fatalf("connection window %d does not cover every stream", sessionMuxConnWindow)

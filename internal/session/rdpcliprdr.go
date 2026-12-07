@@ -26,9 +26,8 @@ const (
 	cbASCIINames   = 0x0004
 )
 
-// CLIPRDR_GENERAL_CAPABILITY (MS-RDPECLIP 2.2.2.1.1.1). The filter forwards
-// only the long format names flag; file transfer and clipboard locking are
-// not offered.
+// CLIPRDR_GENERAL_CAPABILITY (MS-RDPECLIP 2.2.2.1.1.1). Only the long format
+// names flag is forwarded; file transfer and clipboard locking are not offered.
 const (
 	cbCapsTypeGeneral    = 0x0001
 	cbCapsVersion1       = 1
@@ -42,9 +41,8 @@ const (
 	// rdpMaxClipPDU bounds a reassembled cliprdr message: a transfer, its
 	// header, or a format list.
 	rdpMaxClipPDU = rdpMaxClipText + 64<<10
-	// rdpMaxClipQueue bounds the outstanding requests and list answers of a
-	// direction, as IronRDP bounds its own (ironrdp-cliprdr
-	// MAX_PENDING_FORMAT_DATA_REQUESTS).
+	// rdpMaxClipQueue bounds a direction's outstanding requests and list
+	// answers, as IronRDP's MAX_PENDING_FORMAT_DATA_REQUESTS does.
 	rdpMaxClipQueue = 64
 	// cbTempDirLen is the size of a Temporary Directory PDU's wszTempDir.
 	cbTempDirLen = 520

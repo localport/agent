@@ -17,17 +17,17 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// rsaKey is an RA2ne server key message of bits: the bit length, then
-// modulus and exponent of ceil(bits/8) bytes.
+// rsaKey is an RA2ne public key message: the bit length, then modulus and
+// exponent of ceil(bits/8) bytes each, every byte fill.
 func rsaKey(bits uint32, fill byte) []byte {
 	n := int(bits+7) / 8
 	b := binary.BigEndian.AppendUint32(nil, bits)
 	return append(b, bytes.Repeat([]byte{fill}, 2*n)...)
 }
 
-// rfbServer is a scripted target: its version, then for 3.7+ the type list
-// (types non-nil) or for 3.3 the chosen type, then after reads the client's
-// choice runs after.
+// rfbServer scripts a target that sends version, reads the client's, then
+// offers types and reads the choice, or for 3.3 (types nil) sends type33,
+// before it runs after.
 func rfbServer(version string, types []byte, type33 uint32, after func(c net.Conn) error) func(net.Conn) error {
 	return func(c net.Conn) error {
 		if _, err := io.WriteString(c, version); err != nil {
@@ -135,7 +135,6 @@ func keyRequest(t *testing.T, reqs <-chan *ssh.Request, answer bool) (sum string
 	}
 }
 
-// readAll reads the channel to its end and returns what arrived.
 func readAll(ch ssh.Channel) []byte {
 	b, _ := io.ReadAll(ch)
 	return b
@@ -261,9 +260,8 @@ func TestDesktopKeyRefusals(t *testing.T) {
 		{"key too short", rfbServer("RFB 003.008\n", []byte{6}, 0, sendServerKey(rsaKey(512, 1))), func(string) *memKeys { return &memKeys{} }, "RFB 003.008\n", 6, false, CloseDesktopHandshake},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var keys *memKeys
 			target := newScriptedTarget(t, tc.script)
-			keys = tc.keys(target.ln.Addr().String())
+			keys := tc.keys(target.ln.Addr().String())
 			f := desktopFixture(t, target.ln.Addr().String(), func(c *ServerConfig) { c.DesktopKeys = keys })
 			client := f.connect(t, f.vncOpts())
 			ch, reqs, err := openDesktopChannel(client, chanVNC)

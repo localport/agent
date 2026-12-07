@@ -10,14 +10,13 @@ import (
 	"github.com/coder/websocket"
 )
 
-// WSDialer establishes a WebSocket-over-TLS connection with ALPN
-// localport-ws/1 and returns a net.Conn view of the resulting binary
-// message stream. TLS 1.3 minimum, full server-cert verification. A client
-// certificate is presented in this outer TLS handshake, as on the raw carrier.
+// WSDialer dials a WebSocket over TLS 1.3 with ALPN localport-ws/1 and returns
+// its binary message stream as a net.Conn. A client certificate goes in the
+// TLS handshake, as on the raw carrier.
 type WSDialer struct {
 	DialTimeout time.Duration
 	Path        string
-	ServerName  string // SNI override; empty = derive from dial host
+	ServerName  string // empty uses the dial host
 	ClientCert  ClientCert
 }
 
@@ -69,8 +68,8 @@ func (d *WSDialer) Dial(ctx context.Context, host, port string) (net.Conn, error
 	return websocket.NetConn(context.Background(), c, websocket.MessageBinary), nil
 }
 
-// wsHTTPClient returns the client for the WebSocket upgrade. A 3xx is returned
-// as is, the upgrade never follows Location to another host.
+// wsHTTPClient returns the upgrade client. It returns a 3xx as is and never
+// follows Location to another host.
 func wsHTTPClient(transport http.RoundTripper) *http.Client {
 	return &http.Client{
 		Transport:     transport,

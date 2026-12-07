@@ -311,11 +311,10 @@ func (u *Uploader) openStrict(ctx context.Context, m Meta) error {
 }
 
 // Segment hands over the next sealed segment; the uploader owns seg.Object
-// afterwards. When the spool has no room for the segment's hash in meta.json,
-// or the recording's memory is full and the spool refuses the segment, it
-// returns an error wrapping ErrSpoolFull or ErrDiskLow and the segment is not
-// taken: the recording holds seg.Index segments. A recording the uploader
-// dropped, or completed early because a segment was lost, returns ErrNoEntry.
+// afterwards. When meta.json has no room for the segment's hash, or memory is
+// full and the spool refuses the segment, it is not taken and the error wraps
+// ErrSpoolFull or ErrDiskLow. A recording the uploader dropped, or cut because
+// a segment was lost, returns ErrNoEntry.
 func (h *Handoff) Segment(seg Segment) error {
 	u, e := h.u, h.e
 	e.io.Lock()
@@ -415,9 +414,9 @@ func (h *Handoff) End(done Completion) error {
 	return nil
 }
 
-// Abort removes a recording whose session was refused after Begin: the entry
-// and its spool directory, before any segment was handed over. A recording
-// already opened at the control plane is never completed.
+// Abort removes the entry and spool directory of a recording whose session
+// was refused after BeginOpen, before any segment. A recording the control
+// plane already opened is then never completed.
 func (h *Handoff) Abort() error {
 	u, e := h.u, h.e
 	e.io.Lock()
@@ -669,7 +668,7 @@ func (e *upload) nextOp() op {
 func (u *Uploader) startLocked(ctx context.Context, e *upload, now time.Time, results chan<- result, wg *sync.WaitGroup) {
 	m := &e.meta
 	if !u.configured(m.Identifier) {
-		u.dropLocked(e, slog.LevelWarn, "recording dropped, device no longer configured", "")
+		u.dropLocked(e, slog.LevelWarn, "recording dropped, device not configured", "")
 		return
 	}
 	if now.Sub(laterOf(m.LastAcceptedAt, e.since)) > LocalDeadline {
@@ -702,12 +701,10 @@ func (u *Uploader) startLocked(ctx context.Context, e *upload, now time.Time, re
 		want = m.Hashes[0]
 	}
 	final := m.FinalIndex != nil && *m.FinalIndex == m.Acked
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		r.res, r.err = u.send(ctx, r.op, identifier, id, sessionID, dek, keySHA, cert, done, r.index, live, want, final)
 		results <- r
-	}()
+	})
 }
 
 func laterOf(a, b time.Time) time.Time {
@@ -774,8 +771,8 @@ func (u *Uploader) applyLocked(r result) {
 		u.acceptLocked(e, r)
 		return
 	}
-	var ref *Refusal
-	if !errors.As(r.err, &ref) {
+	ref, ok := errors.AsType[*Refusal](r.err)
+	if !ok {
 		if errors.Is(r.err, errSegmentLost) {
 			u.log.Warn("recording spooled segment lost", slog.String("recording", e.meta.ID), slog.Any("error", r.err))
 			u.cutLocked(e, u.now())

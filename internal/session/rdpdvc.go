@@ -24,16 +24,14 @@ const (
 	rdpMaxDVCPDU = 1600
 	// rdpMaxDVCChannels bounds the dynamic channels pending or open.
 	rdpMaxDVCChannels = 8
-	// dvcNotFound is the CreationStatus of a refused channel: IronRDP's
-	// answer for a listener it does not have (STATUS_NOT_FOUND,
-	// ironrdp-dvc CreationStatus::NOT_FOUND).
+	// dvcNotFound is STATUS_NOT_FOUND, the CreationStatus IronRDP answers
+	// for a channel it has no listener for.
 	dvcNotFound = 0xc0000225
 	// dvcDisplayControl is the one dynamic channel the web client opens.
 	dvcDisplayControl = "Microsoft::Windows::RDS::DisplayControl"
 )
 
-// dvcState is the state of one dynamic channel id. An id with no entry is
-// dvcNone.
+// dvcState is a dynamic channel id's state; an id with no entry is dvcNone.
 type dvcState uint8
 
 const (
@@ -54,10 +52,9 @@ const (
 	dvcClientClosed
 )
 
-// rdpDVC is the drdynvc state of a connection, guarded by the filter's mu.
-// Each PDU moves one id through this table. A Close the table does not list
-// is dropped (MS-RDPEDYC 3.2.5.2); any other PDU it does not list ends the
-// connection:
+// rdpDVC is a connection's drdynvc state, guarded by the filter's mu. Each
+// PDU moves one id through the table below; an unlisted Close is dropped
+// (MS-RDPEDYC 3.2.5.2), any other unlisted PDU ends the connection.
 //
 //	state          server PDU                     client PDU
 //	none           Create: pending (or refused)   Close: dropped
@@ -107,8 +104,8 @@ func (s *rdpDVC) live() int {
 	return len(s.states) - len(s.closed)
 }
 
-// decide applies the dynamic channel allowlist to one DVC PDU from side and
-// returns the PDUs to send.
+// decide applies the dynamic channel allowlist to a DVC PDU and returns the
+// frames to send.
 func (s *rdpDVC) decide(from rdpSide, msg []byte) ([]rdpFrame, error) {
 	if len(msg) < 1 {
 		return nil, rdpViolation("empty DVC PDU")
@@ -183,7 +180,6 @@ func (s *rdpDVC) decide(from rdpSide, msg []byte) ([]rdpFrame, error) {
 	return nil, rdpViolation("DVC data on channel %d, not open", id)
 }
 
-// close applies a Close from side to id in state st.
 func (s *rdpDVC) close(from rdpSide, id uint32, st dvcState, forward []rdpFrame) []rdpFrame {
 	switch {
 	case from == rdpServer && (st == dvcPending || st == dvcOpen):

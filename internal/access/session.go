@@ -31,8 +31,7 @@ const (
 // edge, with one CONNECT stream per accepted local connection. A dropped
 // connection is dialed again by the next forward.
 type Session struct {
-	// Device is the device host. It is the TLS server name and the CONNECT
-	// authority.
+	// Device is the device host, used as TLS server name and CONNECT authority.
 	Device string
 	// Addr is the host:port to dial.
 	Addr string
@@ -128,8 +127,7 @@ func (s *Session) clientConn(ctx context.Context) (*http.ClientConn, error) {
 		}
 	}
 
-	// ctx lives as long as the process. The dial holds s.mu, so it needs its
-	// own bound.
+	// ctx lives as long as the process; the dial holds s.mu, so bound it here.
 	dialCtx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
 

@@ -125,8 +125,6 @@ func (c *Conn) Recv() (MessageType, []byte, error) {
 	return t, body, nil
 }
 
-// Typed send helpers, these are the only ones the agent emits today.
-
 func (c *Conn) SendRegister(p *RegisterPayload) error { return c.Send(MsgRegister, p) }
 func (c *Conn) SendConnectionReady(p *ConnectionReadyPayload) error {
 	return c.Send(MsgConnectionReady, p)
@@ -148,10 +146,8 @@ func (c *Conn) SendDeviceReport(p *DeviceReportPayload) error {
 	return c.Send(MsgDeviceReport, p)
 }
 
-// Payload parsers validate the JSON, strip control characters from displayed
-// fields and return a typed payload; they sanitize every inbound string.
-//
-// These fields are matched or dialed, so they stay verbatim.
+// Payload parsers strip control characters from displayed fields. Fields that
+// are matched or dialed stay verbatim:
 //
 //   - SessionID, compared byte for byte by the edge on resume.
 //   - TunnelID, EdgeID.

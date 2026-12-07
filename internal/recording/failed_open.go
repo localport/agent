@@ -78,7 +78,7 @@ func (u *Uploader) dispatchFailedOpensLocked(ctx context.Context, now time.Time,
 			u.logFailedOpenDropped(f.FailedOpen, "too old")
 			continue
 		case !u.configured(f.Identifier):
-			u.logFailedOpenDropped(f.FailedOpen, "device no longer configured")
+			u.logFailedOpenDropped(f.FailedOpen, "device not configured")
 			continue
 		case f.next.After(now):
 			later(f.next)
@@ -88,12 +88,10 @@ func (u *Uploader) dispatchFailedOpensLocked(ctx context.Context, now time.Time,
 		default:
 			u.control[f.Identifier]++
 			f.busy = true
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				res, err := u.sendFailedOpen(ctx, f.FailedOpen)
 				results <- result{failed: f, res: res, err: err}
-			}()
+			})
 		}
 		kept = append(kept, f)
 	}
@@ -124,8 +122,7 @@ func (u *Uploader) applyFailedOpenLocked(r result) {
 	if i < 0 {
 		return
 	}
-	var ref *Refusal
-	refused := errors.As(r.err, &ref)
+	ref, refused := errors.AsType[*Refusal](r.err)
 	if r.err == nil || (refused && ref.Signed && ref.Code != CodeBusy && ref.Code != CodeUnavailable) {
 		if r.err != nil {
 			u.logFailedOpenDropped(f.FailedOpen, ref.Code)

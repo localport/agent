@@ -124,7 +124,7 @@ func TestKickedSessionReportsTheShutdown(t *testing.T) {
 			}
 		}
 	}()
-	edge.send(t, proto.MsgShutdown, proto.ShutdownPayload{Reason: "disconnected by an admin", Code: "SE040", Retryable: boolPtr(true), RetryAfter: 60})
+	edge.send(t, proto.MsgShutdown, proto.ShutdownPayload{Reason: "disconnected by an admin", Code: "SE040", Retryable: new(true), RetryAfter: 60})
 	r.nextWait(t)
 	cause := r.tn.opts.Handler.(*disconnectRecorder).last()
 	if cause == nil || !strings.Contains(cause.Error(), "disconnected by an admin [SE040]") {

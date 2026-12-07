@@ -1,16 +1,13 @@
-// Package recording holds the terminal session recorder: the asciicast v3
-// writer, the segmenter, the sealer (DEK, HPKE wrap, deflate,
-// ChaCha20-Poly1305, hash chain, device signatures), the wire codes and
-// result types of the edge's recording relay (client.go), the on-disk spool
-// (spool.go) and the uploader (uploader.go). Only the spool touches disk.
-// Only Uploader.Run starts goroutines; it reaches the network through the
-// injected Client, which package tunnel implements.
+// Package recording records terminal sessions as asciicast v3, seals them
+// into segments (HPKE-wrapped DEK, deflate, ChaCha20-Poly1305, hash chain,
+// device signatures), spools the segments and uploads them through the
+// edge's recording relay. Only the spool touches disk. Only Uploader.Run
+// starts goroutines, and it reaches the network through the injected Client.
 package recording
 
 import "net/http"
 
-// Refusal codes the edge's recording relay answers with, in the JSON body
-// {"code", "retry_after"}.
+// Refusal codes of the edge's recording relay, sent as the JSON body's "code".
 const (
 	CodeNotFound     = "recording_not_found"
 	CodeBadRequest   = "recording_bad_request"

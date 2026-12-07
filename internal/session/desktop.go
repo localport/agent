@@ -55,7 +55,7 @@ type desktopChannel struct {
 	cancel context.CancelFunc
 	ch     ssh.Channel
 	target net.Conn
-	// stopped is set once the relay ended or the end was told; the end
+	// stopped is set once the relay ended or the end reason was sent; the end
 	// request goes out at most once and never after the channel stopped.
 	stopped bool
 	// endReason is the connection's end reason when it ended before the

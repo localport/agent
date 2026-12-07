@@ -1,6 +1,6 @@
-// Prints, one per line as `<name> <hex DER>`, an RDCleanPath response, a
-// negotiation error and a request encoded by ironrdp-rdcleanpath; the rdp
-// gateway tests (rdpgateway_test.go) compare the agent's PDUs with them.
+//! Prints an RDCleanPath response, negotiation error and request as encoded by
+//! ironrdp-rdcleanpath, one `<name> <hex DER>` line each, for rdpgateway_test.go
+//! to compare the agent's PDUs with.
 use ironrdp_rdcleanpath::RDCleanPathPdu;
 
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }

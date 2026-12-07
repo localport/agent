@@ -37,8 +37,8 @@ const (
 	rdpPumpBuffer = rdpMaxTSRequest + 16
 )
 
-// T.125 DomainMCSPDU choices (the first PER byte shifted right by two) the
-// filter frames.
+// T.125 DomainMCSPDU choices (the first PER byte shifted right by two), and
+// the X.224, share control and GCC values the filter reads.
 const (
 	mcsErectDomainRequest   = 1
 	mcsDisconnectUltimatum  = 8

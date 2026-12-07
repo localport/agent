@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/proto"
 	"github.com/localport/agent/internal/transport"
@@ -31,14 +33,20 @@ func (c *fakeCredential) Present() (*identity.Presentation, error) {
 	return c.presentation, c.presentErr
 }
 
-// A lost pending certificate ends the device with a non-retryable
-// RegistrationError carrying the agent's code, before any dial.
+// A lost pending certificate ends Run with a non-retryable RegistrationError
+// carrying the agent's code and remedy, before any dial.
 func TestPendingLostIsACodedRegistrationError(t *testing.T) {
 	tn, _ := deviceTunnel(t, &fakeCredential{presentErr: fmt.Errorf("present: %w", identity.ErrPendingLost)})
+	lost := identity.ErrPendingLost
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	var regErr *RegistrationError
-	err := tn.connect(context.Background(), 0)
-	if !errors.As(err, &regErr) || regErr.Retryable || regErr.Code != string(identity.ErrPendingLost.Code) || regErr.Message != identity.ErrPendingLost.Msg {
-		t.Fatalf("connect = %#v, want a non-retryable RegistrationError with code %s", err, identity.ErrPendingLost.Code)
+	err := tn.Run(ctx)
+	if !errors.As(err, &regErr) || regErr.Retryable || regErr.Code != string(lost.Code) || regErr.Message != lost.Msg {
+		t.Fatalf("Run = %#v, want a non-retryable RegistrationError with code %s", err, lost.Code)
+	}
+	if got := errcode.Remedies(err); !slices.Equal(got, []string{lost.Remedy}) {
+		t.Fatalf("remedies = %q, want %q", got, lost.Remedy)
 	}
 }
 
@@ -118,15 +126,13 @@ func connectWithAck(t *testing.T, tn *Tunnel, d *pipeDialer, ack proto.RegisterA
 	}
 }
 
-func boolPtr(b bool) *bool { return &b }
-
 // A refused registration never reaches Registered, which would promote the
 // pending certificate; a successful one does, once.
 func TestDeviceCredentialIsRegisteredOnlyAfterASuccessfulAck(t *testing.T) {
 	cred := &fakeCredential{presentation: &identity.Presentation{Serial: "aa", Pending: true}}
 	tn, d := deviceTunnel(t, cred)
 
-	err := connectWithAck(t, tn, d, proto.RegisterAckPayload{Success: false, Error: "unavailable", ErrorCode: "ED001", Retryable: boolPtr(true)})
+	err := connectWithAck(t, tn, d, proto.RegisterAckPayload{Success: false, Error: "unavailable", ErrorCode: "ED001", Retryable: new(true)})
 	if err == nil {
 		t.Fatal("a refused registration returned success")
 	}
@@ -154,14 +160,14 @@ func TestOnlyANonRetryableRefusalReachesTheCredential(t *testing.T) {
 	tn, d := deviceTunnel(t, cred)
 
 	var regErr *RegistrationError
-	err := connectWithAck(t, tn, d, proto.RegisterAckPayload{Error: "busy", ErrorCode: "SE031", Retryable: boolPtr(true)})
+	err := connectWithAck(t, tn, d, proto.RegisterAckPayload{Error: "busy", ErrorCode: "SE031", Retryable: new(true)})
 	if !errors.As(err, &regErr) || !regErr.Retryable {
 		t.Fatalf("retryable refusal = %v", err)
 	}
 	if _, refused := cred.counts(); refused != 0 {
 		t.Fatalf("Refused ran %d times for a retryable refusal", refused)
 	}
-	err = connectWithAck(t, tn, d, proto.RegisterAckPayload{Error: "refused", ErrorCode: "SE031", Retryable: boolPtr(false)})
+	err = connectWithAck(t, tn, d, proto.RegisterAckPayload{Error: "refused", ErrorCode: "SE031", Retryable: new(false)})
 	if !errors.As(err, &regErr) || !regErr.Retryable {
 		t.Fatalf("refusal the credential retries = %v, want retryable", err)
 	}

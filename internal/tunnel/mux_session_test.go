@@ -13,10 +13,9 @@ import (
 	"github.com/localport/agent/internal/transport"
 )
 
-// ackThenCloseDialer acks every MuxBind and closes the conn once the agent
-// reads for HTTP/2. A net.Pipe fails the agent's SetReadDeadline after the far
-// end closes, so the close waits until the agent has taken one byte past the
-// bind.
+// ackThenCloseDialer acks every MuxBind, then closes the conn once the agent
+// reads for HTTP/2: a net.Pipe fails the agent's SetReadDeadline after the far
+// end closes, so the close waits for the agent to take a byte past the bind.
 type ackThenCloseDialer struct{ binds atomic.Int32 }
 
 func (d *ackThenCloseDialer) Kind() transport.Kind { return transport.KindRaw }
@@ -65,8 +64,7 @@ func portMuxBackoffs(t *testing.T, n int, step time.Duration) []time.Duration {
 	return slept
 }
 
-// An edge that acks each bind and then drops the conn does not reset the
-// backoff.
+// An edge that acks each bind and then drops the conn keeps the backoff growing.
 func TestPortMuxBackoffGrowsWhenBindsDropEarly(t *testing.T) {
 	got := portMuxBackoffs(t, 4, 0)
 	want := []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second}
@@ -84,8 +82,8 @@ func TestPortMuxBackoffResetsAfterAStableMux(t *testing.T) {
 	}
 }
 
-// An edge that stalls before MuxBindAck holds the port mux's stop no longer
-// than the conn close takes, far under muxBindTimeout.
+// An edge that stalls before MuxBindAck delays the port mux's stop only by the
+// conn close, far under muxBindTimeout.
 func TestPortMuxStopEndsAStalledBind(t *testing.T) {
 	before := runtime.NumGoroutine()
 	d := &stallingBindDialer{binds: make(chan struct{}, 1)}

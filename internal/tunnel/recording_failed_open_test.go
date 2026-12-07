@@ -16,7 +16,7 @@ import (
 // wrapped DEK, and is signed over the failure.
 func TestRecordingOpenFailedCarriesItsSignedReasonAndCount(t *testing.T) {
 	edge := newFakeSessionEdge(t)
-	rec := newRecordingEdge(newHonestAtlas(t))
+	rec := newRecordingEdge(newHonestControlPlane(t))
 	edge.recording = rec.serve
 	key, presented := testDeviceKey(t)
 	tn, _ := startRecordingTunnel(t, edge, presented)
@@ -52,7 +52,7 @@ func TestRecordingOpenFailedCarriesItsSignedReasonAndCount(t *testing.T) {
 // carries neither header.
 func TestRecordingOpenCarriesTheChannelCountOnlyWhenItHasOne(t *testing.T) {
 	edge := newFakeSessionEdge(t)
-	rec := newRecordingEdge(newHonestAtlas(t))
+	rec := newRecordingEdge(newHonestControlPlane(t))
 	edge.recording = rec.serve
 	_, presented := testDeviceKey(t)
 	tn, _ := startRecordingTunnel(t, edge, presented)

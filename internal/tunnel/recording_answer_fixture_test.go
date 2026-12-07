@@ -120,23 +120,22 @@ func answerJSON(t *testing.T, v any) string {
 	return string(b)
 }
 
-// honestAtlas answers each request with the receipt an honest control plane
-// signs: an open with the segments it holds, a segment with the chain over
-// the segments it received, a complete with its own count and final hash.
-// Tests of the request slots send segments out of order; a receipt past a
-// missing segment carries a stand-in chain.
-type honestAtlas struct {
+// honestControlPlane returns the receipts a correct control plane signs: an
+// open with the segments it holds, a segment with the chain through it, a
+// complete with the count and final hash it was sent. Out-of-order uploads
+// leave gaps; a receipt past a gap carries a stand-in chain.
+type honestControlPlane struct {
 	t      *testing.T
 	mu     sync.Mutex
 	hashes map[string]map[uint32][32]byte
 }
 
-func newHonestAtlas(t *testing.T) func(recordingRequest) (int, string) {
-	a := &honestAtlas{t: t, hashes: map[string]map[uint32][32]byte{}}
+func newHonestControlPlane(t *testing.T) func(recordingRequest) (int, string) {
+	a := &honestControlPlane{t: t, hashes: map[string]map[uint32][32]byte{}}
 	return a.answer
 }
 
-func (a *honestAtlas) answer(r recordingRequest) (int, string) {
+func (a *honestControlPlane) answer(r recordingRequest) (int, string) {
 	id := r.header.Get(recordingIDHeader)
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -164,7 +163,7 @@ func (a *honestAtlas) answer(r recordingRequest) (int, string) {
 	return http.StatusOK, receiptBody(a.t, r, held, a.chain(id, held), r.header.Get(recordingFailedHeader) != "")
 }
 
-func (a *honestAtlas) chain(id string, n uint32) []byte {
+func (a *honestControlPlane) chain(id string, n uint32) []byte {
 	var chain []byte
 	for i := range n {
 		h, ok := a.hashes[id][i]

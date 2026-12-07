@@ -28,13 +28,11 @@ const (
 	// clipboardQueueLen bounds one device's queued notices.
 	clipboardQueueLen = 1024
 	// clipboardFlushEvery is how long a notice waits for its batch to fill.
-	clipboardFlushEvery = 2 * time.Second
-	// clipboardRequestTimeout bounds one batch request.
+	clipboardFlushEvery     = 2 * time.Second
 	clipboardRequestTimeout = 10 * time.Second
 	// clipboardFinalFlush bounds the flush a session mux runs after its
 	// sessions ended and before its conn closes.
-	clipboardFinalFlush = 2 * time.Second
-	// clipboardMaxResponse bounds what is read of an answer.
+	clipboardFinalFlush  = 2 * time.Second
 	clipboardMaxResponse = 4 << 10
 	// clipboardSlots is the one stream a batch holds within the edge's
 	// session mux streams.
@@ -58,7 +56,7 @@ func newClipboardClient(connCtx context.Context, cc *http.ClientConn) *Clipboard
 }
 
 // ClipboardClient returns the clipboard client of the session mux conn up
-// now, or errNoClipboardClient.
+// now, or ErrNoClipboardClient.
 func (t *Tunnel) ClipboardClient() (*ClipboardClient, error) {
 	if m := t.sessionMux.Load(); m != nil {
 		if c := m.clip.Load(); c != nil {
@@ -141,8 +139,7 @@ type ClipboardNotices struct {
 	client func(identifier string) (*ClipboardClient, error)
 	// flushEvery is how long a notice waits for its batch; tests shorten it.
 	flushEvery time.Duration
-	// senderStarted, when set, runs under mu each time a sender starts.
-	// Tests set it; nil otherwise.
+	// senderStarted is a test hook run under mu as each sender starts.
 	senderStarted func()
 
 	mu      sync.Mutex
@@ -161,8 +158,7 @@ type clipboardQueue struct {
 	notices    []clipboardWire
 	// dropped counts, per session, the decisions the full queue refused.
 	dropped map[clipboardSession]int64
-	// idle is non-nil while a sender owns the queue and closed when it
-	// returns.
+	// idle is non-nil while a sender owns the queue, closed when it returns.
 	idle chan struct{}
 	// flushing counts the Flush calls waiting; while it is positive the
 	// sender sends batch after batch without waiting, on flushClient.
@@ -292,10 +288,9 @@ func (q *ClipboardNotices) Flush(ctx context.Context, identifier string, c *Clip
 }
 
 // sendLoop owns d until d is empty or Run's context ends. It sends when a
-// batch is full, a Flush waits, or flushEvery after its last attempt; it
-// sends batch after batch while a full batch or a Flush waits. A batch that
-// failed is sent again before any other, so the edge sees each session's ids
-// in order.
+// batch is full, a Flush waits or flushEvery has passed, and keeps sending
+// while either of the first two holds. A failed batch goes again before any
+// other, so the edge sees each session's ids in order.
 func (q *ClipboardNotices) sendLoop(d *clipboardQueue) {
 	var pending []byte
 	timer := time.NewTimer(q.flushEvery)
@@ -405,10 +400,9 @@ func (q *ClipboardNotices) takeBatch(d *clipboardQueue) []byte {
 }
 
 // clipboardIDs mints UUIDv7 ids (RFC 9562 5.7) that increase in mint order:
-// 48-bit Unix milliseconds, then a 12-bit sequence in rand_a that counts the
-// ids of one millisecond (method 1 of 6.2), then 62 random bits. A clock that
-// steps back keeps the last millisecond and counts on. Guarded by the
-// owner's lock.
+// 48-bit Unix milliseconds, a 12-bit per-millisecond counter in rand_a
+// (method 1 of 6.2), then 62 random bits. A clock that steps back keeps the
+// last millisecond and counts on. The owner's lock guards it.
 type clipboardIDs struct {
 	ms  uint64
 	seq uint16

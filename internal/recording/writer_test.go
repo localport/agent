@@ -12,8 +12,7 @@ import (
 
 var testStart = time.Unix(1767225600, 0)
 
-// parseEvent decodes one event line into its interval in milliseconds, code
-// and data.
+// parseEvent decodes an event line into its interval in ms, code and data.
 func parseEvent(t *testing.T, line []byte) (int64, string, string) {
 	t.Helper()
 	if !bytes.HasSuffix(line, []byte("\n")) || bytes.Count(line, []byte("\n")) != 1 {

@@ -137,8 +137,7 @@ func TestReceiveLoopIdleDisconnect(t *testing.T) {
 	edgeIdleTimeout = 300 * time.Millisecond
 	defer func() { edgeIdleTimeout = oldIdle }()
 
-	// An open pipe that never delivers a frame simulates a dead link with no
-	// error.
+	// An open pipe that never delivers a frame stands in for a silent dead link.
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
@@ -168,11 +167,7 @@ func startReceiveLoop(tn *Tunnel) *sync.WaitGroup {
 	tn.mu.RUnlock()
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		tn.receiveLoop(sessionDone)
-	}()
+	wg.Go(func() { tn.receiveLoop(sessionDone) })
 	return &wg
 }
 
@@ -278,8 +273,7 @@ func TestNetworkChangeSkipsBackoff(t *testing.T) {
 	}
 }
 
-// Wire values shown to the operator are stripped of terminal control
-// characters.
+// Wire values shown to the operator lose their terminal control characters.
 func TestSanitizeDisplayStripsTerminalControl(t *testing.T) {
 	cases := map[string]string{
 		// The escape is removed and its text kept.
@@ -348,8 +342,7 @@ func TestIgnoreClosedSwallowsOrdinaryDisconnects(t *testing.T) {
 	}
 }
 
-// The copy allocates nothing. The reader is reset outside the measured
-// closure.
+// The copy allocates nothing; the reader is reset outside the measured closure.
 func TestCopyWithCountersTakesItsBufferFromThePool(t *testing.T) {
 	payload := bytes.Repeat([]byte("x"), 256*1024)
 	src := bytes.NewReader(nil)

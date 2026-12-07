@@ -22,7 +22,7 @@ import (
 	"github.com/localport/agent/internal/netdeadline"
 )
 
-// Reasons an rdp connection's gateway ends it with.
+// Close reasons of an rdp connection's gateway.
 const (
 	// CloseRDPNegotiationFailed: the target answered the X.224 request with
 	// a Negotiation Failure.
