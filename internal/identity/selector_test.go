@@ -12,8 +12,7 @@ func TestParseSelector(t *testing.T) {
 		{"empty matches everything", "", Selector{}, false},
 		{"bare identity", "gw-01", Selector{Identity: "gw-01"}, false},
 		{
-			// Two segments are TEAM/identity, NOT kind/identity. One rule beats a
-			// heuristic that guesses from the shape of the first segment.
+			// One rule, no guessing from the first segment's shape.
 			"two segments are team and identity",
 			"01kpq7x2/gw-01",
 			Selector{Team: "01kpq7x2", Identity: "gw-01"},
@@ -56,9 +55,8 @@ func TestParseSelector(t *testing.T) {
 	}
 }
 
-// Every ambiguity error prints Ref.String(), so that value MUST parse back into
-// a selector that names exactly the credential it came from. If these two ever
-// drift, the fix an operator is handed does not work.
+// Ambiguity errors print Ref.String() as the fix, so it must parse back to a
+// selector for exactly that credential.
 func TestRefStringRoundTripsThroughParseSelector(t *testing.T) {
 	refs := []Ref{
 		{Team: "01kpq7x2", Kind: KindClient, Identity: "gw-01"},
@@ -72,8 +70,7 @@ func TestRefStringRoundTripsThroughParseSelector(t *testing.T) {
 		if !sel.Matches(ref) {
 			t.Fatalf("%q does not select the ref it was printed from", ref.String())
 		}
-		// And it must not select the OTHER namespace's same-named credential,
-		// which is the whole reason the kind segment exists.
+		// The kind segment keeps out the other namespace's same-named credential.
 		other := ref
 		if other.Kind == KindClient {
 			other.Kind = KindUser
@@ -86,10 +83,8 @@ func TestRefStringRoundTripsThroughParseSelector(t *testing.T) {
 	}
 }
 
-// A `client` identity and a `user` username can legitimately collide inside one
-// team: the server validates a client identity as lowercase alphanumerics, and a
-// username is exactly that. The two-segment form must therefore match BOTH, so
-// the ambiguity is reported rather than silently resolved to one of them.
+// A client identity and a username share one grammar and can collide in a team,
+// so the two-segment form matches both and Resolve reports the ambiguity.
 func TestTeamAndNameMatchesBothNamespaces(t *testing.T) {
 	const team, name = "01kpq7x2", "7k2p9xq4mn3vb"
 	sel, err := ParseSelector(team + "/" + name)

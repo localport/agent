@@ -891,8 +891,7 @@ func CheckFilesRoot(path string) error {
 	}
 	if err != nil {
 		// The PathError would repeat the unsanitized path.
-		var pathErr *fs.PathError
-		if errors.As(err, &pathErr) {
+		if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
 			err = pathErr.Err
 		}
 		return ErrFilesRootMissing.With(err, fmt.Sprintf("inspect \"%s\"", shown))

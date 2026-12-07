@@ -58,9 +58,8 @@ func TestEnsureSystemDirKeepsExistingChildrenReachable(t *testing.T) {
 	}
 }
 
-// The device crash directory admits the device service with modify; the
-// launcher's admits it with nothing; any other trustee, or more access,
-// refuses either.
+// The device crash directory admits the device service with modify and the
+// launcher's admits it with nothing; any other trustee or more access is refused.
 func TestCrashDirs(t *testing.T) {
 	requireElevated(t)
 	root := filepath.Join(t.TempDir(), "crash")
@@ -97,9 +96,8 @@ func TestCrashDirs(t *testing.T) {
 	}
 }
 
-// agent.yaml is read-only to the device service. A config the service could
-// write is refused, so the launcher never acts on one a compromised agent
-// rewrote.
+// agent.yaml is read-only to the device service: a config the service could
+// write is refused, so the launcher never acts on one a compromised agent wrote.
 func TestSystemFileRefusesAServiceWriter(t *testing.T) {
 	requireElevated(t)
 	dir := filepath.Join(t.TempDir(), "localport-device")

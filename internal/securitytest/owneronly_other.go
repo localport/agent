@@ -7,8 +7,7 @@ import (
 	"testing"
 )
 
-// RequireOwnerOnly fails the test unless path carries no group or other
-// permission bits.
+// RequireOwnerOnly fails the test unless path has no group or other permission bits.
 func RequireOwnerOnly(t testing.TB, path string) {
 	t.Helper()
 	fi, err := os.Stat(path)

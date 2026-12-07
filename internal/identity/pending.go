@@ -11,20 +11,16 @@ import (
 	"github.com/localport/agent/internal/security"
 )
 
-// A device renewal does not replace the device's credential. The control
-// plane issues the renewed certificate as pending and keeps the current one
-// live until the device registers with the pending one, so the store holds
-// both until then:
+// A device renewal does not replace the credential: the renewed certificate
+// stays pending, and the current one live, until the device registers with
+// it. The store holds both until Promote:
 //
-//	meta.json     current credential, what Load returns
-//	pending.json  renewed credential, what LoadPending returns; it records
-//	              the serial it was renewed from and counts only while that
-//	              serial is current
+//	meta.json     current credential (Load)
+//	pending.json  renewed credential (LoadPending), valid only while the
+//	              serial it was renewed from is current
 //
-// The registering side presents the pending credential and calls Promote
-// after the edge acknowledges it. Promote makes it current and deletes the
-// previous key. Save, the renewal and Promote all write under the
-// credential's renewal lock, so none of them sweeps files another is writing.
+// Save, the renewal and Promote write under the credential's renewal lock,
+// so none sweeps files another is writing.
 
 // ErrNoPending means the credential has no pending renewal.
 var ErrNoPending = errors.New("no pending credential")

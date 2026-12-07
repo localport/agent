@@ -13,13 +13,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Rights that let a trustee replace the entry at a path (winnt.h): DELETE,
-// WRITE_DAC, WRITE_OWNER, GENERIC_ALL and GENERIC_WRITE, and on a directory
-// FILE_DELETE_CHILD.
+// binaryReplaceRights let a trustee replace the entry at a path (winnt.h):
+// FILE_DELETE_CHILD on a directory, DELETE, WRITE_DAC, WRITE_OWNER,
+// GENERIC_ALL and GENERIC_WRITE.
 const binaryReplaceRights windows.ACCESS_MASK = 0x40 | 0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000
 
-// binaryDataRights are FILE_WRITE_DATA and FILE_APPEND_DATA, which change the
-// binary itself.
+// binaryDataRights (FILE_WRITE_DATA, FILE_APPEND_DATA) change the binary itself.
 const binaryDataRights windows.ACCESS_MASK = 0x2 | 0x4
 
 // binaryDirAddRights are FILE_ADD_FILE and FILE_ADD_SUBDIRECTORY (the same
@@ -30,10 +29,9 @@ const binaryDataRights windows.ACCESS_MASK = 0x2 | 0x4
 const binaryDirAddRights windows.ACCESS_MASK = 0x2 | 0x4
 
 // CheckPackageManagerBinary refuses path, the resolved executable the device
-// service would run, when winget (portable package) or Scoop installed it,
-// with ErrPackageManagerExecutable naming the manager. Scoop's roots are its
-// SCOOP and SCOOP_GLOBAL settings and their defaults, %USERPROFILE%\scoop and
-// %ProgramData%\scoop.
+// service would run, with ErrPackageManagerExecutable when winget (portable
+// package) or Scoop installed it. Scoop's roots are SCOOP, SCOOP_GLOBAL and
+// their defaults %USERPROFILE%\scoop and %ProgramData%\scoop.
 func CheckPackageManagerBinary(path string) error {
 	roots := []string{os.Getenv("SCOOP"), os.Getenv("SCOOP_GLOBAL")}
 	if home := os.Getenv("USERPROFILE"); home != "" {
@@ -50,11 +48,10 @@ func CheckPackageManagerBinary(path string) error {
 
 // CheckServiceBinary refuses path, the resolved executable the device service
 // runs, unless the file and every directory above it are owned by SYSTEM,
-// Administrators or TrustedInstaller and no other trustee holds a right that
-// replaces an entry, on the file itself one that writes its data, or on its
-// directory one that adds an entry. Inherit-only ACEs are ignored. The invoking
-// user and the service's own account are never trusted here, unlike the private
-// file checks.
+// Administrators or TrustedInstaller and no other trustee may replace an entry,
+// write the file's data or add an entry to its directory. Inherit-only ACEs are
+// ignored. Unlike the private file checks, it never trusts the invoking user or
+// the service's own account.
 func CheckServiceBinary(path string) error {
 	if !filepath.IsAbs(path) {
 		return ErrUnsafeExecutable.With(nil, fmt.Sprintf("%s is not an absolute path", path))

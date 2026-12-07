@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/security"
 )
 
@@ -463,7 +464,7 @@ func TestLoadOfAnUnreadableFileIsErrTicketKeysUnreadable(t *testing.T) {
 func TestRenewalKeyFailureOtherThanReadingHasNoRemedy(t *testing.T) {
 	store := deviceTicketKeys(t)
 	err := store.storeKeySet(context.Background(), keysLockWait, deviceRef, keySetAnswer{}, nil, 0)
-	if err == nil || strings.Contains(err.Error(), ticketKeysRemedy) {
+	if err == nil || strings.Contains(errcode.Verbose(err), ticketKeysRemedy) {
 		t.Fatalf("storeKeySet(no set) = %v, want an error without the file remedy", err)
 	}
 }

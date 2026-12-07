@@ -136,11 +136,10 @@ func EnsureCrashDir(dir string, deviceService bool) error {
 	return applySystemDescriptor(h, dir, sd)
 }
 
-// CheckCrashDir refuses the crash directory dir unless it is a directory, not
-// a reparse point, owned by SYSTEM or Administrators, and its DACL grants the
-// device service at most modify (deviceService) or nothing, and nobody else
-// anything. Files inside are not owner-checked: the device service creates
-// its own.
+// CheckCrashDir refuses the crash directory dir unless it is a directory, not a
+// reparse point, owned by SYSTEM or Administrators, whose DACL grants the device
+// service at most modify (deviceService) or nothing and nobody else anything.
+// Files inside are not owner-checked: the device service creates its own.
 func CheckCrashDir(dir string, deviceService bool) error {
 	h, err := openSystemHandle(dir, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES, windows.OPEN_EXISTING, nil, true)
 	if err != nil {
@@ -459,8 +458,7 @@ func checkSystemObject(h windows.Handle, path string, serviceAccess windows.ACCE
 				return ErrUntrustedPath.With(nil, fmt.Sprintf("%s grants access to %s; only SYSTEM, Administrators and NT SERVICE\\%s may reach it", path, sid, WindowsServiceName))
 			}
 		default:
-			return ErrUntrustedPath.With(nil, fmt.Sprintf("%s carries an access-control entry of type %d this check cannot evaluate; refusing rather than assuming it grants nothing",
-				path, ace.Header.AceType))
+			return ErrUntrustedPath.With(nil, fmt.Sprintf("%s carries an access-control entry of type %d this check cannot evaluate", path, ace.Header.AceType))
 
 		}
 	}

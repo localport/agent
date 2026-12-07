@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/localport/agent/internal/errcode"
 )
 
 const (
@@ -130,7 +132,7 @@ func TestLoginVerifiesTheRootBeforeTheClaim(t *testing.T) {
 			t.Fatalf("Login = %v, claims %d; want AG169 and no claim", err, s.claims)
 		}
 		for _, want := range []string{"--fingerprint " + Pin(r1Pub), "LOCALPORT_TEAM_FINGERPRINT holds the old value"} {
-			if !strings.Contains(err.Error(), want) {
+			if !strings.Contains(errcode.Verbose(err), want) {
 				t.Fatalf("refusal %q does not say %q", err, want)
 			}
 		}

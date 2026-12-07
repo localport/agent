@@ -194,9 +194,8 @@ func (c *Client) EnrolDevice(
 
 const maxRegionLength = 48
 
-// ValidRegion reports whether s is a region name: one DNS label of lowercase
-// letters, digits and internal dashes, at most maxRegionLength bytes. The
-// agent builds the edge's dial host from it.
+// ValidRegion reports whether s is a region name: a lowercase DNS label of at
+// most maxRegionLength bytes. The edge's dial host is built from it.
 func ValidRegion(s string) bool {
 	return validLabel(s, maxRegionLength)
 }

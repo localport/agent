@@ -9,11 +9,10 @@ import (
 	"github.com/localport/agent/internal/security"
 )
 
-// openRunLock opens what LockRunFile locks and the file it records the holder
-// in. The lock is on the device config directory itself, which cannot be
-// removed while it holds the config, so deleting run.lock never lets a second
-// process lock a new file beside a holder. run.lock (opened as openLock does,
-// root creating and securing it) records the holder's PID.
+// openRunLock opens the run lock and the holder's PID record. The lock is the
+// config directory, which cannot be removed while it holds agent.yaml, so
+// deleting run.lock never lets a second process lock a new file beside the
+// holder. run.lock, opened as openLock does, holds the PID.
 func openRunLock(f LocalConfigFile) (lock, record *os.File, err error) {
 	record, err = openLock(f, f.RunLockPath())
 	if err != nil {
@@ -27,11 +26,10 @@ func openRunLock(f LocalConfigFile) (lock, record *os.File, err error) {
 	return lock, record, nil
 }
 
-// runLockDir is the path the run lock opens: the config directory, through a
-// trailing "." when it is a base the config follows (FollowBase, as
-// EnsurePrivateDir follows it), so OpenLockDir's no-follow open resolves a
-// linked LOCALPORT_HOME or ~/.localport and still refuses a linked system
-// directory.
+// runLockDir is the config directory the run lock opens. A followed base
+// (FollowBase) gets a trailing "." so OpenLockDir, which follows no link,
+// resolves a linked LOCALPORT_HOME or ~/.localport; a linked system
+// directory is still refused.
 func runLockDir(f LocalConfigFile) string {
 	dir := filepath.Dir(f.Path)
 	if f.FollowBase && filepath.Clean(dir) == filepath.Clean(f.Base) {
@@ -82,10 +80,9 @@ func openConfigLock(f LocalConfigFile) (*os.File, error) {
 	return security.OpenLockDir(dir)
 }
 
-// RunLockHeld reports whether a process holds the run lock of f, for a status
-// probe that changes nothing: it takes and at once drops a shared lock on the
-// config directory and creates nothing. An account that cannot open the
-// directory gets the open error.
+// RunLockHeld reports whether a process holds the run lock of f. It takes and
+// drops a shared lock on the config directory and creates nothing; an account
+// that cannot open the directory gets the open error.
 func RunLockHeld(f LocalConfigFile) (bool, error) {
 	dir, err := security.OpenLockDir(runLockDir(f))
 	if err != nil {

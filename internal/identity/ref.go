@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/localport/agent/internal/errcode"
@@ -63,13 +64,10 @@ func (r Ref) Path() string { return filepath.FromSlash(r.dir()) }
 // applies its own, stricter limits.
 const maxRefComponent = 64
 
-// valid reports whether every component is a safe path segment. Components
-// come from certificates, so they must match the server grammar of lowercase
-// alphanumerics and internal dashes. Invalid components are refused and not
-// repaired.
-//
-// A device identity is `<tunnelIdentifier>.<prefix>`, the two SPIFFE path
-// segments after the kind, and each half follows the component grammar.
+// valid reports whether every component is a safe path segment in the server
+// grammar: lowercase alphanumerics and internal dashes. Components come from
+// certificates and are refused, never repaired. A device identity is
+// `<tunnelIdentifier>.<prefix>`, each half a component.
 func (r Ref) valid() bool {
 	if !r.Kind.Valid() || !validRefComponent(r.Team) {
 		return false
@@ -165,10 +163,8 @@ func ParseSelector(raw string) (Selector, error) {
 		return Selector{}, nil
 	}
 	parts := strings.Split(raw, "/")
-	for _, p := range parts {
-		if p == "" {
-			return Selector{}, errcode.InvalidArgf("identity %q has an empty part; use <identity>, <team>/<identity> or <team>/<kind>/<identity>", raw)
-		}
+	if slices.Contains(parts, "") {
+		return Selector{}, errcode.InvalidArgf("identity %q has an empty part; use <identity>, <team>/<identity> or <team>/<kind>/<identity>", raw)
 	}
 	switch len(parts) {
 	case 1:

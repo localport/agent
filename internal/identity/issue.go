@@ -145,7 +145,7 @@ func (p RootPins) verifyRoot(team, identity string, a RootAnswer) (string, error
 		return "", err
 	}
 	newPin := Pin(root)
-	remedy := fmt.Sprintf("the team signing root is now %s and does not chain from the one this machine trusts; nothing was claimed. If the dashboard team settings show %s, accept it with: localport login --fingerprint %s", newPin, newPin, newPin)
+	remedy := fmt.Sprintf("if the dashboard team settings show fingerprint %s, accept it with: localport login --fingerprint %s", newPin, newPin)
 	if p.FingerprintVar != "" {
 		remedy += fmt.Sprintf(" (%s holds the old value; set it to %s)", p.FingerprintVar, newPin)
 	}
@@ -231,9 +231,8 @@ func (c *Client) Renew(ctx context.Context, cur *Material) (*Material, error) {
 			"signature": base64.StdEncoding.EncodeToString(sig),
 		}, &resp)
 	}); err != nil {
-		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.Status == http.StatusForbidden {
-			return nil, errcode.WithRemedy(err, "this credential can no longer be renewed; run `localport setup <TOKEN>` again")
+		if apiErr, ok := errors.AsType[*APIError](err); ok && apiErr.Status == http.StatusForbidden {
+			return nil, errcode.WithRemedy(err, "this credential cannot be renewed; run localport setup with a new setup token")
 		}
 		return nil, err
 	}

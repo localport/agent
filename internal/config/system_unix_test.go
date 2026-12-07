@@ -105,8 +105,8 @@ func TestSystemConfigWriteNamesInstallWhenGroupMissing(t *testing.T) {
 	}
 }
 
-// Root creates run.lock root:security.AgentGroup 0660; the agent account then opens the
-// existing file without creating it and locks it.
+// Root creates run.lock root:security.AgentGroup 0660; the agent account then
+// opens the existing file without creating it and locks it.
 func TestSystemRunLock(t *testing.T) {
 	f := systemTestFile(t, false)
 	if _, err := LockRun(f, 0); err == nil {

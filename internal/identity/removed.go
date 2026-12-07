@@ -6,9 +6,8 @@ import (
 	"time"
 )
 
-// Codes the control plane and the edge refuse a device with. SE018 and SE041
-// mean the device no longer exists for them, and the device forgets its
-// credential on either; SE040 does not.
+// Device refusal codes. SE018 and SE041 mean the device is gone: the agent
+// keeps its files, stops serving it and retries registration on a long backoff.
 const (
 	// CodeDeviceUnknown (SE018): the device was removed, or its fleet deleted.
 	CodeDeviceUnknown = "SE018"
@@ -56,8 +55,8 @@ func RemovedRetryDelay(attempt int) time.Duration {
 // removedError wraps err in a RemovedError when it is a removal refusal of
 // the credential with serial.
 func removedError(err error, serial string) error {
-	var apiErr *APIError
-	if !errors.As(err, &apiErr) || !IsRemovalCode(apiErr.Code) {
+	apiErr, ok := errors.AsType[*APIError](err)
+	if !ok || !IsRemovalCode(apiErr.Code) {
 		return err
 	}
 	return &RemovedError{Code: apiErr.Code, Serial: serial, Err: err}

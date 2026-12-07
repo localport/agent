@@ -172,8 +172,7 @@ func (c *Client) RenewDevice(ctx context.Context, leaf *x509.Certificate, csrDER
 		return nil, fmt.Errorf("sign renewal: %w", proofErr)
 	}
 	if err != nil {
-		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.Status == http.StatusForbidden {
+		if apiErr, ok := errors.AsType[*APIError](err); ok && apiErr.Status == http.StatusForbidden {
 			return nil, errcode.WithRemedy(err, "this device's certificate cannot be renewed; "+errcode.NewJoinCommand)
 		}
 		return nil, err

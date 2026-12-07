@@ -294,8 +294,6 @@ func TestRenewNeverCallsTheServerForASignInCredential(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Built directly rather than through NewClient, which enforces https. This
-	// test is about the refusal, not transport policy.
 	client := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
 
 	for _, source := range []Source{SourceSSO, SourceOIDC} {
@@ -320,7 +318,7 @@ func TestRenewNeverCallsTheServerForASignInCredential(t *testing.T) {
 	}
 
 	// A token credential with a renewal time still renews.
-	machine := &Material{Meta: Meta{Kind: KindClient, Source: SourceToken, RenewAfter: ptr(time.Now())}}
+	machine := &Material{Meta: Meta{Kind: KindClient, Source: SourceToken, RenewAfter: new(time.Now())}}
 	if _, err := client.Renew(context.Background(), machine); errors.Is(err, ErrNotRenewable) {
 		t.Fatal("a token credential must still renew")
 	}
@@ -684,7 +682,7 @@ func TestUnusableMetadataIsRefusedOnRead(t *testing.T) {
 		"unknown source":      {Identity: "a", Team: "t", Kind: KindClient, Source: "magic", NotAfter: time.Now()},
 		"no expiry":           {Identity: "a", Team: "t", Kind: KindClient, Source: SourceToken},
 		"no identity":         {Team: "t", Kind: KindClient, Source: SourceToken, NotAfter: time.Now()},
-		"sso with a deadline": {Identity: "a", Team: "t", Kind: KindUser, Source: SourceSSO, NotAfter: time.Now(), RenewAfter: ptr(time.Now())},
+		"sso with a deadline": {Identity: "a", Team: "t", Kind: KindUser, Source: SourceSSO, NotAfter: time.Now(), RenewAfter: new(time.Now())},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -703,8 +701,6 @@ func TestUnusableMetadataIsRefusedOnRead(t *testing.T) {
 	}
 }
 
-func ptr[T any](v T) *T { return &v }
-
 // The server's message and code reach terminals and logs: control and bidi
 // characters are dropped where the error response is decoded.
 func TestAPIErrorDropsControlCharacters(t *testing.T) {
@@ -718,7 +714,7 @@ func TestAPIErrorDropsControlCharacters(t *testing.T) {
 	cur := &Material{
 		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}),
 		Key:     fileKey{testKey(t)},
-		Meta:    Meta{Identity: "deploy-prod", Source: SourceToken, RenewAfter: ptr(time.Now()), SigningRoot: encodeB64(testRootPub)},
+		Meta:    Meta{Identity: "deploy-prod", Source: SourceToken, RenewAfter: new(time.Now()), SigningRoot: encodeB64(testRootPub)},
 	}
 	_, err := client.Renew(context.Background(), cur)
 	var apiErr *APIError
@@ -758,7 +754,7 @@ func TestRenewRefusesACredentialWithoutAPinnedRoot(t *testing.T) {
 	cur := &Material{
 		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}),
 		Key:     fileKey{testKey(t)},
-		Meta:    Meta{Identity: "deploy-prod", Source: SourceToken, RenewAfter: ptr(time.Now())},
+		Meta:    Meta{Identity: "deploy-prod", Source: SourceToken, RenewAfter: new(time.Now())},
 	}
 	_, err := (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).Renew(context.Background(), cur)
 	if !errors.Is(err, ErrSigningRootUntrusted) || calls.Load() != 0 {
@@ -780,7 +776,7 @@ func TestRenewRefusalSaysToRunSetupAgain(t *testing.T) {
 	cur := &Material{
 		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}),
 		Key:     fileKey{testKey(t)},
-		Meta:    Meta{Identity: "deploy-prod", Source: SourceToken, RenewAfter: ptr(time.Now()), SigningRoot: encodeB64(testRootPub)},
+		Meta:    Meta{Identity: "deploy-prod", Source: SourceToken, RenewAfter: new(time.Now()), SigningRoot: encodeB64(testRootPub)},
 	}
 	_, err := client.Renew(context.Background(), cur)
 	if err == nil {

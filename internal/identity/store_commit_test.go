@@ -138,7 +138,7 @@ func TestInterruptedSaveLeavesThePreviousCredentialLoadable(t *testing.T) {
 
 	loaded, err := store.Load(ref)
 	if err != nil {
-		t.Fatalf("the previous credential no longer loads: %v", err)
+		t.Fatalf("the previous credential does not load: %v", err)
 	}
 	if loaded.Meta.Serial != committed.Serial {
 		t.Fatalf("loaded serial %s, want the committed %s", loaded.Meta.Serial, committed.Serial)

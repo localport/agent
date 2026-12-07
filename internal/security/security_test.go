@@ -73,7 +73,7 @@ func TestRedactErrorMasksTextAndKeepsTheChain(t *testing.T) {
 		}
 	}
 	if !errors.Is(err, coded) {
-		t.Fatal("the coded error is no longer reachable through the wrapper")
+		t.Fatal("the coded error is not reachable through the wrapper")
 	}
 	if !strings.Contains(rendered, "["+string(errcode.CredentialNotKept)+"]") {
 		t.Fatalf("Render = %q, want the code shown", rendered)

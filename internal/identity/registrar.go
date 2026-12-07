@@ -166,9 +166,9 @@ func (r *DeviceRegistrar) promote() {
 		r.log("identity: %s now registers with its renewed certificate", r.ref)
 	case errors.Is(err, ErrRenewalInProgress), errors.Is(err, ErrStoreBusy):
 	case done:
-		r.log("identity: %s: renewed certificate not promoted: %v", r.ref, err)
+		r.log("identity: %s: renewed certificate not promoted: %s", r.ref, errcode.Line(err))
 	default:
-		r.log("identity: %s: promoting the renewed certificate failed, retrying: %v", r.ref, err)
+		r.log("identity: %s: promoting the renewed certificate failed, retrying: %s", r.ref, errcode.Line(err))
 	}
 	if done {
 		r.mu.Lock()
@@ -202,7 +202,7 @@ func (r *DeviceRegistrar) Refused(ctx context.Context, p *Presentation, code str
 			return false, refused
 		}
 		if err := r.device.RenewPending(p.Serial); err != nil {
-			r.log("identity: %s: renewing the refused certificate failed, retrying: %v", r.ref, err)
+			r.log("identity: %s: renewing the refused certificate failed, retrying: %s", r.ref, errcode.Line(err))
 		}
 		return true, nil
 	}
@@ -230,8 +230,8 @@ func DefinitiveRefusal(err error) bool {
 	if errors.Is(err, ErrNotRenewable) {
 		return true
 	}
-	var apiErr *APIError
-	return errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 &&
+	apiErr, ok := errors.AsType[*APIError](err)
+	return ok && apiErr.Status >= 400 && apiErr.Status < 500 &&
 		apiErr.Status != http.StatusTooManyRequests && !InFlight(err) && apiErr.Code != CodeDeviceDisabled
 }
 

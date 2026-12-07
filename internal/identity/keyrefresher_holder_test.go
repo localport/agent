@@ -17,6 +17,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
 )
 
@@ -372,7 +373,7 @@ func TestKeyRefresherReplaceFailureBacksOffWithTheRemedy(t *testing.T) {
 	identity.WriteUnreadableTicketKeys(t, f.store, "malformed kid")
 
 	err := f.r.RefreshNow(context.Background())
-	if !errors.Is(err, identity.ErrTicketKeysUnreadable) || !strings.Contains(err.Error(), identity.TicketKeysRemedy) {
+	if !errors.Is(err, identity.ErrTicketKeysUnreadable) || !strings.Contains(errcode.Verbose(err), identity.TicketKeysRemedy) {
 		t.Fatalf("RefreshNow = %v, want ErrTicketKeysUnreadable with the remedy", err)
 	}
 	identity.AssertBackoff(t, identity.Within(t, f.clock.Armed()), identity.MinKeyRetry)

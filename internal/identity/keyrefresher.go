@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/localport/agent/internal/errcode"
 )
 
 const (
@@ -327,9 +329,7 @@ func (r *KeyRefresher) startLocked() *keyFetch {
 // launchLocked runs f under ctx on a goroutine Run joins. The caller holds mu.
 func (r *KeyRefresher) launchLocked(ctx context.Context, f *keyFetch) {
 	f.launched = true
-	r.fetches.Add(1)
-	go func() {
-		defer r.fetches.Done()
+	r.fetches.Go(func() {
 		err := r.fetch(ctx)
 		r.mu.Lock()
 		retryIn := r.finishLocked(err)
@@ -346,13 +346,13 @@ func (r *KeyRefresher) launchLocked(ctx context.Context, f *keyFetch) {
 		// may call RefreshNow or wait for another caller's RefreshNow.
 		if err != nil && ctx.Err() == nil {
 			if removed, ok := errors.AsType[*RemovedError](err); ok && r.OnRemoved != nil {
-				r.log("identity: session CA key fetch for %s refused: %v", r.Device.Ref(), err)
+				r.log("identity: session CA key fetch for %s refused: %s", r.Device.Ref(), errcode.Line(err))
 				r.OnRemoved(removed)
 			} else {
-				r.log("identity: session CA key fetch for %s failed, retrying in %s: %v", r.Device.Ref(), retryIn.Round(time.Second), err)
+				r.log("identity: session CA key fetch for %s failed, retrying in %s: %s", r.Device.Ref(), retryIn.Round(time.Second), errcode.Line(err))
 			}
 		}
-	}()
+	})
 }
 
 // finishLocked records a fetch's result, sets the next due time and returns

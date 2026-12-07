@@ -239,7 +239,7 @@ func (r *Renewer) Run(ctx context.Context) {
 	for {
 		cur, effective, err := r.schedule()
 		if err != nil {
-			r.log("identity: cannot read credential: %v", err)
+			r.log("identity: cannot read credential: %s", errcode.Line(err))
 			if !r.wait(ctx, backoff) {
 				return
 			}
@@ -284,7 +284,7 @@ func (r *Renewer) Run(ctx context.Context) {
 			}
 			// Every later attempt would get the same answer.
 			if errors.Is(err, ErrNotRenewable) {
-				r.log("identity: %v", err)
+				r.log("identity: %s", errcode.Line(err))
 				return
 			}
 			// Another writer is renewing; the next cycle reads its result.
@@ -295,7 +295,7 @@ func (r *Renewer) Run(ctx context.Context) {
 				continue
 			}
 			if removed, ok := errors.AsType[*RemovedError](err); ok && r.OnRemoved != nil {
-				r.log("identity: %s: renewal refused: %v", r.Ref, err)
+				r.log("identity: %s: renewal refused: %s", r.Ref, errcode.Line(err))
 				r.OnRemoved(removed)
 				return
 			}
@@ -304,7 +304,7 @@ func (r *Renewer) Run(ctx context.Context) {
 					r.OnRefused(err)
 				}
 				if !effective.NotAfter.After(time.Now()) {
-					r.log("identity: %s: the expired certificate's renewal was refused: %v; it is not retried until the credential changes: enrol the device again", r.Ref, err)
+					r.log("identity: %s: the expired certificate's renewal was refused: %s; it is not retried until the credential changes: enrol the device again", r.Ref, errcode.Line(err))
 					refusedExpired = effective.Serial
 					continue
 				}
@@ -316,7 +316,7 @@ func (r *Renewer) Run(ctx context.Context) {
 				base = min(asked, maxRetry)
 			}
 			wait := renewalWait(base)
-			r.log("identity: renewal failed, retrying in %s: %v", wait.Round(time.Second), err)
+			r.log("identity: renewal failed, retrying in %s: %s", wait.Round(time.Second), errcode.Line(err))
 			if !r.wait(ctx, wait) {
 				return
 			}

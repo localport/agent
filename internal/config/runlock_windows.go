@@ -19,8 +19,7 @@ func openRunLock(f LocalConfigFile) (lock, record *os.File, err error) {
 		}
 		lock, err = security.OpenPinnedLockFile(path)
 	} else {
-		// security.OpenSystemLock and OpenSystemRunLock open without delete
-		// sharing.
+		// openLock's system opens also deny delete sharing.
 		lock, err = openLock(f, path)
 	}
 	if err != nil {
@@ -44,10 +43,9 @@ func openConfigLock(f LocalConfigFile) (*os.File, error) {
 	return openLock(f, f.LockPath())
 }
 
-// RunLockHeld reports whether a process holds the run lock of f, for a status
-// probe that changes nothing: it takes and at once drops a shared lock on
-// run.lock and creates nothing. An account that cannot open run.lock gets the
-// open error.
+// RunLockHeld reports whether a process holds the run lock of f. It takes and
+// drops a shared lock on run.lock and creates nothing; an account that cannot
+// open run.lock gets the open error.
 func RunLockHeld(f LocalConfigFile) (bool, error) {
 	lock, err := os.Open(f.RunLockPath())
 	if err != nil {

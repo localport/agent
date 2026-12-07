@@ -13,18 +13,10 @@ import (
 	"github.com/localport/agent/internal/errcode"
 )
 
-// Owner-only files and directories for private key material.
-//
-// Two properties the plain os package does not provide:
-//
-//   - Validation runs on an open descriptor, never on a path. Checking a path
-//     and then opening it leaves a window in which the file can be replaced.
-//   - Symlinks are refused rather than followed, so a link planted in advance
-//     cannot redirect a key to a location its owner can read.
-//
-// On Unix the mode bits carry the policy. On Windows the Go runtime synthesises
-// them from the read-only attribute alone, so they say nothing about who can
-// read the file; the DACL carries the policy there instead.
+// Private files and directories hold key material. Every check runs on an
+// open descriptor and refuses symlinks, so a path cannot be swapped or
+// redirected between check and use. On Windows the DACL decides access, not
+// the mode bits.
 
 const (
 	privateDirPerm  os.FileMode = 0o700
@@ -73,8 +65,7 @@ func WritePrivateFileAtomic(path string, data []byte) error {
 		os.Remove(tmp)
 		return fmt.Errorf("write %s: %w", tmp, err)
 	}
-	// Flushed before the rename: a rename is ordered but the data is not, so a
-	// power loss could leave the file present but empty.
+	// Without this sync a power loss can leave the renamed file empty.
 	if err := f.Sync(); err != nil {
 		f.Close()
 		os.Remove(tmp)
@@ -88,9 +79,6 @@ func WritePrivateFileAtomic(path string, data []byte) error {
 		os.Remove(tmp)
 		return fmt.Errorf("install %s: %w", path, err)
 	}
-	// Then the directory entry, so the rename itself survives a power loss. The
-	// file's own contents are already durable either way, so a failed directory
-	// sync costs the rename, not the key.
 	SyncDir(filepath.Dir(path))
 	return nil
 }

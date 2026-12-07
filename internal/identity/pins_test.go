@@ -74,10 +74,10 @@ func TestClaimResetsAnUnstampedDirectory(t *testing.T) {
 	}
 }
 
-// A pin store of an enrolment that another process (another AgentState, not
-// fenced in this one) reset the directory away from refuses a Pin by the
-// stamp it reads under .pins.lock, and writes nothing.
-func TestPinOfAnotherProcessesEnrolmentIsRefusedByTheStamp(t *testing.T) {
+// After another process claims the directory for a new enrolment, a Pin from
+// the previous enrolment's store is refused by the stamp it reads under
+// .pins.lock and writes nothing.
+func TestPinAfterAnotherProcessReclaimsIsRefusedByTheStamp(t *testing.T) {
 	state := testAgentState(t)
 	old := mustDesktopPins(t, state)
 	other, err := NewAgentState(state.Root, state.base, state.follow)

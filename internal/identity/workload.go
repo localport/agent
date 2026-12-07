@@ -13,13 +13,10 @@ import (
 	"github.com/localport/agent/internal/errcode"
 )
 
-// OIDC workload identity. The agent obtains a token from the CI platform and
-// exchanges it for a short-lived certificate, so no credential is stored in the
-// repository, in the CI secret store, or on disk.
-//
-// The certificate is held in memory for the life of the process. A runner is
-// ephemeral, so anything written to `~/.localport/identity` outlives the job
-// that needed it.
+// OIDC workload identity: the agent exchanges the CI platform's token for a
+// short-lived certificate held in memory for the life of the process. Nothing
+// is stored in the repository, the CI secret store or on disk, where it would
+// outlive the job.
 
 const (
 	// AudienceEnv holds the required OIDC audience shown in the dashboard when
@@ -155,7 +152,6 @@ func (c *Client) ExchangeWorkloadToken(ctx context.Context, token, fingerprint s
 	return m, nil
 }
 
-// workloadTokenHeader must match the server's constant. A workload token is a
-// different credential class from a setup token, so it travels in its own
-// header rather than in Authorization.
+// workloadTokenHeader carries the workload token apart from Authorization,
+// which holds setup tokens. It must match the server's header name.
 const workloadTokenHeader = "X-Workload-Token"

@@ -320,8 +320,7 @@ func verifyPrivate(f *os.File, path string) error {
 
 			}
 		default:
-			return ErrUntrustedPath.With(nil, fmt.Sprintf("%s carries an access-control entry of type %d this check cannot evaluate; refusing rather than assuming it grants nothing",
-				path, ace.Header.AceType))
+			return ErrUntrustedPath.With(nil, fmt.Sprintf("%s carries an access-control entry of type %d this check cannot evaluate", path, ace.Header.AceType))
 
 		}
 	}
@@ -369,8 +368,7 @@ func assertNoForeignWriter(dacl *windows.ACL, path string) error {
 				return ErrUntrustedPath.With(nil, fmt.Sprintf("%s lets %s write to it; only SYSTEM, Administrators, this account outside the system identity store and, under the device state directory, NT SERVICE\\localport-device may", path, sid))
 			}
 		default:
-			return ErrUntrustedPath.With(nil, fmt.Sprintf("%s carries an access-control entry of type %d this check cannot evaluate; refusing rather than assuming it grants nothing",
-				path, ace.Header.AceType))
+			return ErrUntrustedPath.With(nil, fmt.Sprintf("%s carries an access-control entry of type %d this check cannot evaluate", path, ace.Header.AceType))
 
 		}
 	}
@@ -404,8 +402,7 @@ func assertCustodyTrustees(dacl *windows.ACL, path string) error {
 				return ErrUntrustedPath.With(nil, fmt.Sprintf("%s grants %s access; the system identity store grants only SYSTEM and Administrators", path, sid))
 			}
 		default:
-			return ErrUntrustedPath.With(nil, fmt.Sprintf("%s carries an access-control entry of type %d this check cannot evaluate; refusing rather than assuming it grants nothing",
-				path, ace.Header.AceType))
+			return ErrUntrustedPath.With(nil, fmt.Sprintf("%s carries an access-control entry of type %d this check cannot evaluate", path, ace.Header.AceType))
 		}
 	}
 	return nil

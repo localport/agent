@@ -6,10 +6,9 @@ import (
 	"github.com/localport/agent/internal/errcode"
 )
 
-// ErrPackageManagerExecutable refuses a device service binary that a package
-// manager (winget portable, Scoop) installed: the package manager replaces and
-// removes it on its own schedule, without stopping or re-registering the
-// service.
+// ErrPackageManagerExecutable refuses a device service binary a package manager
+// (winget portable, Scoop) installed: it replaces and removes the binary on its
+// own schedule without stopping or re-registering the service.
 var ErrPackageManagerExecutable = errcode.New(errcode.PackageManagerExecutable)
 
 // packageManagerOf names the package manager whose install root holds path,

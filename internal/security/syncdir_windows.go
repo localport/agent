@@ -4,9 +4,8 @@ package security
 
 import "golang.org/x/sys/windows"
 
-// syncDir flushes the directory through a handle opened for writing with
-// FILE_FLAG_BACKUP_SEMANTICS; os.Open opens it read-only, which
-// FlushFileBuffers refuses.
+// syncDir flushes dir through a handle opened for writing with
+// FILE_FLAG_BACKUP_SEMANTICS: FlushFileBuffers refuses os.Open's read-only one.
 func syncDir(dir string) {
 	p, err := windows.UTF16PtrFromString(dir)
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
 )
 
@@ -49,7 +50,7 @@ func TestRenewalRefusedWhenTicketKeysAreUnreadable(t *testing.T) {
 
 			// The pinned root lives in ticket_keys.json: without it the
 			// renewed certificate's device-cert document cannot be verified.
-			if _, err := r.RenewOnce(context.Background()); err == nil || !strings.Contains(err.Error(), identity.TicketKeysRemedy) {
+			if _, err := r.RenewOnce(context.Background()); err == nil || !strings.Contains(errcode.Verbose(err), identity.TicketKeysRemedy) {
 				t.Fatalf("RenewOnce = %v, want a refusal with the file remedy", err)
 			}
 			if _, err := store.LoadPending(identity.DeviceRef); !errors.Is(err, identity.ErrNoPending) {

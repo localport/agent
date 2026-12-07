@@ -119,8 +119,7 @@ func TestAdoptRunLock(t *testing.T) {
 		t.Fatalf("adopt the run.lock record file: %v, want a refusal", err)
 	}
 
-	// A fresh description of the locked directory does not hold the parent's
-	// lock.
+	// A fresh open of the locked directory does not hold the parent's lock.
 	fresh, err := os.Open(filepath.Dir(f.Path))
 	if err != nil {
 		t.Fatal(err)

@@ -126,10 +126,9 @@ func (e *APIError) RemoteMessage() string {
 func (e *APIError) RemoteCode() string { return e.Code }
 
 // errorCode returns the control plane's code for err, or "" when err did not
-// come from the control plane. Wrapping-safe.
+// come from the control plane.
 func errorCode(err error) string {
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[*APIError](err); ok {
 		return apiErr.Code
 	}
 	return ""
@@ -156,15 +155,14 @@ const codeIdempotencyInFlight = "SE037"
 // under the same idempotency key is still running: that request may still
 // complete and spend what it carries.
 func InFlight(err error) bool {
-	var apiErr *APIError
-	return errors.As(err, &apiErr) && apiErr.Code == codeIdempotencyInFlight
+	apiErr, ok := errors.AsType[*APIError](err)
+	return ok && apiErr.Code == codeIdempotencyInFlight
 }
 
 // responseReadError is a failure reading a response body: a reset, an HTTP/2
 // stream reset or GOAWAY, or a truncated body. The request may have
-// completed, so only a retry under the same idempotency key is safe.
-// what names the response for a person, never an internal endpoint path,
-// since logs print the error.
+// completed, so only a retry under the same idempotency key is safe. what
+// names the response, never an endpoint path, since logs print the error.
 type responseReadError struct {
 	what string
 	err  error
@@ -189,23 +187,20 @@ func withoutURL(err error) error {
 	return err
 }
 
-// Retryable reports whether a retry of a control-plane call could succeed:
-// a 429 or 5xx answer, the 409 for a request still in flight under the same
-// idempotency key, a transport failure (DNS, dial, TLS, timeout, reset) or a
-// failure reading the response body. Other 4xx answers are refusals, and
-// local failures (signing, request encoding) and a malformed success body are
-// final, since repeating the call repeats them. These are also the outcomes
-// the control plane does not record under an idempotency key, so a retry
-// resends the same key.
+// Retryable reports whether a retry of a control plane call could succeed: a
+// 429 or 5xx answer, the 409 for a request still in flight under the same
+// idempotency key, a transport failure or a failed body read. The control
+// plane records none of these under the idempotency key, so a retry resends
+// the same key. Other 4xx answers, local failures and a malformed success
+// body are final.
 //
-// Cancellation is checked by retry on ctx. http.Client.Timeout also matches
-// context.DeadlineExceeded, so the error cannot tell the two apart.
+// Cancellation is checked by retry on ctx: an http.Client.Timeout also
+// matches context.DeadlineExceeded, so the error cannot tell them apart.
 func Retryable(err error) bool {
 	if err == nil {
 		return false
 	}
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[*APIError](err); ok {
 		return apiErr.Status == http.StatusTooManyRequests || apiErr.Status >= 500 || apiErr.Code == codeIdempotencyInFlight
 	}
 	var transport *url.Error
@@ -297,8 +292,8 @@ func retryAfterWait(err error) (time.Duration, bool) {
 
 // serverRetryAfter is the Retry-After of a control plane refusal.
 func serverRetryAfter(err error) (time.Duration, bool) {
-	var apiErr *APIError
-	if !errors.As(err, &apiErr) {
+	apiErr, ok := errors.AsType[*APIError](err)
+	if !ok {
 		return 0, false
 	}
 	return apiErr.RetryAfter()
@@ -425,9 +420,8 @@ func (c *Client) postWithHeader(ctx context.Context, path, credHeader, credValue
 // the device key makes. It matches the control plane's constant.
 const deviceKeysContext = "localport-device-keys-v1"
 
-// ErrNoTicketKeys means a POST /v1/devices/keys response lacks `keys` or
-// `keys.ticket_keys`, or holds null for either. Storing it would drop every
-// key the device holds, so it is refused; an empty array is a valid set.
+// ErrNoTicketKeys means an answer that must carry a signed key set carries
+// none or null.
 var ErrNoTicketKeys = errcode.New(errcode.NoTicketKeys)
 
 const keyFetchNonceSize = 32

@@ -289,11 +289,12 @@ func TestCheckPrivateDirHintMatchesTheRefusal(t *testing.T) {
 		t.Skip("needs an account other than root")
 	}
 	err := CheckPrivateDir("/usr", "/usr", false)
-	if !errors.Is(err, errForeignOwner) || strings.Contains(err.Error(), "LOCALPORT_HOME") ||
-		strings.Contains(err.Error(), "change its owner") || !strings.Contains(err.Error(), "run the agent as the directory's owner") {
+	text := errcode.Verbose(err)
+	if !errors.Is(err, errForeignOwner) || strings.Contains(text, "LOCALPORT_HOME") ||
+		strings.Contains(text, "change its owner") || !strings.Contains(text, "run the agent as the directory's owner") {
 		t.Fatalf("system root owned by root: %v, want an ownership refusal that says to run as its owner", err)
 	}
-	if err := CheckPrivateDir("/usr", "/usr", true); !strings.Contains(err.Error(), "LOCALPORT_HOME") {
+	if err := CheckPrivateDir("/usr", "/usr", true); !strings.Contains(errcode.Verbose(err), "LOCALPORT_HOME") {
 		t.Fatalf("chosen root owned by root: %v, want the LOCALPORT_HOME hint", err)
 	}
 
@@ -302,7 +303,7 @@ func TestCheckPrivateDirHintMatchesTheRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = CheckPrivateDir(root, root, true)
-	if !errors.Is(err, ErrUntrustedPath) || errors.Is(err, errForeignOwner) || strings.Contains(err.Error(), "change its owner") {
+	if !errors.Is(err, ErrUntrustedPath) || errors.Is(err, errForeignOwner) || strings.Contains(errcode.Verbose(err), "change its owner") {
 		t.Fatalf("group-writable root: %v, want a mode refusal without the ownership hint", err)
 	}
 }

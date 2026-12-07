@@ -18,12 +18,6 @@ import (
 // errSignInExpired is a sign-in poll that reached its deadline.
 var errSignInExpired = errcode.New(errcode.SignInExpired)
 
-// `localport login` implements RFC 8628 device authorization: the user opens a
-// page on any device, types a short code, and receives a short-lived
-// certificate. A loopback redirect needs an inbound port and breaks over SSH.
-//
-// No renewal loop: re-authentication is the renewal.
-
 type deviceStartResponse struct {
 	DeviceCode              string `json:"device_code"`
 	UserCode                string `json:"user_code"`
@@ -63,9 +57,8 @@ type LoginPrompt struct {
 	VerificationURIComplete string
 }
 
-// The control-plane codes for the two RFC 8628 §3.5 polling states: normal
-// outcomes, and the only answers that mean anything other than "stop". Codes
-// rather than message text, which changes.
+// Control-plane codes for the RFC 8628 §3.5 authorization_pending and
+// slow_down answers, the only refusals that keep polling.
 const (
 	codeAuthorizationPending = "SE021"
 	codeSlowDown             = "SE022"
@@ -185,17 +178,17 @@ func (c *Client) Login(ctx context.Context, onPrompt func(LoginPrompt), pins Roo
 	// rootPin pins the root verified from the last verify_root answer; the
 	// control plane claims only for the current root's pin.
 	rootPin, verifyRounds := "", 0
-	now := false
+	pollNow := false
 
 	for {
-		if !now {
+		if !pollNow {
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-ticker.C:
 			}
 		}
-		now = false
+		pollNow = false
 
 		if time.Now().After(deadline) {
 			if lastUnreachable != nil {
@@ -222,7 +215,7 @@ func (c *Client) Login(ctx context.Context, onPrompt func(LoginPrompt), pins Roo
 			if rootPin, err = pins.verifyRoot(tok.TeamID, tok.Identity, tok.RootAnswer); err != nil {
 				return nil, err
 			}
-			lastUnreachable, now = nil, true
+			lastUnreachable, pollNow = nil, true
 			continue
 		}
 		if err == nil {
@@ -261,7 +254,7 @@ func (c *Client) Login(ctx context.Context, onPrompt func(LoginPrompt), pins Roo
 			lastUnreachable = err
 			continue
 		default:
-			// Refused as unknown, denied, consumed or expired.
+			// Unknown, denied, consumed or expired device code.
 			return nil, err
 		}
 		// The control plane recorded this poll; the next one takes a new key.

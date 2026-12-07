@@ -130,7 +130,7 @@ func TestRetryStopsOnContextCancel(t *testing.T) {
 func TestJitterIsBoundedAndVaries(t *testing.T) {
 	const d = time.Second
 	seen := map[time.Duration]bool{}
-	for i := 0; i < 200; i++ {
+	for range 200 {
 		got := jitter(d)
 		if got < 0 || got > d {
 			t.Fatalf("jitter(%s) = %s, outside [0, %s]", d, got, d)

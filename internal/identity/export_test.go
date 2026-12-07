@@ -8,10 +8,8 @@ import (
 	"time"
 )
 
-// This file bridges the package's internals and test fixtures to its
-// external tests (package identity_test), which run the device lifecycle
-// over the launcher's real store holder. It is compiled into the test
-// binary only.
+// Internals and fixtures for the external tests (package identity_test),
+// which run the device lifecycle over the launcher's store holder.
 
 // Store internals.
 
@@ -148,7 +146,5 @@ var (
 	Versioned                 = versioned
 	WriteUnreadableTicketKeys = writeUnreadableTicketKeys
 )
-
-func Ptr[T any](v T) *T { return ptr(v) }
 
 func Within[T any](t *testing.T, ch <-chan T) T { return within(t, ch) }

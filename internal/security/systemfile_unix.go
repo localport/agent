@@ -34,8 +34,7 @@ func StatusGroupID() (int, error) { return groupID(StatusGroup) }
 func groupID(name string) (int, error) {
 	g, err := user.LookupGroup(name)
 	if err != nil {
-		var unknown user.UnknownGroupError
-		if errors.As(err, &unknown) {
+		if _, ok := errors.AsType[user.UnknownGroupError](err); ok {
 			return 0, ErrGroupMissing.With(nil, name)
 		}
 		return 0, errcode.New(errcode.AccountNotChanged).With(err, "look up group "+name)

@@ -87,8 +87,7 @@ func TestLockLocalCannotBeRemovedWhileHeld(t *testing.T) {
 	}
 }
 
-// A waiting LockRun takes run.lock once the holder releases it within the
-// wait.
+// A waiting LockRun takes run.lock once the holder releases it.
 func TestLockRunWaitsForTheHolder(t *testing.T) {
 	f := testRunFile(t)
 	release, err := LockRun(f, 0)
@@ -122,8 +121,7 @@ func TestLockRunIsSeparateFromLockLocal(t *testing.T) {
 	unlock()
 }
 
-// The holder records its PID, which RunLockHolder reads while the lock is
-// held.
+// The holder records its PID; RunLockHolder reads it while the lock is held.
 func TestLockRunRecordsTheHolderPID(t *testing.T) {
 	f := testRunFile(t)
 	release, err := LockRun(f, 0)
@@ -136,9 +134,8 @@ func TestLockRunRecordsTheHolderPID(t *testing.T) {
 	}
 }
 
-// Release clears the record before unlocking, so a process that takes the
-// lock next never shows its predecessor's PID before it records its own:
-// up's check would otherwise match a stopped service's PID that its
+// Release clears the record before unlocking, so the next holder never shows
+// its predecessor's PID: up would match a stopped service's PID that its
 // manager still reports.
 func TestLockRunReleaseClearsTheHolderPID(t *testing.T) {
 	f := testRunFile(t)
