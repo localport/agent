@@ -1,10 +1,13 @@
 package ui
 
 import (
+	"bytes"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/tunnel"
 )
 
@@ -25,9 +28,23 @@ func TestPlainRequestCounts(t *testing.T) {
 	}
 }
 
-// TestPlainRequestLogConcurrent exercises the emit path from many goroutines at
-// once (as many forwarding goroutines would) to prove the counts stay accurate
-// and the decoupled logging neither races nor deadlocks. Run under -race.
+// An error line keeps the edge's code before the remedies, all on one line.
+func TestPlainErrorLineCarriesRemedies(t *testing.T) {
+	var out bytes.Buffer
+	p := NewPlain()
+	p.out = &out
+	defer p.Shutdown()
+
+	reg := &tunnel.RegistrationError{Message: "device credential lost", Code: "AG001"}
+	p.OnError("t", errcode.WithRemedy(reg, "enrol the device again"))
+	line := out.String()
+	if !strings.HasSuffix(line, " error [t] device credential lost [AG001]; enrol the device again\n") {
+		t.Fatalf("line = %q", line)
+	}
+}
+
+// Request counts stay exact, with no race or deadlock, when many forwarding
+// goroutines emit at once. Run under -race.
 func TestPlainRequestLogConcurrent(t *testing.T) {
 	p := NewPlain()
 	p.out = io.Discard
@@ -35,14 +52,12 @@ func TestPlainRequestLogConcurrent(t *testing.T) {
 
 	const goroutines, each = 8, 500
 	var wg sync.WaitGroup
-	wg.Add(goroutines)
-	for g := 0; g < goroutines; g++ {
-		go func() {
-			defer wg.Done()
-			for i := 0; i < each; i++ {
+	for range goroutines {
+		wg.Go(func() {
+			for range each {
 				p.OnHTTPRequest("t", tunnel.RequestInfo{Status: 200})
 			}
-		}()
+		})
 	}
 	wg.Wait()
 

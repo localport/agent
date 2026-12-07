@@ -7,13 +7,13 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 )
 
-// Remote is a refusal the control plane or the edge sent. The agent shows its
-// message and code exactly as received, never re-coded. The decoder sanitizes
-// both (security.SanitizeDisplay).
+// Remote is a refusal from the control plane or an edge. Render shows its
+// message and code as received; the decoder has already sanitized both.
 type Remote interface {
 	error
 	// RemoteMessage is the server's message, or a text naming the HTTP
@@ -23,18 +23,17 @@ type Remote interface {
 	RemoteCode() string
 }
 
-// Remedy is local text telling the user what to do about Err, which a
-// caller adds to an error it did not create. Render prints it after Err's
-// text and codes.
+// Remedy is an error paired with the step that fixes it.
 type Remedy struct {
 	Err  error
 	Text string
 }
 
-// WithRemedy returns err with the remedy text, local text only.
+// WithRemedy tells the user how to fix err. text is the agent's own wording,
+// never remote input.
 func WithRemedy(err error, text string) error { return &Remedy{Err: err, Text: text} }
 
-func (r *Remedy) Error() string { return r.Err.Error() + "\n  " + r.Text }
+func (r *Remedy) Error() string { return r.Err.Error() }
 
 func (r *Remedy) Unwrap() error { return r.Err }
 
@@ -49,18 +48,18 @@ type Invalid struct {
 	prefix string
 }
 
-// InvalidArgf is a refused argument or flag value (InvalidArgument). It
-// formats like fmt.Errorf.
+// InvalidArgf returns an InvalidArgument error formatted like fmt.Errorf.
 func InvalidArgf(format string, args ...any) error {
 	return invalidf(InvalidArgument, format, args...)
 }
 
-// InvalidConfigf is a refused config value (InvalidConfigValue).
+// InvalidConfigf returns an InvalidConfigValue error formatted like fmt.Errorf.
 func InvalidConfigf(format string, args ...any) error {
 	return invalidf(InvalidConfigValue, format, args...)
 }
 
-// Unsupportedf is a flag or setting this operating system does not support.
+// Unsupportedf returns an UnsupportedHere error for a flag or setting this
+// operating system lacks.
 func Unsupportedf(format string, args ...any) error {
 	return invalidf(UnsupportedHere, format, args...)
 }
@@ -68,7 +67,8 @@ func Unsupportedf(format string, args ...any) error {
 // invalidf is variadic so vet checks the formats of its exported wrappers.
 func invalidf(code Code, format string, args ...any) error {
 	e := &Invalid{code: code, err: fmt.Errorf(format, args...)}
-	// "<prefix>: %w" keeps its prefix when the wrapped chain renders by type.
+	// Render shows the text before a trailing ": %w" when it renders the
+	// wrapped chain by type.
 	if head, ok := strings.CutSuffix(format, ": %w"); ok && len(args) > 0 && !strings.Contains(head, "%w") {
 		e.prefix = fmt.Sprintf(head, args[:len(args)-1]...)
 	}
@@ -79,11 +79,10 @@ func (e *Invalid) Error() string { return e.err.Error() }
 
 func (e *Invalid) Unwrap() error { return e.err }
 
-// Usage is a flag.FlagSet Parse error. It carries no code (docs/ERRORS.md);
-// Render prints its text.
+// Usage is a command-line parse error, shown without a code.
 type Usage struct{ err error }
 
-// UsageError wraps a Parse error; nil stays nil.
+// UsageError returns err as a Usage error, or nil when err is nil.
 func UsageError(err error) error {
 	if err == nil {
 		return nil
@@ -95,16 +94,8 @@ func (e *Usage) Error() string { return e.err.Error() }
 
 func (e *Usage) Unwrap() error { return e.err }
 
-// Render is the user text of err, built from typed parts of its chain and never
-// from a node's Error(): each *Error's message and detail, a local cause the
-// user acts on (*fs.PathError, *os.LinkError, a listen address in use, an
-// *Invalid) and a Remote's message, followed by every code, innermost first.
-// Each error of a join prints on its own line. Other causes (network, TLS,
-// server internals, plain wrappers) are left out; hidden reports whether any
-// was, so the caller can point at --verbose, which prints Error(). A *Usage
-// prints its text. A chain that shows nothing prints the NetworkFailed line when it
-// holds a network error, else the Unexpected line; both hidden and followed
-// by the chain's remedies. Every Redactor in the chain masks the text.
+// Render returns the text to show the user for err. Causes that may carry
+// foreign or internal detail are left out; hidden reports that some were.
 func Render(err error) (text string, hidden bool) {
 	if err == nil {
 		return "", false
@@ -122,19 +113,58 @@ func Render(err error) (text string, hidden bool) {
 	return redact(err, r.text()), hidden
 }
 
+// Verbose returns the full text of err with each remedy on its own line, for
+// --verbose.
+func Verbose(err error) string {
+	return strings.Join(append([]string{err.Error()}, Remedies(err)...), "\n  ")
+}
+
+// Line returns the full text of err followed by its remedies on one line, for
+// logs a user reads.
+func Line(err error) string {
+	return strings.Join(append([]string{err.Error()}, Remedies(err)...), "; ")
+}
+
+// Remedies returns the distinct remedies in err's chain, innermost first.
+func Remedies(err error) []string {
+	var out []string
+	collectRemedies(err, &out)
+	return out
+}
+
+func collectRemedies(err error, out *[]string) {
+	switch u := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, inner := range u.Unwrap() {
+			collectRemedies(inner, out)
+		}
+	case interface{ Unwrap() error }:
+		if inner := u.Unwrap(); inner != nil {
+			collectRemedies(inner, out)
+		}
+	}
+	text := ""
+	switch e := err.(type) {
+	case *Error:
+		text = e.Remedy
+	case *Remedy:
+		text = e.Text
+	}
+	if text != "" && !slices.Contains(*out, text) {
+		*out = append(*out, text)
+	}
+}
+
 var (
 	errUnexpected = New(Unexpected)
 	errNetwork    = New(NetworkFailed)
 )
 
-// Redactor is an error that masks secrets in the text of its chain
-// (security.RedactError). Render applies every Redactor in the chain to the
-// text it returns, since that text is built from inner nodes.
+// Redactor is an error that masks secrets in any text rendered from its chain.
 type Redactor interface {
 	Redact(text string) string
 }
 
-// redact applies each Redactor in err's chain, joins included, to text.
 func redact(err error, text string) string {
 	if rd, ok := err.(Redactor); ok {
 		text = rd.Redact(text)
@@ -152,27 +182,24 @@ func redact(err error, text string) string {
 	return text
 }
 
-// renderer collects the shown parts of one chain. Each error of a join
-// (errors.Join, or fmt.Errorf with several %w) is its own branch, rendered
-// on its own line.
+// renderer builds the user text of one chain. Each error of a join is a
+// branch shown on its own line.
 type renderer struct {
 	parts, codes, remedies, branches []string
 	typed, hidden                    bool
-	// coded is set below a coded error, whose code replaces an Invalid's.
+	// coded is set inside a coded error, whose code replaces an Invalid's.
 	coded bool
 }
 
 func (r *renderer) text() string {
 	text := strings.Join(r.parts, ": ")
-	for _, c := range r.codes {
-		text += " [" + c + "]"
+	if len(r.codes) > 0 {
+		text += " [" + strings.Join(r.codes, "] [") + "]"
 	}
 	lines := make([]string, 0, 1+len(r.branches)+len(r.remedies))
-	if text != "" {
-		lines = append(lines, text)
-	}
 	indent := ""
 	if text != "" {
+		lines = append(lines, text)
 		indent = "  "
 	}
 	for _, b := range r.branches {
@@ -204,6 +231,9 @@ func (r *renderer) walk(err error) {
 			r.coded = outer
 		}
 		r.codes = append(r.codes, string(e.Code))
+		if e.Remedy != "" && !slices.Contains(r.remedies, e.Remedy) {
+			r.remedies = append(r.remedies, e.Remedy)
+		}
 		return
 	case *Usage:
 		r.typed = true
@@ -222,7 +252,7 @@ func (r *renderer) walk(err error) {
 		} else {
 			r.parts = append(r.parts, e.Error())
 		}
-		// One code per failure: a coded error around or inside it has one.
+		// A coded error around or inside it supplies the code.
 		if !outer && !holdsCode(e.err) {
 			code := e.code
 			if isNetwork(e.err) {
@@ -258,15 +288,15 @@ func (r *renderer) walk(err error) {
 			r.parts = append(r.parts, "listen "+e.Addr.String()+": address already in use")
 			return
 		}
-		// A network failure: its addresses and OS error stay out.
+		// Addresses and OS errors of a network failure stay hidden.
 		r.hidden = true
 		return
 	case *url.Error, net.Error:
 		r.hidden = true
 		return
 	}
-	// A plain wrapper's own text is skipped, not counted as hidden. Only an
-	// unshown cause at the end of the chain sets hidden.
+	// A plain wrapper adds no text. Only an unshown cause at the end of the
+	// chain counts as hidden.
 	switch u := err.(type) {
 	case interface{ Unwrap() []error }:
 		for _, inner := range u.Unwrap() {
@@ -289,11 +319,10 @@ func (r *renderer) walk(err error) {
 	}
 }
 
-// errnoText is the OS error of a local file operation: an Errno's own text,
-// else a generic one, since anything else may carry foreign detail.
+// errnoText returns the OS error of a local file operation. A cause that is
+// not an Errno may carry foreign detail and gets a generic text.
 func errnoText(err error) string {
-	var errno syscall.Errno
-	if errors.As(err, &errno) {
+	if errno, ok := errors.AsType[syscall.Errno](err); ok {
 		return errno.Error()
 	}
 	switch {
@@ -307,8 +336,8 @@ func errnoText(err error) string {
 	return "failed"
 }
 
-// holdsTyped reports whether err's chain holds a coded, remote or network
-// error, which Render shows or hides by type rather than as text.
+// holdsTyped reports whether err's chain holds an error Render handles by
+// type: coded, remote or network.
 func holdsTyped(err error) bool { return holdsCode(err) || isNetwork(err) }
 
 // holdsCode reports whether err's chain holds a coded or remote error.

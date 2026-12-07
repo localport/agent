@@ -6,12 +6,9 @@ import (
 	"strings"
 )
 
-// The Localport dark palette, as terminal colors. Brand values are authored in
+// rgb is an sRGB color of the Localport dark palette. Brand values are authored in
 // OKLCH and resolved to sRGB here so a truecolor terminal renders them exactly;
 // a 256-color terminal gets the nearest xterm code.
-//
-// Use the Sty* functions, not raw ANSI strings. Each function honors
-// NO_COLOR (returns the bare string) and the detected color mode.
 type rgb struct{ r, g, b uint8 }
 
 type swatch struct {
@@ -93,9 +90,8 @@ func (s swatch) fg(m ColorMode) string {
 	return ""
 }
 
-// StyleFn is a curried colorizer bound to a single swatch. The TUI/Plain
-// renderers build a struct of these at startup to keep render calls free
-// of mode-checking.
+// StyleFn colors a string with one swatch. The renderers build a Palette of
+// these at startup, so render calls never check the mode.
 type StyleFn func(string) string
 
 // Palette holds the bound colorizers for one ColorMode.

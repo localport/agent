@@ -70,16 +70,14 @@ type tState struct {
 	lastCode    string
 	connected   bool
 
-	// device marks a fleet device. ports are the allowed ports and local is the
-	// target host.
+	// device marks a fleet device; ports are its allowed ports, local its host.
 	device bool
 	ports  []proto.DevicePort
 	// allowed is the device's --allow-ports, nil for none.
 	allowed ports.Ceiling
 
 	// events is a device's log of connection and request rows, newest last.
-	// openConns keeps each open connection's port and consumer for its close
-	// row.
+	// openConns keeps an open connection's port and consumer for its close row.
 	events    []devEvent
 	openConns map[string]devEvent
 }
@@ -120,7 +118,6 @@ const (
 	spinnerInterval = 120 * time.Millisecond
 )
 
-// Braille spinner frames. 10 frames @ 120ms ≈ 1.2s rotation.
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 var _ tunnel.EventHandler = (*TUI)(nil)
@@ -154,8 +151,7 @@ func (t *TUI) Banner(version string, cfg *config.Config) {
 	t.start()
 }
 
-// registerLocked adds a row per configured tunnel and device. The caller holds
-// mu.
+// registerLocked adds a row per configured tunnel and device; mu is held.
 func (t *TUI) registerLocked(cfg *config.Config) {
 	add := func(key, name, protocol, local string, device bool, allowed ports.Ceiling) {
 		if name == "" {
@@ -202,8 +198,7 @@ func (t *TUI) start() {
 
 	fmt.Fprint(t.out, AltScreenOn+CursorHide+ClearScreen)
 
-	// Set the teardown hooks under the lock. Shutdown reads them from the
-	// signal goroutine.
+	// Under the lock: Shutdown reads the hooks from the signal goroutine.
 	if IsTTY(os.Stdin) {
 		if restore, err := enterRaw(os.Stdin); err == nil {
 			t.mu.Lock()
@@ -290,8 +285,7 @@ func (t *TUI) drainStdin() {
 func (t *TUI) Shutdown() {
 	t.stopOnce.Do(func() {
 		close(t.stopCh)
-		// Read under the lock and call outside it, since both hooks block on
-		// syscalls.
+		// Called outside the lock: both hooks block on syscalls.
 		t.mu.Lock()
 		resizeStop, rawRestore := t.resizeStop, t.rawRestore
 		t.mu.Unlock()
@@ -386,8 +380,7 @@ func (t *TUI) OnDisconnected(label string, _ error) {
 	t.mu.Lock()
 	if ts := t.ensure(label); ts != nil {
 		ts.connected = false
-		// The session's connections are gone. Drop entries without a close
-		// event.
+		// The session's connections are gone, close events or not.
 		clear(ts.openConns)
 	}
 	t.mu.Unlock()
@@ -449,7 +442,6 @@ func (t *TUI) OnDataClose(label, connID, _, remote string, bytesIn, bytesOut int
 			dur:    dur,
 			bytes:  bytesIn + bytesOut,
 		}
-		// Take port and consumer from the open row.
 		if opened, ok := ts.openConns[connID]; ok {
 			ev.port, ev.consumer = opened.port, opened.consumer
 			delete(ts.openConns, connID)
@@ -590,8 +582,7 @@ func (t *TUI) snapshot() snap {
 
 	status, uptime := buildRightCaps(tunnels, time.Since(t.startedAt))
 
-	// The bottom-right capsule shows the last error code while a tunnel is
-	// inactive.
+	// The bottom-right capsule shows an inactive tunnel's last error code.
 	errCode := ""
 	for _, ts := range tunnels {
 		if ts.lastCode != "" && ts.state != tunnel.StateActive {

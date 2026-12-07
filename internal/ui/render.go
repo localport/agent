@@ -44,9 +44,8 @@ type snap struct {
 	palette    Palette
 }
 
-// buildRightCaps builds the two top-right capsules. With one tunnel they show
-// its state and uptime. With several they show the connected count and agent
-// uptime.
+// buildRightCaps builds the two top-right capsules: one tunnel's state and
+// uptime, or for several the connected count and the agent's uptime.
 func buildRightCaps(tunnels []tState, agentUptime time.Duration) (status, uptime string) {
 	if len(tunnels) == 0 {
 		return "starting…", HumanDuration(agentUptime)
@@ -120,8 +119,7 @@ func buildFrame(s snap) []string {
 	return frame
 }
 
-// renderHeader picks between the single-tunnel status card and the
-// multi-tunnel table.
+// renderHeader renders one tunnel's status card or the table of several.
 func renderHeader(s snap) []string {
 	pal := s.palette
 	if len(s.tunnels) == 0 {
@@ -205,8 +203,7 @@ func headerSingle(s snap, ts tState) []string {
 	return lines
 }
 
-// deviceHeader renders the header of a fleet device, its target host and its
-// ports.
+// deviceHeader renders a fleet device's header: its target host and ports.
 func deviceHeader(s snap, ts tState, row func(label, value string) string, labelW int) []string {
 	pal := s.palette
 	lines := make([]string, 0, 10)
@@ -264,8 +261,7 @@ func deviceHeader(s snap, ts tState, row func(label, value string) string, label
 	return append(lines, "")
 }
 
-// buildLocalURL composes the local-side address as a scheme://host:port
-// string for display. http/https/tcp/tls all map 1:1 to their scheme.
+// buildLocalURL formats the local address for display.
 func buildLocalURL(proto, addr string) string {
 	if addr == "" {
 		return proto
@@ -567,8 +563,7 @@ func renderRequestTable(reqs []tunnel.RequestInfo, capacity, cols int, pal Palet
 			padLeftVisible(pal.Foreground(humanLatency(r.Duration)), durW)
 		rows = append(rows, row)
 	}
-	// Mark hidden older requests on the first body row, unless only the
-	// header fits.
+	// The first body row, if any, counts the hidden older requests.
 	if start > 0 && len(rows) > 1 {
 		rows[1] = pal.Muted(fmt.Sprintf("…%d earlier", start))
 	}
@@ -679,7 +674,7 @@ func boxBottom(cols int, code string, pal Palette) string {
 	if cols < 2 {
 		return pal.Border("└┘")
 	}
-	code = sanitizeForDisplay(code)
+	code = security.SanitizeDisplay(code)
 	if code == "" {
 		return pal.Border("└" + strings.Repeat("─", cols-2) + "┘")
 	}
@@ -691,9 +686,6 @@ func boxBottom(cols int, code string, pal Palette) string {
 	return pal.Border("└"+strings.Repeat("─", fill)+"[ ") +
 		pal.ForegroundDim(code) + pal.Border(" ]─┘")
 }
-
-// sanitizeForDisplay strips terminal control characters from an external value.
-func sanitizeForDisplay(s string) string { return security.SanitizeDisplay(s) }
 
 // boxDivider renders:  ├─[ live connections ]──────[ N ]─┤
 func boxDivider(label, right string, cols int, pal Palette) string {
@@ -869,9 +861,8 @@ func HumanDuration(d time.Duration) string {
 	return fmt.Sprintf("%dh%02dm", h, m)
 }
 
-// renderDeviceLog renders the bottom panel of a fleet device, oldest first.
-// Connection open and close rows and HTTP request rows share one log to keep
-// their order.
+// renderDeviceLog renders a fleet device's bottom panel, oldest first.
+// Connection and request rows share one log, so they keep their order.
 //
 //	TIME      PORT      EVENT                      STATUS   DUR    BYTES
 //	15:04:05  tcp 502   open  203.0.113.4 gw-ci                        -

@@ -24,8 +24,9 @@ func TestRenderLeavesOutANetworkCause(t *testing.T) {
 	cause := &url.Error{Op: "Post", URL: "https://api.localport.io/v1/internal/x", Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}}
 	err := fmt.Errorf("enrol: %w", errcode.New(errcode.NoTransport).With(cause, ""))
 	text, hidden := errcode.Render(err)
-	if text != errcode.New(errcode.NoTransport).Msg+" [AG071]" || !hidden {
-		t.Fatalf("Render = %q, %v; want the message and code, cause hidden", text, hidden)
+	noTransport := errcode.New(errcode.NoTransport)
+	if text != noTransport.Msg+" [AG071]\n  "+noTransport.Remedy || !hidden {
+		t.Fatalf("Render = %q, %v; want the message, code and remedy, cause hidden", text, hidden)
 	}
 	if full := err.Error(); !strings.Contains(full, "/v1/internal/x") || !strings.Contains(full, "connection refused") {
 		t.Fatalf("Error() = %q, want the full chain", full)
@@ -128,7 +129,7 @@ func TestRenderShowsTheServerMessageAndCode(t *testing.T) {
 		want string
 	}{
 		"alone":        {fmt.Errorf("renew: %w", api), "device removed from the team [SE031]"},
-		"under AG":     {errcode.New(errcode.NotRenewable).With(api, ""), errcode.New(errcode.NotRenewable).Msg + ": device removed from the team [SE031] [AG007]"},
+		"under AG":     {errcode.New(errcode.NotRenewable).With(api, ""), errcode.New(errcode.NotRenewable).Msg + ": device removed from the team [SE031] [AG007]\n  " + errcode.New(errcode.NotRenewable).Remedy},
 		"no message":   {&identity.APIError{Path: "/v1/x", Status: 503}, "the control plane failed to answer the request (HTTP 5xx)"},
 		"code, no msg": {&identity.APIError{Path: "/v1/x", Status: 409, Code: "SE040"}, "the control plane refused the request (HTTP 4xx) [SE040]"},
 	} {
@@ -174,6 +175,24 @@ func TestRenderRemedy(t *testing.T) {
 	}
 	if text, _ := errcode.Render(errcode.WithRemedy(errors.New("plain"), "do this")); text != errcode.New(errcode.Unexpected).Error()+"\n  do this" {
 		t.Fatalf("plain: Render = %q", text)
+	}
+}
+
+// Error() never carries a remedy; Line and Verbose list each one once,
+// innermost first.
+func TestRemediesStayOutOfError(t *testing.T) {
+	noTransport := errcode.New(errcode.NoTransport)
+	inner := errcode.WithRemedy(errcode.New(errcode.RunLocked).With(nil, "run.lock is held"), "stop the other run")
+	err := errcode.WithRemedy(noTransport.With(inner, ""), "stop the other run")
+	diag := noTransport.Msg + ": " + errcode.New(errcode.RunLocked).Msg + ": run.lock is held [AG021] [AG071]"
+	if got := err.Error(); got != diag {
+		t.Fatalf("Error = %q, want %q", got, diag)
+	}
+	if got, want := errcode.Line(err), diag+"; stop the other run; "+noTransport.Remedy; got != want {
+		t.Fatalf("Line = %q, want %q", got, want)
+	}
+	if got, want := errcode.Verbose(err), diag+"\n  stop the other run\n  "+noTransport.Remedy; got != want {
+		t.Fatalf("Verbose = %q, want %q", got, want)
 	}
 }
 
@@ -249,7 +268,8 @@ func TestRenderJoinedErrors(t *testing.T) {
 		t.Fatalf("top level: Render = %q, %v; want %q", text, hidden, want)
 	}
 	nested := errcode.New(errcode.NoTransport).With(errors.Join(first, errors.New("internal")), "")
-	want = errcode.New(errcode.NoTransport).Msg + " [AG071]\n  " + first.Msg + ": run.lock is held [AG021]"
+	noTransport := errcode.New(errcode.NoTransport)
+	want = noTransport.Msg + " [AG071]\n  " + first.Msg + ": run.lock is held [AG021]\n  " + noTransport.Remedy
 	if text, hidden := errcode.Render(nested); text != want || !hidden {
 		t.Fatalf("nested: Render = %q, %v; want %q and a hidden cause", text, hidden, want)
 	}

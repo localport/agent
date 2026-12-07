@@ -5,34 +5,35 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/ports"
 	"github.com/localport/agent/internal/proto"
+	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/tunnel"
 )
 
 const usageReportInterval = 60 * time.Second
 
-// Plain is a line-oriented event handler suitable for non-tty stdouts
-// (CI logs, journald, file redirection). No ANSI escapes, no in-place
-// updates. Each event becomes one line.
+// Plain renders events for output that is not a terminal (CI logs, journald,
+// redirected files): one line per event, no escape sequences.
 type Plain struct {
 	out io.Writer
 
 	mu    sync.Mutex
 	stats map[string]*plainStats
 
-	// allowed is each device's --allow-ports and names each device's display
-	// name, both keyed on the device identity (its EventKey) and set once by
-	// Banner.
+	// allowed holds each device's --allow-ports and names its display name,
+	// both keyed by EventKey and set once by Banner.
 	allowed map[string]ports.Ceiling
 	names   map[string]string
 
-	// Usage ticker lifecycle. The goroutine is started lazily on the
-	// first data event so single-shot invocations don't spawn it.
+	// The usage ticker starts on the first data event, so a run that moves
+	// no data never spawns it.
 	tickerOnce sync.Once
 	stopOnce   sync.Once
 	stop       chan struct{}
@@ -53,8 +54,7 @@ type plainStats struct {
 	dirtySinceTick    bool
 }
 
-// reqLogLine is queued off the forwarding path so a slow log sink cannot stall
-// a tunnel.
+// reqLogLine is queued off the forwarding path, so a slow log cannot stall it.
 type reqLogLine struct {
 	label  string
 	detail string
@@ -149,22 +149,21 @@ func (p *Plain) OnConnected(label string, info tunnel.Info) {
 		))
 	}
 	if info.Device {
-		// Log the initial ports from the ack. OnPortsUpdate fires only on a
-		// change.
+		// OnPortsUpdate fires only on a change, so log the initial ports here.
 		p.line("ports", label, formatPorts(info.Ports, p.allowedFor(label)))
 	}
 }
 
 func (p *Plain) OnDisconnected(label string, err error) {
 	if err != nil {
-		p.line("disconnected", label, withCode(err.Error(), errorCode(err)))
+		p.line("disconnected", label, errorText(err))
 		return
 	}
 	p.line("disconnected", label, "")
 }
 
 func (p *Plain) OnError(label string, err error) {
-	p.line("error", label, withCode(err.Error(), errorCode(err)))
+	p.line("error", label, errorText(err))
 }
 
 // OnPortsUpdate logs the device's new port list.
@@ -259,7 +258,7 @@ func (p *Plain) OnDataClose(label, connID, local, remote string, bytesIn, bytesO
 		from = "-"
 	}
 	if err != nil {
-		p.line("conn.error", label, fmt.Sprintf("id=%s from=%s -> %s: %s", short, from, local, err))
+		p.line("conn.error", label, fmt.Sprintf("id=%s from=%s -> %s: %s", short, from, local, errcode.Line(err)))
 	} else {
 		p.line("conn.close", label, fmt.Sprintf(
 			"id=%s from=%s -> %s in=%s out=%s dur=%s",
@@ -335,8 +334,7 @@ func (p *Plain) emitUsage() {
 			r.stats.active,
 			r.stats.totalConns,
 		)
-		// Only http tunnels under inspection have request counts; keep tcp/tls
-		// lines clean.
+		// Only inspected http tunnels count requests.
 		if r.stats.requests > 0 {
 			msg += fmt.Sprintf(" requests=%d warns=%d errors=%d",
 				r.stats.requests, r.stats.warns, r.stats.errors)
@@ -353,9 +351,8 @@ func (p *Plain) OnRedirect(label, from, to string) {
 }
 
 func (p *Plain) OnShutdownPolicy(label string, reason, code string, lt proto.LimitType, _ bool) {
-	// The edge-supplied reason is the authoritative, public-safe message; the
-	// opaque code is appended in [brackets] so it lands in the noui log for
-	// support lookups.
+	// The edge's reason is the public-safe message; its code goes in
+	// [brackets] for support lookups.
 	msg := reason
 	if msg == "" {
 		msg = PolicyHint(lt)
@@ -366,11 +363,15 @@ func (p *Plain) OnShutdownPolicy(label string, reason, code string, lt proto.Lim
 	p.line("policy", label, withCode(msg, code))
 }
 
-// withCode appends an opaque edge error code as a sanitized [CODE] suffix. The
-// code originates from the edge, so it is stripped of terminal control bytes
-// before being written to the log.
+// errorText is err with the edge's code, then the remedies on the same line.
+func errorText(err error) string {
+	return strings.Join(append([]string{withCode(err.Error(), errorCode(err))}, errcode.Remedies(err)...), "; ")
+}
+
+// withCode appends the edge's error code as a [CODE] suffix, stripped of
+// terminal control bytes.
 func withCode(msg, code string) string {
-	code = sanitizeForDisplay(code)
+	code = security.SanitizeDisplay(code)
 	if code == "" {
 		return msg
 	}
@@ -399,7 +400,7 @@ func (p *Plain) line(event, label, msg string) {
 // shortID trims and sanitizes a connection ID for display. The parsers keep it
 // verbatim because it is echoed to the edge.
 func shortID(id string) string {
-	id = sanitizeForDisplay(id)
+	id = security.SanitizeDisplay(id)
 	if len(id) > 8 {
 		return id[:8]
 	}
