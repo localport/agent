@@ -134,10 +134,9 @@ be reached is decided server-side.
 The agent sends no client id. The edge mints one per session and returns it in
 `RegisterAck.client_id`.
 
-`agent_version` and `agent_os` describe the binary, not the client. Both are
-self-asserted and optional, shown for support; no access decision depends on
-them.
-`agent_version` is the build's version string; `agent_os` is `GOOS/GOARCH`.
+`agent_version` is the build's version string and `agent_os` is `GOOS/GOARCH`.
+Both are self-asserted and optional, shown for support; no access decision
+depends on them.
 
 `resume_session_id` echoes the `session_id` from this tunnel's previous
 `RegisterAck`. When it matches a live session on the edge, that stale session is
@@ -190,7 +189,7 @@ to disk.
 the agent falls back to a built-in mapping, then the uppercased slug.
 
 `client_id` is the id the edge minted for this session, shown in the
-dashboard and the edge's logs. A reconnect that resumes (see below) keeps it; any other
+dashboard. A reconnect that resumes (see below) keeps it; any other
 registration gets a new one. It is not a secret and grants nothing.
 
 `session_id` is an edge-minted secret for this session; present it as
@@ -210,6 +209,9 @@ A device's allowed ports are set in the dashboard. The list arrives in
 ```json
 { "version": 41, "ports": [{ "port": 502, "protocol": "tcp" }, { "port": 80, "protocol": "http" }] }
 ```
+
+`protocol` is `tcp` (opaque bytes) or `http` (requests are parsed for this
+agent's own request view and for the status counters in the access log).
 
 `version` orders the list within a session. A `PortsUpdate` is applied only
 when its version is higher than the current one, and every update is answered
@@ -241,12 +243,8 @@ latest value. A reconnect's Register carries the latest value.
 ```
 
 Display only, like the Register field. The edge accepts it on a device
-connection only, validates it as it validates the Register field, ignores an
-unchanged or invalid value, and carries a change to the control plane with
-its next fleet sync.
-
-`protocol` is `tcp` (opaque bytes) or `http` (requests are parsed for this
-agent's own request view and for the status counters in the access log).
+connection only, validates it as it validates the Register field, and ignores
+an unchanged or invalid value.
 
 ### NewConnection (3)
 
@@ -313,19 +311,20 @@ agent takes no action.
 }
 ```
 
-`retry_after` (seconds, omitted when 0, on `RegisterAck` and `Shutdown`) marks
-a refusal the control plane can lift without any action on the device: `SE040`
-(disconnected by an admin), `BL005` and `BL010` (plan limit or feature),
-`BL007` (bandwidth for the cycle), `BL011` (payment due), `BL012` (plan
-paused), `SE019` (fleet device limit), `RS002` (resource limit) and `SE001`
-(IP not allowed), each with 60. A device tunnel that gets one stays in its
-retry loop and never parks: it waits `retry_after` (capped at 5 min) plus a
-uniformly random time in `[0, backoff)`, the backoff starting at 30 s and
-doubling for each consecutive refusal up to 5 min. `retry_after` is a minimum
-wait, as HTTP `Retry-After` is. An interactive tunnel prints the
-refusal and exits. A device refused for good without `retry_after` stops
-(parks) until `localport up`, a reload or a restart; `SE018` and `SE041` mark
-it removed (below).
+`retry_after` (seconds, on `RegisterAck` and `Shutdown`, omitted when 0) marks
+a refusal the control plane can lift without any action on the device. It is
+60 on `SE040` (disconnected by an admin), `BL005` and `BL010` (plan limit or
+feature), `BL007` (bandwidth for the cycle), `BL011` (payment due), `BL012`
+(plan paused), `SE019` (fleet device limit), `RS002` (resource limit) and
+`SE001` (IP not allowed).
+
+- A device that gets one keeps retrying: it waits `retry_after` (a minimum,
+  as HTTP `Retry-After` is, capped at 5 min) plus a uniformly random time in
+  `[0, backoff)`, the backoff starting at 30 s and doubling per consecutive
+  refusal up to 5 min.
+- An interactive tunnel prints the refusal and exits.
+- A device refused without `retry_after` stops until `localport up`, a
+  reload or a restart; `SE018` and `SE041` mark it removed (below).
 
 `limit_type` values:
 
@@ -346,32 +345,32 @@ the hint it appends to `reason`. Whether it reconnects is decided by
 `retryable`, except that a device tunnel keeps retrying a refusal that
 carries `retry_after` (below).
 
-A Shutdown with `code` `SE040` (an admin disconnected the device, `retryable`
-true) is a drain: the edge keeps the connection, its session streams and the
-session mux open, and admits no new session, stream or consumer, so the device
+A Shutdown with `SE040` (an admin disconnected the device, `retryable` true)
+is a drain. The edge keeps the connection, its session streams and the
+session mux open but admits no new session, stream or consumer, so the device
 can end its sessions and deliver their recordings. The edge closes the
-connection when the agent does, or after 5 minutes. The device keeps reading
-the control connection while it drains and answers its heartbeats: a close
-with another code during the drain (a removal, teardown or revocation) sends
-its own Shutdown, and a non-retryable one ends the drain at once and is
-applied as below. A device whose control writes have stalled (its session
-loops do not end within 5 seconds) drains without reading, and a Shutdown
-sent meanwhile is read at its next attempt. Every registration, renewal and
-key fetch is refused `SE040` until an admin reconnects the device.
+connection when the agent does, or after 5 minutes. While draining the device
+keeps reading the control connection and answering heartbeats, so a
+non-retryable Shutdown sent during the drain (a removal, teardown or
+revocation) ends it at once. A device whose control writes stalled (its
+session loops do not end within 5 s) drains without reading and sees such a
+Shutdown at its next attempt. Every registration, renewal and key fetch is
+refused `SE040` until an admin reconnects the device.
 
 A Shutdown or refusal with `SE018` (the device was removed or its fleet
 deleted) or `SE041` (its certificate was revoked because the device was
-removed or enrolled again) marks the device removed. The device stops the
-tunnel, ends its sessions and its renewal and key refresh loops, and publishes
-the state `removed` with the code; it deletes nothing: the key, the
-certificates, a pending renewal and the sealed recordings stay. It retries its
-registration on a hibernation backoff, 5 minutes doubling to 1 hour, each
-delay drawn from its upper quarter, and serves again once a registration
-succeeds; a removal after a successful registration starts the backoff again
-at 5 minutes. A reload, `localport up` or a restart retries at once. A renewal
-or key fetch refused the same way does the same. Only `localport identity
-remove`, `localport service uninstall --purge` or a new enrolment of the
-device replace or delete its credential.
+removed or enrolled again), on registration, renewal or key fetch, marks the
+device removed:
+
+- It stops the tunnel, its sessions and its renewal and key refresh loops,
+  and publishes the state `removed` with the code.
+- It deletes nothing: the key, the certificates, a pending renewal and the
+  sealed recordings stay. Only `localport identity remove`,
+  `localport service uninstall --purge` or a new enrolment replace or delete
+  the credential.
+- It retries its registration on a backoff of 5 minutes doubling to 1 hour,
+  each delay drawn from its upper quarter, and serves again once one
+  succeeds. A reload, `localport up` or a restart retries at once.
 
 ### Error (9)
 
@@ -389,9 +388,9 @@ device replace or delete its credential.
 }
 ```
 
-`edge_addr` is a per-edge hostname (served by the platform's own NS); port defaults to 443 when omitted. The
+`edge_addr` is a per-edge hostname; the port defaults to 443 when omitted. The
 agent dials the new address verbatim and derives the SNI from the target's
-zone (see [Redirect](#redirect) below).
+zone (see [Redirect](#redirect-1) below).
 
 ### MuxBind (11) / MuxBindAck (12)
 
@@ -455,8 +454,7 @@ otherwise. The edge holds at most 64 open streams per port mux, whatever
 `SETTINGS_MAX_CONCURRENT_STREAMS` the agent advertises.
 
 The agent's port mux server advertises `SETTINGS_MAX_FRAME_SIZE` 16384, the
-HTTP/2 minimum. The edge keeps a request-body buffer of that size for every
-open stream, so a larger value raises the edge's memory per stream.
+HTTP/2 minimum, which bounds the edge's memory per stream.
 
 ## Lifecycle
 
@@ -566,17 +564,15 @@ acceptable client certificate or the connection is refused.
    handshake; an explicit dial-timeout setting is used verbatim.
 5. Dead-link detection is symmetric. The agent treats a control connection
    with no inbound frame for 75 s (the edge heartbeats every 30 s) as dead
-   and reconnects, even when the socket never returns an error.
-   A detected host network change (interface or address churn) additionally
-   fires an immediate probe heartbeat; if nothing arrives within 5 s of the
-   probe the session reconnects, so a connection orphaned by a network
-   switch recovers in seconds. TCP connections cannot survive an address
-   change, so in-flight proxied connections on the old network close and
-   visitors retry over the re-established tunnel.
-   Wake from sleep is detected the same way via a wall-clock jump check
-   (10 s cadence). After sleep the socket is presumed stale even when the
-   address set is unchanged, so the wake fires the same probe.
-6. When a previously assigned edge address keeps failing for 90 s, the
+   and reconnects, even when the socket never returns an error. A host
+   network change (interface or address churn) also fires an immediate probe
+   heartbeat; if nothing arrives within 5 s the session reconnects, so a
+   connection orphaned by a network switch recovers in seconds. TCP
+   connections cannot survive an address change, so proxied connections on
+   the old network close and visitors retry over the re-established tunnel.
+   Wake from sleep, found by a wall-clock jump check every 10 s, fires the
+   same probe even when the address set is unchanged.
+6. When an assigned edge address keeps failing for 90 s, the
    agent falls back to the originally configured connect host, which
    resolves to healthy edges only. A routine edge restart finishes inside
    that window and restores the session (and any assigned port) on the same
@@ -648,8 +644,7 @@ second mux per control session, the session mux; `--no-mux` agents and host
 tunnels open none, and the edge then refuses sessions with the retryable end
 reason `no_session_mux`. Dial-back never carries a session. A second agent
 process on the same device identity cannot hold its `.sessions.lock` (see
-[Agent state](#agent-state)) and opens no session mux
-either.
+[Agent state](#agent-state)) and opens no session mux either.
 
 Bind: a new connection over the control connection's carrier, first frame
 `MuxBind` with `purpose: "session"`, authenticated as any `MuxBind`.
@@ -729,12 +724,14 @@ stream:
    start, which can predate the one `ssh-proxy` minted after a refusal);
    another key is refused. Nothing in the presented certificate is used: the
    agent builds the identity from the admitted certificate and accepts it only
-   when all of these hold for it; every refusal is a userauth failure and is
-   logged. The prelude already applied these checks, so userauth refuses only
-   what changed since (a recording key the agent dropped); a refusal by
-   the device's own config (the kind, login, recording key and owner rows)
-   first sends the userauth banner `localport: <code>` (RFC 4252 section 5.4;
-   the codes are the finish reply's, below), any other refusal no banner:
+   when every check below holds for it. Every refusal is a userauth failure and
+   is logged. The prelude already applied these checks, so userauth refuses
+   only what changed since, such as a recording key the agent dropped. A
+   refusal by the device's own config (the kind, login and recording key
+   rows, and the owner check of an unprivileged run in
+   [Launcher monitor](#launcher-monitor)) first sends the userauth banner
+   `localport: <code>` (RFC 4252 section 5.4; the codes are the finish
+   reply's, below); any other refusal sends no banner.
 
    | Check |
    | ----- |
@@ -742,10 +739,25 @@ stream:
    | a user certificate whose serial is the notice's serial |
    | signed by a session CA key the agent holds (`ticket_keys.json`); an unknown CA key triggers one key fetch (at most 3 s, at most once per 5 minutes) and one retry |
    | valid now within 30 s of skew, for the user name as its principal |
-   | exactly the critical options `device@localport.io`, naming this device's prefix and registered key (`spki_sha256`), `idle@localport.io`: the connection's idle timeout in whole seconds, decimal without leading zeros, set by Localport from the fleet's setting (zero, any other form, or a certificate without it, is refused), and for a `files` or `ssh` certificate `files@localport.io`: the file directions its SFTP channels may use, one of `""`, `download`, `upload`, `download,upload` (any other value, or a `files` or `ssh` certificate without it, is refused), and for a `vnc` or `rdp` certificate `clipboard@localport.io`: the clipboard directions of its desktop channel, one of `""`, `copy`, `paste`, `copy,paste` (any other value, a desktop certificate without it, or the option on another kind, is refused) |
+   | exactly the critical options listed after this table |
    | the kind (`kind@localport.io`) enabled in the local config (`terminal` and `ssh` need `terminal`, `files` needs `files`, `rdp` and `vnc` need `desktop` and that target) and served by this agent (`terminal`, `ssh`, `files`, `rdp`, `vnc`) |
    | for `terminal`, `ssh` and `files`: the user name listed in the local `logins`; for `rdp` and `vnc`: the user name `localport-desktop` and no `rec@localport.io` (a desktop session is never recorded) |
    | a `rec@localport.io`, when present, naming the held team recording key; a mismatch triggers one key fetch, under the same floor, and one retry |
+
+   Critical options; a value in any other form, or a missing option, is
+   refused:
+
+   - `device@localport.io`: this device's prefix and registered key
+     (`spki_sha256`).
+   - `idle@localport.io`: the connection's idle timeout in whole seconds,
+     decimal without leading zeros, set by Localport from the fleet's setting.
+     Zero is refused.
+   - `files@localport.io`, on a `files` or `ssh` certificate: the file
+     directions its SFTP channels may use, one of `""`, `download`, `upload`,
+     `download,upload`.
+   - `clipboard@localport.io`, on a `vnc` or `rdp` certificate only: the
+     clipboard directions of its desktop channel, one of `""`, `copy`,
+     `paste`, `copy,paste`.
 
    On Windows, a user name listed in the device's `password_logins` then needs
    `keyboard-interactive` with one prompt, `Windows password: `, without echo:
@@ -763,91 +775,123 @@ stream:
    past that, or one arriving while the agent shuts down, is refused in the
    prelude.
 3. Channels: `session` channels, and on an `ssh` connection the port forwarding
-   channels below (others are refused `prohibited`); a `terminal` connection
+   channels below; others are refused `prohibited`. A `terminal` connection
    has one session channel, an `ssh` or `files` connection at most 4 open at
-   once. On a session channel of a `terminal` or `ssh` connection the agent
-   accepts `pty-req` (cols and rows 1 to 1000, term matching
-   `^[a-zA-Z0-9.+-]{1,32}$`), `window-change`, `shell` (with a PTY: the login
-   shell on a terminal; without one, on `ssh` only: the login shell on pipes)
-   and, on `ssh` only, `exec` (a command of at most 2 KiB, run by the login
-   shell with `-c`, on Windows as `"%SystemRoot%\System32\cmd.exe" /c
-   "<command>"`, on a PTY when one was requested, else on pipes with stdout and
-   stderr apart). `subsystem` `sftp` is accepted on `ssh` and is the only
-   request a `files` connection accepts. `env` is accepted before `shell`,
-   `exec` or `subsystem` for `LANG` and `LC_[A-Z]{1,24}` only: at most 16 per
-   channel, each value at most 256 bytes of UTF-8 without control characters,
-   names and values together at most 1 KiB; the helper sets them after the
-   login's environment. It refuses every other `env`, other subsystems,
-   `x11-req`, `auth-agent-req@openssh.com`, `signal`, and every global request
-   other than the port forwarding requests below. Each `shell`, `exec` or
-   `subsystem` is one launcher request of kind `terminal`, `exec` or `sftp`; an
-   `sftp` request serves the SFTP protocol (version 3) as the login, opening
-   only regular files and directories and writing in place at the requested
-   offsets. With the device's `files_root` the client sees that directory as
-   `/` and no `..`, absolute name or symlink leaves it; relative paths start at
-   `/`. Without it the client sees the whole file system as the login, the
-   login's OS permissions the only boundary, symlinks followed as the OS
-   follows them, and relative paths (and `realpath .`) start at the login's
-   home with its symlinks resolved; a home that is missing or not a directory
-   refuses the request. On Windows `/` is then a read-only list of the drives
-   Win32-OpenSSH lists (local, removable, network and optical; not RAM disks or
-   drives without a root) as `c:`, `d:`, and `/c:/Users/x` is `C:\Users\x`
-   (drive letter in any case, shown lower case); a backslash in a request path
-   is a separator, as in Win32-OpenSSH. A colon past the drive (an alternate
-   data stream), a UNC, device or `\??\` path, a DOS device name (`NUL`,
-   `COM1`; with an extension only before Windows 11), and a backslash in a
-   symlink's target text are `SSH_FX_FAILURE`; readlink answers in `/c:/` form,
-   and a target with no such form (UNC, volume) is `SSH_FX_FAILURE`; a rename
-   or link across drives is `SSH_FX_FAILURE` (the OS refuses it; nothing is
-   copied). `statvfs@openssh.com` answers for the file system holding the path,
-   a file or a directory, through symlinks, junctions and mounted folders
-   (`files_root`'s with one; none for the Windows `/`); a missing path is
-   `SSH_FX_NO_SUCH_FILE`. On Windows the available blocks are those the login's
-   quota allows. On a `files` connection, once the file server started and
-   before the `subsystem` reply, the agent sends the channel one request
+   once.
+
+   Requests on a session channel of a `terminal` or `ssh` connection:
+
+   - `pty-req`: cols and rows 1 to 1000, term matching `^[a-zA-Z0-9.+-]{1,32}$`.
+   - `window-change`.
+   - `shell`: with a PTY, the login shell on a terminal; without one, on `ssh`
+     only, the login shell on pipes.
+   - `exec`, on `ssh` only: a command of at most 2 KiB, run by the login shell
+     with `-c` (on Windows as `"%SystemRoot%\System32\cmd.exe" /c
+     "<command>"`), on a PTY when one was requested, else on pipes with stdout
+     and stderr apart.
+   - `subsystem` `sftp`: accepted on `ssh`, and the only request a `files`
+     connection accepts.
+   - `env`, before `shell`, `exec` or `subsystem`, for `LANG` and
+     `LC_[A-Z]{1,24}` only: at most 16 per channel, each value at most 256
+     bytes of UTF-8 without control characters, names and values together at
+     most 1 KiB. The helper sets them after the login's environment.
+
+   The agent refuses every other `env`, other subsystems, `x11-req`,
+   `auth-agent-req@openssh.com`, `signal`, and every global request other than
+   the port forwarding requests below. Each `shell`, `exec` or `subsystem` is
+   one launcher request of kind `terminal`, `exec` or `sftp`.
+
+   SFTP: an `sftp` request serves the SFTP protocol (version 3) as the login,
+   opening only regular files and directories and writing in place at the
+   requested offsets.
+
+   - With the device's `files_root` the client sees that directory as `/`, and
+     no `..`, absolute name or symlink leaves it; relative paths start at `/`.
+   - Without it the client sees the whole file system as the login, with the
+     login's OS permissions the only boundary and symlinks followed as the OS
+     follows them. Relative paths (and `realpath .`) start at the login's home
+     with its symlinks resolved; a home that is missing or not a directory
+     refuses the request.
+   - On Windows without `files_root`, `/` is a read-only list of the drives
+     Win32-OpenSSH lists (local, removable, network and optical; not RAM disks
+     or drives without a root) as `c:`, `d:`, and `/c:/Users/x` is
+     `C:\Users\x` (drive letter in any case, shown lower case). A backslash in
+     a request path is a separator, as in Win32-OpenSSH. These are
+     `SSH_FX_FAILURE`: a colon past the drive (an alternate data stream); a
+     UNC, device or `\??\` path; a DOS device name (`NUL`, `COM1`; with an
+     extension only before Windows 11); a backslash in a symlink's target
+     text; a readlink target with no `/c:/` form (UNC, volume); a rename or
+     link across drives (the OS refuses it; nothing is copied).
+   - `statvfs@openssh.com` answers for the file system holding the path, a
+     file or a directory, through symlinks, junctions and mounted folders
+     (`files_root`'s with one; none for the Windows `/`). A missing path is
+     `SSH_FX_NO_SUCH_FILE`. On Windows the available blocks are those the
+     login's quota allows.
+
+   On a `files` connection, once the file server started and before the
+   `subsystem` reply, the agent sends the channel one request
    `files-session@localport.io` with want-reply false, so it arrives before the
    reply and all SFTP data; an `ssh` connection gets none. Its payload is one
    SSH string holding JSON `{"confined": bool, "home"?: string, "whole_disk"?:
-   true, "full_disk_access"?: string}`: `confined` is true when the server
-   serves one folder as `/` (`files_root`, or the login's home on macOS without
-   Full Disk Access); `home` is the login's home relative to that folder, slash
-   separated, `.` when equal, present only when confined and the home is inside
-   the folder (compared with symlinks resolved, case-insensitively on Windows)
-   and at most 1024 bytes JSON-encoded; `whole_disk`, only beside `confined`,
-   marks a served folder that resolves to the file system root `/` (never on
-   Windows); `full_disk_access` is the launcher's reading for the request
-   (`granted`, `denied` or `unknown`), macOS only. It never carries an absolute
-   path. The request carries the certificate's `files@localport.io` access
-   (`files_download`, `files_upload`; only an `sftp` request may): without
-   download an open for reading is refused `SSH_FX_PERMISSION_DENIED`, a
-   read-write open needs both directions, and without upload every change (open
-   for writing, setstat, rename, posix-rename, remove, mkdir, rmdir, symlink,
-   link) is, as OpenSSH `sftp-server -R`; listing, stat, readlink and realpath
-   are always served, and each refusal is a file event with result
-   `permission_denied`. A shell or exec on an `ssh` connection is not
-   restricted by it. A refusal accepts the shell, exec or subsystem request,
-   then writes `localport: <code>` to the channel's stderr
-   (`login_not_allowed`, `root_login_not_allowed` for a uid 0 login or, on
-   Windows, a member of Administrators on a device without
-   `allow_root_login`, `kind_disabled`, `agent_busy`, `kind_unavailable`,
-   `launcher_unavailable`, `recording_unavailable` for a Strict channel whose
-   recording did not open, `full_disk_access_required` on macOS, below), sends
-   `exit-status` 255, EOF and closes the channel, as sshd ends a session it
-   turns away with a message: a failed request carries no reason, and
-   OpenSSH's `ssh` exits on one before it prints stderr that came with it. A
-   request that is malformed or not served (a bad payload, a second shell,
-   another subsystem) fails without a reason. The messages PAM gives the login's session setup (an
-   expiry warning, the `/etc/nologin` text) are written to the channel's
-   stderr, one line each ending in CRLF, before the session's output or the
-   refusal line; a port forward has no stderr, so the agent logs them. Shell
-   and exec run through the login's shell, so an account whose shell is
-   `nologin` or `false` refuses them itself, as under sshd; SFTP and port
+   true, "full_disk_access"?: string}`. It never carries an absolute path.
+
+   - `confined`: the server serves one folder as `/` (`files_root`, or the
+     login's home on macOS without Full Disk Access).
+   - `home`: the login's home relative to that folder, slash separated, `.`
+     when equal. Present only when confined and the home is inside the folder
+     (compared with symlinks resolved, case-insensitively on Windows), and at
+     most 1024 bytes JSON-encoded.
+   - `whole_disk`, only beside `confined`: the served folder resolves to the
+     file system root `/` (never on Windows).
+   - `full_disk_access`, macOS only: the launcher's reading for the request
+     (`granted`, `denied` or `unknown`).
+
+   The launcher request carries the certificate's `files@localport.io` access
+   (`files_download`, `files_upload`; only an `sftp` request may):
+
+   - without download, an open for reading is refused
+     `SSH_FX_PERMISSION_DENIED`;
+   - a read-write open needs both directions;
+   - without upload, every change is refused: open for writing, setstat,
+     rename, posix-rename, remove, mkdir, rmdir, symlink, link (as OpenSSH
+     `sftp-server -R`);
+   - listing, stat, readlink and realpath are always served;
+   - each refusal is a file event with result `permission_denied`.
+
+   A shell or exec on an `ssh` connection is not restricted by it.
+
+   Refusals: the agent accepts the shell, exec or subsystem request, writes
+   `localport: <code>` to the channel's stderr, sends `exit-status` 255 and
+   EOF, and closes the channel, as sshd ends a session it turns away with a
+   message. A failed request would carry no reason, and OpenSSH's `ssh` exits
+   on one before it prints stderr that came with it. The codes:
+
+   - `login_not_allowed`;
+   - `root_login_not_allowed`: a uid 0 login or, on Windows, a member of
+     Administrators, on a device without `allow_root_login`;
+   - `kind_disabled`, `agent_busy`, `kind_unavailable`,
+     `launcher_unavailable`;
+   - `recording_unavailable`: a Strict channel whose recording did not open;
+   - `full_disk_access_required`, macOS only (below).
+
+   A request that is malformed or not served (a bad payload, a second shell,
+   another subsystem) fails without a reason.
+
+   The messages PAM gives the login's session setup (an expiry warning, the
+   `/etc/nologin` text) are written to the channel's stderr, one line each
+   ending in CRLF, before the session's output or the refusal line. A port
+   forward has no stderr, so the agent logs them.
+
+   Shell and exec run through the login's shell, so an account whose shell is
+   `nologin` or `false` refuses them itself, as under sshd. SFTP and port
    forwarding run the agent's own file and forward servers as the login and
-   follow the device config, not the login shell. The helper's exit becomes
-   `exit-status`, or for a Unix helper killed by a signal `exit-signal` (the
-   RFC 4254 name without `SIG`, `<name>@localport.io` outside its list,
-   core-dumped false), then the channel closes; a Strict channel whose
-   recording fails ends with `localport: session ended: recording_failed`.
+   follow the device config, not the login shell.
+
+   The helper's exit becomes `exit-status`, or for a Unix helper killed by a
+   signal `exit-signal` (the RFC 4254 name without `SIG`, `<name>@localport.io`
+   outside its list, core-dumped false); then the channel closes. A Strict
+   channel whose recording fails ends with
+   `localport: session ended: recording_failed`.
 
    On macOS no session makes the agent's code or Apple's tools raise a privacy
    (TCC) dialog on the device's screen. The launcher reads its Full Disk Access
@@ -870,8 +914,8 @@ stream:
      not permitted" on protected folders; a program the user runs is its own
      responsible process and may still ask on the Mac. A macOS that cannot
      start it that way refuses the request `full_disk_access_required`. When
-     that start fails, the session's stderr gets `localport:
-     session_start_failed` and it exits 127; no shell runs.
+     that start fails, the session's stderr gets
+     `localport: session_start_failed` and it exits 127; no shell runs.
    - Port forwarding with it `granted` works as on any Unix device.
      Otherwise the networking helper, which gets the reading in its
      environment (`LOCALPORT_FULL_DISK_ACCESS`), refuses a unix socket dial or
@@ -881,9 +925,9 @@ stream:
      them; the reading of the next networking helper applies.
    - A shell or `sftp` session started with it `granted` ends with
      `localport: session ended: full_disk_access_revoked` when the grant is
-     removed while it runs:
-     the launcher and the session's own helper each re-read it every 30
-     seconds. An unreadable state leaves the session running.
+     removed while it runs: the launcher and the session's own helper each
+     re-read it every 30 seconds. An unreadable state leaves the session
+     running.
    - Every login, session-account sessions included, runs in its own BSM audit
      session as under Apple's sshd: the login's audit user id, flags remote and
      authenticated, a TTY flag for a PTY, the client address as terminal id
@@ -928,10 +972,12 @@ stream:
    them to the networking helper in its environment
    (`LOCALPORT_PERMIT_OPEN`), never on its command line, which other local
    accounts can read; a networking helper started without it serves
-   nothing. The networking helper checks
-   every address the destination resolves to, before each connect attempt:
-   an address or CIDR entry matches the address, a host name entry matches
-   the name the client sent, and `*` matches any. Without `permit_open`
+   nothing. The networking helper checks every address the destination
+   resolves to, before each connect attempt: an address or CIDR entry
+   matches the address, a host name entry matches the name the client sent,
+   and `*` matches any.
+
+   Without `permit_open`
    every destination is allowed except link-local addresses
    (169.254.0.0/16, fe80::/10, link-local multicast) and the cloud metadata
    addresses fd00:ec2::254 and 100.100.100.200; with it, only its entries
@@ -943,13 +989,12 @@ stream:
    embeds is one; a network-specific NAT64 prefix cannot be known on the
    device and is not decoded. An IPv4-mapped CIDR entry (`::ffff:0:0/96`
    and inside it) is refused at parse, since addresses are matched as IPv4.
-   A refused destination answers the channel
-   `administratively prohibited` with the message `prohibited`, and the
-   helper logs the destination. `direct-streamlocal@openssh.com` paths are
-   not subject to it.
+   A refused destination answers the channel `administratively prohibited`
+   with the message `prohibited`, and the helper logs the destination.
+   `direct-streamlocal@openssh.com` paths are not subject to `permit_open`.
 
-   One connection holds at most 32 forward channels (local and
-   forwarded together) and 8 remote listeners; the device's connections
+   One connection holds at most 32 forward channels (local and forwarded
+   together) and 8 remote listeners; the device's connections
    together hold at most 64 forward channels. Past a limit a channel is
    refused `resource shortage` and a listen is answered false. Session
    channels keep their own limit of 4.
@@ -964,284 +1009,191 @@ stream:
    requests on it are refused (`helper_failed`); the connection continues.
    Forwarded data, both ways, counts as activity for the idle timer.
 
-   A desktop connection (`rdp` or `vnc`) serves one channel of its kind's
-   type, `rdp@localport.io` or `vnc@localport.io`, with an empty open
-   payload, and nothing else: any other type (`direct-tcpip` and the other
-   kind's type included) or a payload is refused `prohibited`, a second
-   channel `resource shortage`, and every global request is answered false.
-   A `prohibited` refusal before the channel opened ends the connection;
-   one after it leaves the channel serving.
-   The agent dials the device's configured target of the kind itself, with
-   a 10 s timeout, without a helper. A failed dial refuses the channel
-   `connect failed` with `connection_refused` or `unreachable` (a timeout
-   included); the channel is accepted only after the dial succeeds.
+   A recorded connection writes an asciicast event `p` at each listen,
+   cancel, forward open and forward close (direction, kind, address, result,
+   bytes in and out), never the forwarded bytes. Under Strict, a `p` event
+   the recorder cannot take ends the connection `recording_failed`.
 
-   The handshake before the relay is bounded. From the channel's accept, the
-   client has 30 s to send its part, up to the last client read before the
-   key question (for `rdp` the request PDU; for `vnc` the client's last
-   version, type or VeNCrypt reply); past it the connection ends
-   `desktop_handshake_timeout`. Each target read and write has a 30 s
-   deadline, which ends it `desktop_handshake_timeout` too; the deadlines
-   are cleared before the relay. Waiting for the reply to
-   `desktop-key@localport.io` has no handshake bound. Both bounds keep
-   running while the connection is detached, so a network drop during the
-   handshake ends it rather than resuming it. A target EOF or I/O error,
-   before or during the relay, ends `desktop_target_closed`; a client EOF or
-   close ends it `exited`, with nothing told. When the connection's own end
-   (idle, shutdown, a kick, the client's drop) closes the target first, that
-   end is the reason, not the target's close.
+   A desktop connection (`rdp` or `vnc`) serves one channel,
+   `rdp@localport.io` or `vnc@localport.io`, with an empty open payload. Any
+   other channel type or a payload is refused `prohibited`, which ends the
+   connection when no channel is open yet; a second channel gets
+   `resource shortage`, and global requests are answered false. The agent
+   dials the device's configured target itself with a 10 s timeout, and
+   accepts the channel only once the dial succeeds; a failed dial refuses it
+   `connect failed` with `connection_refused` or `unreachable`.
 
-   On a `vnc` connection the agent reads the VNC handshake (RFC 6143 section
-   7.1, as noVNC speaks it), forwarding each byte it admits unchanged: the
-   server's ProtocolVersion (`RFB ddd.ddd\n`; the repeater's `000.000` is
-   refused), the client's (`RFB 003.003`, `003.007` or `003.008`), the security
-   type list and the client's choice (3.3: the server's `u32` choice), and for
-   VeNCrypt (19) its versions, ack, subtypes and the client's subtype. When the
-   choice or the VeNCrypt subtype is RA2ne (6) it reads the server's RSA key
-   (`u32` bit length, 1024 to 8192, then modulus and exponent of `ceil(bits/8)`
-   bytes each) and holds it for the key step below, whose key is the SHA-256 of
-   exactly those length, modulus and exponent bytes; the key question's payload
-   is that hash in lowercase hex (SSH string) and whether it is pinned
-   (boolean). After a true reply it forwards the key. Once a key is pinned for
-   the target, a handshake that chooses no RA2ne ends `desktop_key_downgraded`.
-   A malformed handshake ends `desktop_handshake_invalid`.
+   The agent reads the desktop handshake up to the target's key, asks the
+   client about that key, then relays. The client has 30 s from the channel's
+   accept to send its part of the handshake, and each target read and write
+   has a 30 s deadline; either ends the connection `desktop_handshake_timeout`.
+   The wait for the key answer has no bound. These bounds keep running while
+   the connection is detached, so a drop during the handshake ends it instead
+   of resuming. A target EOF or error ends `desktop_target_closed` and a
+   client EOF ends `exited`. When the connection ends for its own reason
+   (idle, shutdown, a kick, the client's drop), that reason is reported, not
+   the target's close.
 
-   The security types are those noVNC 1.7.0 runs and the agent frames: None
-   (1), VNCAuth (2), RA2ne (6), Tight (16), VeNCrypt (19), XVP (22), ARD (30)
-   and MSLogonII (113); VeNCrypt subtypes None, VNCAuth, RA2ne, Tight, XVP,
-   ARD, MSLogonII and Plain (256). Any other choice, every stream-encrypting
-   type included (RA2 5, VeNCrypt TLS and X509 257 to 262), ends the
-   connection `desktop_protocol_violation` before it reaches the other side.
-   A server's refusal (type 0 under 3.3, an empty list under 3.7 and 3.8) is
-   forwarded with its reason of at most 4 KiB and ends the connection.
+   VNC (RFC 6143, as noVNC 1.7.0 speaks it). The agent forwards each
+   handshake message it admits unchanged:
 
-   The agent then frames the rest of the handshake per security type, forwarding
-   each message: authentication, the Tight NOTUNNEL tunnel and None, VNCAuth or
-   UnixLogon (129) sub-authentications only, SecurityResult (a failure and its
-   3.8 reason are forwarded and end the connection), ClientInit and ServerInit.
-   Every length is bounded before it is read. After ServerInit it frames every
-   message in both directions, and streams rectangle bodies as they arrive.
-   These end the connection `desktop_protocol_violation`: an unknown message
-   type, a length past its bound, a rectangle in an encoding no forwarded
-   `SetEncodings` kept, a negative `CutText` length, a `SetPixelFormat` after
-   the first `SetEncodings`, `FramebufferUpdateRequest` or
-   `EnableContinuousUpdates`, a 24-bit `SetPixelFormat` of 8-bit channels at
-   shifts that are not byte-aligned, and an extension message whose
-   pseudo-encoding no forwarded `SetEncodings` kept.
+   - Versions: the server's `RFB ddd.ddd` (not a repeater's `000.000`) and the
+     client's `003.003`, `003.007` or `003.008`.
+   - Security types: None (1), VNCAuth (2), RA2ne (6), Tight (16, NOTUNNEL
+     with None, VNCAuth or UnixLogon (129) only), VeNCrypt (19), XVP (22),
+     ARD (30) and MSLogonII (113). VeNCrypt subtypes are the same plus Plain
+     (256). Any other choice, every stream-encrypting type included (RA2 5,
+     VeNCrypt TLS and X509 257 to 262), ends `desktop_protocol_violation`
+     before it reaches the other side. A server refusal or a failed
+     SecurityResult is forwarded with its reason (at most 4 KiB) and ends the
+     connection.
+   - Key: with RA2ne, as type or VeNCrypt subtype, the key is the SHA-256 of
+     the server's RSA key bytes as sent (`u32` bit length 1024 to 8192, then
+     modulus and exponent of `ceil(bits/8)` bytes each). The key question's
+     payload is that hash in lowercase hex (SSH string) and whether it is
+     pinned (boolean). The key reaches the client only after a true answer.
+     Once a key is pinned for the target, a handshake without RA2ne ends
+     `desktop_key_downgraded`.
+   - After ServerInit every message is parsed, each length bounded before it
+     is read, and rectangle bodies are streamed. Client to server:
+     `SetPixelFormat` (8, 16 or 32 bits per pixel, only before the first
+     `SetEncodings`, `FramebufferUpdateRequest` or `EnableContinuousUpdates`),
+     `SetEncodings`, `FramebufferUpdateRequest`, `KeyEvent`, `PointerEvent`,
+     `ClientCutText`, and with their pseudo-encoding
+     `EnableContinuousUpdates`, `ClientFence`, `SetDesktopSize`, xvp and the
+     QEMU extended key event. Server to client: `FramebufferUpdate`,
+     `SetColourMapEntries`, `Bell`, `ServerCutText`, `EndOfContinuousUpdates`,
+     `ServerFence` and xvp.
+   - `SetEncodings` is reduced to Raw, CopyRect, RRE, Hextile, Zlib, ZRLE,
+     Tight, TightPNG and the pseudo-encodings quality level, compress level,
+     DesktopSize, LastRect, ExtendedDesktopSize, DesktopName, Cursor,
+     XCursor, Fence, ContinuousUpdates, QEMUExtendedKeyEvent, QEMULedEvent
+     and Xvp. Extended Clipboard, ExtendedMouseButtons, H.264 and JPEG are
+     among those removed.
+   - `ServerCutText` passes only when the connection's current certificate
+     allows `copy`, `ClientCutText` only with `paste`, each up to 1 MiB. A
+     refused one is dropped and the session goes on. A resume certificate's
+     directions apply from the next one.
+   - Anything else ends `desktop_protocol_violation`: an unknown message, a
+     length past its bound, a rectangle or extension message in an encoding
+     the reduced `SetEncodings` dropped, a negative `CutText` length, a late
+     `SetPixelFormat`, or a 24-bit format whose shifts are not byte-aligned.
+     A malformed handshake ends `desktop_handshake_invalid`.
 
-   Client to server the agent allows `SetPixelFormat` (8, 16 or 32 bits per
-   pixel), `SetEncodings`, `FramebufferUpdateRequest`, `KeyEvent`,
-   `PointerEvent`, `ClientCutText`, and with their pseudo-encoding
-   `EnableContinuousUpdates`, `ClientFence`, `SetDesktopSize`, xvp and the
-   QEMU extended key event. `SetEncodings` is forwarded reduced to Raw,
-   CopyRect, RRE, Hextile, Zlib, ZRLE, Tight, TightPNG and the pseudo-encodings
-   quality level, compress level, DesktopSize, LastRect, ExtendedDesktopSize,
-   DesktopName, Cursor, XCursor, Fence, ContinuousUpdates, QEMUExtendedKeyEvent,
-   QEMULedEvent and Xvp; every other entry is removed, Extended Clipboard
-   (0xC0A1E5CE), ExtendedMouseButtons, H.264 and JPEG among them. Server to
-   client it allows `FramebufferUpdate`, `SetColourMapEntries`, `Bell`,
-   `ServerCutText`, `EndOfContinuousUpdates`, `ServerFence` and xvp.
+   RDP. The agent is an RDCleanPath gateway, the protocol IronRDP's web client
+   speaks:
 
-   `ServerCutText` passes only when the connection's current certificate
-   allows `copy`, `ClientCutText` only when it allows `paste`, and each only
-   up to 1 MiB. A refused `CutText` is consumed and the session continues. A
-   resume certificate's directions apply from its next `CutText`. Typed
-   keystrokes and the screen are not restricted.
+   - Request: one DER RDCleanPath request PDU of at most 16 KiB, version 3390,
+     with `destination`, `x224_connection_pdu` and optionally `proxy_auth`.
+     Any other field (`preconnection_blob`, `server_auth`, the VMConnect form)
+     is refused. `destination` and `proxy_auth` are ignored and never logged.
+   - Negotiation: the X.224 Connection Request (one TPKT of at most 512 bytes)
+     goes to the target unchanged. A Negotiation Failure in the target's
+     Connection Confirm returns to the client as an RDCleanPath error PDU
+     (code 2) and ends `rdp_negotiation_failed`. A confirm that selects
+     Standard RDP Security, or any protocol but TLS (1), CredSSP (2) or
+     CredSSP with Early User Authorization Result (8), ends
+     `rdp_security_refused`.
+   - TLS: the agent runs TLS 1.2 or later with the target, without a server
+     name or chain verification; a failure ends `rdp_tls_failed`. It never
+     resumes a TLS session, so the target proves its key on every connection.
+     Its ClientHello still offers psk_key_exchange_modes (TLS 1.3) and session
+     tickets (TLS 1.2): the Windows RDP listener drops a TLS 1.3 client
+     without them once it stays silent, as the agent does while the key
+     question is open.
+   - Key: the SHA-256 of the leaf certificate's SubjectPublicKeyInfo. The key
+     question's payload, as SSH wire values: string that hash, boolean
+     pinned, string the certificate's SHA-256 and string its SHA-1 (the
+     Windows thumbprint), all lowercase hex, the last two over the whole
+     DER; string subject and string issuer (RFC 4514, at most 512 bytes
+     each); boolean self-signed; uint64 notBefore and uint64 notAfter (Unix
+     seconds).
+   - After a true answer the agent sends the RDCleanPath response PDU
+     (version 3390, the confirm as `x224_connection_pdu`, the peer chain leaf
+     first as `server_cert_chain`, and an empty `server_addr`, so the
+     target's address stays hidden) and relays the TLS plaintext through its
+     RDP filter.
+     Nothing from the target reaches the client before then. A malformed
+     request or confirm ends `desktop_handshake_invalid`.
 
-   On an `rdp` connection the agent is an RDCleanPath gateway (the protocol
-   IronRDP's web client speaks). It reads one DER RDCleanPath request PDU
-   of at most 16 KiB: version 3390, a `destination` and an
-   `x224_connection_pdu`, optionally `proxy_auth`, and no other field (a
-   `preconnection_blob`, `server_auth` or the VMConnect form is refused);
-   `destination` and `proxy_auth` are ignored and never logged, and bytes
-   after the PDU enter the relay first. The X.224 Connection Request, one
-   TPKT of at most 512 bytes whose length field equals its size, goes to
-   the target unchanged. The target's Connection Confirm is read as one
-   TPKT of 11 to 512 bytes: a Negotiation Failure is sent to the client as
-   an RDCleanPath error PDU (code 2, the confirm as `x224_connection_pdu`)
-   and ends `rdp_negotiation_failed`; a confirm without a Negotiation
-   Response (Standard RDP Security) or selecting a protocol other than TLS
-   (1), CredSSP (2) or CredSSP with Early User Authorization Result (8) ends
-   `rdp_security_refused`. The agent then runs TLS 1.2 or later with the
-   target, without a server name and without chain verification; a TLS
-   alert or protocol error ends `rdp_tls_failed`. Its ClientHello is the one
-   RDP clients send: under TLS 1.3 it offers psk_key_exchange_modes
-   (psk_dhe_ke), and under TLS 1.2 the session ticket extension, yet it
-   never resumes a session, so every connection runs a full handshake in
-   which the target proves the key checked below. The Windows RDP listener
-   ends a TLS 1.3 session whose client offered no psk_key_exchange_modes
-   once the client stays silent, as the agent does during the key question.
-   The key is the SHA-256 of the leaf certificate's SubjectPublicKeyInfo;
-   the key question's payload is, as SSH wire values: string that hash in
-   lowercase hex, boolean pinned, string the certificate's SHA-256 (whole
-   DER) and string its SHA-1 (the Windows thumbprint), both lowercase hex,
-   string subject and string issuer (RFC 4514, each at most 512 bytes),
-   boolean self-signed (subject and issuer equal), uint64 notBefore and uint64
-   notAfter (Unix seconds). After a true reply the agent sends the
-   RDCleanPath response PDU (version 3390, the confirm as
-   `x224_connection_pdu`, every peer certificate's DER leaf first as
-   `server_cert_chain`, an empty `server_addr`, which marks the PDU as a
-   response and keeps the target's address from the client) and relays
-   the channel and the TLS plaintext through its RDP filter; nothing from
-   the target reaches the client before then. A malformed request or
-   confirm ends `desktop_handshake_invalid`.
+   The RDP filter parses every byte of the plaintext and forwards only what
+   it understands; anything else ends `desktop_protocol_violation`. It
+   allows:
 
-   The RDP filter frames every byte of the plaintext and forwards only what
-   it frames; anything else ends the connection `desktop_protocol_violation`
-   (section numbers are those of MS-RDPBCGR, MS-RDPECLIP and MS-RDPEDYC):
-   - CredSSP, under CredSSP (2) and CredSSP with Early User Authorization
-     Result (8): each TSRequest in either direction is one DER SEQUENCE
-     (tag 0x30) of at most 64 KiB with definite lengths, read by its outer
-     length, so bytes glued after it are framed on their own. The client's
-     exchange is over at its TSRequest carrying `authInfo`; under protocol 8
-     the server's 4-byte Early User Authorization Result (0 or 5) follows.
-     The next client byte must start a TPKT. Under TLS (1) the first byte
-     must.
-   - Slow path: a TPKT of at most 16 KiB plus 4 holding one X.224 Data TPDU
-     with EOT set and one MCS PDU: client to server Connect Initial (first),
-     Erect Domain, Attach User, Channel Join, Send Data Request and
-     Disconnect Provider Ultimatum; server to client Connect Response
-     (first), Attach User Confirm, Channel Join Confirm, Send Data
-     Indication and Disconnect Provider Ultimatum. Every MCS PDU is decoded
-     to its exact aligned-PER size (T.125), and a byte left in the TPKT ends
-     the connection: Erect Domain is two integers of 1 to 4 bytes each,
-     Attach User 1 byte, Channel Join 5 bytes from the attached user's
-     initiator, Disconnect Provider Ultimatum 2 bytes, Attach User Confirm 2
-     bytes or 4 with its initiator, Channel Join Confirm 6 bytes or 8 with its
-     channel id. Fast-path PDUs (action 0,
-     no security flags) are framed by their length and forwarded; they
-     carry no channel data (2.2.8.1.2, 2.2.9.1.2).
-   - Static channels: the Connect Initial's CS_NET (at most 31 channels) may
-     name only `drdynvc` and, when the certificate allows a clipboard direction,
-     `cliprdr` (names compared case-insensitively). Any other name, or `cliprdr`
-     with no direction allowed, ends the connection `desktop_channel_refused`
-     before the Connect Initial reaches the target; the agent never rewrites
-     CS_NET. The Connect Response must select no RDP Standard Security
-     encryption; its SC_NET maps the names to channel ids. The I/O, message,
-     static and user channel ids must be non-zero and distinct, or the
-     connection ends. Send Data on any id other than the I/O channel, the
-     message channel, the user channel from Attach User Confirm and the mapped
-     `cliprdr` and `drdynvc` ids, or a client Send Data from another initiator,
-     ends the connection.
-   - Chunks: on `cliprdr` and `drdynvc` a chunk with `CHANNEL_PACKET_COMPRESSED`
-     or a compression type, or larger than the negotiated chunk size, ends
-     the connection. The chunk size is the server's `VCChunkSize` when both
-     the Demand Active and the Confirm Active carry it (a server value
-     outside 1,600 to 16,256 ends the connection), else 1,600 (3.1.5.2.1);
-     each Demand Active and Confirm Active, a reactivation after a
-     Deactivate All included, replaces its side's value. While an exchange
-     runs, from the Demand Active to its Confirm Active, an incoming chunk may
-     be as large as the larger of the sizes before and after it, and the
-     agent writes at the smaller. Chunks reassemble by
-     `CHANNEL_FLAG_FIRST` and `LAST` up to 1 MiB plus 64 KiB on `cliprdr`
-     and 1,600 bytes on `drdynvc`; a successful Format Data Response past
-     the bound is discarded chunk by chunk, not buffered. The agent writes
-     the messages it forwards or sends in chunks of the negotiated size.
-   - Dynamic channels (`drdynvc`): the agent frames Capabilities (5),
-     Create (1), Data First (2), Data (3) and Close (4) (2.2). The client's
-     Capabilities Response must carry version 1 or 2, so compressed data,
-     which needs version 3 on both sides (2.2.3.3, 2.2.3.4), never appears;
-     a version 3 response, Data First Compressed (6), Data Compressed (7)
-     and Soft-Sync (8, 9, which serve multitransport tunnels only) end the
-     connection. Only `Microsoft::Windows::RDS::DisplayControl` opens: the
-     agent answers a server Create Request for any other name with a
-     Create Response of `STATUS_NOT_FOUND` (0xC0000225) and the client never
-     sees it. A Data First whose length is less than its data ends the
-     connection. Each channel id is in one state, and these PDUs move it
-     (any other ends the connection, except a Close, which is dropped,
-     3.2.5.2):
+   - CredSSP TSRequests (DER, at most 64 KiB each) under protocols 2 and 8;
+   - slow-path MCS PDUs, each decoded to its exact size with nothing left
+     over, and fast-path PDUs, which carry no channel data;
+   - the static channels `drdynvc` and, when the certificate allows a
+     clipboard direction, `cliprdr`. Any other channel in the Connect Initial
+     ends `desktop_channel_refused` before it reaches the target, Send Data on
+     an unmapped channel ends the connection, and Standard RDP Security
+     encryption is refused;
+   - virtual channel chunks without compression and within the negotiated
+     chunk size (MS-RDPBCGR 3.1.5.2.1), reassembled up to 1 MiB plus 64 KiB on
+     `cliprdr` and 1,600 bytes on `drdynvc`;
+   - on `drdynvc`, protocol version 1 or 2 only (no compression), and only the
+     `Microsoft::Windows::RDS::DisplayControl` channel. The agent declines any
+     other dynamic channel the server opens (`STATUS_NOT_FOUND`) without the
+     client seeing it;
+   - on `cliprdr`, text formats only (CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT,
+     CF_LOCALE): server format lists only with `copy`, client lists only with
+     `paste`, data responses up to 1 MiB, and no file transfer. The agent
+     answers what it refuses (an OK Format List Response, or
+     `CB_RESPONSE_FAIL`) so both peers stay in step, and a resume that narrows
+     a direction clears the receiver's list.
 
-     | State | Server | Client |
-     |---|---|---|
-     | none | Create: pending, or refused (client closed) | |
-     | pending | Close: server closing | Create Response: open, or client closed on failure |
-     | open | Data; Close: server closing | Data; Close: client closed |
-     | server closing | | Create Response: dropped (none on failure); Data: dropped; Close: none (the answer, 1.3.3.3) |
-     | client closed | Create: pending, or refused; Data: dropped | |
+   On either kind, typed keystrokes and the screen are not restricted.
 
-     Client closed (a channel the client closed or declined, or the agent
-     refused) keeps the most recent 8 ids, as IronRDP's client drops data
-     for a channel it declined; at most 8 ids are pending, open or server
-     closing.
-   - Clipboard (`cliprdr`), per the connection's current certificate: Clipboard
-     Capabilities reach the peer as one general capability set the agent builds,
-     with the sender's version (1 or 2) and only `CB_USE_LONG_FORMAT_NAMES` of
-     its flags; other sets are dropped, and a PDU without exactly one general
-     set ends the connection. Monitor Ready passes server to client. A Format
-     List from the server passes only when `copy` is allowed, from the client
-     only when `paste` is, reduced to CF_TEXT (1), CF_OEMTEXT (7),
-     CF_UNICODETEXT (13) and CF_LOCALE (16). A list refused or reduced to
-     nothing is answered by the agent with a Format List Response OK, in order
-     behind the receiver's answers to the sender's earlier lists, and when the
-     receiver held a list in that direction the agent sends it an empty Format
-     List and absorbs its answer; a resume that narrows a direction does the
-     same at the next `cliprdr` PDU. A Format Data Request passes only for a
-     format of the list the agent forwarded that way; the agent answers any
-     other with `CB_RESPONSE_FAIL`, in order behind the answers to earlier
-     requests (at most 64 outstanding per direction). A Format Data Response
-     passes only as the answer to the oldest outstanding request, while its
-     direction is allowed, and up to 1 MiB; otherwise the requester gets
-     `CB_RESPONSE_FAIL`. A File Contents Request is answered `CB_RESPONSE_FAIL`
-     with its stream id; File Contents Responses, Lock, Unlock and Temporary
-     Directory are dropped. Every length is checked before use. Typed keystrokes
-     and the screen are not restricted.
+   Key pinning, both kinds: a key other than the one pinned for the target
+   ends the connection `desktop_key_changed`, and the agent logs the target
+   and both hashes. Otherwise the agent sends the channel request
+   `desktop-key@localport.io` (want-reply true) with the kind's payload, also
+   for a pinned key. A false reply ends `desktop_key_rejected`; a true one pins
+   the key. A device holds one pin per kind, tied to the target; when the
+   configured target changes, the question is asked again and a true answer
+   replaces the pin. An unreadable pin store ends `desktop_key_unavailable`.
+   Pins live in `desktop_pins.json` ([Agent state](#agent-state));
+   `localport set <device> --rdp-reset-pin` or `--vnc-reset-pin` forgets one,
+   or removes the file when it is unreadable.
 
-   The key step, both kinds: a key other than the one pinned for the device's
-   target of the kind ends the connection `desktop_key_changed` (the agent logs
-   the target and both hashes); otherwise the agent sends the channel request
-   `desktop-key@localport.io` (want-reply true) with the kind's payload, a
-   pinned key included. A false reply ends it `desktop_key_rejected`; a true one
-   pins an unpinned key. A device holds one pin per kind, naming the target it
-   was pinned for; after the configured target changes, the key question is
-   asked again and a true reply replaces that pin. An unreadable pin store ends
-   `desktop_key_unavailable`. The pins live in `desktop_pins.json` (see Agent
-   state); `localport set <device> --rdp-reset-pin` or `--vnc-reset-pin`
-   forgets the kind's pin, or removes the whole file when it is unreadable.
+   The relay runs until either side ends, and the channel's end ends the
+   connection; every end closes the target connection. Other requests on the
+   channel are answered false. Client data on the channel and global requests
+   (the browser's `keepalive@openssh.com`) count as activity for the idle
+   timer; target output does not.
+4. End: the agent writes `localport: session ended: <reason>` to each open
+   channel's stderr, then closes the connection. A desktop channel has no
+   stderr, so unless it already ended the agent sends the channel request
+   `end@localport.io` (want-reply false) instead, whose payload is the reason
+   as one SSH string of `[a-z_]`. A client that closes the connection ends it
+   without a reason. Reasons:
 
-   The agent then relays the channel and the target until either ends; the
-   channel's end, or its refusal after the dial, ends the connection, and
-   every end of the connection closes the target connection. The agent
-   answers every other request on the channel false. Data from the client
-   on the channel and global requests (the browser's `keepalive@openssh.com`)
-   count as activity for the idle timer; target output does not. A recorded
-   connection writes an asciicast event `p` at each listen, cancel, forward
-   open and forward close (direction, kind, address, result, bytes in and
-   out), never the forwarded bytes; under Strict a `p` event the recorder
-   cannot take ends the connection `recording_failed`.
-4. End: the agent closes the connection, after writing
-   `localport: session ended: <reason>` to each open channel's stderr, for
-   `idle` (the admitting certificate's `idle@localport.io` timeout without
-   client channel data or a global request, on every kind; after a resume,
-   the resume certificate's timeout applies at once, decided once the resumed
-   stream is installed, so a resume past it ends `idle` over that stream),
-   `shutdown` (the control session is ending), `config_changed`
-   (`localport set` changed the device's entry and the agent reloaded it; the
-   device's other sessions end too), `exited` (the channel of a `terminal`
-   or desktop connection, or the last channel of a `files` connection, closed
-   or was refused, a Strict recording failure on it included), the desktop
-   handshake's
-   `desktop_handshake_timeout`, `desktop_target_closed` (also during the
-   relay), `desktop_key_changed`, `desktop_key_downgraded` (`vnc`),
-   `desktop_key_rejected`, `desktop_key_unavailable`,
-   `desktop_handshake_invalid`, `rdp_negotiation_failed`,
-   `rdp_security_refused` and `rdp_tls_failed` (`rdp`) (step 3),
-   `desktop_protocol_violation` (step 3, also during the relay),
-   `desktop_channel_refused` (`rdp`, during the relay),
-   `recording_failed` (a Strict connection's port forwarding events could not
-   be recorded) and, on one
-   channel, `helper_failed` (the session helper's channel ended without an
-   exit or an end frame) or `full_disk_access_revoked` (macOS, the helper's
-   end frame: Full Disk Access was removed during a session started with
-   it). A macOS shell that could not start as its own responsible process
-   writes `localport: session_start_failed` (not `session ended:`) and exits
-   127. Once the session's process exited, the helper closes the login's
-   utmp entry and PAM session first, then delivers the remaining output and
-   the exit or end frame within 30 seconds; a channel the agent stops reading
-   for longer ends without them (`helper_failed`). A client that closes the
-   connection ends it without a reason. A desktop connection's channel has no
-   stderr: before closing it for a reason, unless the channel already ended,
-   the agent sends the channel request `end@localport.io` (want-reply false)
-   whose payload is one SSH string, the reason (one or more of `[a-z_]`).
+   - `idle`: no client channel data or global request for the admitting
+     certificate's `idle@localport.io` timeout. After a resume the resume
+     certificate's timeout applies from the moment the resumed stream is
+     installed, so a resume already past it ends `idle`.
+   - `shutdown`: the control session is ending.
+   - `config_changed`: `localport set` changed the device's entry and the
+     agent reloaded it; the device's other sessions end too.
+   - `exited`: the channel of a `terminal` or desktop connection, or the last
+     channel of a `files` connection, closed or was refused, a Strict
+     recording failure on it included.
+   - The desktop reasons of step 3: `desktop_handshake_timeout`,
+     `desktop_target_closed`, `desktop_key_changed`, `desktop_key_downgraded`,
+     `desktop_key_rejected`, `desktop_key_unavailable`,
+     `desktop_handshake_invalid`, `desktop_protocol_violation`,
+     `desktop_channel_refused`, `rdp_negotiation_failed`,
+     `rdp_security_refused` and `rdp_tls_failed`.
+   - `recording_failed`: a Strict connection's port forwarding events could
+     not be recorded.
+   - On one channel only: `helper_failed` (the session helper's channel ended
+     without an exit or an end frame) or `full_disk_access_revoked` (macOS:
+     Full Disk Access was removed during a session started with it).
+
+   After the session's process exits, the helper closes the login's utmp
+   entry and PAM session, then delivers the remaining output and the exit or
+   end frame within 30 s; a channel the agent stops reading for longer ends
+   `helper_failed` without them.
 
 Reconnect: a failed dial or bind, and a mux that drops, are retried for the
 life of the control session with full-jitter backoff from 1 s, doubling to a
@@ -1308,12 +1260,12 @@ agent refuses any other version). The edge relays them like any bytes.
   checks the proof, before it resends anything. An installed resume runs the
   connection under the resume certificate and the resume stream's session id:
   later recordings name that id and carry that certificate, and its forwarding
-  extensions apply from then on, so a direction it no longer allows ends that
-  direction's listeners and forwarded connections; an SFTP channel started with
-  a file direction its `files@localport.io` no longer allows ends
-  `files_narrowed`, written to its recording as an asciicast marker of that
-  label. A resume whose certificate names a recording that a started channel or
-  the running forwards helper cannot meet (never recorded, under either policy,
+  extensions apply from then on. A forwarding direction it drops ends that
+  direction's listeners and forwarded connections, and an SFTP channel
+  started with a file direction its `files@localport.io` drops ends
+  `files_narrowed`, written to its recording as an asciicast marker. A resume
+  whose certificate names a recording that a started channel or the running
+  forwards helper cannot meet (never recorded, under either policy,
   or recording failed under Strict) is answered 3 and ends the connection with
   the logged reason `recording_required`; a start in progress across such a
   resume is refused with `recording_required`.
@@ -1381,52 +1333,57 @@ end detached connections as attached ones.
 A `terminal`, `ssh` or `files` certificate may carry `rec@localport.io`:
 `{"policy","pub_sha256"}`, where `pub_sha256` is the unpadded base64url SHA-256
 of the team recording public key (43 characters) and `policy` `best_effort` or
-`strict`; the userauth checks are in the table under [Session
-mux](#session-mux). On a recorded connection every `shell`, `exec` or `sftp`
-subsystem opens its own recording before its helper starts: a fresh UUIDv7
-recording id, and the session id from the notice (`session_id`) of the stream
-the connection runs on (a resume's, after a resume), so every channel of every
-connection, including multiplexed channels (OpenSSH ControlMaster) and repeat
-connections on one certificate, has its own recording. A Strict channel whose
-open fails within 5 s is refused (`recording_unavailable`) and other channels
-are unaffected; a Best effort one runs unrecorded. A recorded `shell` or `exec`
-writes `localport: this session is recorded` to its stderr before any helper
-output; an `sftp` channel, whose client shows no stderr, does not. The agent
-records the channel's output, resizes and exit (or the end marker), seals it in
-segments and delivers them over its session mux. The open carries the admitting
-certificate (`certificate`, base64url, at most 8 KiB), from which the control
-plane creates the recording; the edge forwards the open only for a connection
-its session mux carries and adds when it admitted that certificate, so a
-channel that starts after a short-lived certificate expired is still recorded. The spool's `meta.json` keeps the
-certificate and the session id so a resumed open after a restart sends them
-again. Code: `internal/recording/`, `internal/session/recorder.go`,
+`strict`; the userauth checks are in the table under
+[Session mux](#session-mux).
+
+On a recorded connection every `shell`, `exec` or `sftp` subsystem opens its
+own recording before its helper starts, with a fresh UUIDv7 recording id and
+the session id of the stream the connection runs on (a resume's, after a
+resume). Every channel therefore has its own recording, including
+multiplexed channels (OpenSSH ControlMaster) and repeat connections on one
+certificate. A Strict channel whose open fails within 5 s is refused
+(`recording_unavailable`); a Best effort one runs unrecorded. Other channels
+are unaffected either way. A recorded `shell` or `exec` writes
+`localport: this session is recorded` to its stderr before any helper
+output; an `sftp` channel, whose client shows no stderr, does not.
+
+The agent records the channel's output, resizes and exit (or the end
+marker), seals it in segments and delivers them over its session mux. The
+open carries the admitting certificate (`certificate`, base64url, at most
+8 KiB), so a channel that starts after a short-lived certificate expired is
+still recorded. The spool's `meta.json` keeps the certificate and the session
+id, so an open resumed after a restart sends them again. Code:
+`internal/recording/`, `internal/session/recorder.go`,
 `internal/tunnel/recording_client.go`.
 
-Format: the plaintext is asciicast v3, one JSON line per event (header, then `o`
-output, `r` resize, `f` file activity, `p` port forward, `x` exit and `m`
-marker events; an `sftp` channel's header has the default size, 80 by 24). The
-header's `term.type` is the pty-req TERM of a channel with a PTY, left out
-otherwise; its `command` is an `exec` channel's command line (`""` for a login
-shell on pipes), left out for every other channel. A player renders LF as a new
-line only for a header with `command` and no `term.type`. A
-recording whose shell did not exit (an `sftp` or forwards recording, a channel
-closed by the client) ends with the marker `end` at the time the channel
-closed, so its length is the channel's; a recording stopped early (spool full,
-disk low, failure) ends at its last delivered event. An `f` event's data is a
-JSON object string: `op` (`exec`, `read`, `write`, `mkdir`, `rmdir`, `remove`,
-`rename`, `setstat`, `symlink`, `link`, `list`), `path`, `target` (rename,
-symlink, link), `command` (exec, at most 2 KiB), `bytes` (read and write: one
-event when the handle closes, with the bytes moved) and `result` (`ok`,
-`no_such_file`, `permission_denied`, `file_exists` or `failure`; absent on
-`exec`). The agent writes the `exec` event from the request when the command
-starts; the SFTP server sends the others to the agent on its own pipe, and an
-event that fails validation ends the channel. `path` and `target` are at most
-4 KiB: bytes that are not valid UTF-8, control characters and the backslash are
-written as `\xNN`, and a longer name is cut and ends with `...(truncated)`. An
-`sftp` channel's recording holds its `f` events only, never the protocol bytes
-it carries. Players skip codes they do not know, as asciicast v3 requires. A
-segment holds whole lines and is cut at 10 s or 256 KiB of plaintext,
-whichever comes first.
+Format: the plaintext is asciicast v3, one JSON line per event: the header,
+then `o` output, `r` resize, `f` file activity, `p` port forward, `x` exit
+and `m` marker events. Players skip codes they do not know, as asciicast v3
+requires.
+
+- Header: `term.type` is the pty-req TERM of a channel with a PTY, left out
+  otherwise. `command` is an `exec` channel's command line (`""` for a login
+  shell on pipes), left out for every other channel. A player renders LF as a
+  new line only for a header with `command` and no `term.type`. An `sftp`
+  channel's header has the default size, 80 by 24.
+- End: a recording whose shell did not exit (an `sftp` or forwards
+  recording, a channel the client closed) ends with the marker `end` at the
+  time the channel closed. A recording stopped early (spool full, disk low,
+  failure) ends at its last delivered event.
+- `f` events: the data is a JSON object string with `op` (`exec`, `read`,
+  `write`, `mkdir`, `rmdir`, `remove`, `rename`, `setstat`, `symlink`,
+  `link`, `list`), `path`, `target` (rename, symlink, link), `command` (exec,
+  at most 2 KiB), `bytes` (read and write: one event when the handle closes)
+  and `result` (`ok`, `no_such_file`, `permission_denied`, `file_exists` or
+  `failure`; absent on `exec`). `path` and `target` are at most 4 KiB; invalid
+  UTF-8, control characters and the backslash are written as `\xNN`, and a
+  longer name is cut and ends with `...(truncated)`. An event that fails
+  validation ends the channel.
+- An `sftp` channel's recording holds its `f` events only, never the
+  protocol bytes.
+- A segment holds whole lines and is cut at 10 s or 256 KiB of plaintext,
+  whichever comes first.
+
 Each recording has a random 32-byte DEK, wrapped once with HPKE (ML-KEM-768 with
 X25519, HKDF-SHA256, ChaCha20-Poly1305, info `localport-recording-v1` followed
 by the id) to the team recording public key; the result is `wrapped_dek`. A
@@ -1540,9 +1497,8 @@ Every open a live channel or forwards start sends, normal or failed, carries
 `Localport-Recording-Session` (the session's canonical UUID) and
 `Localport-Session-Channels` (decimal, the recorded starts of that stream so
 far, this one included, counted before the start is attempted and from zero on
-each resume stream). The edge reads both before it takes a stream slot, so a
-`recording_busy` refusal still counts. An open of
-a spooled entry after an agent restart carries neither.
+each resume stream). A `recording_busy` refusal still counts. An open of a
+spooled entry after an agent restart carries neither.
 
 Each recorded start reports its outcome: one open, and one failed open when the
 start fails before or after that open. A failed open never delays the channel.
@@ -1551,6 +1507,7 @@ retried with backoff from 1 s to 30 s on `recording_busy`,
 `recording_unavailable`, an unsigned refusal, a transport failure or no mux,
 ended by any other signed refusal, and dropped 10 minutes after queuing.
 
+A refusal is `{"code","retry_after","refusal"}`, with `retry_after` in
 seconds on `429` and `503` only (5 on a `503` without one).
 
 - A signed refusal counts with its signed code and signed `retry_after`. The
@@ -1563,7 +1520,6 @@ seconds on `429` and `503` only (5 on a `503` without one).
 - Each request, the wait for its stream slot included, has a deadline of
   30 s plus its body length at 64 KiB/s; past it the request is a transport
   failure.
-
 
 | Status | Code | Agent |
 | ------ | ---- | ----- |
@@ -1585,40 +1541,42 @@ sends at most 2 segment requests (spool drain uses at most 1, so a live segment
 always has a stream), 1 open and 1 complete or failed open, and per recording at
 most one segment at a time, in index order. A drop on a server refusal is logged
 with the refusal's code, and a drop on a chain mismatch with
-`recording_mismatch`; a local drop (device no longer configured, nothing
-accepted for 24 h, a server count the agent cannot resync to) is logged without
-a code.
+`recording_mismatch`. A local drop is logged without a code: a device the
+local config does not serve, nothing accepted for 24 h, or a server count the
+agent cannot resync to.
 
 Delivery and spool: each sealed segment is sent at once. A segment not
-acknowledged within 5 s, or sealed while no session mux is up, is written to the
-spool; an acknowledged segment never is. A session holds at most 1 MiB of
-unacknowledged segments in memory. The spool is `recordings/` in the agent
-state directory (see [Agent state](#agent-state)), directories 0700 and files 0600, each written
-to a unique temporary file, fsynced and renamed: `<id>/meta.json` (device
-identifier, `wrapped_dek`, key hash, policy, counters, chain, the segment
-object version as `object_version`, and the complete fields once known) and
-`<id>/<index>.seg`. At restart an entry whose `object_version` is absent or
-not `2` is dropped and logged. `meta.json` is written before the
-open and before the first output, so a crash leaves an entry to complete. The
-final segment is always spooled and named in `meta.json` before it can be sent,
-so a crash after its delivery still completes the recording as final. At
-restart a segment file at the sealed count, written just before a crash, is
-adopted, with each contiguous one after it. The spool holds at most 32 MiB
-per agent across every device and recording,
-`meta.json` files included. Each recording counts the largest `meta.json` it can
-reach (its complete fields included) plus the space of each segment hash it
-accepted, so a recording's `meta.json` writes always fit once the recording
-exists. A new recording, a segment write, and a segment whose hash does not fit
-are refused when they would pass the cap. A segment write is also refused when
-the spool's filesystem has under 64 MiB free. A segment write that finds the
-filesystem or the user's quota full counts as `disk_low`. A spooled segment is
-checked against its persisted hash when it is read back for upload; a file that
-is missing, unreadable, over the largest segment object or does not match is a
-lost segment, never retried: the recording completes `incomplete` at the
-acknowledged count. An entry whose device is no longer in the local config is
-dropped, and so is one with no accepted request for 24 h, counted from its last
-accepted request or, for an entry resumed after a restart, from that start when
-it is later.
+acknowledged within 5 s, or sealed while no session mux is up, is written to
+the spool; an acknowledged segment never is. A session holds at most 1 MiB of
+unacknowledged segments in memory.
+
+- Layout: `recordings/` in the agent state directory
+  ([Agent state](#agent-state)), directories 0700 and files 0600, each file
+  written to a unique temporary name, fsynced and renamed. `<id>/meta.json`
+  holds the device identifier, `wrapped_dek`, key hash, policy, counters,
+  chain, the segment object version as `object_version`, and the complete
+  fields once known; `<id>/<index>.seg` holds a segment.
+- Crash safety: `meta.json` is written before the open and before the first
+  output, and the final segment is spooled and named in `meta.json` before it
+  can be sent, so a crash at any point leaves an entry to complete. At
+  restart, a segment file at the sealed count is adopted with each contiguous
+  one after it, and an entry whose `object_version` is absent or not `2` is
+  dropped and logged.
+- Size: at most 32 MiB per agent across every device and recording,
+  `meta.json` files included. Each recording reserves the largest
+  `meta.json` it can reach plus each accepted segment hash, so its
+  `meta.json` writes always fit. A new recording, a segment write or a
+  segment hash that would pass the cap is refused, and so is a segment write
+  when the filesystem has under 64 MiB free. A write that finds the
+  filesystem or the user's quota full counts as `disk_low`.
+- Read back: a spooled segment is checked against its persisted hash before
+  upload. A file that is missing, unreadable, too large or different is a
+  lost segment, never retried; the recording completes `incomplete` at the
+  acknowledged count.
+- Expiry: an entry of a device the local config does not serve (removed, or
+  being removed) is dropped, and so is one with no accepted request for 24 h,
+  counted from its last accepted request or from the agent's start when that
+  is later.
 
 After a restart the agent resumes every entry: it repeats `open` (idempotent)
 to learn the server's `segments` and `chain` and sends the spooled segments
@@ -1717,81 +1675,83 @@ answered `204`, `400` or `404` is sent again unchanged before any later
 notice. When the session mux stops, after its sessions ended and before its
 conn closes, the agent sends what the device has queued, bounded by 2 s.
 
-The edge records a notice when its session is live on that mux, or ended on
-the device within the last 10 minutes on that edge, and is a desktop session
-of the notice's `kind`; its time is clamped to between 1 minute before the
-session's admission and 1 minute after the edge clock. A notice not newer
-than the last one the edge counted for its session (a batch sent again) is
-ignored. Any other notice is dropped and counted in the edge log. Notices are
-lost when the agent exits before sending them, when the flush at mux stop
-passes its bound, and when they reach the edge more than 10 minutes after the
-session ended, at another edge, or after an edge restart.
+The edge records a notice only for a desktop session of the notice's `kind`
+that is live on that mux or ended there within the last 10 minutes, and
+clamps its time to between 1 minute before the session's admission and
+1 minute after the edge clock. A notice not newer than the last one recorded
+for its session (a batch sent again) is ignored. Notices are lost when the
+agent exits before sending them, when the flush at mux stop passes its bound,
+and when they reach the edge more than 10 minutes after the session ended, at
+another edge, or after an edge restart.
 
 ## Launcher monitor
 
-The device keys of the system store are held by the session launcher, which
-runs as root (on Windows the LocalSystem service), never by the device
-service. `localport-session launcher` opens the system store
-(`launcher.Server.Holder`, a `launcher.StoreHolder`) and serves monitor
-connections (`internal/launcher/monitor*.go`): it signs with the
-devices' keys, producing a signature only for an input whose framing it
-checked and no other. It runs each watched device's identity lifecycle
-itself (`internal/launcher/storeholder.go`): renewal and key set
-refresh over its own HTTPS to the API URL the credential records, with the
-key fetch and renewal proofs, the next key and its request made in the
-launcher, and each answer verified before it is written. The device service
-performs every other network call (edge, sessions, recording uploads) and
-reaches the keys only through these connections (`internal/cli/run.go`
-`deviceCustody`). A run that may open its store itself (an unprivileged run,
-an Administrator's foreground run on Windows) serves the same monitor over
-its own store in process (`launcher.ServeInProcess`), and a root foreground
-run on Linux or macOS starts its own launcher, which serves it to the
-agent-account child through a broker (below), so the agent has one code path.
-An unprivileged run on Linux or macOS also starts its helpers in process
-(`InProcess.ServeStarts`): each start takes the launcher request path,
-checked against the contexts this monitor admitted and the user's device
-config, and its helper is the CLI itself, `localport __session helper`, with
-the session channel on descriptor 3 and the control socket on descriptor 4.
-That helper runs terminal, exec and sftp sessions as the running user only
-(`sessionhelper.RunOwnUID`): another login answers `account_refused`, another
-kind `unsupported_kind`; it opens no PAM session, writes no utmp and changes
-no identity. Such a run admits terminal, ssh and files certificates only of
-the device's owner: the subject extension's `user_id` must equal the single
-RFC 4519 `uid` attribute (0.9.2342.19200300.100.1.1) in the current device
-certificate's Subject, which the server sets to the user whose join token
-enrolled the device and drops at a renewal after that user left the team. A
-certificate of another user is refused (`not_owner`), and every certificate
-when the device certificate names no single owner (`no_owner`); the client
+The device keys of the machine-wide store are held by the session launcher,
+which runs as root (on Windows the LocalSystem service), never by the device
+service. The launcher serves monitor connections over which it signs with the
+devices' keys, and only inputs whose framing it checked. It also runs each
+watched device's renewal and key set refresh itself, over its own HTTPS to
+the API URL the credential records: the proofs, the next key and its request
+are made in the launcher, and each answer is verified before it is written.
+The device service makes every other network call (edge, sessions,
+recording uploads) and reaches the keys only through the monitor.
+
+A run that may open its store itself (an unprivileged run, or an
+Administrator's foreground run on Windows) serves the same monitor in
+process. A root foreground run on Linux or macOS starts its own launcher,
+which serves the agent-account child through a broker (below), so the agent
+has one code path.
+
+An unprivileged run on Linux or macOS also starts its helpers in process. Each
+start takes the launcher request path, checked against the contexts this
+monitor admitted and the user's device config, and its helper is the CLI
+itself, `localport __session helper`, with the session channel on descriptor 3
+and the control socket on descriptor 4. That helper runs terminal, exec and
+sftp sessions as the running user only: another login answers
+`account_refused`, another kind `unsupported_kind`. It opens no PAM session,
+writes no utmp and changes no identity.
+
+Such a run admits terminal, ssh and files certificates only of the device's
+owner: the subject extension's `user_id` must equal the single RFC 4519 `uid`
+attribute (0.9.2342.19200300.100.1.1) in the current device certificate's
+Subject. Localport sets it to the user whose join token enrolled the device
+and drops it at a renewal after that user left the team. A terminal, ssh or
+files certificate of another user is refused (`not_owner`), and every one of
+them is refused when the device certificate names no single owner
+(`no_owner`). Desktop certificates are not limited to the owner. The client
 reads the code in the finish reply (see
 [Resumable connections](#resumable-connections)).
 
 Every launcher connection, on the socket, the pipe or through a broker
-`connect`, must send its request within 5 s; at most 256 connections wait for
-their request at once per launcher, and one past that is refused
-`pending_limit` at once (logged with AG183), which the agent treats as the
-launcher being unavailable. A broker `connect` or `monitor` request whose
-connection the launcher cannot make (a descriptor or memory limit) is
-refused `internal` and logged; the broker keeps serving. A session that runs as the session account is
-refused `session_account_unsafe` when that account fails its shape check
-(AG147, checked at each such start). On a Linux or macOS host install whose
-launcher loads libpam, every session is refused `pam_service_missing` (logged
-with AG185) when the PAM service it runs is not defined: `localport`, or on
-macOS `localport-session-account` for the session account; Linux looks in
-`/etc/pam.d`, `/usr/lib/pam.d`, then `/etc/pam.conf` as Linux-PAM does,
-macOS in `/etc/pam.d` only. On a host install whose host has a PAM
-configuration (those places) but whose launcher cannot load libpam, every
-session is refused `pam_unavailable` (logged with AG191) instead, so no
-session skips the host's PAM policy; a host without a PAM configuration
-(OpenWrt, BusyBox, Alpine without PAM) runs sessions with the no-PAM checks.
-Only a path that does not exist counts as absent: when one of those places
-exists but cannot be looked up or read (permission denied, a symbolic link
-loop), every session is refused `pam_config_unreadable` (logged with
-AG195). The agent sends these refusals to the client as `kind_unavailable`.
-Host mode opens the host's own service and is not checked; its helper
-refuses the session (`host_login_unavailable`) when the host has a PAM
-configuration and no host build loads with the host's libpam, or its PAM
-configuration cannot be read, and its probe reports `pam_unavailable` or
-`pam_config_unreadable`.
+`connect`, must send its request within 5 s. At most 256 connections wait for
+their request at once per launcher; one past that is refused `pending_limit`
+(logged with AG183), which the agent treats as the launcher being
+unavailable. A broker `connect` or `monitor` request the launcher cannot
+serve (a descriptor or memory limit) is refused `internal` and logged, and
+the broker keeps serving.
+
+Session refusals by the launcher, which the agent sends to the client as
+`kind_unavailable`:
+
+- `session_account_unsafe` (AG147): a session account session whose account
+  fails its shape check, made at each such start.
+- `pam_service_missing` (AG185): the launcher loads libpam and the PAM
+  service the session runs is not defined (`localport`, or on macOS
+  `localport-session-account` for the session account). Linux looks in
+  `/etc/pam.d`, `/usr/lib/pam.d`, then `/etc/pam.conf`, as Linux-PAM does;
+  macOS in `/etc/pam.d` only.
+- `pam_unavailable` (AG191): the host has a PAM configuration in those
+  places but the launcher cannot load libpam, so no session skips the
+  host's PAM policy. A host without a PAM configuration (OpenWrt, BusyBox,
+  Alpine without PAM) runs sessions with the no-PAM checks.
+- `pam_config_unreadable` (AG195): one of those places exists but cannot be
+  looked up or read (permission denied, a symbolic link loop). Only a path
+  that does not exist counts as absent.
+
+Host mode opens the host's own PAM service and skips these checks. Its
+helper refuses the session (`host_login_unavailable`) when the host has a
+PAM configuration that no host build can load or read, and its probe reports
+`pam_unavailable` or `pam_config_unreadable`.
 
 A monitor connection opens on the launcher socket (Unix) or pipe (Windows)
 with a launcher request of kind `monitor`, under the same peer check as every
@@ -1829,244 +1789,206 @@ SubjectPublicKeyInfo and must be the current or the pending credential's.
 | `refresh_keys` | `device` | a stored device credential | `fetch` (`instance`, `number`), the fetch to wait for: the one started or joined, the last one ended within 5 minutes of the last start or while no watch serves the device's sessions; empty when the device had no fetch in this launcher |
 | `watch` | `devices`: each `device`, `version` (at most 32 bytes, empty for none) and `sessions` | at most 64 devices; replaces the connection's earlier watch | `watched`: each changed device's `device`, `version` and `material`, empty after 25 s with no change; an answer carries only the changed devices that fit one monitor message, and the rest are answered at the next watch; a watch of no device answers empty at once; a device with no stored device credential is left out (no renewal or key refresh starts for it, it is never answered), and a credential removed under a watch ends its renewals and key refresh until a watch names it again with a credential |
 
-The store requests name a device credential as `<team>/device/<tunnel>.<prefix>`;
-`material`, `promote` and `hint` answer with its public material after the
-request: `current` and, when a renewal is pending, `pending` (each `meta` and
-`cert_pem`), `keys`, the held key set's public parts (`version`, `ca`,
-`receipt`, `recording`, `hinted`), and the launcher's lifecycle state:
-`fetching` while a key set fetch runs, `fetched` (`instance`, `number`: the
-launcher's random instance id and its last ended key set fetch of the
-device, number 0 before the first), `refused` (the last definitive renewal
-refusal: `status`, `code`, `message`) and `removed` (a removal refusal, SE018
-or SE041, with the refused `serial`), and `generation` (`epoch`, 32 hex
-digits, and `count`: the identity store generation the launcher read before
-the material, absent when the store has no readable generation file). The
-agent drops a reply older than the material it holds: one whose `fetched`
-has the same `instance` and a lower `number`, or whose `generation` has the
-same `epoch` and a lower `count`; a reply of another epoch (the store was
-purged) or without a generation is taken. A refusal is reported while the serial
-it refused is the device's current or pending one, until a renewal lands; a
-re-enrolled or replaced credential reports none. No request
-carries a control plane answer, and no store request waits on a lock: each
-takes it without blocking and answers its code at once (`store_busy` while a
-purge holds the store, `renewal_in_progress` while a renewal holds the
-credential).
+Store requests name a device credential as `<team>/device/<tunnel>.<prefix>`.
+`material` is the credential's public material after the request:
 
-A device's lifecycle runs while a monitor connection's latest `watch` names
-it, so one serving agent drives one renewer and the launcher renews no device
-no agent serves. The launcher renews on the schedule the credential's
-`renew_after` sets, and, with `sessions`, refreshes the key set every
-6 hours, on `refresh_keys` and after a hint. It checks a renewal answer (the
-certificate names the same credential, carries the renewal's next key and a
-renewal time, and its `localport device-cert v1` document verifies against
-the device's pinned root and signs that certificate) and a key set answer
-(verified against the pinned root and the fetch's nonce) before it writes;
-an answer that does not verify writes nothing. A renewal refused with SE018
-or SE041 deletes nothing; the device's renewals then wait 5 minutes doubling
-to 1 hour, counted from the last renewal that landed, and its material
-carries `removed`. The refusals and the removal backoff outlive the watch:
-a lifecycle started again waits out the backoff left, so a device restored in
-the dashboard renews when its backoff ends, at most 1 hour, as soon as a
-`renew_pending` renewal of it lands, or at once after a launcher restart,
-which starts every device without a refusal. A
-`renew_pending` is an explicit request and runs during a removal backoff;
-when another renewal of the device holds its lock it waits for that renewal
-to end (one this launcher began) or retries every minute (another process's),
-at most 3 minutes in all, then renews the latest serial asked for while it is
-still the pending one. The agent's wait after `refresh_keys` ends at a
-material whose `fetched` has the same `instance` and a `number` at least the
-one named; the agent ignores a material of the same instance with a lower
-`fetched` than the one it holds, so a reply read before a fetch ended never
-rolls its key set back. A watch's `version` is the
-SHA-256 of the device's material in its JSON encoding without `generation`,
-so a store write that leaves the material as it was is not a change; the launcher answers
-at once when it differs, else at its next own write or lifecycle change, else
-empty after 25 s, so a write by another process (the root CLI) is seen at the
-next answer. The watch's end (its connection's close, or a watch that no
-longer names the device, an empty one included) stops the device's
-lifecycle. While a watch waits the agent sends nothing on its connection:
-the launcher reads it to see the agent's close at once, and a byte it sends
-before the answer ends the connection.
+- `current` and, while a renewal is pending, `pending`, each with `meta` and
+  `cert_pem`;
+- `keys`: the held key set's public parts (`version`, `ca`, `receipt`,
+  `recording`, `hinted`);
+- `fetching` while a key set fetch runs, and `fetched` (`instance`, the
+  launcher's random instance id, and `number`, its last ended fetch of the
+  device, 0 before the first);
+- `refused`: the last definitive renewal refusal (`status`, `code`,
+  `message`), reported while the refused serial is the current or pending
+  one;
+- `removed`: a removal refusal (SE018 or SE041) with the refused `serial`;
+- `generation`: the identity store generation read before the material
+  (`epoch`, 32 hex digits, and `count`), absent when the store has none.
 
-The device service keeps its monitor connections apart by purpose. One store
-connection carries `material`, `promote`, `hint`, `renew_pending` and
-`refresh_keys`; one watch connection carries the `watch` long poll, its
-reply allowed 25 s more than the usual 5 s; one signing connection carries
-TLS and recording signatures. Each connection context has a monitor
-connection of its own, opened with the context and closed after its
-`end_context`, as OpenSSH runs one monitor per connection. A signature
-never waits behind a store request, a watch or another connection's
-request (a `logon`, whose reply is allowed 30 s).
+The agent drops a reply older than the material it holds: the same
+`instance` with a lower `fetched` number, or the same `epoch` with a lower
+`count`. A reply of another epoch (the store was purged) or without a
+generation is taken. No store request waits on a lock; a busy store answers
+`store_busy` (a purge) or `renewal_in_progress` (a renewal) at once.
 
-A prelude reply the launcher signs has status 0 and, for a hello, the
-context's host key. A refused request gets `refused` with a code
-(`bad_input`, `key_unknown`, `context_limit`, `context_ended`, `admission_refused`, `account_refused`,
+Lifecycle: a device's renewal and key refresh run while a monitor
+connection's latest `watch` names it, so the launcher renews only devices an
+agent serves. It renews on the schedule the credential's `renew_after` sets
+and, with `sessions`, refreshes the key set every 6 hours, on `refresh_keys`
+and after a hint. A renewal answer must name the same credential, carry the
+renewal's next key and a renewal time, and come with a
+`localport device-cert v1` document that verifies against the pinned root; a
+key set must verify against the pinned root and the fetch's nonce. An answer
+that does not verify writes nothing.
+
+A renewal refused with SE018 or SE041 deletes nothing: the device's material
+carries `removed`, and its renewals wait 5 minutes doubling to 1 hour from
+the last renewal that landed. That backoff outlives the watch, so a device
+restored in the dashboard renews when the backoff ends, when a
+`renew_pending` renewal lands, or at once after a launcher restart.
+`renew_pending` runs during a removal backoff too. When another renewal holds
+the device's lock it waits for it (this launcher's) or retries every minute
+(another process's), at most 3 minutes in all, then renews the latest serial
+asked for while it is still pending. A renewal holds the lock until its
+answer is stored or the request fails.
+
+A watch's `version` is the SHA-256 of the device's material as JSON without
+`generation`. The launcher answers at once when it differs, else at its next
+write or lifecycle change, else empty after 25 s, so a write by another
+process (the root CLI) shows at the next answer. A watch that drops a
+device, or the connection's close, stops that device's lifecycle. While a
+watch waits the agent sends nothing on its connection; a byte before the
+answer ends the connection. The agent's wait after `refresh_keys` ends at a
+material whose `fetched` reaches the number named.
+
+The device service keeps one monitor connection per purpose, so a signature
+never waits behind a store request, a watch or a `logon`: a store connection
+(`material`, `promote`, `hint`, `renew_pending`, `refresh_keys`), a watch
+connection (its reply allowed 30 s), a signing connection (TLS and recording
+signatures), and one connection per connection context, opened with the
+context and closed after its `end_context`, as OpenSSH runs one monitor per
+connection. A `logon` reply is allowed 30 s, every other 5 s.
+
+A refused request gets `refused` with a code (`bad_input`, `key_unknown`,
+`context_limit`, `context_ended`, `admission_refused`, `account_refused`,
 `renewal_in_progress`, `store_busy`, `no_pending`, `pending_changed`,
 `credential_replaced`, `store_refused`, `internal`) and the connection stays.
-A request that does not decode, names no operation, an unknown one or
-several, exceeds 2 MiB, or comes out of sequence (a context
-neither open nor expired, a second hello reply, an `admit` before the hello
-reply or a second one, a host signature before admission, a
-resume reply before the first host signature, a `logon` before admission or
-after a token, a `logon` whose trailer is missing or out of range) ends the connection without a
-reply; a request of another `v` ends it after a `version_mismatch` refusal.
+A request that does not decode, names no or several operations, exceeds
+2 MiB, or comes out of sequence (a second hello reply or `admit`, a host
+signature before admission, a `logon` without admission or after a token, a
+request on a context that is not open) ends the connection without a reply.
 
-A context ends at the agent's `end_context`, when it is not admitted within
-10 s of its open or of its hello reply's nonce (the prelude timeout), when its
-connection closes, or at launcher shutdown,
-which closes new monitor connections without a reply, closes the open ones
-and returns once each has finished its request in flight, waiting at most
-5 s. A context the 10 s timeout ended is
-expired: each request on it is refused `context_ended`, and it keeps its place
-in the per-connection limit until the agent's `end_context` for it. A
-context's end closes its logon token. The agent
-ends every context it opened exactly once; a request on a context it ended is
-out of sequence.
+A context ends at `end_context`, when its connection closes, at launcher
+shutdown, or when it is not admitted within 10 s of its open or its hello
+reply (the prelude timeout). A timed-out context is expired: requests on it
+are refused `context_ended`, and it keeps its place in the limit until its
+`end_context`. A context's end closes its logon token. At shutdown the
+launcher finishes each request in flight, waiting at most 5 s.
 
-A renewal holds its device's renewal lock inside the launcher from the next
-key's generation until its answer is stored or the request fails, bounded by
-the HTTP request timeout; renewals of different devices are independent, and
-launcher shutdown releases every lock.
+### Broker
 
 A root foreground run on Linux or macOS (`up --foreground`, root `run`)
 needs no installed launcher. The root CLI checks the session launcher beside
-its executable (`localport-session` on Linux, the `Localport.app` executable
-after its code signature check on macOS; missing is AG167 or AG014, before
-`up` spends a token) and starts it as the run's own launcher,
-`localport-session launcher --broker`: as root, in its own session, with no
-environment and the parent end of a Unix socketpair, the broker, as
-descriptor 3. That launcher opens the system store, holds the keys, admits
-the run's connections and starts their helpers, as the installed launcher
-does for the service; the CLI passes the child end to its agent-account
-child as descriptor 5 (after the control socket 3 and run.lock 4). The
-inherited socket is the trust: broker requests have no peer check. On the
-broker the child sends launcher requests of two kinds, one answer each:
+its executable (`localport-session` on Linux, `Localport.app` after its code
+signature check on macOS; AG167 or AG014 when missing, before `up` spends a
+token) and starts it as the run's own launcher, `localport-session launcher
+--broker`: as root, in its own session, with no environment, and with one
+end of a Unix socketpair, the broker, as descriptor 3. That launcher holds the
+keys, admits the run's connections and starts their helpers, as the
+installed launcher does for the service. The CLI passes the other end to its
+agent-account child as descriptor 5 (after the control socket 3 and run.lock
+4). The inherited socket is the trust: broker requests have no peer check.
 
-- `monitor`: answered `monitoring` with the child's end of a fresh
-  socketpair attached (SCM_RIGHTS), the launcher serving the monitor on the
-  other end under the same limit of 259 monitor connections (one per
-  connection context and 3 for the device service), or refused `monitor_limit`
-  with no descriptor.
-- `connect`: answered `connected` with the child's end of a fresh socketpair
-  attached, on which the child sends one launcher request as on the
-  launcher socket: a helper start (terminal, exec, sftp, forward), checked
-  against this launcher's own connection contexts, `probe`, or `status`, the
-  run's status publication (below). `monitor` on it is refused
-  `unsupported_kind`; no launcher socket accepts `connect` (`bad_request`).
+The child sends two kinds of request on the broker, one answer each:
 
-After an answer that carries a descriptor the child sends one `ack`
-request on the broker, and the launcher keeps its own copy of that
-descriptor until the `ack` arrives (within 5 s). The macOS kernel's Unix
-socket garbage collector flushes the receive buffer of a socket whose only
-references are in flight, so a launcher that closed its copy at once could
-leave the child reading end of file on the connection it received. A missing `ack`, or any other request in its place,
-ends the broker.
+- `monitor`: answered `monitoring` with one end of a fresh socketpair
+  attached (SCM_RIGHTS), on which the launcher serves the monitor under the
+  same limit of 259 connections, or refused `monitor_limit`.
+- `connect`: answered `connected` with one end of a fresh socketpair, on
+  which the child sends one launcher request as on the launcher socket: a
+  helper start (terminal, exec, sftp, forward) checked against this
+  launcher's own connection contexts, `probe`, or `status` (below). No
+  launcher socket accepts `connect`.
 
-The status endpoint (`/run/localport/status.sock`, `/var/run/localport/status.sock`
-on macOS) belongs to the installed launcher whenever the device service is
-installed under the service manager, whether or not it runs. The run's
-launcher decides this in the background while it already serves the broker,
-since the install check waits on the service manager; a brokered `status`
-waits for the decision up to 5 s and is refused `status_pending` past it,
-which the child retries. Installed: the run's launcher serves no endpoint,
-refuses a brokered `status` with `status_elsewhere`, and the child publishes
-to the installed launcher over its socket. With none installed (or no
-supported service manager), the run's launcher binds the endpoint as the
-installed one does (root and the status group, 0660, in a root:root 0755
-directory), replacing a socket a crashed run left there (run.lock excludes a
-second run), takes the child's brokered `status` publication, and at its end
-removes the socket only while the path still holds the inode it bound; a
-decision that ends after the run ended binds nothing. A failed decision (the
-status group, the agent account, the service manager query or the bind) is
-logged and refuses a brokered `status` with `status_unavailable`, the cause
-in the reply's messages; the child then stops publishing for the run and
-logs it with AG184. Sessions are served either way. Each status
-reader gets one reply: a 2-byte big-endian version (1), a 2-byte big-endian
-facts length, the facts as JSON (`probe`: PAM, macOS Full Disk Access,
-Windows S4U, and `refusals`, a list of `{code, scope, detail}` naming what
-refuses sessions when the probe ran: `pam_service_missing` per missing PAM
-service (`scope` `all` when one service serves every session, else `login`
-for `localport` and `session_account` for macOS
-`localport-session-account`), `pam_unavailable` or `pam_config_unreadable`
-(`scope` `all`) in place of those, and `session_account_unsafe` for an unsafe
-session account (`scope` `session_account`), each detail the coded error
-with its remedy, which `localport status` prints with the sessions it
-refuses; `checked_at`; only to root and the agent account, length 0
-otherwise), then the latest document. The launcher takes its facts at start,
-on a Full Disk Access change and every 60 s; a read never probes, except
-that on macOS each reply with facts reads Full Disk Access once, so a grant
-or revocation shows at the next read. On
-Windows an elevated Administrator's foreground run creates the status pipe
-as its first instance (owner Administrators; SYSTEM and Administrators may
-create further instances, the device service only connect) and serves its
-own facts, only while the device service is not installed; when it is
-installed, or another server already holds the pipe name (logged as a
-warning naming the pipe), the run publishes to that pipe through its publish
-operation, which accepts only SYSTEM, Administrators and the device service
-account. The installed launcher retries its own listen (1 s doubling to
-1 min, each failure logged) while another server holds the name, so it
-serves the status pipe once that run ends.
+After an answer that carries a descriptor the child sends an `ack` within
+5 s, and the launcher keeps its copy of the descriptor until then: macOS
+flushes the receive buffer of a socket whose only references are in flight.
+Any other request, a descriptor sent to the launcher, a missing `ack`, or an
+exchange the child times out after 5 s ends the broker. A child whose
+descriptor 5 is not a Unix stream socket stops with AG039.
 
-Any other request, or one with a descriptor attached, is refused
-`bad_request` and ends the broker. The child bounds each exchange at 5 s and
-closes the broker when one fails or times out: the launcher then ends as at
-the child's exit (below), and the CLI parent ends the run with AG172. A child
-whose descriptor 5 is not a Unix
-stream socket stops with AG039. The child's exit closes the broker, which
-ends the launcher's monitor (every context ends `monitor_closed`) and the
-launcher; started helpers run on. The CLI waits 5 s for it, then kills it. A
-launcher that exits on its own (an error, a signal) while the child serves
-stops the child, and the run fails with AG172.
+The child's exit closes the broker, which ends the launcher's monitor (every
+context ends `monitor_closed`) and the launcher; started helpers run on. The
+CLI waits 5 s for the launcher, then kills it. A launcher that exits on its
+own, or a broker that fails, ends the run with AG172.
 
-The `agent-host` image (`packaging/host/Dockerfile`, `LOCALPORT_HOST_MODE=1`)
-runs this root foreground path in a privileged container that shares the
-host's PID and network namespaces (`internal/hostmode`). Before `up` or `run`
-reads a token or a config, and again when the launcher starts, a preflight
-refuses a user namespace (AG173), a container without the host's PID or
-network namespace (AG174), missing capabilities (AG175), an image account id
-that a host account, group or process uses (AG176), a host file it cannot
-read (AG178) and a host with PAM but no PAM service for sessions (AG179). The
-launcher and the agent-account child stay in the container's mount
-namespace; the launcher refuses a `session_account` start
-(`login_not_enabled`), which device validation already refuses (AG177). Each
-helper the launcher starts gets `LOCALPORT_HOST_SESSION=1`, the resolved
-host PAM service, `LOCALPORT_HOST_BUILDS`, the number of host build
-descriptors it passes from descriptor 5 on, and `LOCALPORT_HOST_AGENT_UID`,
-the agent account's uid, in its environment. The agent account exists only in
-the container, so the helper refuses a login with that uid by number rather
-than by resolving the account's name on the host. The helper is
-the image's static `localport-session`: a constructor that runs before the Go
-runtime opens every `/proc/1/ns/*` descriptor, clears `PR_SET_DUMPABLE` and
-enters PID 1's mount, UTS and IPC namespaces. The helper then takes exactly
-that many build descriptors, finds the host's dynamic loader (the
-`PT_INTERP` of the host's PID 1 executable, else of `/bin/sh`), and runs the
-first of the image's host-install builds made for that loader (the same
-loader file name, in whatever directory the host keeps it) that the host's
-loader loads, by invoking the loader with the build's descriptor as its
-program (ld.so(8) direct invocation). A build loads when the loader, run with
-only `LD_BIND_NOW=1` in its environment so every symbol binds at load, runs
-it as `<loader> /proc/self/fd/N load-check` and the build prints the
-load-check marker and exits 0 within 1 s; the host's search path, cache and
-libraries decide. The marker also says whether the build loaded the host's
-`libpam.so.0` (every build loads libpam at run time and runs without PAM
-where it is absent). The launcher's `session_auth` probe runs the same check
-chrooted to `/proc/1/root` and answers `pam` only for a host with a PAM
-configuration whose build loaded libpam. That build
-serves the session as on a host install, with the host's NSS, PAM service,
-utmp and login shell; it keeps its own descriptor and re-executes itself
-through the same loader. A host with no dynamic loader or no matching build,
-no build its loader loads, a malformed build count
-or a closed build descriptor, an invalid host PAM service name, or a failed
-exec of the loader refuses the start `host_login_unavailable`. The probe answers `pam` or
-`no_pam` for the host, so `session_auth` describes the host.
+### Status endpoint
 
-Every Linux launcher starts its helper from its own image (`/proc/self/exe`),
-so an upgrade that replaces the files leaves running launchers consistent.
-macOS has no equivalent: a launcher records its helper file's device and
-inode when it begins serving and refuses a helper start `binary_replaced`
-(agent side AG180; the client reads `kind_unavailable`) once another file is
-at that path, until the upgrade step or the foreground run's re-exec restarts
-it on the new release.
+The status endpoint (`/run/localport/status.sock`, or
+`/var/run/localport/status.sock` on macOS) belongs to the installed launcher
+whenever the device service is installed, running or not. The run's launcher
+checks this in the background; a brokered `status` waits up to 5 s for the
+answer and is refused `status_pending` past it, which the child retries.
+
+- Installed: the run's launcher refuses a brokered `status` with
+  `status_elsewhere`, and the child publishes to the installed launcher.
+- Not installed (or no supported service manager): the run's launcher binds
+  the endpoint as the installed one does (root and the status group, 0660, in
+  a root:root 0755 directory), replacing a socket a crashed run left there,
+  and takes the child's publication. At its end it removes the socket only
+  while the path still holds the inode it bound.
+- The check failed (status group, agent account, service manager query or
+  bind): a brokered `status` is refused `status_unavailable` with the cause,
+  and the child stops publishing for the run and logs AG184.
+
+Sessions are served in every case. Each status reader gets one reply: a
+2-byte big-endian version (1), a 2-byte big-endian facts length, the facts as
+JSON, then the latest status document. Facts go only to root and the agent
+account (length 0 otherwise):
+
+- `probe`: PAM, macOS Full Disk Access, Windows S4U;
+- `refusals`: `{code, scope, detail}` for what refuses sessions:
+  `pam_service_missing` per missing service (`scope` `all` when one service
+  serves every session, else `login` for `localport` and `session_account`
+  for `localport-session-account`), `pam_unavailable` or
+  `pam_config_unreadable` (`scope` `all`), and `session_account_unsafe`
+  (`scope` `session_account`). Each detail is the coded error with its
+  remedy, which `localport status` prints;
+- `checked_at`.
+
+The launcher takes its facts at start, on a Full Disk Access change and every
+60 s; a read never probes, except that on macOS each reply reads Full Disk
+Access once, so a change shows at the next read.
+
+On Windows an elevated Administrator's foreground run creates the status pipe
+(owner Administrators; SYSTEM and Administrators may create further
+instances, the device service may only connect) and serves its own facts
+while the device service is not installed. When it is installed, or another
+server holds the pipe name (logged as a warning), the run publishes to that
+pipe, which accepts publications only from SYSTEM, Administrators and the
+device service account. The installed launcher retries its own listen, 1 s
+doubling to 1 minute, so it takes the pipe once that run ends.
+
+### Host mode
+
+The `agent-host` image (`LOCALPORT_HOST_MODE=1`) runs this root foreground
+path in a privileged container that shares the host's PID and network
+namespaces. Before `up` or `run` reads a token or a config, and again when
+the launcher starts, a preflight refuses:
+
+- a user namespace (AG173);
+- a container without the host's PID or network namespace (AG174);
+- missing capabilities (AG175);
+- an image account id that a host account, group or process uses (AG176);
+- a host file it cannot read (AG178);
+- a host with PAM but no PAM service for sessions (AG179).
+
+The launcher and the agent-account child stay in the container's mount
+namespace. `session_account` is refused (AG177). The agent account exists
+only in the container, so the helper refuses a login with its uid by number.
+
+Each session helper enters the host: before the Go runtime starts it opens
+the host's namespaces, clears `PR_SET_DUMPABLE` and enters PID 1's mount, UTS
+and IPC namespaces. It then finds the host's dynamic loader (the
+`PT_INTERP` of the host's PID 1 executable, else of `/bin/sh`) and runs the
+first of the image's builds for that loader that the host's loader can load
+with only `LD_BIND_NOW=1` set, through ld.so(8) direct invocation. That
+build serves the session as on a host install, with the host's NSS, PAM
+service, utmp and login shell. It runs without PAM where the host has none,
+and the `session_auth` probe answers `pam` only for a host with a PAM
+configuration whose build loaded libpam. No usable loader or build, an
+invalid host PAM service name, or a failed exec refuses the start
+`host_login_unavailable`.
+
+### Upgrades
+
+A Linux launcher starts its helper from its own image (`/proc/self/exe`), so
+an upgrade that replaces the files leaves running launchers consistent. A
+macOS launcher records its helper file's device and inode when it starts and
+refuses helper starts `binary_replaced` (AG180; the client reads
+`kind_unavailable`) once another file is at that path, until the upgrade step
+or the foreground run's re-exec restarts it on the new release.
 
 ## Native SSH clients (`localport ssh`)
 
@@ -2090,45 +2012,51 @@ WebSocket URL on the device's edge; and the device host key
 (`ecdsa-sha2-nistp256`). Transport failures, `5xx` and `429` are retried within
 the retry budget.
 
-Files, under the state root (the directory holding `identity/`): per
-credential, device and login, the client key
-`ssh/<team>/<kind>-<identity>/<login>@<device-host>` (ed25519, OpenSSH format,
-0600, generated on first use, never sent), its certificate beside it as
-`<login>@<device-host>-cert.pub` and the edge URL as
-`<login>@<device-host>.url`, so runs for two logins never replace each other's
-certificate; and, per credential, `known_hosts` beside them, one line per
-device host. A login is refused when the device's login rule refuses it
-(`config.ValidLogin`), when it starts with `-` or holds any of ``' ` " ; & < >
-| ( ) { } $``, on a Windows client when it holds `\`, `*` or `?`, and elsewhere
-when it ends in `\` or holds `\\`. A Windows domain account is named in its UPN
-form, `alice@corp.example`; `localport ssh` splits `[login@]<device-host>` at
-the last `@`. `ssh-proxy` only reads the client files: without a certificate,
-URL or client key it fails with AG101 and names the `ssh-cert` command.
+Files, under the state root (the directory holding `identity/`), in
+`ssh/<team>/<kind>-<identity>/`:
+
+- `<login>@<device-host>`: the client key (ed25519, OpenSSH format, 0600,
+  generated on first use, never sent);
+- `<login>@<device-host>-cert.pub` and `<login>@<device-host>.url`: its
+  certificate and edge URL, one set per device and login, so two logins never
+  replace each other's certificate;
+- `known_hosts`: one line per device host.
+
+A login is refused when the device's login rule refuses it, when it starts
+with `-` or holds any of ``' ` " ; & < > | ( ) { } $``, on a Windows client
+when it holds `\`, `*` or `?`, and elsewhere when it ends in `\` or holds
+`\\`. A Windows domain account is named in its UPN form, `alice@corp.example`;
+`localport ssh` splits `[login@]<device-host>` at the last `@`.
+
 `ssh-cert` mints only when the stored certificate is not for this key and
-login, or has under 60 s left. It checks the answer (a user certificate for the
-client key and exactly the login, not expired, an `ecdsa-sha2-nistp256` host
-key, a `wss` URL) before writing, then replaces the device host's `known_hosts`
-line with the answer's host key, writes the URL and the certificate, each
-atomically, all under the lock `ssh/.lock`, so concurrent connections mint
-once.
+login, or has under 60 s left. It checks the answer (a user certificate for
+the client key and exactly the login, not expired, an `ecdsa-sha2-nistp256`
+host key, a `wss` URL), then replaces the device's `known_hosts` line and
+writes the URL and the certificate, each atomically, under the lock
+`ssh/.lock`, so concurrent connections mint once. `ssh-proxy` only reads
+these files; without a certificate, URL or client key it fails with AG101
+and names the `ssh-cert` command.
 
 Stream: `ssh-proxy` dials the URL, sends the certificate in SSH wire form as
 the first binary WebSocket message, runs the first connect's prelude with the
-host key `known_hosts` holds at start, then carries the SSH connection in
-frames (see [Resumable connections](#resumable-connections)). The end of its
-input is a deliberate close. A first stream the edge refuses with `edge_full`,
-`no_session_mux`, `wrong_edge` or `edge_shutdown`, before the connection runs,
-gets one new certificate (held in memory, never written to the certificate
-file) and one more try. A stream lost without the agent's close, with no
-close frame or a reason in `sshResumableEnds` (`closed`, `edge_shutdown`,
-`edge_lost`, `device_offline`, `agent_closed`, `no_session_mux`, `edge_full`,
-`wrong_edge`), is resumed within 5 minutes: a mint with `resume_certificate`
-(never written to the certificate file), a new WebSocket with the resume
-certificate first, then the resume prelude. Any other close reason, or a final
-refusal, is printed as `error: the session ended: <reason> [AG109]`, the
-edge's reason unchanged. A resume answered 4 prints the agent's end reason
-the same way (without it when the agent sent none a client accepts) and is
-not retried.
+host key from `known_hosts`, then carries the SSH connection in frames (see
+[Resumable connections](#resumable-connections)). The end of its input is a
+deliberate close.
+
+- A first stream the edge refuses with `edge_full`, `no_session_mux`,
+  `wrong_edge` or `edge_shutdown`, before the connection runs, gets one new
+  certificate and one more try.
+- A stream lost without the agent's close, with no close frame or with
+  `closed`, `edge_shutdown`, `edge_lost`, `device_offline`, `agent_closed`,
+  `no_session_mux`, `edge_full` or `wrong_edge`, is resumed within 5 minutes:
+  a mint with `resume_certificate`, a new WebSocket with the resume
+  certificate first, then the resume prelude.
+- Any other close reason, or a final refusal, prints
+  `error: the session ended: <reason> [AG109]`. A resume answered 4 prints
+  the agent's end reason the same way and is not retried.
+
+Certificates minted for a retry or a resume stay in memory and are never
+written to the certificate file.
 
 `localport ssh-config <device-host>...` prints, per device:
 
@@ -2143,18 +2071,18 @@ not retried.
     Match host <device-host> exec "\"localport\" ssh-cert --identity <ref> \"%r\" \"%h\""
 
 ssh runs the `Match exec` while it reads its config, so the certificate is
-fresh before ssh loads it and before the proxy starts; a failed mint leaves
-`ssh-proxy` with no usable certificate, so ssh stops at the proxy and never
-connects to the host name directly. ssh runs both commands through the shell,
-so the command, the login and the host are double-quoted, and a localport
-path or state root holding a quote, `$`, `` ` ``, a line break or, outside
-Windows, `\` is refused. OpenSSH before 9.6 passes a user or host name given on
-its command line to these commands unfiltered (CVE-2023-51385); with such a
-client on `PATH`, `ssh-config` prints a warning on stderr.
-`localport ssh [login@]<device-host>`
-runs the same mint and then the system `ssh` with these options; with an
-OpenSSH client older than 9.9 it prints a one-line notice that the
-connection uses `curve25519-sha256`, not post-quantum key exchange.
+fresh before ssh loads it. A failed mint leaves `ssh-proxy` without a usable
+certificate, so ssh stops at the proxy and never connects to the host name
+directly. ssh runs both commands through the shell, so the command, login
+and host are double-quoted, and a localport path or state root holding a
+quote, `$`, `` ` ``, a line break or, outside Windows, `\` is refused. OpenSSH
+before 9.6 passes a user or host name from its command line to these
+commands unfiltered (CVE-2023-51385); with such a client on `PATH`,
+`ssh-config` prints a warning.
+
+`localport ssh [login@]<device-host>` runs the same mint, then the system
+`ssh` with these options. With an OpenSSH client older than 9.9 it notes
+that the connection uses `curve25519-sha256`, not post-quantum key exchange.
 
 ## Remote access (`localport access`)
 
@@ -2188,7 +2116,7 @@ port must be one the device serves. Refusals come back as status codes:
 The connection is closed when the device disconnects, when the certificate
 chain expires, when a grant is narrowed, and when the certificate is revoked.
 The command re-dials on the next forward, and the new attempt is refused if the
-grant no longer covers it. An idle connection is pinged after 30 s and dropped
+grant does not cover it. An idle connection is pinged after 30 s and dropped
 if the ping goes unanswered for 15 s.
 
 A forward listens on `127.0.0.1` by default, reachable by every local user.
@@ -2281,11 +2209,10 @@ depends on them.
 - **A sign-in certificate does not renew.** It lives hours; re-running
   `localport login` is how a fresh one is obtained. The identity is the
   person's immutable username, so removing them from the team ends it. The
-  control plane refuses `/v1/mtls/certs/renew` for a sign-in certificate, and
-  the agent does not ask: the credential records `source: sso`, and `Renew`
-  refuses before building a request. The control plane sends no `renew_after`
-  for a sign-in, and the field is omitted from `meta.json`. `localport access`
-  prints the expiry and that `localport login` is how it comes back.
+  control plane refuses `/v1/mtls/certs/renew` for a sign-in certificate and
+  sends no `renew_after`; the agent records `source: sso` and never asks.
+  `localport access` prints the expiry and that `localport login` gets a new
+  one.
 
 ### Stored identity (`localport identity`)
 
@@ -2309,18 +2236,17 @@ Each process uses one root, the same one its local config uses. An
 unprivileged process with neither `LOCALPORT_HOME` nor a home directory has no
 root and refuses to start.
 
-On Windows the machine-wide credentials are shared by the elevated
-Administrator that runs `up` and the device service, which runs as the
-virtual account `NT SERVICE\localport-device`: files under its `identity\`
-directory grant SYSTEM, Administrators and that account, and only a
-privileged process, and only for paths under `identity\` and `state\` (see
-[Agent state](#agent-state)), accepts that account as an owner or writer. The rest of the directory belongs to
-Administrators: the service may read the directory and `agent.yaml`, read and
-write `run.lock` (to lock it and record its PID; on Linux and macOS the lock
-is held on the directory), and cannot open the config lock
-(`agent.yaml.lock.d` on Linux and macOS, `agent.yaml.lock` on Windows). The
-machine-wide directory holds the devices' private keys; keep it out
-of backups and configuration management.
+On Windows the elevated Administrator that runs `up` and the device service
+(`NT SERVICE\localport-device`) share the machine-wide credentials. Files
+under `identity\` grant SYSTEM, Administrators and the service account, and a
+privileged process accepts that account as an owner or writer only under
+`identity\` and `state\` ([Agent state](#agent-state)). The rest of the
+directory belongs to Administrators: the service may read it and
+`agent.yaml`, read and write `run.lock` (to lock it and record its PID), and
+cannot open the config lock (`agent.yaml.lock`; `agent.yaml.lock.d` on Linux
+and macOS, where the run lock is held on the directory). Keep the
+machine-wide directory, which holds the devices' private keys, out of
+backups and configuration management.
 
 ```
 <team>/<kind>-<identity>/
@@ -2464,26 +2390,27 @@ downloaded from the dashboard or already expired is refused, and
 This digest is a wire format shared with the control plane. Both sides pin it
 with the same test vector; do not change one without the other.
 
-The signature is recomputed on every attempt, because a retry that crosses a
-minute boundary would otherwise send a signature the server no longer accepts.
+The signature is recomputed on every attempt, since a retry can cross a
+minute boundary.
 
-Renewal is due at `renew_after`, which the server sets about two thirds through
-the lifetime. For a setup-token
-certificate it is at least an hour before expiry. For a device certificate it
-is capped at expiry and can equal it, for example under a team CA that expires
-soon; an expired device certificate still renews at the device route. The
-server's value is authoritative: only setup-token and device certificates
-renew, and a sign-in, dashboard or workload certificate carries no
-`renew_after` on the wire. A setup-token certificate whose renewal would fall
-past its token's expiry or renewal stop, or within an hour of its own expiry,
-carries none either and is not renewed: the agent stores no deadline and never
-sends a renewal for it. The loop logs once that it does not renew and when it
-expires, and `localport identity renew` refuses it with `AG007`. A device
-certificate always carries one; an enrolment or device renewal answer without a
-parseable `renew_after` is refused. The loop runs inside `localport access`; a
-machine that is not permanently connected should run `localport identity renew`
-from a daily timer instead. The previous certificate stays valid until its own
-expiry, so rollover overlaps.
+Renewal is due at `renew_after`, which the server sets about two thirds
+through the lifetime, and the server's value is authoritative:
+
+- Setup-token certificates: at least an hour before expiry. One whose renewal
+  would fall past its token's expiry or renewal stop, or within an hour of its
+  own expiry, carries no `renew_after` and is never renewed; the loop logs
+  once that it does not renew, naming its expiry, and
+  `localport identity renew` refuses it (`AG007`).
+- Device certificates: always carry one, capped at expiry and possibly equal
+  to it (a team CA that expires soon). An expired device certificate still
+  renews at the device route. An enrolment or renewal answer without a
+  parseable `renew_after` is refused.
+- Sign-in, dashboard and workload certificates carry none and never renew.
+
+The renewal loop runs inside `localport access`; a machine that is not
+always connected should run `localport identity renew` from a daily timer.
+The previous certificate stays valid until its own expiry, so rollover
+overlaps.
 
 ### Agent state
 
@@ -2520,75 +2447,71 @@ Each directory is walked from the state directory without following links and
 must be owned by the agent's user; `desktop_pins.json` is opened with
 `O_NOFOLLOW` (`FILE_FLAG_OPEN_REPARSE_POINT` on Windows) and must be
 owner-only. The agent takes no lock in the store to serve a device.
-`localport identity remove` of a device first marks its entry in the
-invoker's local config `removing: true` and, as root, has the process serving
-the devices reload. A run serves no marked entry, the session helper refuses
-its sessions as an unknown device, and `up <device>`, `down` and `set`
-refuse it with `AG196`. An `up <join-token>` that enrols the same device
-again replaces the marked entry with a fresh, unmarked one and wins: the
-removal stops with `AG197` and deletes nothing more. The run that serves the config (it holds `run.lock`) owns the device's
-state directory and removes the device in two phases: its status row reads
-`removing` while the device's sessions end with `config_changed` and new
-sessions to it are refused, the connections left after that wait are
-closed, and once every session ended the run deletes the state directory
-and then the row. Sessions that outlast the close leave both until the run
-exits; a run's start deletes the state directory of every device it does
-not serve. The root command waits for the row to go; a row still listed at
-the wait's end refuses `AG196` with the state and credential kept (or
-`AG197` when the device was enrolled again). With no run serving the
-config, the command takes `run.lock` itself and deletes the state
-directory; an unprivileged command always does, as it refuses while a run
-holds the lock. Last, under the config lock, the command deletes the
+
+Removal: `localport identity remove` of a device marks its entry
+`removing: true` in the invoker's local config and, as root, has the process
+serving the devices reload. A marked entry is not served, its sessions are
+refused as an unknown device, and `up <device>`, `down` and `set` refuse it
+(`AG196`). The run that holds `run.lock` owns the device's state directory
+and removes it in two phases:
+
+1. The status row reads `removing` while the device's sessions end with
+   `config_changed` and new ones are refused; connections left after that
+   wait are closed.
+2. Once every session ended, the run deletes the state directory, then the
+   row. Sessions that outlast the close keep both until the run exits, and a
+   run's start deletes the state directory of every device it does not
+   serve.
+
+The root command waits for the row to go; a row still listed at the end of
+the wait refuses `AG196` with the state and credential kept. With no run
+serving the config, the command takes `run.lock` and deletes the state
+directory itself; an unprivileged command always does, since it refuses
+while a run holds the lock. Last, under the config lock, it deletes the
 credential and drops the entry in one step, only while the entry still
-carries the mark; an enrolment that cleared it keeps its credential
-(`AG197`). A command that stops before then leaves the mark, and running
-`identity remove` again resumes from it. The removal
-of an unrecorded enrolment deletes the state directory before the
-credential too, so a refusal leaves both for a retry. A repeat enrolment of the same device deletes nothing: the new
-credential carries a new `enrolment`, and the process that serves the device,
-holding its sessions lock, resets a directory whose `enrolment` file names
-another enrolment, or none, before it serves sessions (every entry but the two
-lock files; the `enrolment` file is written last). A running process that
-sees the new enrolment ends the device's sessions (`config_changed`) and
-starts it again; pins of the previous enrolment are never read or written
-after the reset. `service uninstall
---purge` empties the state
-directory and, on Linux and macOS with the identity directory removed, removes
-it.
+carries the mark. A command that stops early leaves the mark, and running it
+again resumes the removal.
+
+An `up <join-token>` that enrols the same device again replaces the marked
+entry with an unmarked one and wins: the removal stops with `AG197` and
+deletes nothing more. Any repeat enrolment deletes nothing either: the new
+credential carries a new `enrolment`, and the process serving the device,
+holding its sessions lock, resets a state directory whose `enrolment` file
+names another enrolment, or none, before it serves sessions. A running
+process that sees the new enrolment ends the device's sessions
+(`config_changed`) and starts it again, so pins of the previous enrolment are
+never used.
+
+`service uninstall --purge` empties the state directory and, on Linux and
+macOS once the identity directory is removed, removes it.
 
 ### Team signing root
 
 Every key set, rotation and session certificate answer verifies to the team's
-Ed25519 signing root (`internal/identity/signed.go`). A signed document is
-`field(kind) field(team_id) field(subject) i64(issued_unix) i64(expires_unix)
-field(payload)`, where `field` is a 4-byte big-endian length and the bytes and
-integers are big-endian; the wire form is `{ "document", "signature" }`
-(unpadded base64url; a recording answer adds `kid`) and the signature is
-Ed25519 over the document bytes. Verification refuses a bad signature,
-trailing bytes at any level, another kind, team or subject, `issued` more than
-60 s ahead of the local clock and `expires` more than 60 s behind it (AG168).
-Kinds: `localport key-set v1` (subject the device ref
-`<team>/device/<identity>`, payload `field(nonce) u64(version)
-field(recording_key)`, then lists of ticket keys `field(kid) field(pub)`,
-revoked kids `field(kid)` and receipt keys `field(kid) field(pub)`, each a
-4-byte count first; a ticket kid matches `^[a-z0-9-]{1,32}$` and a receipt
-kid is the receipt key's id, a canonical lowercase UUID), `localport device-cert v1`
-(subject the device ref, payload `field(certificate)`, the issued leaf's DER),
-`localport mint v1` (subject the consumer certificate
-serial in lowercase hex, payload `field(certificate) field(url)
-field(host_key) field(device_host)`), `localport root-rotation v1` (empty
-subject, signed by the old root, payload `field(old_pub) field(new_pub)`).
-The recording kinds `localport recording-request v1`, `localport
-recording-receipt v1` and `localport recording-refusal v1` are in "Session
-recording", request signatures and signed answers.
+Ed25519 signing root. A signed document is `field(kind) field(team_id)
+field(subject) i64(issued_unix) i64(expires_unix) field(payload)`, where
+`field` is a 4-byte big-endian length and its bytes, and integers are
+big-endian. The wire form is `{ "document", "signature" }` (unpadded
+base64url; a recording answer adds `kid`), the signature Ed25519 over the
+document bytes. Verification refuses a bad signature, trailing bytes at any
+level, another kind, team or subject, `issued` more than 60 s ahead of the
+local clock and `expires` more than 60 s behind it (AG168).
+
+| Kind | Subject | Payload |
+|---|---|---|
+| `localport key-set v1` | device ref `<team>/device/<identity>` | `field(nonce) u64(version) field(recording_key)`, then lists of ticket keys `field(kid) field(pub)`, revoked kids `field(kid)` and receipt keys `field(kid) field(pub)`, each list led by a 4-byte count. A ticket kid matches `^[a-z0-9-]{1,32}$`; a receipt kid is a canonical lowercase UUID. |
+| `localport device-cert v1` | device ref | `field(certificate)`, the issued leaf's DER |
+| `localport mint v1` | consumer certificate serial, lowercase hex | `field(certificate) field(url) field(host_key) field(device_host)` |
+| `localport root-rotation v1` | empty; signed by the old root | `field(old_pub) field(new_pub)` |
+
+The recording kinds are under [Session recording](#session-recording).
 
 The pin or fingerprint of a root is lowercase hex SHA-256 of its 32 key
 bytes. Answers carry `signing_root` (unpadded base64url) and `root_chain`,
-rotation documents oldest first, at most 64 (a longer chain is refused
-AG193 before any document is read; the control plane caps the rotations in its
-90-day window at 16 routine and 48 marked as exposed). The walk starts at the pinned root: a
-document whose old key has the current pin is verified with that key and moves
-the pin to its new key; the walk must end at `signing_root`, else AG169. Pins
+rotation documents oldest first, at most 64 (a longer chain is refused AG193
+before any document is read). The walk starts at the pinned root: a document
+whose old key has the current pin is verified with that key and moves the pin
+to its new key; the walk must end at `signing_root`, else AG169. Pins
 come from the join token (devices, stored in `ticket_keys.json`), the setup
 token `lps_<32 base62>_<pin>` (sent as `pin` with the redemption), or, for
 `localport login` and the CI workload identity, a configured fingerprint
@@ -2608,29 +2531,32 @@ certificate, and uses the document's values.
 `localport up <join-token>` checks or creates the store directory, then
 spends a single-use join token `lpj_<52 lowercase base32>_<pin>` at
 `POST /v1/devices/enrol { join_token, csr_pem }` and stores a `device`
-credential. The pin travels inside the token, whose stored hash binds it. A token outside that grammar is refused before any request. A device identity is `<tunnelIdentifier>.<prefix>`; each half
-follows the component grammar above, and the credential lives in
-`<team>/device-<tunnelIdentifier>.<prefix>/`. Its `meta.json` adds `device`:
-the device host and its region, and `enrolment`: 16 random bytes, unpadded
-base64url, drawn when the enrolment is saved and kept by every renewal. The enrolment and renewal answers carry
-`key_set` (a signed `localport key-set v1` document), `signing_root` and
-`root_chain` (see "Team signing root"). At enrolment the root must be the
-token's pin or chain from it, else the credential is refused (AG169) and
-nothing is stored; a renewal's set verifies from the root stored in
-`ticket_keys.json`. A verified set replaces the stored one; a kid absent from
-it or listed in `revoked_kids` is refused. `revoked_kids` lists the kids
-revoked in the last 24 hours (the control plane drops older ones, which are
-absent from `ticket_keys` too). A set with more than 64
-`ticket_keys`, 64 `receipt_keys` or 1024 `revoked_kids` is refused when
-received and when read back from `ticket_keys.json`. A lower `version` than the stored
-one is refused (AG170) and an equal one writes nothing. A stored set stays in
-use after its document's expiry. The set is written after the credential is
-stored; a failure to write or verify a renewal's set is reported and never
-fails or undoes the credential write. An enrolment answer without `key_set`
-is refused (AG003), since the pinned root is stored with it. A token whose pin
+credential. The pin travels inside the token, whose stored hash binds it; a
+token outside that grammar is refused before any request. A token whose pin
 names neither the team's current root nor a root rotated away within 90 days
-is refused `409` `SE042` before it is spent; a new join command carries the
-current pin. Setup tokens (`lps_<secret>_<pin>`) are refused the same way.
+is refused `409` `SE042` before it is spent, and so is such a setup token
+(`lps_<secret>_<pin>`); a new join command carries the current pin.
+
+A device identity is `<tunnelIdentifier>.<prefix>`, each half following the
+component grammar above, and the credential lives in
+`<team>/device-<tunnelIdentifier>.<prefix>/`. Its `meta.json` adds `device`
+(the device host and its region) and `enrolment` (16 random bytes, unpadded
+base64url, drawn when the enrolment is saved and kept by every renewal).
+
+Enrolment and renewal answers carry `key_set` (a signed `localport key-set v1`
+document), `signing_root` and `root_chain`. At enrolment the root must be the
+token's pin or chain from it, else nothing is stored (AG169); an answer
+without `key_set` is refused (AG003). A renewal's set verifies from the root
+stored in `ticket_keys.json`. Key set rules:
+
+- A verified set replaces the stored one; a kid absent from it or listed in
+  `revoked_kids` (kids revoked in the last 24 hours) is refused.
+- A set with more than 64 `ticket_keys`, 64 `receipt_keys` or 1024
+  `revoked_kids` is refused, when received and when read back.
+- A lower `version` than the stored one is refused (AG170); an equal one
+  writes nothing. A stored set stays in use after its document's expiry.
+- The set is written after the credential. A failure to write or verify a
+  renewal's set is reported and never undoes the credential write.
 
 A device also fetches the set on its own at
 `POST /v1/devices/keys { cert_pem, nonce, signature }`: `cert_pem` is its
@@ -2642,18 +2568,19 @@ response is `{ key_set, signing_root, root_chain }`; the signed set must
 repeat the attempt's nonce (a replayed answer fails with AG168) and verify from
 the stored root, and it replaces the set the same way. A response without
 `key_set` is refused (AG003); an empty ticket key list is a valid set. An
-unreadable `ticket_keys.json` holds no usable pin, so no fetch is sent. The refresher
-(`internal/identity/keyrefresher.go`) fetches once at start when the stored set
-is empty, then every 6 hours with ±10 % jitter, on demand, and after a
-revocation hint, at most once per 5 minutes, with concurrent requests sharing
-one fetch. Each fetch signs with the credential current at that moment.
-Transport failures, `5xx` and `429` are retried for up to a minute within the
-fetch; a fetch that still fails keeps the stored set and is retried after 1
-minute, doubling to 30 minutes, each wait with ±20 % jitter, until one
-succeeds. A renewal does not trigger a fetch.
+unreadable `ticket_keys.json` holds no usable pin, so no fetch is sent.
+
+The device fetches once at start when the stored set is empty, then every
+6 hours with ±10 % jitter, on demand, and after a revocation hint, at most
+once per 5 minutes; concurrent requests share one fetch, signed with the
+credential current at that moment. Transport failures, `5xx` and `429` are
+retried for up to a minute within the fetch. A fetch that still fails keeps
+the stored set and is retried after 1 minute, doubling to 30 minutes, each
+wait with ±20 % jitter. A renewal does not trigger a fetch.
+
 The device's settings go to the local config (`agent.yaml`), which `localport
 run` reads. Every directory on the walk to the store or the local config must
-also be writable by its owner only; a group- or other-writable one is refused.
+be writable by its owner only; a group- or other-writable one is refused.
 
 A device certificate renews at `POST /v1/devices/renew`, with the request and
 proof of `/v1/mtls/certs/renew`. An expired device certificate still renews
@@ -2725,29 +2652,33 @@ Rollover:
 and `login` refuse one. `up`, `setup` and `login` check the store
 directory before they spend their one-time secret.
 
-A second `up` for an enrolled device checks its flags before the spend without
-the stored entry, since the identity is unknown until enrolment; a flag that
-needs the stored entry (`--logins` alone, `--enable desktop` relying on a
-stored target) is refused with the remedy: re-enrol without it, then `localport
-set`. Before the spend it takes the local config lock and holds it through
-enrolment; it then re-reads the config and merges the flags onto the stored
-entry as `set` does: each flag given overrides, the rest keep their stored
-values. A new identity appends an entry. It prints the settings in force, and a
-re-enrolment that changes nothing does not rewrite the config. When the flags
-conflict with the stored entry, the stored entry stays in force with the new
-credential and `up` exits non-zero naming the conflict and `localport set`. A
-stored files root that no longer exists is reported as such, with the stored
-entry in force; any other failure to write the config prints the spent-token
-remedy. A device entry enabling `terminal` or `files` needs at least one login,
-and one enabling neither has none. `localport run` logs and skips a device
-whose credential is missing or unreadable and runs the others. In a terminal it
-refuses to start when the config lists no device or none can start, and returns
-when the last one ends; the device service (`run --service`) instead keeps
-running with no connection until a reload or a stop. `localport down` sets
-`paused: true` on an entry, which the service then runs no tunnel for, until
-`localport up` clears it. A save or local config write that fails after a join
-token, setup token or sign-in was spent names the remedy: a new token or
-sign-in, then the command again.
+A second `up` for an enrolled device checks its flags before the spend
+without the stored entry, since the identity is unknown until enrolment. A
+flag that needs the stored entry (`--logins` alone, `--enable desktop`
+relying on a stored target) is refused with the remedy: re-enrol without it,
+then `localport set`. `up` holds the local config lock from before the spend
+through enrolment, then merges the flags onto the stored entry as `set` does:
+each flag given overrides, the rest keep their stored values, and a new
+identity appends an entry. It prints the settings in force; a re-enrolment
+that changes nothing does not rewrite the config.
+
+- Flags that conflict with the stored entry leave the stored entry in force
+  with the new credential, and `up` exits non-zero naming the conflict and
+  `localport set`.
+- A stored files root that is missing is reported as such, with the stored
+  entry in force.
+- Any other failure to save the credential or write the config after a join
+  token, setup token or sign-in was spent names the remedy: a new token or
+  sign-in, then the command again.
+
+A device entry enabling `terminal` or `files` needs at least one login, and
+one enabling neither has none. `localport run` logs and skips a device whose
+credential is missing or unreadable and runs the others. In a terminal it
+refuses to start when the config lists no device or none can start, and
+returns when the last one ends; the device service (`run --service`) keeps
+running with no device until a reload or a stop. `localport down` sets
+`paused: true` on an entry, and the service runs no tunnel for it until
+`localport up` clears it.
 
 ### When the control plane cannot be reached
 
@@ -2792,10 +2723,9 @@ carries none.
   or `slow_down` (`SE022`) answer, and repeats a poll whose outcome was lost
   under its key, so a lost answer to the poll that consumed the device code
   returns the same certificate.
-- Across attempts of one key the operation fields are byte-identical. The proof
-  of possession (the signature over a timestamp or minute bucket) is signed
-  again per attempt, since a
-  retry can cross the control plane's one-minute window.
+- Across attempts of one key the operation fields are byte-identical. The
+  proof of possession (the signature over a timestamp or minute bucket) is
+  signed again per attempt, since a retry can cross the one-minute window.
 - The control plane answers a key whose request is still running with `409`
   `SE037` (retried), a key reused with a different request with `422` `SE038`,
   and a missing key with `400` `SE039`. Both are final and shown with the
@@ -2808,12 +2738,12 @@ carries none.
 
 ### A refused certificate is reported
 
-Under TLS 1.3 the client sends its certificate after the server's Finished, so a
-server that refuses it cannot say so during the handshake: `tls.Dial` returns a
-healthy connection and the rejection arrives on the first read as
-`remote error: tls: bad certificate`. `localport access` therefore reports the
-error from the remote side of the copy and stays quiet about the local side,
-where a client tool closing its own connection is ordinary.
+Under TLS 1.3 the client sends its certificate after the server's Finished, so
+a server that refuses it cannot say so during the handshake: the dial
+succeeds and the rejection arrives on the first read as
+`remote error: tls: bad certificate`. `localport access` reports that error
+from the device side of the forward, and stays quiet when a local client
+closes its own connection.
 
 The message names what the holder can check: that the identity has been granted
 access to the device, and that the certificate is still valid and unrevoked. The
