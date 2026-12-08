@@ -45,7 +45,7 @@ identity=-
 sha1=""
 keychain=()
 if [ -n "${MACOS_SIGN_KEYCHAIN:-}" ]; then
-	[ -s "$cert" ] || die "$cert is missing; see RELEASING.md, macOS signing certificate"
+	[ -s "$cert" ] || die "$cert is missing: a maintainer creates the macOS signing certificate once, before the first macOS release (RELEASING.md, Keys)"
 	sha1="$(openssl x509 -in "$cert" -noout -fingerprint -sha1 | sed 's/^.*=//; s/://g' | tr 'A-F' 'a-f')"
 	[[ "$sha1" =~ ^[0-9a-f]{40}$ ]] || die "cannot read the SHA-1 fingerprint of $cert"
 	identity="$sha1"

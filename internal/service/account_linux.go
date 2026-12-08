@@ -15,8 +15,7 @@ var lookupGroup = groupExists
 // groupExists reports whether the group name exists.
 func groupExists(name string) (bool, error) {
 	_, err := user.LookupGroup(name)
-	var unknown user.UnknownGroupError
-	if errors.As(err, &unknown) {
+	if _, ok := errors.AsType[user.UnknownGroupError](err); ok {
 		return false, nil
 	}
 	return err == nil, err
@@ -46,7 +45,7 @@ func checkAccountShape(_ context.Context, _ runner, sa systemAccount, acct Accou
 var errNoTool = errors.New("no useradd or adduser on this host; install the localport package, which creates the accounts")
 
 // createAccount creates the group, when missing, and the user sa with the
-// host's tool. The identity directory does not choose the ids: useradd
+// host's tool. The agent state directory does not choose the ids: useradd
 // --system and the packages pick them.
 func createAccount(ctx context.Context, run runner, sa systemAccount, _ string) error {
 	tool, shadow := accountTool(fileExists)

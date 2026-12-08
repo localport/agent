@@ -4,7 +4,6 @@
 //! IronRDP server after the security upgrade, `c` client to server, `s` server to
 //! client. Other names are single static channel messages for the `base` session's
 //! channel ids, `c.` as the client encodes them and `s.` as the server does.
-use std::any::Any;
 use std::borrow::Cow;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
@@ -68,9 +67,6 @@ macro_rules! named_channel {
 named_channel!(Cliprdr, "cliprdr");
 named_channel!(Rdpdr, "rdpdr");
 named_channel!(Rdpsnd, "rdpsnd");
-
-#[allow(dead_code)]
-fn _any(_: &dyn Any) {}
 
 /// Returns the browser client's connector configuration (ironrdp-web `build_config`,
 /// non-legacy graphics) with fixed credentials.

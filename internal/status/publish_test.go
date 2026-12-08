@@ -202,8 +202,7 @@ func TestPublishReconnectsWhenTheLauncherCloses(t *testing.T) {
 func TestBoardNeverBlocksOnAStalledLauncher(t *testing.T) {
 	b := NewBoard(1)
 	ours, _ := net.Pipe() // nobody reads the launcher's end
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	go Publish(ctx, b, func(context.Context) (io.ReadWriteCloser, error) { return ours, nil }, t.Logf)
 	set := make(chan struct{})
 	go func() {

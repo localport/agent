@@ -88,20 +88,18 @@ func (m *Monitor) Run(ctx context.Context) {
 	clockTick := time.NewTicker(clockCheckInterval)
 	defer clockTick.Stop()
 
-	last := snapshotAddrs()
+	addrs := addrWatch{logger: m.logger}
+	addrs.refresh()
 	signal := func() {
 		select {
 		case m.events <- struct{}{}:
-		default: // a signal is already pending; coalesce
+		default: // one is pending already
 		}
 	}
 	emit := func() {
-		cur := snapshotAddrs()
-		if cur == last {
-			return
+		if addrs.refresh() {
+			signal()
 		}
-		last = cur
-		signal()
 	}
 
 	// Round(0) drops the monotonic reading so Sub measures wall time: the
@@ -121,7 +119,7 @@ func (m *Monitor) Run(ctx context.Context) {
 			now := time.Now().Round(0)
 			if now.Sub(wallLast) > wakeJumpThreshold {
 				m.logger.Debug("wake from sleep detected", slog.Duration("gap", now.Sub(wallLast)))
-				last = snapshotAddrs() // resync; the emit below is unconditional
+				addrs.refresh() // this signal covers an address change too
 				signal()
 			}
 			wallLast = now
@@ -145,15 +143,39 @@ func (m *Monitor) debounce(ctx context.Context, wake <-chan struct{}) {
 	}
 }
 
-// snapshotAddrs returns a stable key for the host's current global-unicast
-// address set. An empty string (InterfaceAddrs failure) compares equal to
-// itself so a transient enumeration error does not spuriously fire.
-func snapshotAddrs() string {
-	addrs, err := net.InterfaceAddrs()
+// interfaceAddrs lists the host's addresses; tests replace it.
+var interfaceAddrs = net.InterfaceAddrs
+
+// addrWatch holds the addrKey of the last address listing that succeeded. A
+// failed listing keeps it, so a transient error and its recovery to the same
+// addresses signal nothing. Run's goroutine owns it.
+type addrWatch struct {
+	logger  *slog.Logger
+	last    string
+	failing bool
+}
+
+// refresh lists the addresses and reports whether their key differs from the
+// last one. A failure is logged at Warn when the listing starts failing, then
+// at Debug until it succeeds again.
+func (w *addrWatch) refresh() bool {
+	addrs, err := interfaceAddrs()
 	if err != nil {
-		return ""
+		level := slog.LevelDebug
+		if !w.failing {
+			level = slog.LevelWarn
+		}
+		w.failing = true
+		w.logger.Log(context.Background(), level, "cannot list network addresses; keeping the last ones", slog.Any("err", err))
+		return false
 	}
-	return addrKey(addrs)
+	w.failing = false
+	cur := addrKey(addrs)
+	if cur == w.last {
+		return false
+	}
+	w.last = cur
+	return true
 }
 
 // addrKey joins the sorted global unicast addresses into one comparable key.

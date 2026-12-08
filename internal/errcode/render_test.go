@@ -153,7 +153,7 @@ func TestRenderShowsAnEdgeRefusal(t *testing.T) {
 		t.Fatalf("Render = %q", text)
 	}
 	refusal.Err = errcode.New(errcode.RenewalInProgress)
-	if text, _ := errcode.Render(refusal); text != "tunnel limit reached: another process is renewing this credential [AG006] [ED012]" {
+	if text, _ := errcode.Render(refusal); text != "tunnel limit reached: another localport process is renewing this credential [AG006] [ED012]" {
 		t.Fatalf("with a coded cause: Render = %q", text)
 	}
 	refusal.Err = &url.Error{Op: "Post", URL: "https://api.localport.io/v1/renew", Err: errors.New("timeout")}
@@ -193,6 +193,24 @@ func TestRemediesStayOutOfError(t *testing.T) {
 	}
 	if got, want := errcode.Verbose(err), diag+"\n  stop the other run\n  "+noTransport.Remedy; got != want {
 		t.Fatalf("Verbose = %q, want %q", got, want)
+	}
+}
+
+// Line keeps a multi-line remedy, and a multi-line error text, on one line;
+// Render and Verbose keep the remedy's lines.
+func TestLineFlattensLineBreaks(t *testing.T) {
+	remedy := "process 41 holds it, not the device service localport\n  stop the localport run, or retry in a few seconds\r\n"
+	err := errcode.WithRemedy(errcode.New(errcode.RunLocked).With(errors.New("first\nsecond"), ""), remedy)
+	got := errcode.Line(err)
+	if strings.ContainsAny(got, "\r\n") {
+		t.Fatalf("Line = %q, want one line", got)
+	}
+	want := "; process 41 holds it, not the device service localport; stop the localport run, or retry in a few seconds"
+	if !strings.HasSuffix(got, want) || !strings.Contains(got, "first; second") {
+		t.Fatalf("Line = %q, want the error's lines and the remedy's lines joined by \"; \"", got)
+	}
+	if v := errcode.Verbose(err); !strings.Contains(v, "localport\n  stop the localport run") {
+		t.Fatalf("Verbose = %q, want the remedy's own line break kept", v)
 	}
 }
 
@@ -305,10 +323,10 @@ func TestAccountCodesNameTheAccountInTheDetail(t *testing.T) {
 		account = "_localport"
 	}
 	for code, want := range map[errcode.Code]string{
-		errcode.AccountMissing:      "a localport system account does not exist; run sudo localport service install: localport-session [AG137]",
+		errcode.AccountMissing:      "a localport system account does not exist: localport-session [AG137]\n  run sudo localport service install",
 		errcode.AccountNotChanged:   "a localport system account or group could not be created, looked up or inspected: localport-session [AG138]",
-		errcode.SystemGroupMissing:  "a localport system group does not exist; run sudo localport service install: localport-session [AG140]",
-		errcode.SystemAccountUnsafe: "a localport system account can log in or reaches more than it needs; remove it, then run sudo localport service install: localport-session [AG147]",
+		errcode.SystemGroupMissing:  "a localport system group does not exist: localport-session [AG140]\n  run sudo localport service install",
+		errcode.SystemAccountUnsafe: "a localport system account can log in or reaches more than it needs: localport-session [AG147]\n  remove it, then run sudo localport service install",
 	} {
 		if text, _ := errcode.Render(errcode.New(code).With(nil, "localport-session")); text != want {
 			t.Errorf("%s: Render = %q, want %q", code, text, want)

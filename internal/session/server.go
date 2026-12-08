@@ -43,7 +43,7 @@ import (
 	"github.com/localport/agent/internal/sessioncert"
 )
 
-// Reasons a connection ends with, written to its open channels' stderr and recorded.
+// Close reasons of a connection, written to its channels' stderr and recorded.
 const (
 	CloseIdle     = "idle"
 	CloseShutdown = "shutdown"
@@ -789,10 +789,10 @@ func (s *Server) serveNew(h *handler, stream net.Conn, hello *prelude.Hello, raw
 		return
 	}
 
-	e := &resumable{rc: NewResumableConn(), handle: string(handle), host: host, ownsHost: true, ended: make(chan string, 1),
-		launcherContext: launcherContext,
-		resumeBinding: resumeBinding{token: token, subject: adm.Subject, kind: adm.Kind,
-			login: adm.Login, certKey: cert.Key.Marshal(), serial: serial}}
+	e := &resumable{
+		rc: NewResumableConn(), handle: string(handle), host: host, ownsHost: true, ended: make(chan string, 1), launcherContext: launcherContext,
+		token: token, subject: adm.Subject, kind: adm.Kind, login: adm.Login, certKey: cert.Key.Marshal(), serial: serial,
+	}
 	ch := &handler{stop: make(chan struct{}), handshaking: true, abort: func() { e.rc.End(errConnEnded) }}
 	// Installed before addConn publishes e, so a resume of the new handle
 	// always finds this stream attached and takes over from it. A fresh conn
@@ -1432,11 +1432,9 @@ func (s *Server) serverConfig(host HostContext, serial uint64, admitted *ssh.Cer
 	}
 	bound := admitted.Key.Marshal()
 	cfg := &ssh.ServerConfig{
-		Config: ssh.Config{
-			KeyExchanges: []string{ssh.KeyExchangeMLKEM768X25519, ssh.KeyExchangeCurve25519},
-			Ciphers:      []string{ssh.CipherChaCha20Poly1305, ssh.CipherAES256GCM, ssh.CipherAES128GCM},
-			MACs:         []string{ssh.HMACSHA256ETM, ssh.HMACSHA512ETM},
-		},
+		KeyExchanges:  []string{ssh.KeyExchangeMLKEM768X25519, ssh.KeyExchangeCurve25519},
+		Ciphers:       []string{ssh.CipherChaCha20Poly1305, ssh.CipherAES256GCM, ssh.CipherAES128GCM},
+		MACs:          []string{ssh.HMACSHA256ETM, ssh.HMACSHA512ETM},
 		ServerVersion: serverVersion,
 		MaxAuthTries:  3,
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {

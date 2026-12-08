@@ -333,10 +333,8 @@ func (f *sshFixture) mint(t *testing.T, o certOpts) (ssh.Signer, *ssh.Certificat
 	cert := &ssh.Certificate{
 		Key: client.PublicKey(), Serial: o.serial, CertType: ssh.UserCert, KeyId: "mint-1",
 		ValidPrincipals: []string{o.login}, ValidAfter: uint64(o.after.Unix()), ValidBefore: uint64(o.before.Unix()),
-		Permissions: ssh.Permissions{
-			CriticalOptions: map[string]string{sessioncert.OptionDevice: string(dev)},
-			Extensions:      map[string]string{sessioncert.ExtKind: o.kind, sessioncert.ExtSubject: `{"subject":"` + subject + `"}`, "permit-pty": ""},
-		},
+		CriticalOptions: map[string]string{sessioncert.OptionDevice: string(dev)},
+		Extensions:      map[string]string{sessioncert.ExtKind: o.kind, sessioncert.ExtSubject: `{"subject":"` + subject + `"}`, "permit-pty": ""},
 	}
 	if o.resumes != "" {
 		cert.CriticalOptions[sessioncert.OptionResume] = o.resumes

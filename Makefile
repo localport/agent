@@ -60,7 +60,7 @@ DARWIN_NAMES = $(foreach a,$(SESSION_DARWIN),localport-darwin-$(a) localport-ses
 MACOS_SIGNING_CERT = release/keys/macos-signing.pem
 ifneq ($(MACOS_RELEASE),)
 ifeq ($(wildcard $(MACOS_SIGNING_CERT)),)
-$(error MACOS_RELEASE needs $(MACOS_SIGNING_CERT); see RELEASING.md)
+$(error MACOS_RELEASE needs $(MACOS_SIGNING_CERT), the macOS signing certificate a maintainer creates once (RELEASING.md, Keys))
 endif
 MACOS_RELEASE_CERT_SHA1 := $(shell openssl x509 -in $(MACOS_SIGNING_CERT) -noout -fingerprint -sha1 | sed 's/^.*=//; s/://g' | tr 'A-F' 'a-f')
 ifeq ($(shell printf '%s' '$(MACOS_RELEASE_CERT_SHA1)' | grep -Ex '[0-9a-f]{40}'),)

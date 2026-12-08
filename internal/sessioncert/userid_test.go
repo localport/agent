@@ -31,10 +31,8 @@ func TestVerifyKeepsTheUserID(t *testing.T) {
 		cert := &ssh.Certificate{
 			Key: key, Serial: 7, CertType: ssh.UserCert, ValidPrincipals: []string{"pi"},
 			ValidAfter: uint64(now.Add(-time.Minute).Unix()), ValidBefore: uint64(now.Add(time.Minute).Unix()),
-			Permissions: ssh.Permissions{
-				CriticalOptions: map[string]string{OptionDevice: `{"tunnel":"t","prefix":"dev","spki_sha256":"spki"}`, OptionIdle: "60"},
-				Extensions:      map[string]string{ExtKind: "terminal", ExtSubject: subject},
-			},
+			CriticalOptions: map[string]string{OptionDevice: `{"tunnel":"t","prefix":"dev","spki_sha256":"spki"}`, OptionIdle: "60"},
+			Extensions:      map[string]string{ExtKind: "terminal", ExtSubject: subject},
 		}
 		if err := cert.SignCert(rand.Reader, ca); err != nil {
 			t.Fatal(err)

@@ -37,11 +37,8 @@ func (r *Remedy) Error() string { return r.Err.Error() }
 
 func (r *Remedy) Unwrap() error { return r.Err }
 
-// Invalid is local input the user must fix: an argument, flag, config value
-// or local file content. Render prints its text with its class code; a coded
-// error around it replaces the code. Build it from local input only; one
-// whose chain holds a coded, remote or network error renders its prefix and
-// that chain by type, a network chain with NetworkFailed.
+// Invalid is a rejected argument, flag, config value or file content. Its
+// text is shown as is, so it is built from local input only.
 type Invalid struct {
 	code   Code
 	err    error
@@ -120,9 +117,18 @@ func Verbose(err error) string {
 }
 
 // Line returns the full text of err followed by its remedies on one line, for
-// logs a user reads.
+// logs a user reads. Each line break, with the indentation around it, becomes
+// "; ": journald and syslog store each line of a message as its own entry.
 func Line(err error) string {
-	return strings.Join(append([]string{err.Error()}, Remedies(err)...), "; ")
+	text := strings.Join(append([]string{err.Error()}, Remedies(err)...), "\n")
+	lines := strings.FieldsFunc(text, func(r rune) bool { return r == '\n' || r == '\r' })
+	out := lines[:0]
+	for _, l := range lines {
+		if l = strings.TrimSpace(l); l != "" {
+			out = append(out, l)
+		}
+	}
+	return strings.Join(out, "; ")
 }
 
 // Remedies returns the distinct remedies in err's chain, innermost first.

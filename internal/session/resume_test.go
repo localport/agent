@@ -347,8 +347,7 @@ func (rc *resumeConn) alive() bool {
 }
 
 func resumeCode(err error) string {
-	var re *ResumeError
-	if errors.As(err, &re) {
+	if re, ok := errors.AsType[*ResumeError](err); ok {
 		return re.Code
 	}
 	return ""

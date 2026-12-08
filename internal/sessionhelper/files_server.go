@@ -19,11 +19,12 @@ import (
 )
 
 // FilesServerMode is the localport-session mode that runs ServeFiles as the
-// login over standard input and output:
-// `files-server <access> <root> <home> <privacy>` on Unix (event pipe on
-// descriptor 3), `files-server <access> <root> <home> <handle>` on Windows
-// (event pipe handle). access is FilesAccess.Arg, privacy ParsePrivacyArg's
-// value; home is empty with a root unless privacy is on.
+// login over standard input and output. On Unix it takes
+// `files-server <access> <privacy>`, the root and home in FilesRootEnvVar and
+// FilesHomeEnvVar and the event pipe on descriptor 3; on Windows
+// `files-server <access> <root> <home> <handle>`, handle being the event pipe.
+// access is FilesAccess.Arg, privacy ParsePrivacyArg's value; home is empty
+// with a root unless privacy is on.
 const FilesServerMode = "files-server"
 
 // FilesAccess is what an SFTP session may do beyond listing: read file
@@ -35,8 +36,7 @@ type FilesAccess struct {
 	Upload   bool
 }
 
-// Arg is the FilesServerMode access argument: "none", "download", "upload"
-// or "download,upload".
+// Arg is the FilesServerMode access argument that ParseFilesAccess reads.
 func (a FilesAccess) Arg() string {
 	switch {
 	case a.Download && a.Upload:
@@ -95,7 +95,7 @@ func ServeFiles(rwc io.ReadWriteCloser, root, home string, privacy bool, access 
 		defer r.Close()
 		s.fs = rootFS{root: r}
 		if privacy {
-			s.fs = privacyFS{rootFS: rootFS{root: r}, guard: guard, base: base}
+			s.fs = privacyFS{root: r, guard: guard, base: base}
 		}
 	} else {
 		start, err := startDir(home)
@@ -278,7 +278,6 @@ func (s *filesServer) denied(ev launcher.FileEvent) error {
 	return err
 }
 
-// Fileread opens a file for reading.
 func (s *filesServer) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 	if !s.access.Download {
 		return nil, s.denied(launcher.FileEvent{Op: launcher.OpRead, Path: r.Filepath})
@@ -318,12 +317,10 @@ func createPerm(r *sftp.Request, def fs.FileMode) fs.FileMode {
 	return def
 }
 
-// Filewrite opens a file for writing.
 func (s *filesServer) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	return s.openWrite(r, os.O_WRONLY)
 }
 
-// OpenFile opens a file for reading and writing.
 func (s *filesServer) OpenFile(r *sftp.Request) (sftp.WriterAtReaderAt, error) {
 	return s.openWrite(r, os.O_RDWR)
 }
@@ -520,7 +517,6 @@ func (s *filesServer) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 	return nil, sftp.ErrSSHFxOpUnsupported
 }
 
-// Lstat stats a name without following a final symlink.
 func (s *filesServer) Lstat(r *sftp.Request) (sftp.ListerAt, error) {
 	fi, err := s.fs.Lstat(r.Filepath)
 	if err != nil {

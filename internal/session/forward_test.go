@@ -233,6 +233,25 @@ func TestStreamLocalRefusedWhereUnsupported(t *testing.T) {
 	_ = c.Close()
 }
 
+// A unix socket forward naming a relative path is refused at the SSH layer,
+// before reaching the helper: a direct-streamlocal channel connection_failed
+// "invalid", a streamlocal-forward request false.
+func TestRelativeUnixForwardPathIsRefused(t *testing.T) {
+	f := forwardFixture(t, nil)
+	client := f.connect(t, f.forwardOpts(true, true))
+	_, err := client.Dial("unix", "run/e.sock")
+	if oce, ok := errors.AsType[*ssh.OpenChannelError](err); !ok || oce.Reason != ssh.ConnectionFailed || oce.Message != "invalid" {
+		t.Fatalf("direct-streamlocal to a relative path: %v, want connection_failed invalid", err)
+	}
+	ok, _, err := client.SendRequest(reqStreamLocalForward, true, ssh.Marshal(struct{ Path string }{"run/r.sock"}))
+	if err != nil || ok {
+		t.Fatalf("streamlocal-forward of a relative path: %v, %v; want false", ok, err)
+	}
+	if n := forwardRequests(f.launcher); n != 0 {
+		t.Fatalf("a relative unix forward reached the launcher %d times", n)
+	}
+}
+
 // Remote forwards bind on loopback as the login and report the port bound for
 // port 0; cancel closes the listener, and unix socket listeners work too.
 func TestRemoteForward(t *testing.T) {

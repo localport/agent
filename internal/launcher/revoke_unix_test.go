@@ -90,8 +90,7 @@ func TestRevocationCloseJoinsAndOpenRestarts(t *testing.T) {
 		t.Fatal("add after close started a watcher")
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	r.open(ctx)
 	select {
 	case <-ticks.starts:

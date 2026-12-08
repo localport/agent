@@ -241,7 +241,7 @@ func TestPrivacyGuardRecognizesUsersHomes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	p := privacyFS{rootFS: rootFS{root: root}, guard: g, base: base}
+	p := privacyFS{root: root, guard: g, base: base}
 	if _, err := p.Stat("/other/Desktop/secret"); !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("stat other/Desktop/secret: %v, want permission denied", err)
 	}

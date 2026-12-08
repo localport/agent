@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"slices"
 	"time"
 	"unsafe"
 
@@ -165,12 +166,7 @@ func checkAdminPipe(sd *windows.SECURITY_DESCRIPTOR, untrusted error, also ...*w
 		if sid.Equals(system) || sid.Equals(admins) {
 			return true
 		}
-		for _, a := range also {
-			if sid.Equals(a) {
-				return true
-			}
-		}
-		return false
+		return slices.ContainsFunc(also, sid.Equals)
 	}
 	dacl, _, err := sd.DACL()
 	if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {

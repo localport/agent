@@ -28,8 +28,7 @@ type Proxy struct {
 	Session  *Session
 	Forwards []Forward
 
-	// OnListen reports the bound address of each forward, including
-	// OS-assigned ports.
+	// OnListen reports each forward's bound address, OS-assigned ports included.
 	OnListen func(f Forward, addr string)
 	OnConn   func(local string, port uint16)
 	OnError  func(err error)
@@ -93,11 +92,9 @@ func (p *Proxy) serve(ctx context.Context, ln net.Listener, f Forward, wg *sync.
 			}
 			continue
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			p.handle(ctx, conn, f)
-		}()
+		})
 	}
 }
 
@@ -168,8 +165,7 @@ func (p *Proxy) ServeStdio(ctx context.Context, in io.Reader, out io.Writer, por
 	return nil
 }
 
-// halfCopy copies until EOF and reports anything that was not an ordinary
-// close.
+// halfCopy copies src to dst, half-closes dst and returns any error but an ordinary close.
 func halfCopy(dst, src net.Conn) error {
 	_, err := io.Copy(dst, src)
 	if cw, ok := dst.(interface{ CloseWrite() error }); ok {
@@ -181,8 +177,7 @@ func halfCopy(dst, src net.Conn) error {
 	return err
 }
 
-// isNormalClose reports whether err is an ordinary end of stream. Keep in sync
-// with tunnel.ignoreClosed.
+// isNormalClose reports an ordinary end of stream; keep it in step with tunnel.ignoreClosed.
 func isNormalClose(err error) bool {
 	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 		return true

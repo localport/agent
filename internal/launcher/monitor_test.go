@@ -213,10 +213,8 @@ func (h *monitorHarness) mint(t *testing.T, edit func(*ssh.Certificate)) testCli
 	cert := &ssh.Certificate{
 		Key: client.PublicKey(), Serial: testSerial, CertType: ssh.UserCert, KeyId: "mint-1",
 		ValidPrincipals: []string{"alice"}, ValidAfter: uint64(now.Add(-time.Minute).Unix()), ValidBefore: uint64(now.Add(time.Hour).Unix()),
-		Permissions: ssh.Permissions{
-			CriticalOptions: map[string]string{sessioncert.OptionDevice: string(dev), sessioncert.OptionIdle: "1800", sessioncert.OptionFiles: "download"},
-			Extensions:      map[string]string{sessioncert.ExtKind: "ssh", sessioncert.ExtSubject: `{"subject":"user:alice"}`, sessioncert.ExtForwardLocal: ""},
-		},
+		CriticalOptions: map[string]string{sessioncert.OptionDevice: string(dev), sessioncert.OptionIdle: "1800", sessioncert.OptionFiles: "download"},
+		Extensions:      map[string]string{sessioncert.ExtKind: "ssh", sessioncert.ExtSubject: `{"subject":"user:alice"}`, sessioncert.ExtForwardLocal: ""},
 	}
 	if edit != nil {
 		edit(cert)
@@ -449,15 +447,14 @@ func TestMonitorTLSFraming(t *testing.T) {
 	wantRefusal(t, "a key not held", err, CodeKeyUnknown)
 }
 
-// The host signer passes a real x/crypto handshake and a rekey ten seconds
-// later.
+// The host signer passes a real x/crypto handshake and back-to-back rekeys.
 func TestMonitorHostSignerPassesAnSSHHandshakeAndRekey(t *testing.T) {
 	h := newMonitorHarness(t)
 	m := h.monitor(t)
 	c, _ := h.openContext(t, m)
 	// Both ends write their version line first, so the pair needs buffering.
 	a, b := tcpPair(t)
-	cfg := &ssh.ServerConfig{NoClientAuth: true, Config: ssh.Config{KeyExchanges: []string{ssh.KeyExchangeCurve25519}}}
+	cfg := &ssh.ServerConfig{NoClientAuth: true, KeyExchanges: []string{ssh.KeyExchangeCurve25519}}
 	cfg.AddHostKey(c.HostSigner())
 	type result struct {
 		conn *ssh.ServerConn
@@ -478,9 +475,8 @@ func TestMonitorHostSignerPassesAnSSHHandshakeAndRekey(t *testing.T) {
 	}()
 	cliCfg := &ssh.ClientConfig{
 		HostKeyCallback: ssh.FixedHostKey(hostKey(t, h.key)),
-		// Above the handshake's traffic, so the first rekey waits for the
-		// requests below.
-		Config: ssh.Config{KeyExchanges: []string{ssh.KeyExchangeCurve25519}, RekeyThreshold: 16 << 10},
+		// Above the handshake's traffic, so the first rekey waits for the requests below.
+		KeyExchanges: []string{ssh.KeyExchangeCurve25519}, RekeyThreshold: 16 << 10,
 	}
 	cli, _, cliReqs, err := ssh.NewClientConn(b, "device", cliCfg)
 	if err != nil {
