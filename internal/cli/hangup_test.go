@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/identity"
 )
 
@@ -65,6 +66,19 @@ func TestOutcomeRecordIsSanitized(t *testing.T) {
 	logOutcome([]string{"set", "gw\nlocalport up: completed"}, errors.New("bad\x1b[2J\rvalue"), true)
 	if len(*lines) != 1 || strings.ContainsAny((*lines)[0], "\n\r\x1b") {
 		t.Fatalf("system log %q, want one record without control characters", *lines)
+	}
+}
+
+// The record carries the remedy on the same line: after a hangup the journal
+// is the only place the user reads how to finish the command.
+func TestOutcomeRecordCarriesTheRemedy(t *testing.T) {
+	lines := recordSystemLog(t)
+	t.Cleanup(func() { systemLog = writeSystemLog })
+	const remedy = "restart the device service, then run localport identity remove gw01 again"
+	logOutcome([]string{"identity", "remove", "gw01"}, errcode.WithRemedy(errors.New("gw01 still has an open session"), remedy), true)
+	want := "localport identity remove gw01: failed: gw01 still has an open session; " + remedy
+	if len(*lines) != 1 || (*lines)[0] != want {
+		t.Fatalf("system log %q, want %q", *lines, want)
 	}
 }
 

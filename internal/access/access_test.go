@@ -157,7 +157,7 @@ access:
 	}
 }
 
-// Each refusal shows the user its reason, not only the code.
+// Each refusal shows the user its reason beside the code.
 func TestLoadAccessConfigRefusesIncompleteEntries(t *testing.T) {
 	cases := map[string]struct{ body, reason string }{
 		"version 2":   {"version: 2\naccess: []\n", "unsupported config version 2"},
@@ -505,8 +505,7 @@ func TestHandshakeAlertsAreRefusals(t *testing.T) {
 	})
 }
 
-// A peer that answers the ClientHello with something other than TLS is named
-// as such.
+// A non-TLS answer to the ClientHello reads as a device not answering with TLS.
 func TestHandshakeWithANonTLSPeer(t *testing.T) {
 	s := echoSession(t, nil)
 	s.Addr = replyPeer(t, []byte("HTTP/1.1 400 Bad Request\r\n\r\n"))

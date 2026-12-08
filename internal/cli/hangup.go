@@ -3,6 +3,7 @@ package cli
 import (
 	"strings"
 
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/security"
 )
 
@@ -25,7 +26,7 @@ func logOutcome(command []string, err error, withCause bool) {
 	case err == nil:
 		systemLog(false, line+"completed")
 	case withCause:
-		systemLog(true, line+"failed: "+security.SanitizeDisplay(err.Error()))
+		systemLog(true, line+"failed: "+security.SanitizeDisplay(errcode.Line(err)))
 	default:
 		systemLog(true, line+"failed")
 	}

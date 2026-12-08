@@ -212,7 +212,8 @@ var deviceDropWait = launcher.ControlReloadWait
 // awaitDeviceDropped waits up to deviceDropWait until the run holding file's
 // run.lock drops ref from its status, once it ended the device's sessions and
 // deleted its state directory. A row still listed at the bound is
-// DeviceRemovalPending.
+// DeviceRemovalPending; a row still listed because an up enrolled ref again
+// ends the wait at once with DeviceEnrolledAgain.
 //
 // While no status is published (no launcher, or a launcher without a
 // publisher, as while the device service restarts) it tries run.lock on each
@@ -236,6 +237,12 @@ func awaitDeviceDropped(ctx context.Context, file config.LocalConfigFile, ref id
 		doc, err := readDocument(ctx)
 		if err == nil && rowOf(doc, ref) == nil {
 			return nil, nil
+		}
+		if err == nil {
+			// An up that enrolled ref again keeps it served, so its row stays.
+			if again, checkErr := enrolledAgain(file, ref); checkErr != nil || again {
+				return nil, cmp.Or(checkErr, errEnrolledAgain(ref))
+			}
 		}
 		switch {
 		case errors.Is(err, launcher.ErrUnavailable), errors.Is(err, status.ErrNoDocument):

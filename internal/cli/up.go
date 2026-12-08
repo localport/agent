@@ -1132,7 +1132,6 @@ func usageUp(fs *flag.FlagSet) {
   are refused beside it:
     localport up --config localport.yaml
 
-
 Flags:
 `, elevatedLocalport(), elevatedNote())
 	fs.PrintDefaults()

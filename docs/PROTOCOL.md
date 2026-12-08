@@ -948,7 +948,7 @@ stream:
    | local | channel `direct-tcpip`, a destination the device's `permit_open` allows (below) | all |
    | local | channel `direct-streamlocal@openssh.com`, an absolute path of at most 104 bytes | Linux, macOS |
    | remote | global `tcpip-forward`, `cancel-tcpip-forward`: bound on `127.0.0.1` (on `::1` when the client names `::1`) whatever address the client names; port 0 answers the bound port; each accepted connection opens a `forwarded-tcpip` channel | all |
-   | remote | global `streamlocal-forward@openssh.com`, `cancel-streamlocal-forward@openssh.com`: socket created with mask 0177, an existing path refused; each accepted connection opens a `forwarded-streamlocal@openssh.com` channel | Linux, macOS |
+   | remote | global `streamlocal-forward@openssh.com`, `cancel-streamlocal-forward@openssh.com`: an absolute path of at most 104 bytes, socket created with mask 0177, an existing path refused; each accepted connection opens a `forwarded-streamlocal@openssh.com` channel | Linux, macOS |
 
    A local forward channel is refused with an SSH reason and a code as its
    message:

@@ -476,7 +476,7 @@ func TestLoginStopsOnAnUnrecognisedError(t *testing.T) {
 			return
 		}
 		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprint(w, `{"code":"VAL001","error":"Input Error","message":"That sign-in is no longer valid."}`)
+		fmt.Fprint(w, `{"code":"VAL001","error":"Input Error","message":"That sign-in has expired."}`)
 	}))
 	defer srv.Close()
 

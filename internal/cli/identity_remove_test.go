@@ -401,20 +401,26 @@ func TestIdentityRemoveKeepsACredentialEnrolledAgain(t *testing.T) {
 	}
 }
 
-// When up enrols the device again while identity remove waits for the run,
-// the run serves it again and keeps listing it: the wait's end reports the
-// new enrolment (DeviceEnrolledAgain), not a stuck session, and deletes
-// nothing.
+// When up enrols the device again while identity remove waits, the run keeps
+// listing it: the wait ends with DeviceEnrolledAgain at the first poll that
+// sees it, not a stuck session at the bound, and deletes nothing.
 func TestIdentityRemoveWaitEndsOnANewEnrolment(t *testing.T) {
 	f := newRemoveFixture(t, asRoot(t, &fakeManager{installed: true, mainPID: 1}))
 	holdServingRunLock(t, f.file)
 	requestReload = func(context.Context) error { return nil }
 	prevWait := deviceDropWait
-	deviceDropWait = 300 * time.Millisecond
+	deviceDropWait = 5 * time.Second
 	t.Cleanup(func() { deviceDropWait = prevWait })
 	prev := readDocument
 	t.Cleanup(func() { readDocument = prev })
+	polls := 0
+	t.Cleanup(func() {
+		if polls != 1 {
+			t.Errorf("status read %d times, want the wait to end at the first poll", polls)
+		}
+	})
 	readDocument = func(context.Context) (*status.Document, error) {
+		polls++
 		if err := config.WriteLocal(f.file, &config.LocalConfig{Devices: []config.LocalDevice{{Identity: gw01}, {Identity: gw02}}}, identity.Ref{}); err != nil {
 			t.Error(err)
 		}

@@ -55,9 +55,8 @@ func writeCrash(t *testing.T, dir, name, body string, at time.Time) {
 	}
 }
 
-// disarmCrashOutput hands the runtime no crash file once the test ends. The
-// runtime keeps the armed file open, which on Windows blocks removing the
-// test's directory.
+// disarmCrashOutput hands the runtime no crash file once the test ends: the
+// armed file stays open, which on Windows blocks removing the test's directory.
 func disarmCrashOutput(t *testing.T) {
 	t.Cleanup(func() {
 		if err := debug.SetCrashOutput(nil, debug.CrashOptions{}); err != nil {
@@ -121,7 +120,7 @@ func TestCaptureCrashesSkipsAnUntrustedDirectory(t *testing.T) {
 		t.Fatalf("warnings = %q", warnings)
 	}
 	if raw, _ := os.ReadFile(filepath.Join(dir, crashFile)); string(raw) != "panic: x\n" {
-		t.Fatal("an untrusted directory was changed")
+		t.Fatal("an untrusted directory changed")
 	}
 }
 

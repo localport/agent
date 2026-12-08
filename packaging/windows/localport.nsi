@@ -255,7 +255,7 @@ Section "Install"
     SetOutPath "$PLUGINSDIR"
     !insertmacro Step "$PLUGINSDIR\localport.exe" 'rollback "$INSTDIR"'
     SetErrorLevel 84
-    Abort "extracting the release failed; nothing was changed"
+    Abort "extracting the release failed; nothing changed"
   ${EndIf}
   SetOutPath "$PLUGINSDIR"
   ; apply rolls every change back itself when any step fails.
@@ -307,7 +307,7 @@ FunctionEnd
   ${IfNot} ${Errors}
   ${AndIf} $0 != ""
     SetErrorLevel 89
-    Abort "$INSTDIR\localport.exe is missing but ${WHY}; nothing was changed"
+    Abort "$INSTDIR\localport.exe is missing but ${WHY}; nothing changed"
   ${EndIf}
 !macroend
 
@@ -328,7 +328,7 @@ Section "Uninstall"
   CopyFiles /SILENT "$INSTDIR\localport.exe" "$PLUGINSDIR\localport.exe"
   ${If} ${Errors}
     SetErrorLevel 89
-    Abort "$INSTDIR\localport.exe could not be copied; nothing was changed"
+    Abort "$INSTDIR\localport.exe could not be copied; nothing changed"
   ${EndIf}
   SetOutPath "$PLUGINSDIR"
   ${GetParameters} $R0

@@ -78,9 +78,7 @@ func TestResolveServerName(t *testing.T) {
 	}
 }
 
-// The PEM file holds a private key, so any group or other permission bit is
-// refused. Browsers save downloads as 0644, which the setup docs fix with
-// `chmod 600`.
+// A private key PEM at 0644, the mode browsers save downloads with, is refused.
 func TestBuildTLSConfigRejectsLoosePermissions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("permission bits not enforced on Windows")
@@ -285,8 +283,7 @@ func writePEMBundleWithSerials(t *testing.T, dir, name string, caSerial, leafSer
 	return path
 }
 
-// writePKCS12 writes a password-protected archive holding leaf, key and chain,
-// at 0600.
+// writePKCS12 writes a password-protected archive of leaf, key and chain at 0600.
 func writePKCS12(t *testing.T, dir, name, password string) string {
 	t.Helper()
 
@@ -317,8 +314,8 @@ func writePKCS12(t *testing.T, dir, name, password string) string {
 	return path
 }
 
-// A certificate whose validity starts in the future is refused with the local
-// clock in the message, since a wrong clock is the usual cause.
+// A certificate that is not yet valid is refused with the local clock in the
+// message, since a wrong clock is the usual cause.
 func TestAssertLeafFreshRefusesANotYetValidCertificate(t *testing.T) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
