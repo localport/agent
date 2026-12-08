@@ -19,7 +19,8 @@ type filesFS interface {
 	Lstat(name string) (fs.FileInfo, error)
 	Readlink(name string) (string, error)
 	Mkdir(name string, perm fs.FileMode) error
-	// Symlink creates name pointing at target, the client's link text.
+	// Symlink creates name pointing at target, the client's link text. A
+	// confined backing refuses it.
 	Symlink(target, name string) error
 	Link(oldname, newname string) error
 	// Rename replaces an existing target; RenameNoReplace refuses one.
@@ -58,7 +59,11 @@ func (r rootFS) Readlink(name string) (string, error)   { return r.root.Readlink
 func (r rootFS) Mkdir(name string, perm fs.FileMode) error {
 	return r.root.Mkdir(rel(name), perm)
 }
-func (r rootFS) Symlink(target, name string) error { return r.root.Symlink(target, rel(name)) }
+
+// Symlink is refused: a stored target is followed by host processes too, and
+// a later rename can move where a relative target lands, so no target text
+// stays inside the root.
+func (rootFS) Symlink(string, string) error { return sftp.ErrSSHFxOpUnsupported }
 func (r rootFS) Link(oldname, newname string) error {
 	return r.root.Link(rel(oldname), rel(newname))
 }

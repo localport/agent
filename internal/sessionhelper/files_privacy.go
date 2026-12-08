@@ -242,13 +242,6 @@ func (p privacyFS) Mkdir(name string, perm fs.FileMode) error {
 	return p.rootFS.Mkdir(name, perm)
 }
 
-func (p privacyFS) Symlink(target, name string) error {
-	if err := p.change(name); err != nil {
-		return err
-	}
-	return p.rootFS.Symlink(target, name)
-}
-
 func (p privacyFS) Link(oldname, newname string) error {
 	if err := p.change(oldname, newname); err != nil {
 		return err

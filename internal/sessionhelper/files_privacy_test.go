@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/pkg/sftp"
 )
 
 // privacyHome builds a home with the gated folders, a Photos library, an
@@ -143,6 +145,14 @@ func TestFilesWithoutFullDiskAccess(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(home, "Code/secret")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("refused move or link out created Code/secret: %v", err)
+	}
+	// The home is a confined root: no symlink is created in it.
+	var st *sftp.StatusError
+	if err := h.client.Symlink("notes", "/Code/alias"); !errors.As(err, &st) || st.FxCode() != sftp.ErrSSHFxOpUnsupported {
+		t.Errorf("symlink in the home: %v, want SSH_FX_OP_UNSUPPORTED", err)
+	}
+	if _, err := os.Lstat(filepath.Join(home, "Code/alias")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("refused symlink created Code/alias: %v", err)
 	}
 }
 

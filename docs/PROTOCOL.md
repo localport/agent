@@ -807,6 +807,12 @@ stream:
 
    - With the device's `files_root` the client sees that directory as `/`, and
      no `..`, absolute name or symlink leaves it; relative paths start at `/`.
+     A confined session (this, and the macOS home without Full Disk Access
+     below) creates no symlink: with upload access the request is
+     `SSH_FX_OP_UNSUPPORTED` and its file event has result `failure`. Host
+     processes follow a stored target too, and a later rename can move where
+     a relative one lands. Symlinks already on disk are followed only inside
+     the folder.
    - Without it the client sees the whole file system as the login, with the
      login's OS permissions the only boundary and symlinks followed as the OS
      follows them. Relative paths (and `realpath .`) start at the login's home

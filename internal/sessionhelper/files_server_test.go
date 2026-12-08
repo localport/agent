@@ -3,6 +3,7 @@ package sessionhelper
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -118,31 +119,87 @@ func servePrivacyHarness(t *testing.T, dir, root, home string, privacy bool, acc
 	return h
 }
 
-// A relative link target keeps the client's text and works inside the root;
-// an absolute or escaping target gives the client no way out.
-func TestFilesSymlinkTargetsAreConfined(t *testing.T) {
+// A confined session creates no symlink, whatever the target: the request is
+// SSH_FX_OP_UNSUPPORTED, nothing is written and the event records a failure.
+func TestFilesSymlinkIsRefusedUnderARoot(t *testing.T) {
 	h := newFilesHarness(t)
 	if err := os.WriteFile(filepath.Join(h.dir, "inside"), []byte("in"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.client.Symlink("inside", "/rel"); err != nil {
-		t.Fatalf("relative target: %v", err)
-	}
-	if got, err := os.Readlink(filepath.Join(h.dir, "rel")); err != nil || got != "inside" {
-		t.Fatalf("stored target %q, %v", got, err)
-	}
-	f, err := h.client.Open("/rel")
-	if err != nil {
-		t.Fatalf("open through the relative link: %v", err)
-	}
-	_ = f.Close()
-	for name, target := range map[string]string{"/abs": filepath.Join(filepath.Dir(h.dir), "secret"), "/esc": "../secret"} {
-		if err := h.client.Symlink(target, name); err != nil {
-			continue // refused at creation
+	targets := []string{"inside", "/inside", "../secret", filepath.Join(filepath.Dir(h.dir), "secret")}
+	for i, target := range targets {
+		link := fmt.Sprintf("/l%d", i)
+		err := h.client.Symlink(target, link)
+		var st *sftp.StatusError
+		if !errors.As(err, &st) || st.FxCode() != sftp.ErrSSHFxOpUnsupported {
+			t.Fatalf("symlink %s -> %s = %v, want SSH_FX_OP_UNSUPPORTED", link, target, err)
 		}
-		if f, err := h.client.Open(name); err == nil {
-			_ = f.Close()
-			t.Fatalf("%s to %s reached outside the root", name, target)
+		if _, err := os.Lstat(filepath.Join(h.dir, link)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("refused link %s exists: %v", link, err)
+		}
+	}
+	events := h.events.list(t)
+	if len(events) != len(targets) {
+		t.Fatalf("events %+v, want one per refused symlink", events)
+	}
+	for i, ev := range events {
+		want := launcher.FileEvent{Op: launcher.OpSymlink, Path: fmt.Sprintf("/l%d", i), Target: launcher.EventName(targets[i]), Result: "failure"}
+		if ev != want {
+			t.Errorf("event %+v, want %+v", ev, want)
+		}
+	}
+}
+
+// A link already on disk that points out of files_root reads, writes, stats
+// and lists nothing outside it.
+func TestFilesEscapingLinkOnDiskIsRefused(t *testing.T) {
+	h := newFilesHarness(t)
+	outside := filepath.Dir(h.dir)
+	if err := os.Symlink("../secret", filepath.Join(h.dir, "file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(h.dir, "dir")); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := h.client.Open("/file"); err == nil {
+		_ = f.Close()
+		t.Fatal("read through an escaping link succeeded")
+	}
+	if f, err := h.client.OpenFile("/file", os.O_WRONLY|os.O_TRUNC); err == nil {
+		_ = f.Close()
+		t.Fatal("write through an escaping link succeeded")
+	}
+	if _, err := h.client.Stat("/file"); err == nil {
+		t.Fatal("stat through an escaping link succeeded")
+	}
+	if _, err := h.client.ReadDir("/dir"); err == nil {
+		t.Fatal("listing through an escaping link succeeded")
+	}
+	if got, err := os.ReadFile(filepath.Join(outside, "secret")); err != nil || string(got) != "outside" {
+		t.Fatalf("outside file %q, %v", got, err)
+	}
+}
+
+// Link and Rename resolve both client paths inside files_root: a path that
+// climbs above "/" stays at the root.
+func TestFilesLinkAndRenameStayInRoot(t *testing.T) {
+	h := newFilesHarness(t)
+	outside := filepath.Dir(h.dir)
+	if err := os.WriteFile(filepath.Join(h.dir, "a"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.client.Link("/a", "/../../hard"); err != nil {
+		t.Fatalf("link: %v", err)
+	}
+	if err := h.client.Rename("/../a", "/../../moved"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	for _, p := range []string{"hard", "moved"} {
+		if _, err := os.Stat(filepath.Join(h.dir, p)); err != nil {
+			t.Errorf("%s is not in the root: %v", p, err)
+		}
+		if _, err := os.Lstat(filepath.Join(outside, p)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s was created outside the root: %v", p, err)
 		}
 	}
 }
