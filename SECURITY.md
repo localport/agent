@@ -15,6 +15,13 @@ Include the affected version (`localport version`), the operating system, the st
 
 Security fixes are released as a new version of the agent. Only the latest release is supported. Upgrade to it before reporting.
 
+## Running the agent safely
+
+- `--allow-ports` is the only port limit the device enforces. Without it the agent serves any port the dashboard allows on that host. Plain mode (`--noui` or no TTY) logs a warning at startup, and the TUI shows `Limit  none` in the device header.
+- `localport access -L` listens on 127.0.0.1, so any local user can use the forward with your identity, as with `ssh -L`. Avoid `--local-addr 0.0.0.0` on shared hosts; use a `0600` Unix socket instead, such as `-L unix:/run/user/1000/plc.sock:502` (not on Windows).
+- `${VAR}` in a config file is expanded from the environment before parsing, so a config can send any environment variable to Localport. Only run trusted config files.
+- The machine-wide config directory (`/etc/localport-device`, `/Library/Application Support/localport-device` or `%ProgramData%\localport-device`) holds each device's private key under `identity/`. Keep it out of backups and configuration management.
+
 ## Verifying a release
 
 Every release is built by the [release workflow](.github/workflows/release.yml) from a tagged commit and published with:
