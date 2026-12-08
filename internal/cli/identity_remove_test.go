@@ -212,6 +212,165 @@ func TestIdentityRemoveRefusesWhileTheRunStillServes(t *testing.T) {
 	}
 }
 
+// With no published status (no launcher, or a launcher without a publisher),
+// identity remove decides by run.lock: once the run ends during the wait it
+// deletes the device's state under the lock and finishes. With no launcher a
+// foreground run holding the lock (another main process, no service
+// installed or no service manager) refuses at once, unless it dies during
+// that check; with a launcher it waits to the bound, as for a holder it
+// cannot place (the service, the service with no main process while it
+// starts or stops, a failed check). Any other status error refuses at once.
+func TestIdentityRemoveWithoutARunStatus(t *testing.T) {
+	const bound = 1500 * time.Millisecond
+	setup := func(t *testing.T, m *fakeManager, noStatus error) removeFixture {
+		f := newRemoveFixture(t, asRoot(t, m))
+		requestReload = func(context.Context) error { return launcher.ErrNoForegroundRun }
+		prevWait := deviceDropWait
+		deviceDropWait = bound
+		t.Cleanup(func() { deviceDropWait = prevWait })
+		prevRead := readDocument
+		t.Cleanup(func() { readDocument = prevRead })
+		readDocument = func(context.Context) (*status.Document, error) { return nil, noStatus }
+		return f
+	}
+	holdLock := func(t *testing.T, f removeFixture) func() error {
+		t.Helper()
+		_, release, err := config.LockRunFile(context.Background(), f.file, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return release
+	}
+	finished := func(t *testing.T, f removeFixture, err error, took time.Duration) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("remove after the run ended = %v, want it finished", err)
+		}
+		if took >= bound {
+			t.Fatalf("remove took %v, want it to finish once run.lock was free, before the %v bound", took, bound)
+		}
+		requireGone(t, f.state)
+		requireGone(t, f.home.store.Dir(gw01))
+	}
+	refused := func(t *testing.T, f removeFixture, err error, took time.Duration, waits bool) {
+		t.Helper()
+		if waits && took < bound {
+			t.Fatalf("remove gave up after %v, want it to wait the %v bound", took, bound)
+		}
+		if !waits && took >= bound/2 {
+			t.Fatalf("remove waited %v, want it to refuse at once", took)
+		}
+		if !errors.Is(err, errcode.New(errcode.SettingsNotApplied)) {
+			t.Fatalf("remove = %v, want AG116", err)
+		}
+		f.credentialAndStateKept(t)
+		f.marked(t)
+	}
+	// inWait installs manager as newServiceManager at the wait's first status
+	// read, so the steps before the wait use the fixture's manager.
+	inWait := func(noStatus error, manager func() (service.Manager, error)) {
+		readDocument = func(context.Context) (*status.Document, error) {
+			newServiceManager = manager
+			return nil, noStatus
+		}
+	}
+	timed := func() (time.Duration, error) {
+		start := time.Now()
+		err := removeGW01()
+		return time.Since(start), err
+	}
+	installedService := func(mainPID int) *fakeManager { return &fakeManager{installed: true, mainPID: mainPID} }
+
+	for _, noStatus := range []error{launcher.ErrUnavailable, status.ErrNoDocument} {
+		t.Run(noStatus.Error(), func(t *testing.T) {
+			t.Run("run ends during the wait", func(t *testing.T) {
+				f := setup(t, installedService(os.Getpid()), noStatus)
+				release := holdLock(t, f)
+				reads := 0
+				readDocument = func(context.Context) (*status.Document, error) {
+					if reads++; reads == 2 {
+						if err := release(); err != nil {
+							t.Error(err)
+						}
+					}
+					return nil, noStatus
+				}
+				took, err := timed()
+				finished(t, f, err, took)
+			})
+			// A launcher without a publisher may yet get one from a
+			// foreground run, so only no launcher refuses it at once.
+			foregroundWaits := !errors.Is(noStatus, launcher.ErrUnavailable)
+			t.Run("foreground run holds the lock", func(t *testing.T) {
+				f := setup(t, installedService(1), noStatus)
+				holdServingRunLock(t, f.file)
+				took, err := timed()
+				refused(t, f, err, took, foregroundWaits)
+			})
+			t.Run("no device service installed", func(t *testing.T) {
+				f := setup(t, &fakeManager{}, noStatus)
+				holdServingRunLock(t, f.file)
+				took, err := timed()
+				refused(t, f, err, took, foregroundWaits)
+			})
+			t.Run("no service manager", func(t *testing.T) {
+				f := setup(t, installedService(1), noStatus)
+				holdServingRunLock(t, f.file)
+				inWait(noStatus, func() (service.Manager, error) { return nil, service.ErrUnsupported })
+				took, err := timed()
+				refused(t, f, err, took, foregroundWaits)
+			})
+			t.Run("foreground run dies during the check", func(t *testing.T) {
+				if foregroundWaits {
+					t.Skip("the holder check runs only with no launcher")
+				}
+				f := setup(t, installedService(1), noStatus)
+				release := holdLock(t, f)
+				m := installedService(1)
+				inWait(noStatus, func() (service.Manager, error) {
+					if err := release(); err != nil {
+						t.Error(err)
+					}
+					// A holder that dies leaves its PID in run.lock.
+					if err := os.WriteFile(f.file.RunLockPath(), []byte("\n424242\n"), 0o600); err != nil {
+						t.Error(err)
+					}
+					return m, nil
+				})
+				took, err := timed()
+				finished(t, f, err, took)
+			})
+			t.Run("device service holds the lock", func(t *testing.T) {
+				f := setup(t, installedService(os.Getpid()), noStatus)
+				holdServingRunLock(t, f.file)
+				took, err := timed()
+				refused(t, f, err, took, true)
+			})
+			t.Run("device service starting or stopping", func(t *testing.T) {
+				f := setup(t, installedService(0), noStatus)
+				holdServingRunLock(t, f.file)
+				took, err := timed()
+				refused(t, f, err, took, true)
+			})
+			t.Run("holder check fails", func(t *testing.T) {
+				f := setup(t, installedService(1), noStatus)
+				holdServingRunLock(t, f.file)
+				inWait(noStatus, func() (service.Manager, error) {
+					return nil, errcode.New(errcode.AccountNotChanged).With(nil, "service manager unreachable")
+				})
+				took, err := timed()
+				refused(t, f, err, took, true)
+			})
+		})
+	}
+	t.Run("other status error", func(t *testing.T) {
+		f := setup(t, installedService(os.Getpid()), launcher.ErrStatusFrame)
+		holdServingRunLock(t, f.file)
+		took, err := timed()
+		refused(t, f, err, took, false)
+	})
+}
+
 // A credential no config entry lists, removed while a run serves the config:
 // when up enrols the same device again during the wait (it writes the entry
 // and a new credential under the config lock), the removal keeps the new

@@ -123,10 +123,8 @@ func terminalSigner(t *testing.T, ticketKey ed25519.PrivateKey, spki []byte, log
 	cert := &ssh.Certificate{
 		Key: client.PublicKey(), Serial: 78, CertType: ssh.UserCert, ValidPrincipals: []string{login},
 		ValidAfter: uint64(time.Now().Add(-time.Minute).Unix()), ValidBefore: uint64(time.Now().Add(time.Minute).Unix()),
-		Permissions: ssh.Permissions{
-			CriticalOptions: map[string]string{"device@localport.io": string(dev), "idle@localport.io": "1800"},
-			Extensions:      map[string]string{"kind@localport.io": "terminal", "subject@localport.io": `{"subject":"user:alice"}`},
-		},
+		CriticalOptions: map[string]string{"device@localport.io": string(dev), "idle@localport.io": "1800"},
+		Extensions:      map[string]string{"kind@localport.io": "terminal", "subject@localport.io": `{"subject":"user:alice"}`},
 	}
 	ca, err := ssh.NewSignerFromKey(ticketKey)
 	if err != nil {

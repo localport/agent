@@ -323,15 +323,10 @@ func TestUpBesideAStartingForegroundRunJoinsIt(t *testing.T) {
 	}
 }
 
-// The starting-run wait asks again only while run.lock is held by a process
-// that is not the running device service, and gives up at startingRunWait:
-// up then refuses as before; with the service as the holder nothing is
-// asked twice. applyConfig beside a starting run reloads it once it answers
-// and never starts the stopped service beside it; the upgrade step asks a
-// starting run to restart once it answers. A check of run.lock's holder that
-// fails is errStartingRunCheck, never no foreground run: up and applyConfig
-// return it without the foreground run's remedy, and the upgrade step warns
-// and goes on.
+// The starting-run wait asks again only while run.lock's holder is not the
+// running device service, until startingRunWait. A failed holder check is
+// errStartingRunCheck (AG186), never no foreground run: up and applyConfig
+// return it without the foreground run's remedy, and upgrade only warns.
 func TestStartingRunWait(t *testing.T) {
 	t.Run("upgrade beside a starting run", func(t *testing.T) {
 		holdRun(t, asRoot(t, &fakeManager{}))
@@ -367,13 +362,19 @@ func TestStartingRunWait(t *testing.T) {
 		if !errors.Is(applyErr, checkFailed) || !errors.Is(applyErr, errStartingRunCheck) || !errors.Is(applyErr, unknown) || errors.Is(applyErr, errcode.New(errcode.SettingsNotApplied)) {
 			t.Fatalf("applyConfig = %v, want AG186 with the check's error and without AG116", applyErr)
 		}
-		for _, err := range []error{servesErr, applyErr} {
-			if text := userText(err); !strings.Contains(text, "AG186") || !strings.Contains(text, "service manager unreachable") {
-				t.Fatalf("the user sees %q, want AG186 and the cause %q", text, checkFailed)
+		for err, outcome := range map[error]string{servesErr: startingRunNothingChanged, applyErr: startingRunNotApplied} {
+			if text := userText(err); !strings.Contains(text, "AG186") || !strings.Contains(text, "service manager unreachable") || !strings.Contains(text, outcome) {
+				t.Fatalf("the user sees %q, want AG186, the cause %q and %q", text, checkFailed, outcome)
 			}
 		}
-		if err := upgradeForegroundRun(); err != nil {
-			t.Fatalf("upgradeForegroundRun = %v, want a warning and no failure", err)
+		var upgradeErr error
+		warning := captureStderr(t, func() { upgradeErr = upgradeForegroundRun() })
+		if upgradeErr != nil {
+			t.Fatalf("upgradeForegroundRun = %v, want a warning and no failure", upgradeErr)
+		}
+		if !strings.Contains(warning, "warning: ") || !strings.Contains(warning, "AG186") ||
+			strings.Contains(warning, startingRunNothingChanged) || strings.Contains(warning, startingRunNotApplied) {
+			t.Fatalf("upgrade printed %q, want the AG186 warning without an apply outcome", warning)
 		}
 	})
 	t.Run("upgrade on a host that never enrolled creates nothing", func(t *testing.T) {

@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -156,10 +157,8 @@ func (e *proxyEdge) mint(_ context.Context, req identity.SessionRequest) (*ident
 	cert := &ssh.Certificate{
 		Key: pub, Serial: serial, CertType: ssh.UserCert, ValidPrincipals: []string{req.Login},
 		ValidAfter: uint64(time.Now().Add(-30 * time.Second).Unix()), ValidBefore: uint64(time.Now().Add(5 * time.Minute).Unix()),
-		Permissions: ssh.Permissions{
-			CriticalOptions: map[string]string{"device@localport.io": string(dev), "files@localport.io": "download,upload", "idle@localport.io": "1800"},
-			Extensions:      map[string]string{"kind@localport.io": "ssh", "subject@localport.io": `{"subject":"user:ana"}`},
-		},
+		CriticalOptions: map[string]string{"device@localport.io": string(dev), "files@localport.io": "download,upload", "idle@localport.io": "1800"},
+		Extensions:      map[string]string{"kind@localport.io": "ssh", "subject@localport.io": `{"subject":"user:ana"}`},
 	}
 	if req.ResumeCertificate != "" {
 		original, err := parseUserCertificate([]byte(req.ResumeCertificate))
@@ -317,14 +316,14 @@ func TestSSHResumableEndsMatchTheProtocolDoc(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, rest, ok := strings.Cut(string(doc), "a reason in `sshResumableEnds` (")
-	if !ok {
-		t.Fatal("PROTOCOL.md names no sshResumableEnds list")
+	_, rest, ok := strings.Cut(string(doc), "with no close frame or with")
+	list, _, found := strings.Cut(rest, "is resumed")
+	if !ok || !found {
+		t.Fatal("PROTOCOL.md lists no close reasons after which ssh-proxy resumes")
 	}
-	list, _, _ := strings.Cut(rest, ")")
 	var named []string
-	for f := range strings.SplitSeq(list, ",") {
-		named = append(named, strings.Trim(strings.TrimSpace(f), "`"))
+	for _, m := range regexp.MustCompile("`([a-z_]+)`").FindAllStringSubmatch(list, -1) {
+		named = append(named, m[1])
 	}
 	slices.Sort(named)
 	want := slices.Clone(sshResumableEnds)

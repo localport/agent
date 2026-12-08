@@ -130,18 +130,13 @@ func runEnrolledDevices(ctx context.Context, version string, who invoker, asServ
 			return err
 		}
 		defer func() { retErr = errors.Join(retErr, release()) }()
-		devices, err := servedDevices(file)
-		if err != nil {
-			return err
-		}
-		home, err := who.withCustody(asService)
+		devices, home, err := openHeldRun(who, file, asService)
 		if err != nil {
 			return err
 		}
 		defer home.custody.close()
 		run := newRunStop(ctx, nil)
 		defer watchOwnExecutable(run)()
-		sweepOrphanState(home.state, devices)
 		return run.serve(func(ctx context.Context) error {
 			return serveDevicesOn(ctx, version, home, devices, noUI, noMux, nil, nil, nil)
 		})
@@ -206,11 +201,7 @@ func serveHeldDevices(ctx context.Context, version string, who invoker, file con
 	sig, stopReloads := reloads()
 	defer stopReloads()
 	subscribed := func() (<-chan os.Signal, func()) { return sig, func() {} }
-	devices, err := servedDevices(file)
-	if err != nil {
-		return err
-	}
-	home, err := who.withCustody(asService)
+	devices, home, err := openHeldRun(who, file, asService)
 	if err != nil {
 		return err
 	}
@@ -223,8 +214,23 @@ func serveHeldDevices(ctx context.Context, version string, who invoker, file con
 	stopPublishing := startPublishing(ctx, board, home.custody.statusOpener())
 	defer stopPublishing()
 	load := func() ([]config.LocalDevice, error) { return servedDevices(file) }
-	sweepOrphanState(home.state, devices)
 	return serveDevicesOn(ctx, version, home, devices, noUI, noMux, load, subscribed, board)
+}
+
+// openHeldRun starts a run that holds file's run.lock: it reads the served
+// devices, opens the invoker's custody and deletes the state of every device
+// it does not serve. The caller closes home.custody.
+func openHeldRun(who invoker, file config.LocalConfigFile, asService bool) ([]config.LocalDevice, deviceHome, error) {
+	devices, err := servedDevices(file)
+	if err != nil {
+		return nil, deviceHome{}, err
+	}
+	home, err := who.withCustody(asService)
+	if err != nil {
+		return nil, deviceHome{}, err
+	}
+	sweepOrphanState(home.state, devices)
+	return devices, home, nil
 }
 
 // servedDevices reads file and returns the entries a run serves, at its

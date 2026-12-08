@@ -12,12 +12,11 @@ import (
 	"github.com/localport/agent/internal/identity"
 )
 
-// A run that serves a config, holding its run.lock, deletes before it serves
-// the state directory of each device it does not serve (a removal the
-// previous run did not finish, an entry marked removing, or one dropped while
-// no run served) and keeps the state of the devices it serves and every
-// credential. Shown on the unprivileged run; the privileged run
-// (serveHeldDevices) calls the same sweep with its config.
+// A run holding a config's run.lock deletes, before it serves, the state
+// directory of each device it does not serve (an unfinished removal, an entry
+// marked removing, one dropped while no run served) and keeps the served
+// devices' state and every credential. The privileged run (serveHeldDevices)
+// starts through the same openHeldRun.
 func TestRunStartDeletesAnOrphanStateDirectory(t *testing.T) {
 	for name, devices := range map[string][]config.LocalDevice{
 		"dropped":         {{Identity: gw02, Paused: true}},

@@ -94,7 +94,7 @@ func upgradeForegroundRun() error {
 		fmt.Fprintf(os.Stderr, "  asked the foreground run to restart on the upgraded binary\n")
 	case errors.Is(err, launcher.ErrNoForegroundRun):
 	case errors.Is(err, errStartingRunCheck):
-		fmt.Fprintf(os.Stderr, "  a foreground run starting now runs the release it started from until it is restarted\n  warning: %s\n", userText(startingRunUnknown(err)))
+		fmt.Fprintf(os.Stderr, "  a foreground run starting now runs the release it started from until it is restarted\n  warning: %s\n", userText(startingRunUnknown(err, "")))
 	case errors.Is(err, launcher.ErrRunStarting):
 		fmt.Fprintf(os.Stderr, "  the foreground run is starting; it runs the release it started from until it is restarted\n")
 	case errors.Is(err, launcher.ErrOtherBinary):

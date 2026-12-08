@@ -358,7 +358,7 @@ func foregroundRunServes(file config.LocalConfigFile) (bool, error) {
 	case errors.Is(err, launcher.ErrNoForegroundRun):
 		return false, nil
 	case errors.Is(err, errStartingRunCheck):
-		return false, startingRunUnknown(err)
+		return false, startingRunUnknown(err, startingRunNothingChanged)
 	case errors.Is(err, launcher.ErrControlUntrusted):
 		return false, errcode.WithRemedy(errcode.New(errcode.ControlEndpointFailed).With(err, "reach the foreground run"),
 			untrustedControlRemedy)
@@ -579,10 +579,17 @@ func askStartingRun(ctx context.Context, ask func(context.Context) error, q *ser
 // lock, its holder or the service manager failed, or ctx ended.
 var errStartingRunCheck = errors.New("check whether a foreground run is starting")
 
-// startingRunUnknown is errStartingRunCheck as the user sees it: coded AG186,
-// with the sentinel and its cause kept in the chain for errors.Is.
-func startingRunUnknown(err error) error {
-	return errcode.New(errcode.StartingRunUnknown).With(err, "")
+// Outcomes startingRunUnknown reports: up stops before it spends a join token;
+// applyConfig's callers asked the run to apply the config.
+const (
+	startingRunNothingChanged = "nothing changed"
+	startingRunNotApplied     = "not applied to the run serving the devices"
+)
+
+// startingRunUnknown codes errStartingRunCheck for the user with what the
+// command left behind, and keeps the chain for errors.Is.
+func startingRunUnknown(err error, outcome string) error {
+	return errcode.New(errcode.StartingRunUnknown).With(err, outcome)
 }
 
 // runLockHeldByOther reports whether run.lock of file is held by a process

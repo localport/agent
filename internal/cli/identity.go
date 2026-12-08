@@ -19,6 +19,8 @@ import (
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/security"
+	"github.com/localport/agent/internal/service"
+	"github.com/localport/agent/internal/status"
 	"github.com/localport/agent/internal/ui"
 )
 
@@ -207,32 +209,99 @@ func runIdentityRemove(args []string) error {
 // tests shorten it.
 var deviceDropWait = launcher.ControlReloadWait
 
-// awaitDeviceDropped waits, up to deviceDropWait, until the status of the
-// run serving the devices does not list ref: the run ended the device's
-// sessions and deleted its agent state directory (deviceRunner.reload). A
-// row still listed at the bound refuses with DeviceRemovalPending; a status
-// that cannot be read, as from a foreground run that publishes none, with
+// awaitDeviceDropped waits up to deviceDropWait until the run holding file's
+// run.lock drops ref from its status, once it ended the device's sessions and
+// deleted its state directory. A row still listed at the bound is
+// DeviceRemovalPending.
+//
+// While no status is published (no launcher, or a launcher without a
+// publisher, as while the device service restarts) it tries run.lock on each
+// poll: when the run has ended it returns the lock's release, and the caller
+// deletes the state itself. With no launcher a foreground run never
+// publishes, so with one holding the lock it stops at once. A launcher
+// without a publisher is waited out: a foreground run publishes once it has
+// started, or again after the launcher restarted, and the service may be
+// restarting. Any other status error, or no status at the bound, is
 // SettingsNotApplied.
-func awaitDeviceDropped(ctx context.Context, ref identity.Ref) error {
+func awaitDeviceDropped(ctx context.Context, file config.LocalConfigFile, ref identity.Ref) (release func() error, err error) {
 	deadline := time.Now().Add(deviceDropWait)
+	tryLock := func() (func() error, error) {
+		_, release, err := config.LockRunFile(ctx, file, 0)
+		if errors.Is(err, config.ErrRunLocked) {
+			return nil, nil
+		}
+		return release, err
+	}
 	for {
 		doc, err := readDocument(ctx)
 		if err == nil && rowOf(doc, ref) == nil {
-			return nil
+			return nil, nil
+		}
+		switch {
+		case errors.Is(err, launcher.ErrUnavailable), errors.Is(err, status.ErrNoDocument):
+			if release, lockErr := tryLock(); release != nil || lockErr != nil {
+				return release, lockErr
+			}
+			if errors.Is(err, launcher.ErrUnavailable) && runLockHeldByForegroundRun(file) {
+				// The holder may have exited after the try, leaving its PID.
+				if release, lockErr := tryLock(); release != nil || lockErr != nil {
+					return release, lockErr
+				}
+				return nil, statusUnreadable(err)
+			}
+		case err != nil:
+			return nil, statusUnreadable(err)
 		}
 		if time.Now().After(deadline) {
 			if err == nil {
-				return errcode.New(errcode.DeviceRemovalPending).With(nil, fmt.Sprintf("%s after %s", ref, deviceDropWait))
+				return nil, errcode.New(errcode.DeviceRemovalPending).With(nil, fmt.Sprintf("%s after %s", ref, deviceDropWait))
 			}
-			return errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(err, "read the status of the run serving the devices"),
-				"stop the run serving the devices and run the command again, which then deletes the device's files itself")
+			return nil, statusUnreadable(err)
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		case <-time.After(awaitStatesEvery):
 		}
 	}
+}
+
+// statusUnreadable is the refusal when the serving run's status cannot be read.
+func statusUnreadable(err error) error {
+	return errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(err, "read the status of the run serving the devices"),
+		"stop the run serving the devices and run the command again, which then deletes the device's files itself")
+}
+
+// runLockHeldByForegroundRun reports whether run.lock of file, held by
+// another process, is held by a foreground run: no service manager is
+// supported here, no device service of ours is installed, or the service's
+// main process is another one. It reports false when that cannot be told (a
+// failed check, the service starting or stopping with no main process), so
+// the caller keeps waiting.
+func runLockHeldByForegroundRun(file config.LocalConfigFile) bool {
+	m, err := newServiceManager()
+	if errors.Is(err, service.ErrUnsupported) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	installed, err := m.Installed()
+	if errors.Is(err, service.ErrOtherInstall) || errors.Is(err, service.ErrForeignUnit) {
+		installed, err = false, nil
+	}
+	if err != nil {
+		return false
+	}
+	holder, err := config.RunLockHolder(file)
+	if err != nil || holder == 0 {
+		return false
+	}
+	if !installed {
+		return true
+	}
+	mainPID, err := m.MainPID(context.Background())
+	return err == nil && mainPID != 0 && holder != mainPID
 }
 
 // removeDeviceIdentity marks ref's entry in the invoker's config removing,
@@ -332,13 +401,17 @@ func markDeviceRemoving(file config.LocalConfigFile, ref identity.Ref) (bool, er
 // removing or absent. A run holding run.lock owns the state: this waits until
 // its status drops ref, the run having deleted the directory. A row still
 // listed at the bound means ref was enrolled again (DeviceEnrolledAgain) or a
-// session outlived the run's close (removalStuck). With run.lock free the
-// directory is deleted under the lock, so no run starts meanwhile.
+// session outlived the run's close (removalStuck). With run.lock free, at the
+// start or once the run ends during the wait, the directory is deleted under
+// the lock, so no run starts meanwhile.
 func removeDeviceState(ctx context.Context, home deviceHome, file config.LocalConfigFile, ref identity.Ref) (retErr error) {
 	_, release, err := config.LockRunFile(ctx, file, 0)
 	switch {
 	case errors.Is(err, config.ErrRunLocked):
-		err := awaitDeviceDropped(ctx, ref)
+		release, err = awaitDeviceDropped(ctx, file, ref)
+		if release != nil {
+			break
+		}
 		if !errors.Is(err, errcode.New(errcode.DeviceRemovalPending)) {
 			return err
 		}

@@ -247,7 +247,7 @@ func applyConfig(start bool) (applyTarget, error) {
 		return appliedNowhere, errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(err, "the foreground run's reload"),
 			"check the foreground run's terminal and localport status")
 	case errors.Is(err, errStartingRunCheck):
-		return appliedNowhere, startingRunUnknown(err)
+		return appliedNowhere, startingRunUnknown(err, startingRunNotApplied)
 	case errors.Is(err, launcher.ErrControlUntrusted):
 		return appliedNowhere, errcode.WithRemedy(errcode.New(errcode.SettingsNotApplied).With(err, "ask the foreground run to reload"),
 			untrustedControlRemedy)
@@ -402,8 +402,7 @@ type deviceFact struct {
 	Team string
 }
 
-// Bounds on a fact's strings, which the control plane sets, so the output of a
-// full config (config.MaxDevices) fits maxDeviceFacts.
+// Display bounds on a fact's strings, which the control plane sets.
 const (
 	maxHostName    = 253 // a DNS name
 	maxTeamDisplay = 128
