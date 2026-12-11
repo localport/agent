@@ -266,6 +266,17 @@ Section "Install"
   !insertmacro Step "$PLUGINSDIR\localport.exe" 'apply "$INSTDIR" "$Txn"'
 SectionEnd
 
+; SetOutPath also sets the working directory, and Windows does not remove a
+; process's working directory: leave $PLUGINSDIR so NSIS deletes it at exit
+; instead of queuing it for a restart.
+Function .onInstSuccess
+  SetOutPath "$TEMP"
+FunctionEnd
+
+Function .onInstFailed
+  SetOutPath "$TEMP"
+FunctionEnd
+
 !endif
 
 ; The uninstaller exists only in the first pass; the second embeds the

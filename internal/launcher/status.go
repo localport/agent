@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -85,10 +86,10 @@ func encodeStatusReply(facts *StatusFacts, doc []byte) ([]byte, error) {
 	if len(doc) > MaxStatusFrame {
 		return nil, fmt.Errorf("status document of %d bytes, over %d", len(doc), MaxStatusFrame)
 	}
-	buf := make([]byte, statusReplyHeader, statusReplyHeader+len(raw)+len(doc))
-	binary.BigEndian.PutUint16(buf, StatusReplyVersion)
-	binary.BigEndian.PutUint16(buf[2:], uint16(len(raw)))
-	return append(append(buf, raw...), doc...), nil
+	var header [statusReplyHeader]byte
+	binary.BigEndian.PutUint16(header[:], StatusReplyVersion)
+	binary.BigEndian.PutUint16(header[2:], uint16(len(raw)))
+	return slices.Concat(header[:], raw, doc), nil
 }
 
 // decodeStatusReply reads one whole reply. No bytes at all is a reader the
