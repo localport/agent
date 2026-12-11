@@ -365,4 +365,13 @@ Section "Uninstall"
   ${EndIf}
 SectionEnd
 
+; As in the installer: leave $PLUGINSDIR so NSIS deletes it at exit.
+Function un.onUninstSuccess
+  SetOutPath "$TEMP"
+FunctionEnd
+
+Function un.onUninstFailed
+  SetOutPath "$TEMP"
+FunctionEnd
+
 !endif
