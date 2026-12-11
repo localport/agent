@@ -17,6 +17,7 @@ import (
 	"github.com/localport/agent/internal/config"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
+	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/session"
 	"github.com/localport/agent/internal/status"
 	"github.com/localport/agent/internal/tunnel"
@@ -230,7 +231,9 @@ func TestReenrolledDeviceRestartsOnAResetState(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(metaPath, bytes.ReplaceAll(raw, []byte(testEnrolment), []byte(next)), 0o600); err != nil {
+			// Replaced as Store.Save does: the served device's credential may be
+			// reading it, and on Windows that read refuses an in-place write.
+			if err := security.WritePrivateFileAtomic(metaPath, bytes.ReplaceAll(raw, []byte(testEnrolment), []byte(next))); err != nil {
 				t.Fatal(err)
 			}
 			s.onReplaced(next)
