@@ -182,6 +182,9 @@ func (r *deviceRunner) build(d config.LocalDevice, waits int) (spec config.Devic
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  device %s: sessions disabled: %s\n", d.Identity, userText(err))
 	} else if state != nil {
+		if state.loginsRefused != nil {
+			fmt.Fprintf(os.Stderr, "  device %s: desktop sessions only: %s\n", d.Identity, userText(state.loginsRefused))
+		}
 		served.lock, served.servesSessions = state.lock, true
 		served.sessions, _ = spec.SessionHandler.(*session.Server)
 	}

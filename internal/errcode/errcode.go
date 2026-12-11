@@ -268,7 +268,7 @@ var registry = []Entry{
 
 	{SessionAccountUnsupported, "session_account on Windows", "session_account is not available on Windows, where sessions log on as the login", ""},
 	{RunLocked, "Devices already running", "localport is already running the devices of this config", ""},
-	{SessionsNeedService, "Sessions need the device service", "terminal and files sessions run only under the installed device service", ""},
+	{SessionsNeedService, "Sessions need the device service", "terminal, files and forwarding sessions run only under the installed device service", ""},
 	{HostCapability, "Terminal, files or forwarding with a host", "terminal, files and forwarding act on this machine only and cannot be enabled with a host", ""},
 	{LoginsWithoutSession, "Logins without terminal or files", "logins apply only to a device that enables terminal or files", ""},
 	{SessionWithoutLogins, "Terminal or files without logins", "terminal and files need at least one login", ""},

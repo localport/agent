@@ -38,7 +38,7 @@ uninstaller is running; 1633, the machine is not running 64-bit Windows.
 | AG014 | Session app invalid | macOS: `Localport.app` beside `localport` is missing, holds something other than plain files and folders, or is not signed by Localport. Reinstall with the install script under sudo, or extract the release's `localport-session-darwin-<arch>.tar.gz` next to `localport`, then run the command again. |
 | AG020 | session_account on Windows | Windows sessions log on as the login itself. Remove `session_account` from the device in `agent.yaml` and list the logins with `--logins`. |
 | AG021 | Devices already running | Another localport process serves these devices: the device service, `localport run` or `up --foreground`. Stop it, or let it serve them; for the device service the message gives the stop command. |
-| AG022 | Sessions need the device service | On Windows, terminal and files sessions run only under the device service. Install it with `localport service install` from an elevated prompt. |
+| AG022 | Sessions need the device service | On Windows, terminal, files and forwarding sessions run only under the device service. A foreground run with desktop enabled keeps serving desktop sessions and reports this when it starts the device. Install the service with `localport service install` from an elevated prompt. |
 | AG023 | Terminal, files or forwarding with a host | Terminal, files and forwarding act on the machine running the agent. Remove the host, or disable them. |
 | AG024 | Logins without terminal or files | Enable terminal or files, or remove the logins. |
 | AG025 | Terminal or files without logins | Name at least one login with `--logins`. |

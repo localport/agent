@@ -640,8 +640,19 @@ func deviceSpec(device *identity.HeldDevice, d config.LocalDevice, probe session
 }
 
 // deviceSessionState holds a device's sessions lock while it serves sessions.
+// loginsRefused, when set, is why its terminal, files and forwarding sessions
+// are off while desktop sessions run.
 type deviceSessionState struct {
-	lock *session.SessionsLock
+	lock          *session.SessionsLock
+	loginsRefused error
+}
+
+// sessionAccountCheck is checkSessionAccount; a test replaces it.
+var sessionAccountCheck = checkSessionAccount
+
+// loginCapabilities are the session kinds the session launcher runs.
+var loginCapabilities = []string{
+	string(config.CapabilityTerminal), string(config.CapabilityFiles), string(config.CapabilityForwarding),
 }
 
 // deviceSessions sets spec's HintRevoked hook and, when the device enables a
@@ -651,18 +662,28 @@ type deviceSessionState struct {
 // set is the one deviceSpec read, so a revocation hint in the first
 // RegisterAck finds it. It returns nil state when no server is set, and an
 // error, leaving sessions off, when another process holds the identity's
-// sessions lock or the device has logins and this process is not an account
-// the session launcher serves.
+// sessions lock or the device has logins, no desktop, and this process is not
+// an account the session launcher serves. With desktop it drops the login
+// kinds from spec instead and reports why in the state.
 func deviceSessions(home deviceHome, device *identity.HeldDevice, spec *config.DeviceSpec, uploads *recording.Uploader, notices *tunnel.ClipboardNotices, logEvent func(string)) (*deviceSessionState, error) {
 	ref, keys := device.Ref(), device.Keys()
 	spec.HintRevoked = hintRevoked(device, logEvent)
 	if len(spec.Capabilities) == 0 || spec.Credential == nil {
 		return nil, nil
 	}
+	var loginsRefused error
 	// A test's launcher replaces the one whose account check this mirrors.
 	if sessionLauncher == nil && len(spec.Logins) > 0 {
-		if err := checkSessionAccount(); err != nil {
-			return nil, err
+		if err := sessionAccountCheck(); err != nil {
+			if !slices.Contains(spec.Capabilities, string(config.CapabilityDesktop)) {
+				return nil, err
+			}
+			// Desktop sessions need no launcher: serve them alone.
+			spec.Capabilities = slices.DeleteFunc(spec.Capabilities, func(c string) bool {
+				return slices.Contains(loginCapabilities, c)
+			})
+			spec.Logins, spec.PasswordLogins, spec.SessionAuth = nil, nil, ""
+			loginsRefused = err
 		}
 	}
 	// The sessions lock lives in the identity's agent state directory.
@@ -722,7 +743,7 @@ func deviceSessions(home deviceHome, device *identity.HeldDevice, spec *config.D
 		OnFullDiskAccess: spec.FullDiskAccess.Set,
 	})
 	spec.ClipboardNotices = notices
-	return &deviceSessionState{lock: lock}, nil
+	return &deviceSessionState{lock: lock, loginsRefused: loginsRefused}, nil
 }
 
 // clipboardReporter queues a device's clipboard decisions on notices; nil

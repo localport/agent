@@ -257,6 +257,43 @@ func TestDeviceSessionsHoldNoStoreLock(t *testing.T) {
 	}
 }
 
+// In a process the session launcher does not serve (AG022), a device with
+// desktop keeps its desktop sessions and drops only the login kinds; one
+// without desktop gets no session server.
+func TestDeviceSessionsRefuseOnlyTheLoginKinds(t *testing.T) {
+	refused := errors.New("AG022")
+	sessionAccountCheck = func() error { return refused }
+	t.Cleanup(func() { sessionAccountCheck = checkSessionAccount })
+	store := sessionsStore(t)
+	home := custodyHome(t, testHome(t, store))
+	device := heldTestDevice(t, home, sessionsRef)
+
+	spec := config.DeviceSpec{
+		Name: "gw-01", Credential: identity.NewDeviceRegistrar(device, nil),
+		Capabilities: []string{"terminal", "files", "forwarding", "desktop"}, Logins: []string{"pi"},
+		Desktop: []string{"rdp"}, RDPTarget: config.DefaultRDPTarget, SessionAuth: "pam",
+	}
+	state, err := deviceSessions(home, device, &spec, nil, nil, nil)
+	if err != nil || state == nil || spec.SessionHandler == nil {
+		t.Fatalf("deviceSessions = %v, %v; want a desktop session server", state, err)
+	}
+	defer state.lock.Close()
+	if !errors.Is(state.loginsRefused, refused) {
+		t.Fatalf("loginsRefused = %v, want the account refusal", state.loginsRefused)
+	}
+	if len(spec.Capabilities) != 1 || spec.Capabilities[0] != "desktop" || spec.Logins != nil || spec.SessionAuth != "" {
+		t.Fatalf("spec capabilities %v logins %v auth %q, want desktop alone", spec.Capabilities, spec.Logins, spec.SessionAuth)
+	}
+
+	loginsOnly := config.DeviceSpec{
+		Name: "gw-01", Credential: identity.NewDeviceRegistrar(device, nil),
+		Capabilities: []string{"terminal"}, Logins: []string{"pi"},
+	}
+	if state, err := deviceSessions(home, device, &loginsOnly, nil, nil, nil); !errors.Is(err, refused) || state != nil {
+		t.Fatalf("deviceSessions without desktop = %v, %v; want the refusal", state, err)
+	}
+}
+
 // A device that enables no session capability gets no session server.
 func TestDeviceSessionsNeedACapability(t *testing.T) {
 	store := sessionsStore(t)
