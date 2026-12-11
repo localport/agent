@@ -93,8 +93,9 @@ const (
 	StateActive
 	StateReconnecting
 	StateStopped
-	// StateWaiting: a device refused with a retry_after hint waits for the
-	// control plane to lift the refusal (Status.Code, Status.NextRetry).
+	// StateWaiting: a device refused with a retry_after hint, or a tunnel
+	// refused retryably with one, waits before the next registration
+	// (Status.Code, Status.NextRetry).
 	StateWaiting
 	// StateDraining: a device disconnected by an admin ends its sessions and
 	// delivers their recordings before it closes the connection.
@@ -498,7 +499,7 @@ func (t *Tunnel) Run(ctx context.Context) error {
 	// OnStatus sees the end; a Tunnel runs once.
 	defer t.setState(StateStopped)
 	attempt := 0
-	// refusals counts consecutive hinted refusals of a device.
+	// refusals counts consecutive hinted refusals the tunnel waited on.
 	refusals := 0
 	var failingSince time.Time
 	for {
@@ -519,9 +520,10 @@ func (t *Tunnel) Run(ctx context.Context) error {
 				return t.consumeTerminalError()
 			}
 			regErr, isRegErr := errors.AsType[*RegistrationError](err)
-			if isRegErr && t.IsDevice() && regErr.RetryAfter > 0 {
-				// The control plane lifts this refusal without local action:
-				// the device keeps retrying at its pace and never parks.
+			if isRegErr && regErr.RetryAfter > 0 && (t.IsDevice() || regErr.Retryable) {
+				// The server asks for this wait. A device keeps retrying at
+				// its pace and never parks; a tunnel waits only on a
+				// retryable refusal and exits on the rest below.
 				t.emitError(err)
 				refusals++
 				if !t.waitRefused(ctx, regErr.Code, regErr.RetryAfter, refusals) {
@@ -1746,7 +1748,8 @@ type RegistrationError struct {
 	LimitType proto.LimitType
 	Retryable bool
 	// RetryAfter is the edge's retry_after hint: the control plane lifts the
-	// refusal without local action. Zero when absent.
+	// refusal without local action, or the edge's reconnect back-off ends.
+	// Zero when absent.
 	RetryAfter time.Duration
 	// Serial is the refused device certificate's serial, empty for a tunnel.
 	Serial string

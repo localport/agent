@@ -10,8 +10,8 @@ import (
 )
 
 const (
-	// refusalBackoffBase is the first jitter window of a device refused with
-	// a retry_after hint; each refusal doubles it.
+	// refusalBackoffBase is the first jitter window of a refusal waited on
+	// with a retry_after hint; each refusal doubles it.
 	refusalBackoffBase = 30 * time.Second
 	// maxRefusalWait caps the hint and, separately, the jitter window.
 	maxRefusalWait = 5 * time.Minute
@@ -48,8 +48,8 @@ func refusalWait(hint time.Duration, n int) time.Duration {
 }
 
 // waitRefused records the refusal in the tunnel's status and waits before
-// the next registration. Only the control plane lifts a refusal, so a network
-// change does not end the wait. It returns false if the tunnel stops.
+// the next registration. The server set the wait, so a network change does
+// not end it. It returns false if the tunnel stops.
 func (t *Tunnel) waitRefused(ctx context.Context, code string, hint time.Duration, n int) bool {
 	d := refusalWait(hint, n)
 	t.setWaiting(code, t.now().Add(d))

@@ -170,6 +170,25 @@ func TestHintedRefusalEndsAnInteractiveTunnel(t *testing.T) {
 	}
 }
 
+// An interactive tunnel waits the hint of a retryable refusal, as a device
+// does, and runs once a registration is accepted.
+func TestHintedRetryableRefusalMakesATunnelWait(t *testing.T) {
+	r := startRefusalRun(t, Options{Kind: proto.KindTunnel, Token: "tok", Local: "127.0.0.1:1", DisableMux: true})
+	r.register(t, proto.RegisterAckPayload{Error: "reconnecting too often", ErrorCode: "TU014", Retryable: new(true), RetryAfter: 20})
+	if d := r.nextWait(t); d < 20*time.Second || d >= 20*time.Second+refusalBackoffBase {
+		t.Fatalf("first wait %v, want the 20 s hint plus under 30 s", d)
+	}
+	if !r.sawWaiting("TU014") {
+		t.Fatal("the tunnel did not publish waiting with TU014")
+	}
+	r.register(t, proto.RegisterAckPayload{Success: true, SessionID: "s1"})
+	for deadline := time.Now().Add(3 * time.Second); !r.sawState(StateActive); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the tunnel did not run after the wait")
+		}
+	}
+}
+
 // A device refused for good without a hint ends with the refusal and the
 // serial of the certificate it presented, for the runner to park or forget.
 func TestUnhintedRefusalEndsADeviceWithTheSerial(t *testing.T) {

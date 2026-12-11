@@ -196,7 +196,8 @@ registration gets a new one. It is not a secret and grants nothing.
 `resume_session_id` on the next `Register` for this tunnel to reclaim the
 slot immediately on reconnect. A session replaced this way receives a
 non-retryable `Shutdown` with code `TU012`, so two agents sharing one token
-cannot kick each other in a loop (the replaced one stops).
+cannot kick each other in a loop (the replaced one stops). A session replaced
+within a minute of starting counts toward the reconnect back-off (`TU014`).
 
 A refused `Register` does not affect the live session. A takeover by a
 different registration (not a resume) stops the replaced agent.
@@ -316,13 +317,18 @@ a refusal the control plane can lift without any action on the device. It is
 60 on `SE040` (disconnected by an admin), `BL005` and `BL010` (plan limit or
 feature), `BL007` (bandwidth for the cycle), `BL011` (payment due), `BL012`
 (plan paused), `SE019` (fleet device limit), `RS002` (resource limit) and
-`SE001` (IP not allowed).
+`SE001` (IP not allowed). On `TU014` (retryable) it is the remaining wait of
+the edge's reconnect back-off: the edge refuses a tunnel or device whose
+sessions keep ending, or being replaced by its own new registrations, within
+a minute of starting, for 10 s doubling to 5 min, or until the tunnel's shared
+budget of such sessions refills.
 
 - A device that gets one keeps retrying: it waits `retry_after` (a minimum,
   as HTTP `Retry-After` is, capped at 5 min) plus a uniformly random time in
   `[0, backoff)`, the backoff starting at 30 s and doubling per consecutive
   refusal up to 5 min.
-- An interactive tunnel prints the refusal and exits.
+- An interactive tunnel waits the same way when the refusal is retryable,
+  and prints the refusal and exits when it is not.
 - A device refused without `retry_after` stops until `localport up`, a
   reload or a restart; `SE018` and `SE041` mark it removed (below).
 
@@ -343,7 +349,7 @@ The first asks the team to pay an overdue invoice, the second to resume its
 paused plan, the third to subscribe. The agent uses `limit_type` only to pick
 the hint it appends to `reason`. Whether it reconnects is decided by
 `retryable`, except that a device tunnel keeps retrying a refusal that
-carries `retry_after` (below).
+carries `retry_after` (above).
 
 A Shutdown with `SE040` (an admin disconnected the device, `retryable` true)
 is a drain. The edge keeps the connection, its session streams and the

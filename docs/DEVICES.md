@@ -107,7 +107,7 @@ The agent state directory holds the recording spool `recordings/`, desktop key p
 Root also sees each device with:
 
 - its settings and its key fingerprint;
-- its state: running, connecting, paused, disconnected by an admin, waiting on a refusal the control plane lifts, stopped after a refusal, removed, or being removed (its open sessions are ending);
+- its state: running, connecting, paused, disconnected by an admin, waiting on a refusal the control plane lifts or on the edge's reconnect back-off, stopped after a refusal, removed, or being removed (its open sessions are ending);
 - whether sessions use PAM and, on macOS, whether the launcher has Full Disk Access, each with the time the launcher last checked it (at its start, every minute, and on macOS when Full Disk Access changes).
 
 Members of the status group see each device's state only. Add a reader with `sudo usermod -aG localport-status <user>`, or `sudo dseditgroup -o edit -a <user> -t user _localport-status` on macOS.
@@ -136,7 +136,7 @@ With one device enrolled neither command needs a name. With several, a terminal 
 
 ## Refusals and retries
 
-A device refused with a code the control plane lifts on its own (disconnected by an admin, a plan or billing limit, a blocked IP) keeps retrying. Each wait is the edge's `retry_after` (60 s) plus a random part below a backoff that starts at 30 s and doubles up to 5 minutes.
+A device refused with a code the control plane lifts on its own (disconnected by an admin, a plan or billing limit, a blocked IP) keeps retrying. Each wait is the edge's `retry_after` (60 s) plus a random part below a backoff that starts at 30 s and doubles up to 5 minutes. A device or tunnel whose sessions keep ending, or being replaced, within a minute of starting is refused with `TU014` and waits the same way, with `retry_after` the edge's remaining back-off.
 
 A device removed in the dashboard or enrolled again elsewhere (`SE018`, `SE041`) stops and shows as removed. It keeps its credential and recordings and retries its registration every 5 minutes, doubling up to 1 hour, until one succeeds. `up <join-token>` enrols it again and `identity remove` deletes it.
 

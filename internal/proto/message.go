@@ -137,7 +137,8 @@ type RegisterAckPayload struct {
 	Retryable  *bool     `json:"retryable,omitempty"`
 	LimitType  LimitType `json:"limit_type,omitempty"`
 	// RetryAfter, in seconds, marks a refusal the control plane lifts without
-	// local action; zero for every other refusal.
+	// local action, or the remaining wait of the edge's reconnect back-off
+	// (TU014); zero for every other refusal.
 	RetryAfter uint32 `json:"retry_after,omitempty"`
 
 	// SessionID identifies this session. Send it as resume_session_id on the
