@@ -15,8 +15,7 @@
 ;              uninstall.exe
 ;   OUTFILE    the installer to write
 ;   WRITE_UNINSTALLER  first pass only: the output writes uninstall.exe to its
-;              own directory and exits, so the uninstaller can be signed
-;              before the second pass embeds it.
+;              own directory and exits; the second pass embeds that file.
 ;
 ; Switches: /S silent, /D=<dir> install directory (NSIS), /LOG=<file> appends
 ; each step's output to <file>; the uninstaller takes /S and /PURGE.
@@ -209,9 +208,15 @@ Var LogFile
 
 !ifdef WRITE_UNINSTALLER
 
-; First pass: write uninstall.exe beside this program and exit.
+; First pass: write uninstall.exe beside this program. Quit alone exits 2.
 Function .onInit
+  ClearErrors
   WriteUninstaller "$EXEDIR\uninstall.exe"
+  ${If} ${Errors}
+    SetErrorLevel 1
+  ${Else}
+    SetErrorLevel 0
+  ${EndIf}
   Quit
 FunctionEnd
 
@@ -245,7 +250,6 @@ Section "Install"
   SetOutPath "$INSTDIR\.localport-txn\$Txn\staging"
   File "${SRCDIR}\localport.exe"
   File "${SRCDIR}\localport-session.exe"
-  ; Signed in the first pass, embedded here.
   File "${SRCDIR}\uninstall.exe"
   File "${SRCDIR}\LICENSE"
   File "${SRCDIR}\NOTICE"
@@ -265,7 +269,7 @@ SectionEnd
 !endif
 
 ; The uninstaller exists only in the first pass; the second embeds the
-; signed uninstall.exe it wrote.
+; uninstall.exe it wrote.
 !ifdef WRITE_UNINSTALLER
 
 Function un.onInit

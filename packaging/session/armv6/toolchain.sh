@@ -14,8 +14,10 @@
 # crosstool-ng verifies every source tarball it downloads against the
 # digests it ships (CT_VERIFY_DOWNLOAD_DIGEST). libpam comes from Raspbian
 # bookworm because its libpam needs glibc 2.34 at most, under the toolchain's
-# 2.36, and Raspbian is the ARMv6 armhf build Raspberry Pi OS ships. Each
-# .deb is pinned by its SHA-256 from the bookworm Packages index.
+# 2.36, and Raspbian is the ARMv6 armhf build Raspberry Pi OS ships. Packages
+# are verified as apt does, from InRelease signed by raspbian-archive-keyring.gpg
+# (A0DA38D0D76E8B5D638872819165938D90FDDD2E). The pool keeps only current
+# versions, so none is pinned.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -27,13 +29,8 @@ readonly target=armv6-rpi-linux-gnueabihf
 readonly ctng_version=1.29.0
 readonly ctng_sha256=1e0c5efcf2af674993b74a1783fe78727c8d34b500ebab07eb1bb0a45c8fcc87
 readonly raspbian=https://archive.raspbian.org/raspbian
-# <sha256> <pool path>
-readonly debs="
-faf626003263877261b794f6eebfe906d5cbc486882bcec0fd8574ffd907e318 pool/main/p/pam/libpam0g_1.5.2-6+deb12u2_armhf.deb
-acca7de5e2f176c587eaf0223a775cacbc1334cd42ac576890efc584c1a57e94 pool/main/p/pam/libpam0g-dev_1.5.2-6+deb12u2_armhf.deb
-869626194e6f224310f62e719a9973550b84d7bf21fcefbed0a95a5abf854f9f pool/main/a/audit/libaudit1_3.0.9-1_armhf.deb
-608d82c836b6db0ca6e8ebff920b2c8476bbfeac28b2dde4066ccbf58438fe15 pool/main/libc/libcap-ng/libcap-ng0_0.8.3-1+b1_armhf.deb
-"
+readonly index=main/binary-armhf/Packages.xz
+readonly packages="libpam0g libpam0g-dev libaudit1 libcap-ng0"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -65,13 +62,27 @@ if [ ! -x "$dir/$target/bin/$target-gcc" ]; then
 fi
 
 echo ">>> libpam sysroot"
+curl -fsSL --proto '=https' --retry 3 -o "$work/InRelease" "$raspbian/dists/bookworm/InRelease"
+gpgv --keyring "$here/raspbian-archive-keyring.gpg" --output - "$work/InRelease" >"$work/Release"
+sum="$(awk -v f="$index" '/^SHA256:/ { s = 1; next } /^[^ ]/ { s = 0 } s && $3 == f { print $1 }' "$work/Release")"
+[ -n "$sum" ] || { echo "error: the bookworm Release lists no $index" >&2; exit 1; }
+fetch "$raspbian/dists/bookworm/$index" "$sum" "$work/Packages.xz"
+xz -dc "$work/Packages.xz" >"$work/Packages"
 rm -rf "$dir/pam"
 mkdir -p "$dir/pam"
-while read -r sum path; do
-	[ -n "$sum" ] || continue
+for p in $packages; do
+	read -r path sum < <(awk -v p="$p" '
+		/^Package: / { in_p = ($2 == p) }
+		in_p && /^Filename: / { f = $2 }
+		in_p && /^SHA256: / { s = $2 }
+		/^$/ { if (in_p && f != "" && s != "") { print f, s; exit } in_p = 0; f = s = "" }
+		END { if (in_p && f != "" && s != "") print f, s }' "$work/Packages") || true
+	[ -n "${sum:-}" ] || { echo "error: the bookworm armhf index lists no $p" >&2; exit 1; }
+	echo "$p: $path"
 	fetch "$raspbian/$path" "$sum" "$work/pkg.deb"
 	dpkg-deb -x "$work/pkg.deb" "$dir/pam"
-done <<<"$debs"
+	unset path sum
+done
 # The -dev symlinks are absolute (/lib/...); point them into the sysroot.
 for l in "$dir"/pam/usr/lib/arm-linux-gnueabihf/*.so; do
 	t="$(readlink "$l")"

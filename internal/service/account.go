@@ -143,15 +143,15 @@ func (hostAccounts) lookup(name string) (int, int, bool, error) {
 	if err != nil {
 		return 0, 0, false, err
 	}
-	uid, err := strconv.Atoi(u.Uid)
+	uid, err := strconv.ParseUint(u.Uid, 10, 31)
 	if err != nil {
 		return 0, 0, false, fmt.Errorf("account %s: uid %q: %w", name, u.Uid, err)
 	}
-	gid, err := strconv.Atoi(u.Gid)
+	gid, err := strconv.ParseUint(u.Gid, 10, 31)
 	if err != nil {
 		return 0, 0, false, fmt.Errorf("account %s: gid %q: %w", name, u.Gid, err)
 	}
-	return uid, gid, true, nil
+	return int(uid), int(gid), true, nil
 }
 
 // groups reads the local group database; tests replace it.
@@ -170,11 +170,11 @@ func (hostGroups) lookupGroup(name string) (int, bool, error) {
 	if err != nil {
 		return 0, false, err
 	}
-	gid, err := strconv.Atoi(g.Gid)
+	gid, err := strconv.ParseUint(g.Gid, 10, 31)
 	if err != nil {
 		return 0, false, fmt.Errorf("group %s: gid %q: %w", name, g.Gid, err)
 	}
-	return gid, true, nil
+	return int(gid), true, nil
 }
 
 func lookupAccount(db accounts, name string) (Account, error) {

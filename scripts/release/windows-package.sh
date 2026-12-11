@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # Builds the Windows release files from the Windows executables in a stage
-# directory, in the order the signing flow needs:
+# directory, the uninstaller first because the installer embeds it:
 #
 #   windows-package.sh uninstaller <stage>         writes <stage>/uninstall.exe (Windows only)
 #   windows-package.sh installer <stage> <dist>    writes the installer, the zip and the raw exes to <dist>
 #   windows-package.sh check <stage> <out>         compiles both installer passes, anywhere (packaging check)
 #
-# <stage> holds localport.exe and localport-session.exe (signed, in a
-# release), LICENSE, NOTICE and THIRD_PARTY_NOTICES; after `uninstaller`
-# and its signing, also uninstall.exe.
+# <stage> holds localport.exe, localport-session.exe, LICENSE, NOTICE and
+# THIRD_PARTY_NOTICES; after `uninstaller`, also uninstall.exe.
 #
 # Environment:
 #   VERSION            release tag, vX.Y.Z
@@ -49,13 +48,13 @@ case "$step" in
 uninstaller)
 	# The first pass's program writes the uninstaller beside itself and exits.
 	nsis "$stage/uninstaller-writer.exe" -DWRITE_UNINSTALLER
-	"$stage/uninstaller-writer.exe"
+	"$stage/uninstaller-writer.exe" || die "the uninstaller writer failed (exit $?)"
 	rm -f "$stage/uninstaller-writer.exe"
 	[ -s "$stage/uninstall.exe" ] || die "the first pass wrote no uninstall.exe"
 	;;
 installer)
 	dist="$(mkdir -p "${3:?dist directory required}" && cd "$3" && pwd)"
-	[ -f "$stage/uninstall.exe" ] || die "$stage/uninstall.exe is missing; run the uninstaller step (and its signing) first"
+	[ -f "$stage/uninstall.exe" ] || die "$stage/uninstall.exe is missing; run the uninstaller step first"
 	: "${SOURCE_DATE_EPOCH:?SOURCE_DATE_EPOCH is required}"
 	nsis "$dist/localport-setup-$version-windows-amd64.exe"
 	(cd "$root" && go run ./scripts/release/zipdist "$dist/localport-windows-amd64.zip" \

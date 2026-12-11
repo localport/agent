@@ -2,9 +2,15 @@
 # Regenerate THIRD_PARTY_NOTICES from the module graph.
 #
 # BSD and ISC dependencies require their copyright notice to travel with a
-# binary distribution, so the notices are generated from the license texts,
-# not kept by hand. Run this whenever dependencies change; CI checks that the
-# committed file is up to date.
+# binary distribution, and Apache-2.0 ones their NOTICE file, so the notices
+# are generated from the license texts, not kept by hand. Run `make notices`
+# whenever dependencies change; CI checks that the committed file is up to
+# date.
+#
+#   PLATFORMS="linux/amd64 ..." scripts/gen-third-party-notices.sh
+#
+# One entry per module across PLATFORMS, so the output does not depend on the
+# host (x/crypto links x/sys/cpu on amd64 only).
 #
 # Needs github.com/google/go-licenses on PATH or GOBIN:
 #   go install github.com/google/go-licenses/v2@v2.0.1
@@ -13,6 +19,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 out="THIRD_PARTY_NOTICES"
+platforms="${PLATFORMS:?PLATFORMS is required (the release platforms); run make notices}"
 # Every shipped binary: the agent and localport-session.
 pkgs=(./cmd/localport ./cmd/localport-session)
 
@@ -34,13 +41,33 @@ if [ -z "$gl" ]; then
 	exit 1
 fi
 
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+# go-licenses names an entry by the directory holding the license, a package
+# (x/sys/unix) or the module; it maps to the longest module path containing
+# it. The agent's own LICENSE and NOTICE ship separately.
+modules="$(go list -m -f '{{.Path}}' all)"
+report=""
+for p in $platforms; do
+	report+="$(GOOS="${p%/*}" GOARCH="${p#*/}" "$gl" report "${pkgs[@]}" 2>/dev/null)"$'\n'
+done
+entries="$(MODULES="$modules" awk -F, '
+	BEGIN { n = split(ENVIRON["MODULES"], m, "\n") }
+	NF >= 3 {
+		best = ""
+		for (i = 1; i <= n; i++)
+			if (($1 == m[i] || index($1, m[i] "/") == 1) && length(m[i]) > length(best)) best = m[i]
+		if (best == "") { print "error: no module holds " $1 > "/dev/stderr"; exit 1 }
+		if (best == "github.com/localport/agent") next
+		if (best in lic && lic[best] != $3) { print "error: " best " is both " lic[best] " and " $3 > "/dev/stderr"; exit 1 }
+		lic[best] = $3
+	}
+	END { for (b in lic) print b "," lic[b] }' <<<"$report" | LC_ALL=C sort)"
+[ -n "$entries" ] || { echo "error: go-licenses reported no modules" >&2; exit 1; }
 
-# The report gives module -> license type; the saved tree gives the verbatim
-# text. The agent itself is dropped (its own LICENSE ships separately).
-"$gl" save "${pkgs[@]}" --save_path="$tmp/save" --force 2>/dev/null
-report="$("$gl" report "${pkgs[@]}" 2>/dev/null | grep -v '^github.com/localport/agent,' | sort -u)"
+# rootFile prints the first file in $1 named after an ERE prefix in $2, case
+# ignored.
+rootFile() {
+	find "$1" -maxdepth 1 -type f | LC_ALL=C sort | grep -iE "/($2)[^/]*$" | head -1 || true
+}
 
 {
 	echo "Localport CLI Agent - Third-Party Notices"
@@ -51,25 +78,24 @@ report="$("$gl" report "${pkgs[@]}" 2>/dev/null | grep -v '^github.com/localport
 	echo "scripts/gen-third-party-notices.sh from the module graph; do not edit by"
 	echo "hand."
 	echo
-	while IFS=, read -r module _url license; do
-		[ -z "$module" ] && continue
-		# The license file sits at the module root in the saved tree; a package
-		# path (x/crypto/pbkdf2) resolves up to wherever the LICENSE lives.
-		lic=""
-		path="$module"
-		while [ -n "$path" ] && [ "$path" != "." ]; do
-			f="$(find "$tmp/save/$path" -maxdepth 1 \( -iname 'LICENSE*' -o -iname 'COPYING*' \) 2>/dev/null | head -1 || true)"
-			if [ -n "$f" ]; then lic="$f"; break; fi
-			path="$(dirname "$path")"
-		done
+	while IFS=, read -r module license; do
+		dir="$(go list -m -f '{{.Dir}}' "$module")"
+		[ -n "$dir" ] || { echo "error: $module is not in the module cache" >&2; exit 1; }
+		lic="$(rootFile "$dir" "LICENSE|COPYING")"
+		[ -n "$lic" ] || { echo "error: $module has no LICENSE or COPYING file at $dir" >&2; exit 1; }
 		echo "=============================================================================="
 		echo "$module"
 		echo "$license"
 		echo "=============================================================================="
 		echo
-		if [ -n "$lic" ]; then cat "$lic"; else echo "(license text unavailable)"; fi
+		cat "$lic"
+		notice="$(rootFile "$dir" NOTICE)"
+		if [ -n "$notice" ]; then
+			echo
+			cat "$notice"
+		fi
 		echo
-	done <<< "$report"
-} > "$out"
+	done <<<"$entries"
+} >"$out"
 
-echo "wrote $out ($(wc -l < "$out" | tr -d ' ') lines)"
+echo "wrote $out ($(wc -l <"$out" | tr -d ' ') lines)"

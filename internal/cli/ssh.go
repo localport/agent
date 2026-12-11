@@ -521,10 +521,11 @@ func (t sshTarget) proxy(ctx context.Context, login string, in io.Reader, out io
 		_, _ = io.Copy(cr.Conn, in)
 		_ = cr.Conn.Close()
 	}()
-	copied := make(chan error, 1)
+	var copyErr error
+	copied := make(chan struct{})
 	go func() {
-		_, err := io.Copy(out, cr.Conn)
-		copied <- err
+		defer close(copied)
+		_, copyErr = io.Copy(out, cr.Conn)
 	}()
 	var pos uint64
 	for cr.Conn.Attach(stream, pos) == session.Detached {
@@ -539,7 +540,8 @@ func (t sshTarget) proxy(ctx context.Context, login string, in io.Reader, out io
 			return err
 		}
 	}
-	err = <-copied
+	<-copied
+	err = copyErr
 	if err == nil || errors.Is(err, net.ErrClosed) {
 		return nil
 	}

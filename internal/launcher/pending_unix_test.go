@@ -14,19 +14,23 @@ import (
 )
 
 // idleConns dials n connections to path that never send a request, and waits
-// until the server holds a pending slot for each.
+// until the server holds a pending slot for each. Batches stay under the
+// macOS listen backlog (128), past which a connect is refused.
 func idleConns(t *testing.T, s *Server, path string, n int) []*net.UnixConn {
 	t.Helper()
+	const batch = 32
 	conns := make([]*net.UnixConn, 0, n)
-	for range n {
-		c, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: path, Net: "unix"})
-		if err != nil {
-			t.Fatal(err)
+	for len(conns) < n {
+		for range min(batch, n-len(conns)) {
+			c, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: path, Net: "unix"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = c.Close() })
+			conns = append(conns, c)
 		}
-		t.Cleanup(func() { _ = c.Close() })
-		conns = append(conns, c)
+		waitFor(t, "a pending slot for every idle connection", func() bool { return len(s.pending) == len(conns) })
 	}
-	waitFor(t, "a pending slot for every idle connection", func() bool { return len(s.pending) == n })
 	return conns
 }
 

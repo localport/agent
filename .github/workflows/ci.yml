@@ -168,15 +168,25 @@ jobs:
         with:
           version: v2.15.0
 
+  # Ubuntu 26.04 has no utmp, so its utmp tests skip.
   test-root:
-    name: Test as root (PAM)
-    runs-on: ubuntu-26.04
+    name: Test as root (PAM, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            no-utmp: ""
+          - os: ubuntu-26.04
+            no-utmp: "1"
     env:
       # TestRootHelperKeepsThePAMFileLimit: the test login's nofile soft
       # limit, unlike the runner's default, so the test passes only when
       # pam_limits applied it.
       LOCALPORT_TEST_NOFILE: "4099"
+      LOCALPORT_TEST_NO_UTMP: ${{ matrix.no-utmp }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -204,7 +214,7 @@ jobs:
         run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootSystemLayoutWritesThePAMService$' ./internal/cli
       - name: localport up accepts the accounts the package created
         run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootSystemLayout$' ./internal/cli
-      - run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_LOGIN=lptest "LOCALPORT_TEST_NOFILE=$LOCALPORT_TEST_NOFILE" LOCALPORT_TEST_SESSION_ACCOUNT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 make test-root
+      - run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_LOGIN=lptest "LOCALPORT_TEST_NOFILE=$LOCALPORT_TEST_NOFILE" "LOCALPORT_TEST_NO_UTMP=$LOCALPORT_TEST_NO_UTMP" LOCALPORT_TEST_SESSION_ACCOUNT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 make test-root
 
   test-root-macos:
     name: Test as root (PAM, macOS)
@@ -304,8 +314,10 @@ jobs:
           denied="$(sesearch -A -s localport_t -t localport_etc_t -c dir -p write,add_name,remove_name,rmdir,setattr "$policy")"
           if [ -n "$denied" ]; then echo "localport_t can modify the localport_etc_t directory:"; echo "$denied"; exit 1; fi
           # The identity directory is the launcher's: the agent domain has no
-          # access of any kind to it.
-          denied="$(sesearch -A -s localport_t -t localport_state_t "$policy")"
+          # access to it. The base policy grants map on every file type, which
+          # is no access without open.
+          rules="$(sesearch -A -s localport_t -t localport_state_t "$policy")"
+          denied="$(grep -vE '^allow [^ ]+ [^ ]+:[a-z_]+ map;' <<<"$rules" || true)"
           if [ -n "$denied" ]; then echo "localport_t can reach the identity directory:"; echo "$denied"; exit 1; fi
           want="allow localport_session_t localport_state_t:file { append create getattr lock map open read rename setattr unlink write };" expect -A -s localport_session_t -t localport_state_t -c file
 

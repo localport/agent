@@ -39,11 +39,11 @@ func groupID(name string) (int, error) {
 		}
 		return 0, errcode.New(errcode.AccountNotChanged).With(err, "look up group "+name)
 	}
-	gid, err := strconv.Atoi(g.Gid)
+	gid, err := strconv.ParseUint(g.Gid, 10, 31)
 	if err != nil {
-		return 0, errcode.New(errcode.AccountNotChanged).With(nil, fmt.Sprintf("group %s has a non-numeric gid %q", name, g.Gid))
+		return 0, errcode.New(errcode.AccountNotChanged).With(nil, fmt.Sprintf("group %s has an invalid gid %q", name, g.Gid))
 	}
-	return gid, nil
+	return int(gid), nil
 }
 
 // IsSystemWriter reports whether euid owns the system files.

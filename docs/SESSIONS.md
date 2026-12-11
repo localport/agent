@@ -24,7 +24,7 @@ The helper runs the PAM service `localport` (`/etc/pam.d/localport`):
 
 Without the service the launcher refuses the session (`pam_service_missing`, `AG185`) rather than let PAM fall back to its `other` service.
 
-The service runs account checks, credentials and the session, so `pam_systemd`, `pam_selinux`, `pam_loginuid` and `pam_limits` apply. The helper takes the account and its groups from the system's account database and the environment from PAM and `/etc/login.defs`, writes utmp and wtmp, opens the pseudo-terminal and starts the login's shell. `exit` reports the shell's status.
+The service runs account checks, credentials and the session, so `pam_systemd`, `pam_selinux`, `pam_loginuid` and `pam_limits` apply. The helper takes the account and its groups from the system's account database and the environment from PAM and `/etc/login.defs`, writes utmp and wtmp where the host has them (Ubuntu 26.04 records the session through `pam_systemd` instead), opens the pseudo-terminal and starts the login's shell. `exit` reports the shell's status.
 
 ### Hosts without PAM
 

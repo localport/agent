@@ -39,9 +39,7 @@ While a tool holds a deleted service open, install and purge refuse with `AG044`
 
 ## Code signing
 
-A release signed through SignPath Foundation carries an Authenticode signature on the installer, the uninstaller and both executables. SignPath's service applies it to files this repository's release workflow built, after a maintainer approves the release, and receives only the release files.
-
-An unsigned release's Windows files are verified through the signed `checksums.txt` ([SECURITY.md](../SECURITY.md)). SmartScreen shows "Windows protected your PC" (More info, Run anyway), and Smart App Control on Windows 11 may block them; use the install script without elevation instead.
+The Windows files carry no Authenticode signature. They are verified through `checksums.txt`, signed with the release key and with Sigstore ([SECURITY.md](../SECURITY.md)). SmartScreen shows "Windows protected your PC" (More info, Run anyway), and Smart App Control on Windows 11 may block them; use the install script without elevation instead.
 
 ## Device service
 

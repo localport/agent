@@ -232,11 +232,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Windows installer and zip, built from signed executables. With the repo
-  # variable SIGNPATH_PROJECT_SLUG set, SignPath Foundation signs in two
-  # submissions (each needs an approval in SignPath): the executables and the
-  # uninstaller, then the installer that embeds them. Without it the same
-  # files are built unsigned, in the same order.
+  # Windows installer and zip, unsigned; the signed checksums.txt covers them.
   package-windows:
     name: Windows packages
     needs: build
@@ -244,12 +240,10 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
-      actions: read # SignPath reads the uploaded artifacts
     env:
       NSIS_VERSION: "3.13"
       # SHA-256 of the official download; SourceForge publishes no checksum.
       NSIS_ZIP_SHA256: ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8
-      SIGNPATH: ${{ vars.SIGNPATH_PROJECT_SLUG != '' }}
     defaults:
       run:
         shell: bash
@@ -281,70 +275,12 @@ jobs:
           VERSION: ${{ github.ref_name }}
         run: scripts/release/windows-package.sh uninstaller stage
 
-      - name: Upload executables for signing
-        id: unsigned
-        if: env.SIGNPATH == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-unsigned-binaries
-          path: |
-            stage/localport.exe
-            stage/localport-session.exe
-            stage/uninstall.exe
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Sign executables (SignPath)
-        if: env.SIGNPATH == 'true'
-        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
-          artifact-configuration-slug: binaries
-          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: stage
-
       - name: Installer and zip
         env:
           VERSION: ${{ github.ref_name }}
         run: |
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
             scripts/release/windows-package.sh installer stage out
-
-      - name: Upload installer for signing
-        id: installer
-        if: env.SIGNPATH == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-unsigned-installer
-          path: out/localport-setup-*.exe
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Sign installer (SignPath)
-        if: env.SIGNPATH == 'true'
-        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
-          artifact-configuration-slug: installer
-          github-artifact-id: ${{ steps.installer.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: out
-
-      - name: Check signatures
-        if: env.SIGNPATH == 'true'
-        shell: pwsh
-        run: |
-          foreach ($f in Get-ChildItem out\*.exe) {
-            $s = Get-AuthenticodeSignature -LiteralPath $f.FullName
-            if ($s.Status -ne 'Valid') { throw "$($f.Name): Authenticode status $($s.Status)" }
-          }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -354,7 +290,7 @@ jobs:
           retention-days: 1
 
   # Checksums, provenance and the Sigstore signature cover the final files,
-  # the signed and packaged Windows ones included.
+  # the packaged Windows ones included.
   draft:
     name: Draft release
     needs: [build, package-windows]

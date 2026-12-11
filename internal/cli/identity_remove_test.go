@@ -176,7 +176,10 @@ func TestIdentityRemoveRefusesWhileTheRunStillServes(t *testing.T) {
 			}
 			// What the user is told to type: restart what serves the
 			// devices, then the same command again.
-			restart := "sudo systemctl restart localport-device.service"
+			restart, remove := "sudo systemctl restart localport-device.service", "sudo localport identity remove "
+			if runtime.GOOS == "windows" {
+				restart, remove = "systemctl restart localport-device.service (from an elevated prompt)", "localport identity remove "
+			}
 			if foreground {
 				restart = "Stop the localport run that serves your devices"
 			}
@@ -186,7 +189,7 @@ func TestIdentityRemoveRefusesWhileTheRunStillServes(t *testing.T) {
 					t.Fatalf("%s remove while the run serves = %v, want AG196", attempt, err)
 				}
 				text, _ := errcode.Render(err)
-				for _, want := range []string{"still has an open session", restart, "2. Run this command again:", "sudo localport identity remove " + gw01.String()} {
+				for _, want := range []string{"still has an open session", restart, "2. Run this command again:", remove + gw01.String()} {
 					if !strings.Contains(text, want) {
 						t.Errorf("%s remove says:\n%s\nwant it to contain %q", attempt, text, want)
 					}

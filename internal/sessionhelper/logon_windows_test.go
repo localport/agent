@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/testroot"
@@ -73,10 +74,10 @@ func TestHoldsAdministratorsMatchesWhoami(t *testing.T) {
 	}
 }
 
-// A password logon of LOCALPORT_TEST_ADMIN_LOGIN, a local member of
-// Administrators, gives the token the launcher hands the helper. UAC filters
-// it (Administrators deny-only, not elevated), yet the admission refuses it
-// root_login_not_allowed unless allow_root_login is set.
+// A password logon of LOCALPORT_TEST_ADMIN_LOGIN, a local Administrators
+// member, is refused root_login_not_allowed unless allow_root_login is set.
+// Its token is filtered unless the host turns remote UAC off, as GitHub's
+// runners do.
 func TestRootPasswordLogonOfAnAdministratorNeedsAllowRootLogin(t *testing.T) {
 	name, password := os.Getenv("LOCALPORT_TEST_ADMIN_LOGIN"), os.Getenv("LOCALPORT_TEST_ADMIN_PASSWORD")
 	if name == "" || password == "" {
@@ -91,16 +92,16 @@ func TestRootPasswordLogonOfAnAdministratorNeedsAllowRootLogin(t *testing.T) {
 		t.Fatalf("password logon: %v", err)
 	}
 	defer token.Close()
-	if token.IsElevated() {
-		t.Fatal("the password logon of an Administrators member is elevated; want the UAC-filtered token")
+	if filters := remoteUACFilters(t); token.IsElevated() == filters {
+		t.Fatalf("the password logon of an Administrators member: elevated %v, remote UAC filters %v", token.IsElevated(), filters)
 	}
 	req := launcher.HelperRequest{Kind: launcher.KindExec, Login: name, Command: "exit"}
 	if _, got, code, err := admitLogon(req, token); code != launcher.CodeRootLoginNotAllowed || err == nil || got != 0 {
-		t.Fatalf("an Administrators password logon (filtered): token %v, %q, %v; want refused %q", got, code, err, launcher.CodeRootLoginNotAllowed)
+		t.Fatalf("an Administrators password logon: token %v, %q, %v; want refused %q", got, code, err, launcher.CodeRootLoginNotAllowed)
 	}
 	req.AllowRootLogin = true
 	if _, got, code, err := admitLogon(req, token); err != nil || code != "" || got != token {
-		t.Fatalf("with allow_root_login: token %v, %q, %v; want the filtered token admitted", got, code, err)
+		t.Fatalf("with allow_root_login: token %v, %q, %v; want the token admitted", got, code, err)
 	}
 }
 
@@ -174,4 +175,26 @@ func TestPasswordLogonZeroesThePassword(t *testing.T) {
 			}
 		}
 	}
+}
+
+// remoteUACFilters reports whether a local administrator's network logon gets
+// a filtered token.
+func remoteUACFilters(t *testing.T) bool {
+	t.Helper()
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`, registry.QUERY_VALUE)
+	if err != nil {
+		t.Fatalf("open the UAC policy key: %v", err)
+	}
+	defer k.Close()
+	value := func(name string, missing uint64) uint64 {
+		v, _, err := k.GetIntegerValue(name)
+		if errors.Is(err, registry.ErrNotExist) {
+			return missing
+		}
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return v
+	}
+	return value("EnableLUA", 1) != 0 && value("LocalAccountTokenFilterPolicy", 0) != 1
 }

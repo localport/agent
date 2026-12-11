@@ -69,7 +69,8 @@ type StatusReply struct {
 	Document []byte
 }
 
-// encodeStatusReply lays out one reply; facts nil sends none.
+// encodeStatusReply lays out one reply, refusing facts or a document over
+// its cap; facts nil sends none.
 func encodeStatusReply(facts *StatusFacts, doc []byte) ([]byte, error) {
 	var raw []byte
 	if facts != nil {
@@ -80,6 +81,9 @@ func encodeStatusReply(facts *StatusFacts, doc []byte) ([]byte, error) {
 		if len(raw) > maxStatusFacts {
 			return nil, fmt.Errorf("status facts of %d bytes, over %d", len(raw), maxStatusFacts)
 		}
+	}
+	if len(doc) > MaxStatusFrame {
+		return nil, fmt.Errorf("status document of %d bytes, over %d", len(doc), MaxStatusFrame)
 	}
 	buf := make([]byte, statusReplyHeader, statusReplyHeader+len(raw)+len(doc))
 	binary.BigEndian.PutUint16(buf, StatusReplyVersion)

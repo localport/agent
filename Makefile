@@ -1,4 +1,5 @@
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+# Not ?=: an empty VERSION in the environment takes the default too.
+VERSION := $(or $(VERSION),$(shell git describe --tags --always --dirty 2>/dev/null || echo dev))
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 
 # The build date is the commit time, so builds are reproducible.
@@ -204,12 +205,12 @@ repo-apk:
 
 # Run after changing dependencies.
 notices:
-	./scripts/gen-third-party-notices.sh
+	PLATFORMS="$(PLATFORMS)" ./scripts/gen-third-party-notices.sh
 
 # A dependency change cannot ship without its attribution.
 notices-check:
-	@./scripts/gen-third-party-notices.sh
-	@git diff --quiet -- THIRD_PARTY_NOTICES || { \
+	@PLATFORMS="$(PLATFORMS)" ./scripts/gen-third-party-notices.sh
+	@git --no-pager diff --exit-code -- THIRD_PARTY_NOTICES || { \
 		echo "THIRD_PARTY_NOTICES is out of date; run 'make notices' and commit."; \
 		exit 1; }
 

@@ -338,7 +338,7 @@ func setPTYOwner(slave *os.File, uid, loginGID uint32) error {
 	g, err := user.LookupGroup("tty")
 	switch {
 	case err == nil:
-		n, err := strconv.ParseUint(g.Gid, 10, 32)
+		n, err := strconv.ParseUint(g.Gid, 10, 31)
 		if err != nil {
 			return fmt.Errorf("tty group id %q: %w", g.Gid, err)
 		}

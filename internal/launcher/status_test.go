@@ -327,6 +327,9 @@ func TestDecodeStatusReply(t *testing.T) {
 	if _, err := encodeStatusReply(&StatusFacts{Probe: Probe{FullDiskAccess: string(make([]byte, maxStatusFacts))}}, nil); err == nil {
 		t.Fatal("facts over the cap were encoded")
 	}
+	if _, err := encodeStatusReply(nil, make([]byte, MaxStatusFrame+1)); err == nil {
+		t.Fatal("a document over the cap was encoded")
+	}
 }
 
 // A peer credential cut at peerGroupsMax without the status group is decided

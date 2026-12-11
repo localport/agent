@@ -165,7 +165,7 @@ func (g *rdpGateway) run(ctx context.Context) (string, error) {
 	if err := netdeadline.Set(g.target, g.target.SetDeadline, time.Now().Add(g.timeout)); err != nil {
 		return "", targetIOError(err)
 	}
-	// The pinned SPKI replaces chain verification, so no server name is sent.
+	// RDP certificates are self-signed; g.trust pins the key instead.
 	tc := tls.Client(g.target, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12, ClientSessionCache: noResumption{}})
 	if err := tc.Handshake(); err != nil {
 		if !isTLSProtocolError(err) {

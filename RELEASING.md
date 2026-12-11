@@ -9,7 +9,7 @@ for installation and [SECURITY.md](SECURITY.md) for verification.
 | Artifact | Where | Verified by |
 |---|---|---|
 | `localport` and `localport-session` binaries for linux (amd64, arm64, armv6+; glibc and musl session builds), darwin (amd64, arm64), windows (amd64); on darwin the session launcher ships as `Localport.app` in `localport-session-darwin-<arch>.tar.gz` | GitHub release | `checksums.txt`; the darwin files also by their code signature (macOS signing certificate) |
-| Windows installer (`localport-setup-<version>-windows-amd64.exe`) and zip, Authenticode-signed when SignPath is configured | GitHub release | `checksums.txt` |
+| Windows installer (`localport-setup-<version>-windows-amd64.exe`) and zip, without an Authenticode signature | GitHub release | `checksums.txt` |
 | OpenWrt packages (`localport-openwrt-<package arch>.apk`) | GitHub release; feed `openwrt/<series>/<package arch>/` on `pkg.localport.io` | `checksums.txt`; the feed's `packages.adb` against the OpenWrt key |
 | `checksums.txt` | GitHub release | `checksums.txt.sig` (release key) and `checksums.txt.sigstore.json` (release workflow) |
 | SLSA build provenance for every file | GitHub attestations | `gh attestation verify` |
@@ -31,7 +31,6 @@ repositories, the OpenWrt feed and package managers carry stable releases.
 | apk key, RSA 4096 | the `release` environment secret `APK_PRIVATE_KEY` | apk packages, `APKINDEX.tar.gz` |
 | OpenWrt key, ECDSA P-256 | the `release` environment secret `OPENWRT_PRIVATE_KEY` | each OpenWrt feed's `packages.adb` (the packages themselves are unsigned, as in OpenWrt's own feeds) |
 | macOS signing certificate, self-signed, RSA 3072, code signing, 10 years | the `macos-signing` environment secrets `MACOS_SIGNING_P12` (base64 PKCS#12) and `MACOS_SIGNING_P12_PASSWORD`; the environment requires a maintainer's approval | the darwin `localport` and `Localport.app` (identifiers `io.localport.localport`, `io.localport.session`); macOS keys a Full Disk Access grant to it |
-| Authenticode certificate | SignPath Foundation; the repository secret `SIGNPATH_API_TOKEN` and the variables `SIGNPATH_ORGANIZATION_ID`, `SIGNPATH_PROJECT_SLUG`, `SIGNPATH_SIGNING_POLICY_SLUG` | the Windows executables, uninstaller and installer |
 | Workflow identity (Sigstore, keyless) | GitHub OIDC, no stored key | `checksums.txt.sigstore.json`, the image, build provenance |
 
 Public halves are committed:
@@ -73,15 +72,11 @@ change requires new install scripts.
      signing certificate (`scripts/release/macos-sign.sh`) and fails unless
      each signature names that certificate.
    - **Build draft** builds the rest of the release set and the SBOM.
-   - **Windows packages** builds the installer and zip. With
-     `SIGNPATH_PROJECT_SLUG` set, SignPath signs in two submissions, each
-     approved in SignPath: the executables and uninstaller, then the
-     installer.
+   - **Windows packages** builds the installer and zip.
    - **Draft release** writes `checksums.txt`, attests provenance, signs
      `checksums.txt` with Sigstore and creates the draft release.
 
-   Only **Sign darwin** (`MACOS_SIGNING_P12`) and **Windows packages**
-   (`SIGNPATH_API_TOKEN`) hold a secret.
+   Only **Sign darwin** (`MACOS_SIGNING_P12`) holds a secret.
 
 3. Sign the draft on the machine that holds the release key:
 

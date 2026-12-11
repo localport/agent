@@ -31,13 +31,24 @@ func TestRootHelperKeepsThePAMFileLimit(t *testing.T) {
 	}
 }
 
+// requireUtmpHost skips on a host without utmp (Ubuntu 26.04) when
+// LOCALPORT_TEST_NO_UTMP=1, and calls testroot.Require otherwise.
+func requireUtmpHost(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat("/var/run/utmp"); err == nil {
+		return
+	}
+	if os.Getenv("LOCALPORT_TEST_NO_UTMP") == "1" {
+		t.Skip("LOCALPORT_TEST_NO_UTMP=1: the host keeps no utmp")
+	}
+	testroot.Require(t, "a host with /var/run/utmp, or LOCALPORT_TEST_NO_UTMP=1 on one without")
+}
+
 // The utmp record of a session names the client's IP as its host (glibc;
 // musl keeps no utmp).
 func TestRootHelperUtmpHost(t *testing.T) {
 	login := rootLogin(t)
-	if _, err := os.Stat("/var/run/utmp"); err != nil {
-		testroot.Require(t, "a host with /var/run/utmp")
-	}
+	requireUtmpHost(t)
 	out, _ := runRootTerminal(t, launcher.HelperRequest{Kind: launcher.KindTerminal, Login: login, Cols: 80, Rows: 24, Term: "xterm", ClientAddr: "203.0.113.9:40022"},
 		"echo WHO=$(who -m) END; exit 0\n")
 	if !regexp.MustCompile(`WHO=\S+ .*\(203\.0\.113\.9\) END`).MatchString(out) {
@@ -49,9 +60,7 @@ func TestRootHelperUtmpHost(t *testing.T) {
 // it exits, who does not list the session's terminal line.
 func TestRootHelperClosesUtmpAtTheEnd(t *testing.T) {
 	login := rootLogin(t)
-	if _, err := os.Stat("/var/run/utmp"); err != nil {
-		testroot.Require(t, "a host with /var/run/utmp")
-	}
+	requireUtmpHost(t)
 	// runRootTerminal returns after the helper exited.
 	out, _ := runRootTerminal(t, launcher.HelperRequest{Kind: launcher.KindTerminal, Login: login, Cols: 80, Rows: 24, Term: "xterm"},
 		"echo LINE=$(who -m | awk '{print $2}') END; exit 0\n")
