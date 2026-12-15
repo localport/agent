@@ -52,14 +52,17 @@ type TUI struct {
 type tState struct {
 	// key is the tunnel's EventKey (device identity or tunnel label), which
 	// events and live counters are keyed on; name is what the row shows.
-	key         string
-	name        string
-	tunnelName  string
-	region      string
-	regionName  string
-	proto       string
-	local       string
-	state       tunnel.State
+	key        string
+	name       string
+	tunnelName string
+	region     string
+	regionName string
+	proto      string
+	local      string
+	state      tunnel.State
+	// waitCode and nextRetry are the refusal and retry time of StateWaiting.
+	waitCode    string
+	nextRetry   time.Time
 	url         string
 	urls        []string
 	subdomain   string
@@ -261,7 +264,7 @@ func (t *TUI) animPace() animPace {
 		switch ts.state {
 		case tunnel.StateConnecting, tunnel.StateRegistering, tunnel.StateReconnecting:
 			return paceSpinner
-		case tunnel.StateActive:
+		case tunnel.StateActive, tunnel.StateWaiting:
 			pace = paceSlow
 		}
 	}
@@ -335,6 +338,15 @@ func (t *TUI) resizeLoop(ch <-chan os.Signal) {
 }
 
 // EventHandler implementation.
+
+func (t *TUI) OnWaiting(label, code string, nextRetry time.Time) {
+	t.mu.Lock()
+	if ts := t.ensure(label); ts != nil {
+		ts.waitCode, ts.nextRetry = code, nextRetry
+	}
+	t.mu.Unlock()
+	t.requestRender()
+}
 
 func (t *TUI) OnStateChange(label string, _, to tunnel.State) {
 	t.mu.Lock()

@@ -87,6 +87,13 @@ type recorder struct {
 	shutdown []string
 	conns    []DataConnInfo
 	closed   []string
+	waits    []waitEvent
+}
+
+// waitEvent is one OnWaiting call.
+type waitEvent struct {
+	label, code string
+	next        time.Time
 }
 
 func (r *recorder) OnStateChange(string, State, State) {}
@@ -121,6 +128,12 @@ func (r *recorder) OnShutdownPolicy(_, reason, _ string, _ proto.LimitType, _ bo
 }
 
 func (r *recorder) OnStart(string, string) {}
+
+func (r *recorder) OnWaiting(label, code string, next time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.waits = append(r.waits, waitEvent{label: label, code: code, next: next})
+}
 
 func (r *recorder) OnPortsUpdate(_ string, ports []proto.DevicePort) {
 	r.mu.Lock()
@@ -569,5 +582,24 @@ func (d *recordingDialer) accept(t *testing.T) net.Conn {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the agent never dialed back")
 		return nil
+	}
+}
+
+// A wait before the next registration reaches the event handler with the
+// tunnel's label, the refusal code and the retry time, so the UI can show
+// why the tunnel waits and until when.
+func TestWaitingReachesTheEventHandler(t *testing.T) {
+	rec := &recorder{}
+	tn := New(Options{Token: "tok", Edge: "connect.eu.localport.dev:443", Label: "api", Handler: rec})
+	next := time.Now().Add(30 * time.Second)
+	tn.setWaiting("TU015", next)
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.waits) != 1 {
+		t.Fatalf("%d waits reported, want 1", len(rec.waits))
+	}
+	if got := rec.waits[0]; got.label != "api" || got.code != "TU015" || !got.next.Equal(next) {
+		t.Fatalf("wait %+v, want label api, code TU015, next %s", got, next)
 	}
 }

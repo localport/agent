@@ -72,6 +72,9 @@ func (t *Tunnel) setWaiting(code string, next time.Time) {
 	if !t.setState(StateWaiting) {
 		t.notifyStatus()
 	}
+	if h := t.opts.Handler; h != nil && State(t.state.Load()) == StateWaiting {
+		h.OnWaiting(t.EventKey(), code, next)
+	}
 }
 
 // Status returns the tunnel's current state for the status endpoint.

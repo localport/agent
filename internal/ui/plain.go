@@ -131,6 +131,11 @@ func (p *Plain) OnStateChange(label string, _ tunnel.State, to tunnel.State) {
 	}
 }
 
+// OnWaiting writes one line per wait with the refusal code and the next try.
+func (p *Plain) OnWaiting(label, code string, nextRetry time.Time) {
+	p.line("state", label, waitingText(code, nextRetry))
+}
+
 func (p *Plain) OnConnected(label string, info tunnel.Info) {
 	endpoint := FirstEndpoint(info.URLs, info.PublicURL, info.EdgeAddr, info.Port)
 	p.line("connected", label, endpoint)

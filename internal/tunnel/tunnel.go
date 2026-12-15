@@ -160,6 +160,10 @@ type EventHandler interface {
 	OnShutdownPolicy(label, reason, code string, limit proto.LimitType, retryable bool)
 	// OnPortsUpdate reports a device's new port list.
 	OnPortsUpdate(label string, ports []proto.DevicePort)
+	// OnWaiting reports a wait before the next registration: the refusal code
+	// and the retry time. It follows OnStateChange into StateWaiting and runs
+	// again for each repeated wait.
+	OnWaiting(label, code string, nextRetry time.Time)
 }
 
 // DataConnInfo describes one inbound connection. On a device, Port is the

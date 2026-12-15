@@ -63,6 +63,8 @@ func buildRightCaps(tunnels []tState, agentUptime time.Duration) (status, uptime
 			return "Reconnecting…", HumanDuration(agentUptime)
 		case ts.state == tunnel.StateStopped:
 			return "Stopped", HumanDuration(agentUptime)
+		case ts.state == tunnel.StateWaiting:
+			return "Waiting", HumanDuration(agentUptime)
 		}
 		return "Idle", HumanDuration(agentUptime)
 	}
@@ -335,8 +337,23 @@ func statePill(ts tState, pal Palette) string {
 		return pal.Warning("↻ reconnecting")
 	case tunnel.StateStopped:
 		return pal.Destructive("✕ stopped")
+	case tunnel.StateWaiting:
+		return pal.Warning("◷ waiting")
 	}
 	return pal.Muted("· idle")
+}
+
+// waitingText words a wait as `localport status` does for a device.
+func waitingText(code string, nextRetry time.Time) string {
+	refusal := "refused"
+	if code = security.SanitizeDisplay(code); code != "" {
+		refusal = "refused with " + code
+	}
+	retry := ""
+	if !nextRetry.IsZero() {
+		retry = ", next try " + nextRetry.Local().Format(time.TimeOnly)
+	}
+	return "waiting: " + refusal + "; it retries on its own" + retry
 }
 
 func protoTarget(ts *tState) string {
@@ -470,6 +487,8 @@ func connectingPhrase(ts tState, spin string, pal Palette) string {
 		return pal.Warning(spin) + " " + pal.ForegroundMid("reconnecting…")
 	case tunnel.StateStopped:
 		return pal.Destructive("✕ stopped")
+	case tunnel.StateWaiting:
+		return pal.Warning("◷") + " " + pal.ForegroundMid(waitingText(ts.waitCode, ts.nextRetry))
 	}
 	return pal.Muted("· idle")
 }
