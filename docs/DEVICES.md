@@ -136,7 +136,7 @@ With one device enrolled neither command needs a name. With several, a terminal 
 
 ## Refusals and retries
 
-A device refused with a code the control plane lifts on its own (disconnected by an admin, a plan or billing limit, a blocked IP) keeps retrying. Each wait is the edge's `retry_after` (60 s) plus a random part below a backoff that starts at 30 s and doubles up to 5 minutes. A device or tunnel whose sessions keep ending, or being replaced, within a minute of starting is refused with `TU014` and waits the same way, with `retry_after` the edge's remaining back-off.
+A device refused with a code the control plane lifts on its own (disconnected by an admin, a plan or billing limit, a blocked IP) keeps retrying. Each wait is the edge's `retry_after` (60 s) plus a random part below a backoff that starts at 30 s and doubles up to 5 minutes. A device or tunnel whose sessions keep ending, or being replaced, within a minute of starting without serving a visitor is refused with `TU014` and waits the same way, with `retry_after` the edge's remaining back-off. The edge also caps starts, whatever they carry: 20 per tunnel, fan-out client or device, one more each minute, and for a fan-out tunnel twice its client cap across all its clients; past it the refusal is `TU014` too, with `retry_after` the time to the next start.
 
 A device removed in the dashboard or enrolled again elsewhere (`SE018`, `SE041`) stops and shows as removed. It keeps its credential and recordings and retries its registration every 5 minutes, doubling up to 1 hour, until one succeeds. `up <join-token>` enrols it again and `identity remove` deletes it.
 

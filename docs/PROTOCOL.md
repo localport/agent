@@ -197,7 +197,8 @@ registration gets a new one. It is not a secret and grants nothing.
 slot immediately on reconnect. A session replaced this way receives a
 non-retryable `Shutdown` with code `TU012`, so two agents sharing one token
 cannot kick each other in a loop (the replaced one stops). A session replaced
-within a minute of starting counts toward the reconnect back-off (`TU014`).
+within a minute of starting without serving a visitor counts toward the
+reconnect back-off (`TU014`).
 
 A refused `Register` does not affect the live session. A takeover by a
 different registration (not a resume) stops the replaced agent.
@@ -320,8 +321,11 @@ feature), `BL007` (bandwidth for the cycle), `BL011` (payment due), `BL012`
 `SE001` (IP not allowed). On `TU014` (retryable) it is the remaining wait of
 the edge's reconnect back-off: the edge refuses a tunnel or device whose
 sessions keep ending, or being replaced by its own new registrations, within
-a minute of starting, for 10 s doubling to 5 min, or until the tunnel's shared
-budget of such sessions refills.
+a minute of starting without serving a visitor, for 10 s doubling to 5 min,
+or until the tunnel's shared budget of such sessions refills. It also caps
+every start: 20 per tunnel, fan-out client or device, one more each minute,
+and for a fan-out tunnel twice its client cap across all its clients,
+refilled once per minute.
 
 - A device that gets one keeps retrying: it waits `retry_after` (a minimum,
   as HTTP `Retry-After` is, capped at 5 min) plus a uniformly random time in
