@@ -795,7 +795,7 @@ func recordHolder(lock *os.File) error {
 // none is recorded yet. Callers read it only while LockRun fails, because a
 // holder that died without releasing leaves its PID behind.
 func RunLockHolder(f LocalConfigFile) (int, error) {
-	file, err := os.Open(f.RunLockPath())
+	file, err := os.Open(f.RunLockPath()) //nolint:forbidigo // run.lock is locked in place, never replaced
 	if err != nil {
 		return 0, err
 	}

@@ -49,8 +49,15 @@ func OpenPrivateFile(path string) (*os.File, error) {
 	return f, nil
 }
 
+// ReplaceFile renames tmp over path in one step. On Windows it replaces a file
+// that readers hold open with delete sharing (OpenNoFollow, OpenPrivateFile);
+// those readers keep the old content, and a reader without delete sharing
+// makes the replace fail.
+func ReplaceFile(tmp, path string) error { return replaceFile(tmp, path) }
+
 // WritePrivateFileAtomic replaces path with data. A concurrent reader sees the
-// old file or the new one, never a partial write.
+// old file or the new one, never a partial write. It stages the data in
+// path+".tmp", so callers serialize writes to one path.
 func WritePrivateFileAtomic(path string, data []byte) error {
 	tmp := path + ".tmp"
 	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
@@ -75,7 +82,7 @@ func WritePrivateFileAtomic(path string, data []byte) error {
 		os.Remove(tmp)
 		return fmt.Errorf("write %s: %w", tmp, err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := replaceFile(tmp, path); err != nil {
 		os.Remove(tmp)
 		return fmt.Errorf("install %s: %w", path, err)
 	}

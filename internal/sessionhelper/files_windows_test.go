@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/localport/agent/internal/security"
 )
 
 // Without files_root, "/" lists the drives read-only, "." is the home in /c:/
@@ -187,5 +189,27 @@ func TestFilesRefusesAJunctionOutOfTheRoot(t *testing.T) {
 	}
 	if entries, err := h.client.ReadDir("/j"); err == nil {
 		t.Fatalf("a directory listed through a junction out of the root: %v", entries)
+	}
+}
+
+// Without files_root, posix-rename replaces a target another process holds
+// open with delete sharing, as a confined session's does.
+func TestFilesWithoutRootPosixRenameReplacesAHeldTarget(t *testing.T) {
+	h := newHomeFilesHarness(t)
+	for name, body := range map[string]string{"a": "new", "b": "old"} {
+		if err := os.WriteFile(filepath.Join(h.dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held, err := security.OpenNoFollow(filepath.Join(h.dir, "b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if err := h.client.PosixRename("a", "b"); err != nil {
+		t.Fatalf("posix-rename over a held target: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(h.dir, "b")); err != nil || string(got) != "new" {
+		t.Fatalf("b = %q, %v; want new", got, err)
 	}
 }

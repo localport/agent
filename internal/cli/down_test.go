@@ -214,7 +214,7 @@ func TestDeviceFactsFromTheStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeDeviceCredential(t, store, gw01, "eu", 0x2a, "meta.json", "")
+	writeCredential(t, store, gw01, "eu", 0x2a, "meta.json", "")
 	facts, err := readDeviceFacts(who, []config.LocalDevice{{Identity: gw01}, {Identity: gw02}})
 	if err != nil {
 		t.Fatal(err)

@@ -47,7 +47,7 @@ func openConfigLock(f LocalConfigFile) (*os.File, error) {
 // drops a shared lock on run.lock and creates nothing; an account that cannot
 // open run.lock gets the open error.
 func RunLockHeld(f LocalConfigFile) (bool, error) {
-	lock, err := os.Open(f.RunLockPath())
+	lock, err := os.Open(f.RunLockPath()) //nolint:forbidigo // run.lock is locked in place, never replaced
 	if err != nil {
 		return false, err
 	}

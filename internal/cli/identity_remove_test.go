@@ -38,7 +38,7 @@ func newRemoveFixture(t *testing.T, file config.LocalConfigFile) removeFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeDeviceCredential(t, home.store, gw01, "eu", 0x2a, "meta.json", "")
+	writeCredential(t, home.store, gw01, "eu", 0x2a, "meta.json", "")
 	return removeFixture{file: file, home: home, state: stateWithPins(t, home, gw01)}
 }
 

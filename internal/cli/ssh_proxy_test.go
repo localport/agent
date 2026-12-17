@@ -195,7 +195,7 @@ func startProxy(t *testing.T, e *proxyEdge) (*ssh.Client, <-chan error) {
 func startProxyWith(t *testing.T, e *proxyEdge, mint sessionMinter) (*ssh.Client, <-chan error) {
 	t.Helper()
 	target := newSSHTarget(t)
-	if err := target.ensureCert(context.Background(), "pi", e.mint, time.Now()); err != nil {
+	if err := target.ensureCert(context.Background(), "pi", anyCredential(e.mint), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
@@ -378,7 +378,7 @@ func TestSSHProxyRetriesARetryableRefusalOnce(t *testing.T) {
 func runProxyAlone(t *testing.T, e *proxyEdge) error {
 	t.Helper()
 	target := newSSHTarget(t)
-	if err := target.ensureCert(context.Background(), "pi", e.mint, time.Now()); err != nil {
+	if err := target.ensureCert(context.Background(), "pi", anyCredential(e.mint), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	local, remote := net.Pipe()
@@ -411,14 +411,14 @@ func TestSSHProxyRetriesNoMoreThanOnce(t *testing.T) {
 	}
 }
 
-// A first mint that never answers is bounded below sshLockWait, so a
-// concurrent ssh-cert waiting for the lock is not outlasted.
+// A first mint that never answers is bounded below identity.SSHFilesLockWait,
+// so a concurrent ssh-cert waiting for .ssh.lock is not outlasted.
 func TestSSHCertBoundsAHungMint(t *testing.T) {
 	saved := sshMintTimeout
 	sshMintTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { sshMintTimeout = saved })
-	if sshMintTimeout >= sshLockWait || saved >= sshLockWait {
-		t.Fatal("the mint deadline must stay below sshLockWait")
+	if sshMintTimeout >= identity.SSHFilesLockWait || saved >= identity.SSHFilesLockWait {
+		t.Fatal("the mint deadline must stay below the .ssh.lock wait")
 	}
 	stop := make(chan struct{})
 	t.Cleanup(func() { close(stop) })
@@ -431,7 +431,10 @@ func TestSSHCertBoundsAHungMint(t *testing.T) {
 		}
 	}
 	ended := make(chan error, 1)
-	go func() { ended <- newSSHTarget(t).ensureCert(context.Background(), "pi", hung, time.Now()) }()
+	target := newSSHTarget(t)
+	go func() {
+		ended <- target.ensureCert(context.Background(), "pi", anyCredential(hung), time.Now())
+	}()
 	select {
 	case err := <-ended:
 		if !errors.Is(err, context.DeadlineExceeded) {

@@ -184,7 +184,7 @@ var sessionsRef = identity.Ref{Team: "01kpq7x2abcd34", Kind: identity.KindDevice
 func sessionsStore(t *testing.T) *identity.Store {
 	t.Helper()
 	store := &identity.Store{Root: t.TempDir()}
-	storeDeviceCredential(t, store, sessionsRef, "eu")
+	storeCredential(t, store, sessionsRef, "eu")
 	return store
 }
 

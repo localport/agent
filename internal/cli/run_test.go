@@ -74,27 +74,28 @@ func TestReloadWaitsForTheAgentToRun(t *testing.T) {
 	<-ran
 }
 
-// storeDeviceCredential writes a device credential for ref into store as the
-// store lays it out (meta.json, certificate and key files), serial 2a.
-func storeDeviceCredential(t *testing.T, store *identity.Store, ref identity.Ref, region string) {
+// storeCredential writes a credential for ref into store as the store lays it
+// out (meta.json, certificate and key files), serial 2a.
+func storeCredential(t *testing.T, store *identity.Store, ref identity.Ref, region string) {
 	t.Helper()
-	writeDeviceCredential(t, store, ref, region, 0x2a, "meta.json", "")
+	writeCredential(t, store, ref, region, 0x2a, "meta.json", "")
 }
 
 // storePendingRenewal writes a pending renewal of ref's credential 2a into
 // store (pending.json, certificate and key files), serial 2b.
 func storePendingRenewal(t *testing.T, store *identity.Store, ref identity.Ref, region string) {
 	t.Helper()
-	writeDeviceCredential(t, store, ref, region, 0x2b, "pending.json", "2a")
+	writeCredential(t, store, ref, region, 0x2b, "pending.json", "2a")
 }
 
 // testEnrolment is the enrolment value of the device credentials tests write
 // by hand: sixteen zero bytes.
 const testEnrolment = "AAAAAAAAAAAAAAAAAAAAAA"
 
-// writeDeviceCredential writes a self-signed device certificate with serial,
-// its key, and their metadata as metaFile; renewedFrom marks a pending renewal.
-func writeDeviceCredential(t *testing.T, store *identity.Store, ref identity.Ref, region string, serial int64, metaFile, renewedFrom string) {
+// writeCredential writes a self-signed certificate with serial, its key, and
+// their metadata as metaFile, with device details for a device ref;
+// renewedFrom marks a pending renewal.
+func writeCredential(t *testing.T, store *identity.Store, ref identity.Ref, region string, serial int64, metaFile, renewedFrom string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -121,10 +122,10 @@ func writeDeviceCredential(t *testing.T, store *identity.Store, ref identity.Ref
 		Key:  identity.KeyRef{Backing: identity.BackingFile, File: "key-" + hex + ".pem"},
 		Cert: "cert-" + hex + ".pem", Source: identity.SourceToken, APIURL: "https://127.0.0.1:0",
 		Serial: hex, NotAfter: notAfter, UpdatedAt: time.Now().UTC(), RenewedFrom: renewedFrom,
-		Device: &identity.DeviceInfo{Host: "gw-01-factory.eu.localport.dev", Region: region},
 	}
 	if ref.Kind == identity.KindDevice {
 		meta.Enrolment = testEnrolment
+		meta.Device = &identity.DeviceInfo{Host: "gw-01-factory.eu.localport.dev", Region: region}
 	}
 	raw, err := json.Marshal(meta)
 	if err != nil {
@@ -150,7 +151,7 @@ func writeDeviceCredential(t *testing.T, store *identity.Store, ref identity.Ref
 func TestDeviceSpecCarriesTheStoredDevice(t *testing.T) {
 	store := &identity.Store{Root: t.TempDir()}
 	ref := identity.Ref{Team: "01kpq7x2abcd34", Kind: identity.KindDevice, Identity: "tun12345.gw-01"}
-	storeDeviceCredential(t, store, ref, "eu")
+	storeCredential(t, store, ref, "eu")
 	d := config.LocalDevice{Identity: ref, Host: "10.0.0.5", Enable: []config.Capability{config.CapabilityTerminal}, Logins: []string{"pi"}}
 	home := custodyHome(t, testHome(t, store))
 	spec, err := deviceSpec(heldTestDevice(t, home, ref), d, sessionProbe{}, func(string) {})

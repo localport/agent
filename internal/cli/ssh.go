@@ -39,11 +39,12 @@ import (
 const (
 	// sshSessionKind is the session kind the native client mints.
 	sshSessionKind = "ssh"
-	// sshCertMinRemaining is the validity a cached certificate must still
-	// have to be reused; below it ssh-cert mints a new one.
+	// sshCertRenewBelow is the validity below which ssh-cert mints a new
+	// certificate. A certificate is valid for 5 minutes after its mint.
+	sshCertRenewBelow = 2 * time.Minute
+	// sshCertMinRemaining is the validity a certificate must still have to be
+	// kept when its renewal fails.
 	sshCertMinRemaining = 60 * time.Second
-	// sshLockWait bounds the wait for a client-files lock another process holds.
-	sshLockWait = 30 * time.Second
 	// sshDialTimeout bounds the WebSocket dial and the certificate write.
 	sshDialTimeout = 30 * time.Second
 	// sshPQMinMajor and sshPQMinMinor are the first OpenSSH release that
@@ -55,13 +56,16 @@ const (
 	sshNameFilterMajor, sshNameFilterMinor = 9, 6
 )
 
-// sshMintTimeout bounds one certificate mint. It is shorter than sshLockWait,
-// so a process waiting for the client-files lock outlasts the holder's mint.
-// Tests shorten it.
-var sshMintTimeout = sshLockWait - 5*time.Second
+// sshMintTimeout bounds one certificate mint. It is shorter than
+// identity.SSHFilesLockWait, so a process waiting for .ssh.lock outlasts the
+// holder's mint. Tests shorten it.
+var sshMintTimeout = identity.SSHFilesLockWait - 5*time.Second
 
 // sessionMinter asks the control plane for a session certificate.
 type sessionMinter func(ctx context.Context, req identity.SessionRequest) (*identity.SessionCertificate, error)
+
+// credentialMinter mints with a credential its caller loaded.
+type credentialMinter func(ctx context.Context, cur *identity.Material, req identity.SessionRequest) (*identity.SessionCertificate, error)
 
 // sshTarget is one device reached with one consumer credential.
 type sshTarget struct {
@@ -70,13 +74,18 @@ type sshTarget struct {
 	host  string
 }
 
-// mintWithAPI signs the request with the target's credential and sends it to
-// the control plane the credential came from.
+// mintWithAPI loads the target's credential and mints with it, so a long
+// ssh-proxy session's later mints use a renewed credential.
 func (t sshTarget) mintWithAPI(ctx context.Context, req identity.SessionRequest) (*identity.SessionCertificate, error) {
 	cur, err := t.store.Load(t.ref)
 	if err != nil {
 		return nil, err
 	}
+	return t.mintAs(ctx, cur, req)
+}
+
+// mintAs signs req with cur and sends it to the control plane that issued cur.
+func (t sshTarget) mintAs(ctx context.Context, cur *identity.Material, req identity.SessionRequest) (*identity.SessionCertificate, error) {
 	if time.Now().After(cur.Meta.NotAfter) {
 		return nil, errcode.WithRemedy(errcode.New(errcode.CredentialExpired).With(nil, fmt.Sprintf("%s expired at %s", t.ref, cur.Meta.NotAfter.Format(time.RFC3339))),
 			"sign in again with localport login, or run localport setup with a new setup token")
@@ -88,32 +97,24 @@ func (t sshTarget) mintWithAPI(ctx context.Context, req identity.SessionRequest)
 	return client.MintSession(ctx, cur, req)
 }
 
-// sshFiles are a target's client files. The client key, its certificate and
-// the edge URL are per credential, device and login, so two logins never
-// replace each other's certificate. known_hosts is per credential, so one
-// credential's mint never replaces a host key another trusts. One shared lock
-// covers every write ssh reads.
+// sshFiles are a target's client files in Store.SSHClientDir, written under
+// the credential's .ssh.lock. Key, certificate and edge URL are per device and
+// login. known_hosts is per device, since Win32-OpenSSH reads files without
+// delete sharing; its name has no @, so no login's key file collides with it.
 type sshFiles struct {
-	key, cert, url, knownHosts, lock string
+	key, cert, url, knownHosts string
 }
 
 // files are the client files of login, which checkSSHLogin has accepted.
 func (t sshTarget) files(login string) sshFiles {
-	root, _ := t.store.StateRoot()
-	dir := t.clientDir(root)
+	dir := t.store.SSHClientDir(t.ref)
 	key := filepath.Join(dir, login+"@"+t.host)
 	return sshFiles{
 		key:        key,
 		cert:       key + "-cert.pub",
 		url:        key + ".url",
-		knownHosts: filepath.Join(dir, "known_hosts"),
-		lock:       filepath.Join(root, "ssh", ".lock"),
+		knownHosts: filepath.Join(dir, t.host+".known_hosts"),
 	}
-}
-
-// clientDir holds the target's per-login client files under the state root.
-func (t sshTarget) clientDir(root string) string {
-	return filepath.Join(root, "ssh", t.ref.Path())
 }
 
 // sshLoginShellChars are refused in a login. ssh_config passes %r to sh -c
@@ -170,38 +171,55 @@ func resolveSSHTarget(identityArg, rawHost string, interactive bool) (sshTarget,
 }
 
 // ensureCert makes sure the target has a client key and a certificate for
-// login with at least sshCertMinRemaining left, minting one otherwise. The
-// mint writes the device host key into known_hosts, then the edge URL, then
-// the certificate, each atomically and all under the client-files lock, so
-// concurrent connections mint once and never see the key change.
-func (t sshTarget) ensureCert(ctx context.Context, login string, mint sessionMinter, now time.Time) error {
+// login with at least sshCertRenewBelow left, minting one otherwise, under the
+// credential's .ssh.lock. It writes only after checking under the lock that the
+// credential exists, since Store.Remove deletes under the same lock. A failed
+// renewal keeps a stored certificate with sshCertMinRemaining left, with a warning.
+func (t sshTarget) ensureCert(ctx context.Context, login string, mint credentialMinter, now time.Time) error {
 	if err := checkSSHLogin(login, runtime.GOOS); err != nil {
 		return err
 	}
 	f := t.files(login)
-	base, follow := t.store.StateRoot()
-	if err := security.EnsurePrivateDir(base, filepath.Dir(f.key), follow); err != nil {
-		return errcode.New(errcode.SSHClientFiles).With(err, "ssh client directory")
-	}
-	release, err := identity.WaitLockFile(ctx, f.lock, sshLockWait, errSSHFilesBusy)
-	// Busy and a cancelled wait are not faults of the files.
-	if errors.Is(err, errSSHFilesBusy) || (err != nil && ctx.Err() != nil) {
-		return err
-	}
+	release, err := t.store.LockSSHFiles(ctx, t.ref)
 	if err != nil {
-		return errcode.New(errcode.SSHClientFiles).With(err, "lock "+f.lock)
+		// Busy, a purge and a cancelled wait are not faults of the files.
+		if _, typed := errors.AsType[*errcode.Error](err); typed || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return errcode.New(errcode.SSHClientFiles).With(err, "lock the ssh client files")
 	}
 	defer release()
 
+	base, follow := t.store.StateRoot()
+	cur, err := t.store.Load(t.ref)
+	if err != nil {
+		return err
+	}
+	if err := security.EnsurePrivateDir(base, filepath.Dir(f.key), follow); err != nil {
+		return errcode.New(errcode.SSHClientFiles).With(err, "ssh client directory")
+	}
 	signer, err := loadOrCreateClientKey(f.key)
 	if err != nil {
 		return err
 	}
-	if cachedCertFresh(f, t.host, signer.PublicKey(), login, now) {
+	if cachedCertFresh(f, t.host, signer.PublicKey(), login, now, sshCertRenewBelow) {
 		return nil
 	}
+	err = t.renewCert(ctx, f, login, signer, cur, mint, now)
+	if err == nil || !cachedCertFresh(f, t.host, signer.PublicKey(), login, now, sshCertMinRemaining) {
+		return err
+	}
+	text, _ := errcode.Render(err)
+	fmt.Fprintf(os.Stderr, "localport: renewing the certificate for %s@%s failed, using the stored one: %s\n", login, t.host, text)
+	return nil
+}
+
+// renewCert mints a certificate for login with cur and writes the device host
+// key, the certificate, then the edge URL. A certificate replace that fails
+// leaves the old certificate and URL together.
+func (t sshTarget) renewCert(ctx context.Context, f sshFiles, login string, signer ssh.Signer, cur *identity.Material, mint credentialMinter, now time.Time) error {
 	mintCtx, cancel := context.WithTimeout(ctx, sshMintTimeout)
-	resp, err := mint(mintCtx, identity.SessionRequest{
+	resp, err := mint(mintCtx, cur, identity.SessionRequest{
 		DeviceHost:      t.host,
 		Kind:            sshSessionKind,
 		Login:           login,
@@ -218,19 +236,15 @@ func (t sshTarget) ensureCert(ctx context.Context, login string, mint sessionMin
 	if err := writeKnownHost(f.knownHosts, t.host, hostKey); err != nil {
 		return err
 	}
-	if err := security.WritePrivateFileAtomic(f.url, []byte(edgeURL+"\n")); err != nil {
+	if err := security.WritePrivateFileAtomic(f.cert, ssh.MarshalAuthorizedKey(cert)); err != nil {
 		return err
 	}
-	return security.WritePrivateFileAtomic(f.cert, ssh.MarshalAuthorizedKey(cert))
+	return security.WritePrivateFileAtomic(f.url, []byte(edgeURL+"\n"))
 }
 
-var (
-	// errSSHFilesBusy: another process held the client-files lock past sshLockWait.
-	errSSHFilesBusy = errcode.New(errcode.SSHFilesBusy)
-	// errNoSessionCert: ssh-proxy found no certificate, edge URL or client
-	// key; ssh-cert writes them.
-	errNoSessionCert = errcode.New(errcode.NoSessionCert)
-)
+// errNoSessionCert: ssh-proxy found no certificate, edge URL or client key;
+// ssh-cert writes them.
+var errNoSessionCert = errcode.New(errcode.NoSessionCert)
 
 // loadClientKey reads the target's ed25519 client key; a missing key is
 // fs.ErrNotExist in the chain.
@@ -271,10 +285,10 @@ func loadOrCreateClientKey(path string) (ssh.Signer, error) {
 }
 
 // cachedCertFresh reports whether the stored certificate is for key and
-// login, has sshCertMinRemaining left, and its edge URL and known_hosts entry
-// are in place.
-func cachedCertFresh(f sshFiles, host string, key ssh.PublicKey, login string, now time.Time) bool {
-	raw, err := os.ReadFile(f.cert)
+// login, has remaining left, and its edge URL and known_hosts entry are in
+// place. A file that fails the private file checks counts as missing.
+func cachedCertFresh(f sshFiles, host string, key ssh.PublicKey, login string, now time.Time, remaining time.Duration) bool {
+	raw, err := security.ReadPrivateFile(f.cert)
 	if err != nil {
 		return false
 	}
@@ -282,13 +296,13 @@ func cachedCertFresh(f sshFiles, host string, key ssh.PublicKey, login string, n
 	if err != nil || !bytes.Equal(cert.Key.Marshal(), key.Marshal()) || !slices.Equal(cert.ValidPrincipals, []string{login}) {
 		return false
 	}
-	if now.Add(sshCertMinRemaining).Unix() > int64(min(cert.ValidBefore, 1<<62)) {
+	if now.Add(remaining).Unix() > int64(min(cert.ValidBefore, 1<<62)) {
 		return false
 	}
 	if _, err := os.Stat(f.url); err != nil {
 		return false
 	}
-	known, err := os.ReadFile(f.knownHosts)
+	known, err := security.ReadPrivateFile(f.knownHosts)
 	return err == nil && knownHostsHasAlias(known, host)
 }
 
@@ -332,28 +346,20 @@ func checkSessionCertificate(resp *identity.SessionCertificate, key ssh.PublicKe
 	return cert, hostKey, u.String(), nil
 }
 
-// writeKnownHost replaces every known_hosts line for alias with one line
-// holding key, keeping the other lines, so ssh with StrictHostKeyChecking yes
-// accepts exactly the host key of the latest mint.
+// writeKnownHost makes the device's known_hosts hold exactly one line, alias
+// and key, so ssh with StrictHostKeyChecking yes accepts only the host key of
+// the latest mint. An unchanged file is not written, so an ssh reading the file
+// never blocks the mint.
 func writeKnownHost(path, alias string, key ssh.PublicKey) error {
-	old, err := os.ReadFile(path)
+	want := append([]byte(alias+" "), ssh.MarshalAuthorizedKey(key)...)
+	old, err := security.ReadPrivateFile(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return errcode.New(errcode.SSHClientFiles).With(err, "read "+path)
 	}
-	var out bytes.Buffer
-	for line := range bytes.Lines(old) {
-		if knownHostsLineAlias(line) == alias {
-			continue
-		}
-		out.Write(line)
-		if !bytes.HasSuffix(line, []byte("\n")) {
-			out.WriteByte('\n')
-		}
+	if bytes.Equal(old, want) {
+		return nil
 	}
-	out.WriteString(alias)
-	out.WriteByte(' ')
-	out.Write(ssh.MarshalAuthorizedKey(key))
-	return security.WritePrivateFileAtomic(path, out.Bytes())
+	return security.WritePrivateFileAtomic(path, want)
 }
 
 func knownHostsLineAlias(line []byte) string {
@@ -439,7 +445,7 @@ func dialSession(ctx context.Context, rawURL string, certWire []byte, opts *webs
 
 // knownHostKey reads alias's host key from known_hosts.
 func knownHostKey(path, alias string) (ssh.PublicKey, error) {
-	data, err := os.ReadFile(path)
+	data, err := security.ReadPrivateFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -479,11 +485,11 @@ func (t sshTarget) proxy(ctx context.Context, login string, in io.Reader, out io
 		}
 		return errcode.New(errcode.SSHClientFiles).With(err, "")
 	}
-	rawURL, err := os.ReadFile(f.url)
+	rawURL, err := security.ReadPrivateFile(f.url)
 	if err != nil {
 		return missing(err)
 	}
-	rawCert, err := os.ReadFile(f.cert)
+	rawCert, err := security.ReadPrivateFile(f.cert)
 	if err != nil {
 		return missing(err)
 	}
@@ -736,8 +742,7 @@ func (t sshTarget) resumeAttempt(ctx context.Context, deadline time.Time, cr *se
 // sshConfigOptions are the client options of a target, shared by the
 // ssh-config block and `localport ssh`. exe is the localport command.
 func (t sshTarget) sshConfigOptions(exe string) ([][2]string, error) {
-	root, _ := t.store.StateRoot()
-	dir := t.clientDir(root)
+	dir := t.store.SSHClientDir(t.ref)
 	knownHosts := t.files("").knownHosts
 	for _, p := range []string{exe, dir, knownHosts} {
 		if err := checkSSHConfigPath(p, runtime.GOOS); err != nil {
@@ -913,7 +918,7 @@ func runSSHCert(args []string) error {
 	}
 	ctx, cancel := signalContext(nil)
 	defer cancel()
-	return t.ensureCert(ctx, login, t.mintWithAPI, time.Now())
+	return t.ensureCert(ctx, login, t.mintAs, time.Now())
 }
 
 // runSSHProxy is `localport ssh-proxy`: ssh_config's ProxyCommand.
@@ -1019,7 +1024,7 @@ func runSSH(args []string) error {
 		return err
 	}
 	ctx, cancel := signalContext(nil)
-	err = t.ensureCert(ctx, login, t.mintWithAPI, time.Now())
+	err = t.ensureCert(ctx, login, t.mintAs, time.Now())
 	cancel()
 	if err != nil {
 		return err

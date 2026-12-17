@@ -53,7 +53,7 @@ func TestDeviceFullDiskAccessFollowsTheLauncher(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := &identity.Store{Root: t.TempDir()}
-	storeDeviceCredential(t, store, sessionsRef, "eu")
+	storeCredential(t, store, sessionsRef, "eu")
 	ticketKey := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
 	keys, err := store.TicketKeys(sessionsRef)
 	if err != nil {
@@ -100,7 +100,7 @@ func TestDeviceFullDiskAccessFollowsTheLauncher(t *testing.T) {
 	}
 
 	plainRef := identity.Ref{Team: sessionsRef.Team, Kind: identity.KindDevice, Identity: "tun12345.gw-02"}
-	storeDeviceCredential(t, store, plainRef, "eu")
+	storeCredential(t, store, plainRef, "eu")
 	plain, ok := r.build(config.LocalDevice{Identity: plainRef}, 0)
 	if !ok {
 		t.Fatal("build skipped the device without logins")

@@ -60,14 +60,24 @@ func TestFinalResumeRefusal(t *testing.T) {
 
 const testDeviceHost = "gw-01-factory.eu.localport.dev"
 
+// anyCredential adapts a test minter that ignores the credential.
+func anyCredential(mint sessionMinter) credentialMinter {
+	return func(ctx context.Context, _ *identity.Material, req identity.SessionRequest) (*identity.SessionCertificate, error) {
+		return mint(ctx, req)
+	}
+}
+
+// newSSHTarget is a device reached with ana's stored user credential.
 func newSSHTarget(t *testing.T) sshTarget {
 	t.Helper()
 	base := t.TempDir()
-	return sshTarget{
+	target := sshTarget{
 		store: &identity.Store{Root: filepath.Join(base, "identity"), Base: base, BaseChosen: true},
 		ref:   identity.Ref{Team: "01kpq7x2abcd34", Kind: identity.KindUser, Identity: "ana"},
 		host:  testDeviceHost,
 	}
+	storeCredential(t, target.store, target.ref, "eu")
+	return target
 }
 
 func testSigner(t *testing.T) ssh.Signer {
@@ -102,6 +112,7 @@ type fakeMint struct {
 	t       *testing.T
 	ca      ssh.Signer
 	hostKey ssh.PublicKey
+	host    string
 	now     time.Time
 	life    time.Duration
 	calls   int
@@ -109,12 +120,12 @@ type fakeMint struct {
 }
 
 func newFakeMint(t *testing.T, now time.Time) *fakeMint {
-	return &fakeMint{t: t, ca: testSigner(t), hostKey: testHostKey(t), now: now, life: 5 * time.Minute}
+	return &fakeMint{t: t, ca: testSigner(t), hostKey: testHostKey(t), host: testDeviceHost, now: now, life: 5 * time.Minute}
 }
 
 func (m *fakeMint) mint(_ context.Context, req identity.SessionRequest) (*identity.SessionCertificate, error) {
 	m.calls++
-	if req.Kind != sshSessionKind || req.DeviceHost != testDeviceHost {
+	if req.Kind != sshSessionKind || req.DeviceHost != m.host {
 		m.t.Errorf("request = %+v", req)
 	}
 	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(req.ClientSSHPubKey))
@@ -151,15 +162,15 @@ func TestParseDeviceHost(t *testing.T) {
 	}
 }
 
-// ssh-cert mints once, reuses the certificate while sshCertMinRemaining or
-// more is left, and mints again below it or for another login; the client
-// key stays the same throughout.
+// ssh-cert mints once, reuses the certificate while sshCertRenewBelow or more
+// is left, and mints again below it or for another login; the client key
+// stays the same throughout.
 func TestSSHCertMintsOnceAndReusesWhileFresh(t *testing.T) {
 	target := newSSHTarget(t)
 	now := time.Now()
 	m := newFakeMint(t, now)
 	ctx := context.Background()
-	if err := target.ensureCert(ctx, "pi", m.mint, now); err != nil {
+	if err := target.ensureCert(ctx, "pi", anyCredential(m.mint), now); err != nil {
 		t.Fatal(err)
 	}
 	f := target.files("pi")
@@ -174,13 +185,13 @@ func TestSSHCertMintsOnceAndReusesWhileFresh(t *testing.T) {
 			}
 		}
 	}
-	if err := target.ensureCert(ctx, "pi", m.mint, now.Add(time.Minute)); err != nil || m.calls != 1 {
+	if err := target.ensureCert(ctx, "pi", anyCredential(m.mint), now.Add(time.Minute)); err != nil || m.calls != 1 {
 		t.Fatalf("reuse: calls = %d, %v; want 1", m.calls, err)
 	}
-	if err := target.ensureCert(ctx, "pi", m.mint, now.Add(m.life-sshCertMinRemaining+time.Second)); err != nil || m.calls != 2 {
+	if err := target.ensureCert(ctx, "pi", anyCredential(m.mint), now.Add(m.life-sshCertRenewBelow+time.Second)); err != nil || m.calls != 2 {
 		t.Fatalf("near expiry: calls = %d, %v; want 2", m.calls, err)
 	}
-	if err := target.ensureCert(ctx, "root", m.mint, now); err != nil || m.calls != 3 {
+	if err := target.ensureCert(ctx, "root", anyCredential(m.mint), now); err != nil || m.calls != 3 {
 		t.Fatalf("other login: calls = %d, %v; want 3", m.calls, err)
 	}
 	if again, _ := os.ReadFile(f.key); string(again) != string(key) {
@@ -193,7 +204,7 @@ func TestSSHCertMintsOnceAndReusesWhileFresh(t *testing.T) {
 	}
 	// Each login keeps its own certificate: pi's still serves, so neither run
 	// re-mints the other's (concurrent `ssh root@` and `ssh alice@`).
-	if err := target.ensureCert(ctx, "pi", m.mint, now.Add(time.Minute)); err != nil || m.calls != 3 {
+	if err := target.ensureCert(ctx, "pi", anyCredential(m.mint), now.Add(time.Minute)); err != nil || m.calls != 3 {
 		t.Fatalf("pi after root: calls = %d, %v; want 3", m.calls, err)
 	}
 	raw, _ = os.ReadFile(f.cert)
@@ -212,7 +223,7 @@ func TestSSHHelpersRefuseALoginBeforeAnyWork(t *testing.T) {
 	m := newFakeMint(t, time.Now())
 	for _, login := range refusedOnEveryClient {
 		refused := errcode.New(errcode.SSHLoginRefused)
-		if err := target.ensureCert(context.Background(), login, m.mint, time.Now()); !errors.Is(err, refused) {
+		if err := target.ensureCert(context.Background(), login, anyCredential(m.mint), time.Now()); !errors.Is(err, refused) {
 			t.Errorf("ssh-cert login %q = %v, want a login refusal", login, err)
 		}
 		if err := target.proxy(context.Background(), login, strings.NewReader(""), io.Discard, nil, m.mint); !errors.Is(err, refused) {
@@ -236,7 +247,7 @@ func TestSSHProxyWithoutClientFilesCreatesNothing(t *testing.T) {
 	if err := proxy(); !errors.Is(err, errNoSessionCert) || !strings.Contains(err.Error(), "localport ssh-cert") {
 		t.Fatalf("no files: proxy = %v, want AG101 naming ssh-cert", err)
 	}
-	if err := target.ensureCert(context.Background(), "pi", m.mint, time.Now()); err != nil {
+	if err := target.ensureCert(context.Background(), "pi", anyCredential(m.mint), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(f.key); err != nil {
@@ -248,7 +259,7 @@ func TestSSHProxyWithoutClientFilesCreatesNothing(t *testing.T) {
 	if _, err := os.Stat(f.key); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("proxy created the key: %v", err)
 	}
-	if err := target.ensureCert(context.Background(), "pi", m.mint, time.Now()); err != nil {
+	if err := target.ensureCert(context.Background(), "pi", anyCredential(m.mint), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(f.knownHosts); err != nil {
@@ -264,17 +275,13 @@ func TestSSHProxyWithoutClientFilesCreatesNothing(t *testing.T) {
 func TestSSHCertWaitsForTheLock(t *testing.T) {
 	target := newSSHTarget(t)
 	m := newFakeMint(t, time.Now())
-	f := target.files("pi")
-	if err := os.MkdirAll(filepath.Dir(f.lock), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	release, err := identity.WaitLockFile(context.Background(), f.lock, time.Second, errSSHFilesBusy)
+	release, err := target.store.LockSSHFiles(context.Background(), target.ref)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	err = target.ensureCert(ctx, "pi", m.mint, time.Now())
+	err = target.ensureCert(ctx, "pi", anyCredential(m.mint), time.Now())
 	if !errors.Is(err, context.DeadlineExceeded) || m.calls != 0 {
 		t.Fatalf("held: ensureCert = %v, calls %d; want the deadline and no mint", err, m.calls)
 	}
@@ -283,7 +290,7 @@ func TestSSHCertWaitsForTheLock(t *testing.T) {
 		t.Fatalf("held: ensureCert = %v, want no AG105", err)
 	}
 	release()
-	if err := target.ensureCert(context.Background(), "pi", m.mint, time.Now()); err != nil || m.calls != 1 {
+	if err := target.ensureCert(context.Background(), "pi", anyCredential(m.mint), time.Now()); err != nil || m.calls != 1 {
 		t.Fatalf("free: ensureCert = %v, calls %d; want one mint", err, m.calls)
 	}
 }
@@ -364,15 +371,16 @@ func TestKnownHostsPerCredential(t *testing.T) {
 	ana := newSSHTarget(t)
 	bob := ana
 	bob.ref.Identity = "bob"
+	storeCredential(t, bob.store, bob.ref, "eu")
 	now := time.Now()
 	ma, mb := newFakeMint(t, now), newFakeMint(t, now)
 	if ana.files("pi").knownHosts == bob.files("pi").knownHosts {
 		t.Fatal("two credentials share known_hosts")
 	}
-	if err := ana.ensureCert(context.Background(), "pi", ma.mint, now); err != nil {
+	if err := ana.ensureCert(context.Background(), "pi", anyCredential(ma.mint), now); err != nil {
 		t.Fatal(err)
 	}
-	if err := bob.ensureCert(context.Background(), "pi", mb.mint, now); err != nil {
+	if err := bob.ensureCert(context.Background(), "pi", anyCredential(mb.mint), now); err != nil {
 		t.Fatal(err)
 	}
 	if key, err := knownHostKey(ana.files("pi").knownHosts, testDeviceHost); err != nil || !bytes.Equal(key.Marshal(), ma.hostKey.Marshal()) {
@@ -380,23 +388,22 @@ func TestKnownHostsPerCredential(t *testing.T) {
 	}
 }
 
-// After a mint, known_hosts makes ssh accept exactly the host key of the
-// response for the device alias: a stale entry for the alias is replaced and
-// other hosts' entries are kept.
+// After a mint, the device's known_hosts makes ssh accept exactly the host
+// key of the response: a stale entry is replaced.
 func TestKnownHostsHoldsExactlyTheMintedHostKey(t *testing.T) {
 	target := newSSHTarget(t)
 	now := time.Now()
 	m := newFakeMint(t, now)
-	stale, other := testHostKey(t), testHostKey(t)
+	stale := testHostKey(t)
 	f := target.files("pi")
 	if err := os.MkdirAll(filepath.Dir(f.knownHosts), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	seed := "other.eu.localport.dev " + string(ssh.MarshalAuthorizedKey(other)) + testDeviceHost + " " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(stale)))
+	seed := testDeviceHost + " " + string(ssh.MarshalAuthorizedKey(stale))
 	if err := os.WriteFile(f.knownHosts, []byte(seed), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := target.ensureCert(context.Background(), "pi", m.mint, now); err != nil {
+	if err := target.ensureCert(context.Background(), "pi", anyCredential(m.mint), now); err != nil {
 		t.Fatal(err)
 	}
 	check, err := knownhosts.New(f.knownHosts)
@@ -412,8 +419,181 @@ func TestKnownHostsHoldsExactlyTheMintedHostKey(t *testing.T) {
 			t.Errorf("%s host key accepted for the device", name)
 		}
 	}
-	if err := check("other.eu.localport.dev:22", addr, other); err != nil {
-		t.Errorf("another host's entry was dropped: %v", err)
+}
+
+// A renewal with an unchanged host key leaves the device's known_hosts
+// untouched, so an ssh reading the file never blocks the mint.
+func TestKnownHostsWrittenOnlyWhenTheHostKeyChanges(t *testing.T) {
+	target := newSSHTarget(t)
+	now := time.Now()
+	m := newFakeMint(t, now)
+	if err := target.ensureCert(context.Background(), "pi", anyCredential(m.mint), now); err != nil {
+		t.Fatal(err)
+	}
+	f := target.files("pi")
+	past := now.Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(f.knownHosts, past, past); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(f.knownHosts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.ensureCert(context.Background(), "pi", anyCredential(m.mint), now.Add(m.life-sshCertRenewBelow+time.Second)); err != nil || m.calls != 2 {
+		t.Fatalf("renewal: calls = %d, %v; want 2", m.calls, err)
+	}
+	fi, err := os.Stat(f.knownHosts)
+	if err != nil || !fi.ModTime().Equal(past) {
+		t.Fatalf("known_hosts mtime = %v, %v; want it untouched at %v", fi.ModTime(), err, past)
+	}
+	if after, _ := os.ReadFile(f.knownHosts); !bytes.Equal(after, before) {
+		t.Fatal("known_hosts content changed")
+	}
+}
+
+// Two devices of one credential keep separate known_hosts files, and each
+// device's ssh_config block names the device's file.
+func TestKnownHostsPerDevice(t *testing.T) {
+	gw := newSSHTarget(t)
+	cam := gw
+	cam.host = "cam-02-factory.eu.localport.dev"
+	now := time.Now()
+	mg, mc := newFakeMint(t, now), newFakeMint(t, now)
+	mc.host = cam.host
+	if gw.files("pi").knownHosts == cam.files("pi").knownHosts {
+		t.Fatal("two devices share known_hosts")
+	}
+	if err := gw.ensureCert(context.Background(), "pi", anyCredential(mg.mint), now); err != nil {
+		t.Fatal(err)
+	}
+	if err := cam.ensureCert(context.Background(), "pi", anyCredential(mc.mint), now); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []struct {
+		target sshTarget
+		key    ssh.PublicKey
+	}{{gw, mg.hostKey}, {cam, mc.hostKey}} {
+		if key, err := knownHostKey(d.target.files("pi").knownHosts, d.target.host); err != nil || !bytes.Equal(key.Marshal(), d.key.Marshal()) {
+			t.Errorf("%s: host key = %v, %v; want the device's minted key", d.target.host, key, err)
+		}
+		block, err := d.target.sshConfigBlock("/usr/bin/localport")
+		if err != nil || !strings.Contains(block, "UserKnownHostsFile "+sshConfigValue(d.target.files("").knownHosts)+"\n") {
+			t.Errorf("%s: block = %q, %v; want the device's known_hosts", d.target.host, block, err)
+		}
+	}
+}
+
+// A failed renewal keeps the stored certificate and URL while sshCertMinRemaining
+// is left and returns nil; below that, ensureCert returns the failure.
+func TestSSHCertKeepsAFreshCertificateWhenRenewalFails(t *testing.T) {
+	target := newSSHTarget(t)
+	now := time.Now()
+	m := newFakeMint(t, now)
+	if err := target.ensureCert(context.Background(), "pi", anyCredential(m.mint), now); err != nil {
+		t.Fatal(err)
+	}
+	f := target.files("pi")
+	cert, _ := os.ReadFile(f.cert)
+	edgeURL, _ := os.ReadFile(f.url)
+	calls := 0
+	failing := func(context.Context, identity.SessionRequest) (*identity.SessionCertificate, error) {
+		calls++
+		return nil, errors.New("control plane unreachable")
+	}
+	if err := target.ensureCert(context.Background(), "pi", anyCredential(failing), now.Add(m.life-90*time.Second)); err != nil || calls != 1 {
+		t.Fatalf("90 s left: ensureCert = %v, calls %d; want nil after one renewal attempt", err, calls)
+	}
+	if got, _ := os.ReadFile(f.cert); !bytes.Equal(got, cert) {
+		t.Error("the certificate changed")
+	}
+	if got, _ := os.ReadFile(f.url); !bytes.Equal(got, edgeURL) {
+		t.Error("the URL changed")
+	}
+	if err := target.ensureCert(context.Background(), "pi", anyCredential(failing), now.Add(m.life-30*time.Second)); !errors.Is(err, errcode.New(errcode.SessionMintFailed)) {
+		t.Fatalf("30 s left: ensureCert = %v, want the mint failure", err)
+	}
+}
+
+// Removing a credential deletes its SSH client files and keeps another credential's.
+func TestRemoveDeletesTheCredentialsSSHFiles(t *testing.T) {
+	ana := newSSHTarget(t)
+	other := ana
+	other.ref.Team = "01kpq7x2other9"
+	storeCredential(t, other.store, other.ref, "eu")
+	now := time.Now()
+	for _, target := range []sshTarget{ana, other} {
+		if err := target.ensureCert(context.Background(), "pi", anyCredential(newFakeMint(t, now).mint), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ana.store.Remove(context.Background(), ana.ref); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(ana.store.SSHClientDir(ana.ref)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ana's SSH client directory: %v; want it removed", err)
+	}
+	if _, err := os.Stat(other.files("pi").cert); err != nil {
+		t.Fatalf("another credential's certificate: %v; want it kept", err)
+	}
+}
+
+// Removing a credential that never ran ssh succeeds.
+func TestRemoveWithoutSSHFiles(t *testing.T) {
+	target := newSSHTarget(t)
+	if err := target.store.Remove(context.Background(), target.ref); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(target.store.Dir(target.ref)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("credential directory: %v; want it removed", err)
+	}
+}
+
+// A link in place of a credential's SSH directory is removed, not followed.
+func TestRemoveDeletesALinkedSSHDirectoryNotItsTarget(t *testing.T) {
+	target := newSSHTarget(t)
+	now := time.Now()
+	if err := target.ensureCert(context.Background(), "pi", anyCredential(newFakeMint(t, now).mint), now); err != nil {
+		t.Fatal(err)
+	}
+	dir := target.store.SSHClientDir(target.ref)
+	elsewhere := filepath.Join(t.TempDir(), "kept")
+	if err := os.Rename(dir, elsewhere); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, dir); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	if err := target.store.Remove(context.Background(), target.ref); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("link: %v; want it removed", err)
+	}
+	if _, err := os.Stat(filepath.Join(elsewhere, "pi@"+testDeviceHost)); err != nil {
+		t.Fatalf("link target: %v; want it kept", err)
+	}
+}
+
+// An ssh-cert that runs after the removal fails its credential check under
+// .ssh.lock, mints nothing and creates no client files.
+func TestSSHCertAfterRemoveCreatesNothing(t *testing.T) {
+	target := newSSHTarget(t)
+	now := time.Now()
+	m := newFakeMint(t, now)
+	if err := target.ensureCert(context.Background(), "pi", anyCredential(m.mint), now); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.store.Remove(context.Background(), target.ref); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.ensureCert(context.Background(), "pi", anyCredential(m.mint), now); err == nil {
+		t.Fatal("ensureCert succeeded for a removed credential")
+	}
+	if _, err := os.Lstat(target.store.Dir(target.ref)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("credential directory after the removal: %v; want none", err)
+	}
+	if m.calls != 1 {
+		t.Fatalf("calls = %d, want no mint after the removal", m.calls)
 	}
 }
 
@@ -453,7 +633,7 @@ func TestSSHCertRefusesAMismatchedResponse(t *testing.T) {
 			target := newSSHTarget(t)
 			m := newFakeMint(t, now)
 			m.edit = edit(t, m)
-			if err := target.ensureCert(context.Background(), "pi", m.mint, now); err == nil {
+			if err := target.ensureCert(context.Background(), "pi", anyCredential(m.mint), now); err == nil {
 				t.Fatal("accepted")
 			}
 			f := target.files("pi")
@@ -474,7 +654,7 @@ func TestSSHCertWritesNothingOnAForgedMint(t *testing.T) {
 	forged := func(context.Context, identity.SessionRequest) (*identity.SessionCertificate, error) {
 		return nil, identity.ErrSignedDocument.With(nil, "bad signature")
 	}
-	err := target.ensureCert(context.Background(), "pi", forged, time.Now())
+	err := target.ensureCert(context.Background(), "pi", anyCredential(forged), time.Now())
 	if !errors.Is(err, identity.ErrSignedDocument) {
 		t.Fatalf("err = %v; want the verification refusal", err)
 	}

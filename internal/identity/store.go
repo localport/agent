@@ -179,6 +179,9 @@ type Store struct {
 	// shared, with whether it was taken.
 	storeLockReleasing func()
 	storeShareAttempt  func(held bool)
+	// sshLockAttempt, when set, runs after each LockSSHFiles attempt with
+	// whether it took .ssh.lock. Tests interleave Remove with a holder there.
+	sshLockAttempt func(held bool)
 }
 
 // HomeEnv overrides where credentials live.
@@ -306,32 +309,46 @@ func (s *Store) ListWithSkipped() ([]Ref, []Skipped, error) {
 	return refs, skipped, nil
 }
 
-// Remove deletes a credential's directory. Local only: the certificate stays
-// valid until it is revoked. Callers must say so, or an operator reads the
-// deletion as a withdrawal of access.
+// Remove deletes a credential's SSH client files, then its directory. Local
+// only: the certificate stays valid until it is revoked and a running
+// ssh-proxy keeps its connection; callers must tell the user. A failure to delete the
+// SSH client files keeps the credential. Typed refusals and a cancelled ctx
+// are returned as they are; a filesystem failure is errStoreUnusable.
 func (s *Store) Remove(ctx context.Context, ref Ref) error {
 	dir := s.dir(ref)
 	if _, err := os.Stat(dir); err != nil {
 		return errUnreadable.With(err, ref.String())
 	}
-	if err := s.removeCredential(ctx, ref); err != nil {
-		return errStoreUnusable.With(err, "remove "+ref.String())
+	err := s.removeCredential(ctx, ref)
+	if err == nil {
+		s.forgetTicketKeys(dir)
+		return nil
 	}
-	s.forgetTicketKeys(dir)
-	return nil
+	if _, typed := errors.AsType[*errcode.Error](err); typed || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return errStoreUnusable.With(err, "remove "+ref.String())
 }
 
-// removeCredential deletes ref's credential directory while holding its
-// renewal lock, waiting up to saveLockWait for a renewal in flight. The lock
-// lives in the lock directory, so the whole credential directory goes under it
-// and a Save waiting on the lock creates the directory afresh. A path that is
-// not a real directory (a symlink) is removed itself, never followed.
+// removeCredential deletes ref's SSH client files, then its credential
+// directory, holding .renew.lock (up to saveLockWait for a renewal) and then
+// .ssh.lock (up to SSHFilesLockWait for a mint) until both are gone. The locks
+// live in the lock directory, so a Save waiting on .renew.lock creates the
+// directory afresh. A symlink is removed itself, never followed.
 func (s *Store) removeCredential(ctx context.Context, ref Ref) (err error) {
 	release, err := s.waitLock(ctx, ref, saveLockWait)
 	if err != nil {
 		return err
 	}
 	defer release()
+	releaseSSH, err := s.LockSSHFiles(ctx, ref)
+	if err != nil {
+		return err
+	}
+	defer releaseSSH()
+	if err := s.removeSSHFiles(ref); err != nil {
+		return err
+	}
 	defer s.bumpAfter(&err)
 	return os.RemoveAll(s.dir(ref))
 }
@@ -468,7 +485,7 @@ func KnownGeneration(epoch [GenerationEpochLen]byte, count int64) Generation {
 // the file's removal; a purge runs only while no holder or run reads the
 // store, so the two never overlap.
 func (s *Store) Generation() Generation {
-	f, err := os.Open(filepath.Join(s.Root, generationFile))
+	f, err := os.Open(filepath.Join(s.Root, generationFile)) //nolint:forbidigo // append only, never replaced
 	if errors.Is(err, fs.ErrNotExist) {
 		return Generation{}
 	}

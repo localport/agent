@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/service"
 )
 
@@ -426,7 +428,7 @@ func (t *transaction) backupDir() string  { return filepath.Join(t.txnDir(), "ba
 
 func loadTransaction(host installHost, dir, txn string) (*transaction, error) {
 	t := &transaction{host: host, dir: dir, j: journal{Txn: txn}}
-	raw, err := os.ReadFile(filepath.Join(t.txnDir(), journalFile))
+	raw, err := readJournal(filepath.Join(t.txnDir(), journalFile))
 	if err != nil {
 		return nil, fmt.Errorf("read the journal of transaction %s: %w", txn, err)
 	}
@@ -472,7 +474,7 @@ func (t *transaction) save() error {
 		return err
 	}
 	path := filepath.Join(t.txnDir(), journalFile)
-	f, err := os.OpenFile(path+".tmp", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(path+".tmp", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:forbidigo // creates the temporary file, read by no one
 	if err != nil {
 		return fmt.Errorf("write the install journal: %w", err)
 	}
@@ -485,10 +487,21 @@ func (t *transaction) save() error {
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("write the install journal: %w", err)
 	}
-	if err := os.Rename(path+".tmp", path); err != nil {
+	if err := security.ReplaceFile(path+".tmp", path); err != nil {
 		return fmt.Errorf("write the install journal: %w", err)
 	}
 	return nil
+}
+
+// readJournal reads a journal with delete sharing, so a concurrent save can
+// replace the journal.
+func readJournal(path string) ([]byte, error) {
+	f, err := security.OpenNoFollow(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
 }
 
 // snapshot records the services and the uninstall entry, then moves the
@@ -831,7 +844,7 @@ func openInstallTransaction(dir string) string {
 		if !e.IsDir() || !txnName.MatchString(e.Name()) {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, txnRoot, e.Name(), journalFile))
+		raw, err := readJournal(filepath.Join(dir, txnRoot, e.Name(), journalFile))
 		var j journal
 		if err == nil && json.Unmarshal(raw, &j) == nil && j.Phase == phaseApplying {
 			return e.Name()
