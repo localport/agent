@@ -65,7 +65,6 @@ func TestMuxServerPipesStreamToLocalService(t *testing.T) {
 	}
 }
 
-// An unreachable local service returns 502.
 func TestMuxServerReportsUnreachableLocalService(t *testing.T) {
 	srv := &muxServer{
 		dialTarget: tunnelTarget(func() (net.Conn, error) {
@@ -160,8 +159,8 @@ func TestMuxServerTracksStreamLifecycle(t *testing.T) {
 	}
 }
 
-// Backoff must grow and then settle, so a repeatedly dropping connection does
-// not turn into a reconnect loop against the edge.
+// The backoff grows, then caps, so a connection that keeps dropping does not
+// become a reconnect loop against the edge.
 func TestMuxRetryBackoffGrowsAndCaps(t *testing.T) {
 	first := muxRetryBackoff(0)
 	second := muxRetryBackoff(1)
@@ -169,8 +168,7 @@ func TestMuxRetryBackoffGrowsAndCaps(t *testing.T) {
 		t.Errorf("backoff did not grow: %v then %v", first, second)
 	}
 
-	// Large and negative attempts must both land somewhere sane rather than
-	// overflowing into a negative or absurd duration.
+	// Large and negative attempts give a bounded positive duration, never an overflow.
 	for _, attempt := range []int{-1, 30, 62, 64, 1000} {
 		d := muxRetryBackoff(attempt)
 		if d <= 0 || d > 30*time.Second {
@@ -306,6 +304,9 @@ func TestServeMuxAdvertisesStreamLimitAndWindows(t *testing.T) {
 			}
 			if v, ok := f.Value(http2.SettingInitialWindowSize); !ok || v != muxUploadBufferPerStream {
 				t.Errorf("INITIAL_WINDOW_SIZE = %d, want %d", v, muxUploadBufferPerStream)
+			}
+			if v, ok := f.Value(http2.SettingMaxFrameSize); !ok || v != muxMaxReadFrameSize {
+				t.Errorf("MAX_FRAME_SIZE = %d, want %d", v, muxMaxReadFrameSize)
 			}
 		case *http2.WindowUpdateFrame:
 			if f.StreamID != 0 {

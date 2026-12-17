@@ -33,8 +33,8 @@ func (p *devicePorts) Set(version uint64, ports []proto.DevicePort) (removed []u
 	return p.replace(version, ports), true
 }
 
-// Reset replaces the ports regardless of version and returns the closed ones.
-// RegisterAck uses it, it carries the full list for a new session.
+// Reset replaces the ports whatever their version and returns the closed
+// ones, for the full list a new session's RegisterAck carries.
 func (p *devicePorts) Reset(version uint64, ports []proto.DevicePort) (removed []uint16) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -64,7 +64,6 @@ func (p *devicePorts) Protocol(port uint16) (string, bool) {
 	return protocol, ok
 }
 
-// Version returns the current port version.
 func (p *devicePorts) Version() uint64 {
 	p.mu.RLock()
 	defer p.mu.RUnlock()

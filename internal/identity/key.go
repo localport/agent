@@ -27,8 +27,7 @@ type KeyRef struct {
 	File string `json:"file"`
 }
 
-// Key is a private key the agent holds and signs with. It is a crypto.Signer,
-// which is what tls.Certificate and the renewal request both take.
+// Key is a private key the agent holds and signs with.
 type Key interface {
 	crypto.Signer
 	Ref() KeyRef

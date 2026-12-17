@@ -3,15 +3,19 @@ package identity
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 )
 
-// A 4xx other than 429 is a refusal and is not retried.
+// A 4xx other than 429 and the in-flight 409 SE037 is a refusal, not retried.
 func TestRetryClassification(t *testing.T) {
 	cases := []struct {
 		name string
@@ -19,8 +23,17 @@ func TestRetryClassification(t *testing.T) {
 		want bool
 	}{
 		{"nil is not an error", nil, false},
-		{"dial failure", errors.New("dial tcp: connection refused"), true},
-		{"unexpected EOF", io.ErrUnexpectedEOF, true},
+		{"dial failure", &url.Error{Op: "Post", URL: "https://api", Err: errors.New("dial tcp: connection refused")}, true},
+		{"connection reset reading the body", fmt.Errorf("read /v1/x response: %w", &net.OpError{Op: "read", Err: errors.New("connection reset")}), true},
+		{"truncated body", &responseReadError{what: "the control plane's response", err: io.ErrUnexpectedEOF}, true},
+		{"body read reset", fmt.Errorf("issue: %w", &responseReadError{what: "the control plane's response", err: errors.New("stream error: stream ID 3; INTERNAL_ERROR")}), true},
+		{"idempotent request in flight", &APIError{Status: http.StatusConflict, Code: codeIdempotencyInFlight}, true},
+		{"conflict", &APIError{Status: http.StatusConflict, Code: "SE015"}, false},
+		{"idempotency payload mismatch is final", &APIError{Status: http.StatusUnprocessableEntity, Code: "SE038"}, false},
+		{"idempotency key missing is final", &APIError{Status: http.StatusBadRequest, Code: "SE039"}, false},
+		{"local signing failure is final", fmt.Errorf("sign renewal: %w", errors.New("key unavailable")), false},
+		{"malformed 200 body is final", fmt.Errorf("parse /v1/x response: %w", &json.SyntaxError{Offset: 1}), false},
+		{"request encoding is final", fmt.Errorf("encode request: %w", errors.New("unsupported value")), false},
 		{"500", &APIError{Status: http.StatusInternalServerError}, true},
 		{"502", &APIError{Status: http.StatusBadGateway}, true},
 		{"503", &APIError{Status: http.StatusServiceUnavailable}, true},
@@ -30,14 +43,13 @@ func TestRetryClassification(t *testing.T) {
 		{"403 is terminal", &APIError{Status: http.StatusForbidden}, false},
 		{"404 is terminal", &APIError{Status: http.StatusNotFound}, false},
 		{"409 is terminal", &APIError{Status: http.StatusConflict}, false},
-		// Context errors are omitted. http.Client.Timeout also reports
-		// DeadlineExceeded, and retry decides to stop from ctx. See
-		// TestRetryStopsWhenTheCallerCancels.
+		// Context errors are left out: http.Client.Timeout also reports
+		// DeadlineExceeded, and retry stops on ctx (TestRetryStopsWhenTheCallerCancels).
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := isRetryable(tc.err); got != tc.want {
-				t.Fatalf("isRetryable(%v) = %v, want %v", tc.err, got, tc.want)
+			if got := Retryable(tc.err); got != tc.want {
+				t.Fatalf("Retryable(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}
@@ -46,7 +58,7 @@ func TestRetryClassification(t *testing.T) {
 // Wrapped errors classify the same as unwrapped ones.
 func TestRetryClassificationSeesThroughWrapping(t *testing.T) {
 	wrapped := errors.Join(errors.New("while renewing"), &APIError{Status: http.StatusForbidden})
-	if isRetryable(wrapped) {
+	if Retryable(wrapped) {
 		t.Fatal("a wrapped 403 must stay terminal")
 	}
 }
@@ -90,7 +102,7 @@ func TestRetrySucceedsAfterATransientFailure(t *testing.T) {
 	err := retry(context.Background(), 30*time.Second, nil, func() error {
 		attempts++
 		if attempts < 2 {
-			return errors.New("connection reset")
+			return &url.Error{Op: "Post", URL: "https://api", Err: errors.New("connection reset")}
 		}
 		return nil
 	})
@@ -107,17 +119,18 @@ func TestRetryStopsOnContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { time.Sleep(20 * time.Millisecond); cancel() }()
 
-	err := retry(ctx, time.Hour, nil, func() error { return errors.New("unreachable") })
+	err := retry(ctx, time.Hour, nil, func() error {
+		return &url.Error{Op: "Post", URL: "https://api", Err: errors.New("unreachable")}
+	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }
 
-// Jitter must actually vary and stay inside the bound.
 func TestJitterIsBoundedAndVaries(t *testing.T) {
 	const d = time.Second
 	seen := map[time.Duration]bool{}
-	for i := 0; i < 200; i++ {
+	for range 200 {
 		got := jitter(d)
 		if got < 0 || got > d {
 			t.Fatalf("jitter(%s) = %s, outside [0, %s]", d, got, d)
@@ -129,6 +142,24 @@ func TestJitterIsBoundedAndVaries(t *testing.T) {
 	}
 	if jitter(0) != 0 {
 		t.Fatal("jitter(0) must be 0")
+	}
+}
+
+// The renewal wait never fires before its base and spreads over half of it,
+// so the spread grows with the backoff instead of stopping at retryMaxDelay.
+func TestRenewalWaitSpreadGrowsWithTheBackoff(t *testing.T) {
+	for _, base := range []time.Duration{minRetry, 10 * time.Minute, maxRetry} {
+		lo, hi := base+base/2, base
+		for range 200 {
+			got := renewalWait(base)
+			if got < base || got > base+base/2 {
+				t.Fatalf("renewalWait(%s) = %s, outside [%s, %s]", base, got, base, base+base/2)
+			}
+			lo, hi = min(lo, got), max(hi, got)
+		}
+		if spread := hi - lo; spread < base/4 {
+			t.Fatalf("renewalWait(%s) spread %s over 200 draws, want at least %s", base, spread, base/4)
+		}
 	}
 }
 
@@ -148,7 +179,7 @@ func TestParseRetryAfter(t *testing.T) {
 			t.Fatalf("parseRetryAfter(%q) = %s, want %s", tc.in, got, tc.want)
 		}
 	}
-	// An HTTP-date in the future resolves to a positive delay; one in the past
+	// An HTTP-date ahead of the clock resolves to a positive delay; one in the past
 	// resolves to zero so a stale header cannot park the agent.
 	if got := parseRetryAfter(time.Now().Add(30 * time.Second).UTC().Format(http.TimeFormat)); got <= 0 {
 		t.Fatalf("a future HTTP-date must yield a positive delay, got %s", got)
@@ -199,7 +230,7 @@ func TestRetryKeepsTryingWhenTheControlPlaneHangs(t *testing.T) {
 		if attempts > 1 {
 			return &APIError{Path: "/v1/mtls/certs", Status: http.StatusForbidden}
 		}
-		return c.post(context.Background(), "/v1/mtls/certs", "tok", map[string]string{}, nil)
+		return c.post(context.Background(), "/v1/mtls/certs", "tok", "", map[string]string{}, nil)
 	})
 	if err == nil {
 		t.Fatal("want the refusal that ended the loop")
@@ -209,7 +240,6 @@ func TestRetryKeepsTryingWhenTheControlPlaneHangs(t *testing.T) {
 	}
 }
 
-// retry stops when the caller cancels.
 func TestRetryStopsWhenTheCallerCancels(t *testing.T) {
 	// Released before srv.Close(), which waits on outstanding handlers.
 	release := make(chan struct{})
@@ -225,7 +255,7 @@ func TestRetryStopsWhenTheCallerCancels(t *testing.T) {
 	err := retry(ctx, 5*time.Second, nil, func() error {
 		attempts++
 		cancel()
-		return c.post(ctx, "/v1/mtls/certs", "tok", map[string]string{}, nil)
+		return c.post(ctx, "/v1/mtls/certs", "tok", "", map[string]string{}, nil)
 	})
 	if err == nil {
 		t.Fatal("want the attempt's error")
@@ -247,7 +277,7 @@ func TestRetryDoesNotRetryARefusal(t *testing.T) {
 	attempts := 0
 	err := retry(context.Background(), 5*time.Second, nil, func() error {
 		attempts++
-		return c.post(context.Background(), "/v1/mtls/certs", "tok", map[string]string{}, nil)
+		return c.post(context.Background(), "/v1/mtls/certs", "tok", "", map[string]string{}, nil)
 	})
 	if err == nil {
 		t.Fatal("want the refusal returned")
@@ -260,7 +290,7 @@ func TestRetryDoesNotRetryARefusal(t *testing.T) {
 // The control plane client requires TLS 1.3 and keeps the default transport
 // proxy and pooling settings.
 func TestControlPlaneClientRequiresTLS13(t *testing.T) {
-	c, err := NewClient("https://api.localport.io")
+	c, err := NewClient(testAPIURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +302,7 @@ func TestControlPlaneClientRequiresTLS13(t *testing.T) {
 		t.Fatalf("TLSClientConfig = %+v, want MinVersion TLS 1.3", tr.TLSClientConfig)
 	}
 	if tr.Proxy == nil {
-		t.Error("Proxy was dropped: a proxied network could no longer reach the control plane")
+		t.Error("Proxy is unset: a proxied network cannot reach the control plane")
 	}
 	if c.HTTP.Timeout != requestTimeout {
 		t.Errorf("Timeout = %v, want %v", c.HTTP.Timeout, requestTimeout)

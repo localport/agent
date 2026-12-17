@@ -2,10 +2,10 @@ package proto
 
 import "fmt"
 
-// MaxMessageSize is the upper bound on a single framed message (1 MiB).
+// MaxMessageSize bounds one frame's type byte and payload.
 const MaxMessageSize = 1 << 20
 
-// MessageType is the one-byte discriminator that identifies a control message.
+// MessageType is the type byte of a frame.
 type MessageType byte
 
 const (
@@ -23,6 +23,7 @@ const (
 	MsgMuxBindAck      MessageType = 12
 	MsgPortsUpdate     MessageType = 13
 	MsgPortsAck        MessageType = 14
+	MsgDeviceReport    MessageType = 15
 )
 
 var msgNames = map[MessageType]string{
@@ -40,6 +41,7 @@ var msgNames = map[MessageType]string{
 	MsgMuxBindAck:      "MuxBindAck",
 	MsgPortsUpdate:     "PortsUpdate",
 	MsgPortsAck:        "PortsAck",
+	MsgDeviceReport:    "DeviceReport",
 }
 
 func (m MessageType) String() string {
@@ -68,8 +70,11 @@ const (
 	KindDevice = "device"
 )
 
+// RegisterPayload is the first message on a control connection. A tunnel
+// authenticates with Token; a device sends no token and authenticates with
+// the TLS client certificate of the connection.
 type RegisterPayload struct {
-	Token      string `json:"token"`
+	Token      string `json:"token,omitempty"`
 	Kind       string `json:"kind,omitempty"` // tunnel or device
 	Protocol   string `json:"protocol"`       // http, tcp or tls for a tunnel, empty for a device
 	ClientName string `json:"client_name"`
@@ -79,14 +84,40 @@ type RegisterPayload struct {
 	Nonce        string      `json:"nonce"`
 	Subdomain    string      `json:"subdomain,omitempty"`
 
-	// AgentVersion and AgentOS identify the build and platform in the audit record.
-	// They are self-reported and not used for access decisions.
+	// AgentVersion and AgentOS identify the build and platform in the audit
+	// record. They are self-reported and not used for access decisions.
 	AgentVersion string `json:"agent_version,omitempty"`
 	AgentOS      string `json:"agent_os,omitempty"`
 
 	// ResumeSessionID echoes the session_id from this tunnel's previous
 	// RegisterAck so the edge can replace the stale session on reconnect.
 	ResumeSessionID string `json:"resume_session_id,omitempty"`
+
+	// Capabilities (terminal, files, desktop, forwarding), Logins and Desktop
+	// (rdp, vnc) are what a device enabled in its local config. The agent
+	// enforces them; the control plane also issues no session certificate for a
+	// kind whose capability or desktop protocol is not listed.
+	Capabilities []string `json:"capabilities,omitempty"`
+	Logins       []string `json:"logins,omitempty"`
+	Desktop      []string `json:"desktop,omitempty"`
+
+	// SessionAuth (pam, no_pam; on Windows s4u, s4u_domain_unreachable) and
+	// FullDiskAccess (granted, denied, unknown; omitted off macOS) are the
+	// session launcher's probe; SessionAccount is the device config's opt-in to
+	// run sessions as the session account, AllowRootLogin its opt-in to root
+	// and Administrators logins. Display only: the control plane shows them
+	// and decides nothing on them.
+	SessionAuth    string `json:"session_auth,omitempty"`
+	SessionAccount bool   `json:"session_account,omitempty"`
+	AllowRootLogin bool   `json:"allow_root_login,omitempty"`
+	FullDiskAccess string `json:"full_disk_access,omitempty"`
+}
+
+// DeviceReportPayload updates what a device reported on Register, sent when the
+// session launcher's Full Disk Access reading (macOS) changes. Display only,
+// like the Register fields.
+type DeviceReportPayload struct {
+	FullDiskAccess string `json:"full_disk_access"`
 }
 
 type RegisterAckPayload struct {
@@ -105,15 +136,22 @@ type RegisterAckPayload struct {
 	ErrorCode  string    `json:"error_code,omitempty"`
 	Retryable  *bool     `json:"retryable,omitempty"`
 	LimitType  LimitType `json:"limit_type,omitempty"`
+	// RetryAfter, in seconds, marks a refusal the control plane lifts without
+	// local action, or the remaining wait of the edge's reconnect back-off
+	// (TU014); zero for every other refusal.
+	RetryAfter uint32 `json:"retry_after,omitempty"`
 
 	// SessionID identifies this session. Send it as resume_session_id on the
 	// next Register to reclaim the slot.
 	SessionID string `json:"session_id,omitempty"`
 
-	// Ports lists the device's allowed ports as set in the dashboard, with their
-	// version.
+	// PortsVersion and Ports are the device's allowed ports set in the dashboard.
 	PortsVersion uint64       `json:"ports_version,omitempty"`
 	Ports        []DevicePort `json:"ports,omitempty"`
+
+	// RevokedTicketKids lists the session CA key ids the device must stop
+	// trusting. Only a device receives it.
+	RevokedTicketKids []string `json:"revoked_ticket_kids,omitempty"`
 }
 
 // PortRange is an inclusive range of ports.
@@ -172,6 +210,8 @@ type ShutdownPayload struct {
 	Code      string    `json:"code,omitempty"`
 	Retryable *bool     `json:"retryable,omitempty"`
 	LimitType LimitType `json:"limit_type,omitempty"`
+	// RetryAfter: as RegisterAckPayload.RetryAfter.
+	RetryAfter uint32 `json:"retry_after,omitempty"`
 }
 
 type ErrorPayload struct {
@@ -186,14 +226,21 @@ type RedirectPayload struct {
 }
 
 // MuxBindPayload binds a multiplexed data connection to a session registered on
-// the control connection. It is authenticated separately and has the same replay
-// protection as Register. The edge requires both the token and the session id.
+// the control connection, with the same replay protection as Register. A tunnel
+// sends its token; a device sends none and presents the client certificate its
+// session registered with.
 type MuxBindPayload struct {
-	Token     string `json:"token"`
+	Token     string `json:"token,omitempty"`
 	SessionID string `json:"session_id"`
 	Timestamp int64  `json:"timestamp"`
 	Nonce     string `json:"nonce"`
+	// Purpose is empty for the port mux and "session" for a device's session
+	// mux, on which the agent is the HTTP/2 client.
+	Purpose string `json:"purpose,omitempty"`
 }
+
+// MuxBindPurposeSession is the MuxBind purpose of a device's session mux.
+const MuxBindPurposeSession = "session"
 
 // MuxBindAckPayload reports whether the edge accepted the data connection. A
 // refusal is not fatal; the tunnel continues on dial-back.

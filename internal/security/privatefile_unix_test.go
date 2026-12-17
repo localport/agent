@@ -6,7 +6,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/securitytest"
 )
 
 func TestWritePrivateFileAtomicIsOwnerOnly(t *testing.T) {
@@ -84,8 +88,7 @@ func TestOpenPrivateFileRefusesASymlink(t *testing.T) {
 	}
 }
 
-// Correct permissions on the final directory mean nothing if a parent redirects
-// it. Whoever plants the link chooses where the key is written.
+// A symlinked parent is refused: whoever planted it would choose where keys go.
 func TestEnsurePrivateDirRefusesASymlinkedParent(t *testing.T) {
 	root := t.TempDir()
 	real := filepath.Join(root, "real")
@@ -121,7 +124,7 @@ func TestEnsurePrivateDirTightensAnExistingDirectory(t *testing.T) {
 // LoadCredential= and docker secrets both deliver a token as a file rather than
 // an environment variable, which keeps it out of /proc/<pid>/environ.
 func TestResolveOptionalTokenReadsTheFileForm(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "token")
+	path := filepath.Join(securitytest.SecretDir(t), "token")
 	if err := WritePrivateFileAtomic(path, []byte("tok_from_file\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -146,19 +149,31 @@ func TestResolveOptionalTokenReadsTheFileForm(t *testing.T) {
 	}
 }
 
-func TestResolveOptionalTokenRefusesAWorldReadableTokenFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(path, []byte("tok_exposed"), 0o644); err != nil {
+// A token file another account can write is refused through ReadSecretFile,
+// as AG146 around the AG012 refusal.
+func TestResolveOptionalTokenRefusesAGroupWritableTokenFile(t *testing.T) {
+	path := filepath.Join(securitytest.SecretDir(t), "token")
+	if err := os.WriteFile(path, []byte("tok_exposed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o620); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("LP_TEST_TOKEN_FILE", path)
-	if _, err := ResolveOptionalToken("", "LP_TEST_TOKEN"); err == nil {
-		t.Fatal("expected a 0644 token file to be refused")
+	_, err := ResolveOptionalToken("", "LP_TEST_TOKEN")
+	if !errors.Is(err, errcode.New(errcode.TokenFileUnreadable)) || !errors.Is(err, ErrUntrustedPath) {
+		t.Fatalf("ResolveOptionalToken with a 0620 token file = %v, want %s around %s", err, errcode.TokenFileUnreadable, errcode.UntrustedPath)
+	}
+	// The user sees AG146, AG012 and the AG012 remedy.
+	text, _ := errcode.Render(err)
+	for _, want := range []string{"AG146", "AG012", secretFileRemedy} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("rendered refusal %q lacks %q", text, want)
+		}
 	}
 }
 
-// A symlink component is refused before any mkdir or chmod reaches its
-// target.
+// A symlink component is refused before any mkdir or chmod reaches its target.
 func TestEnsurePrivateDirRefusesSymlinkComponent(t *testing.T) {
 	root := t.TempDir()
 	victim := filepath.Join(t.TempDir(), "victim")
@@ -264,5 +279,31 @@ func TestEnsurePrivateDirRefusesForeignOwner(t *testing.T) {
 	}
 	if err := EnsurePrivateDir(root, filepath.Join(foreign, "team"), true); !errors.Is(err, ErrUntrustedPath) {
 		t.Fatalf("err = %v, want ErrUntrustedPath", err)
+	}
+}
+
+// The ownership hint names LOCALPORT_HOME only for a root the user chose, and
+// is not attached to a refusal that is not about ownership.
+func TestCheckPrivateDirHintMatchesTheRefusal(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("needs an account other than root")
+	}
+	err := CheckPrivateDir("/usr", "/usr", false)
+	text := errcode.Verbose(err)
+	if !errors.Is(err, errForeignOwner) || strings.Contains(text, "LOCALPORT_HOME") ||
+		strings.Contains(text, "change its owner") || !strings.Contains(text, "run the agent as the directory's owner") {
+		t.Fatalf("system root owned by root: %v, want an ownership refusal that says to run as its owner", err)
+	}
+	if err := CheckPrivateDir("/usr", "/usr", true); !strings.Contains(errcode.Verbose(err), "LOCALPORT_HOME") {
+		t.Fatalf("chosen root owned by root: %v, want the LOCALPORT_HOME hint", err)
+	}
+
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	err = CheckPrivateDir(root, root, true)
+	if !errors.Is(err, ErrUntrustedPath) || errors.Is(err, errForeignOwner) || strings.Contains(errcode.Verbose(err), "change its owner") {
+		t.Fatalf("group-writable root: %v, want a mode refusal without the ownership hint", err)
 	}
 }

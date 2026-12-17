@@ -1,14 +1,17 @@
 package config
 
 import (
-	"errors"
-	"fmt"
+	"context"
 	"os"
 	"strconv"
 	"strings"
 
+	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/ports"
+	"github.com/localport/agent/internal/recording"
 	"github.com/localport/agent/internal/security"
+	"github.com/localport/agent/internal/tunnel"
 
 	"go.yaml.in/yaml/v4"
 )
@@ -25,8 +28,8 @@ var regionHosts = map[string]string{
 type Config struct {
 	// Tunnels publish a local service at a public URL.
 	Tunnels []TunnelSpec
-	// Devices join a fleet and serve the ports configured in the dashboard to
-	// `localport access` clients.
+	// Devices are enrolled fleet devices from the local config. Each serves
+	// the ports configured in the dashboard to `localport access` clients.
 	Devices []DeviceSpec
 
 	// NoMux gives each inbound connection its own dial-back connection. Use it
@@ -50,15 +53,55 @@ type TunnelSpec struct {
 	Edge     string
 }
 
-// DeviceSpec is one device on a fleet. Host is the address traffic is sent to
-// and may name another machine on the local network. Ports come from the
+// DeviceSpec is one enrolled fleet device. Host is the address traffic is sent
+// to and may name another machine on the local network. Ports come from the
 // dashboard. AllowPorts, when set, limits which of them the agent serves.
 type DeviceSpec struct {
-	Name       string
-	Token      string
+	// Name is the device prefix, unique only within its fleet.
+	Name string
+	// Identity is <tunnelIdentifier>.<prefix>, unique across fleets.
+	Identity   string
 	Host       string
 	Edge       string
 	AllowPorts ports.Ceiling
+	// Credential presents the device certificate at registration.
+	Credential *identity.DeviceRegistrar
+	// Capabilities, Logins and Desktop are reported on Register and configure
+	// the device's session server.
+	Capabilities []string
+	Logins       []string
+	Desktop      []string
+	// VNCTarget and RDPTarget are the vnc and rdp target addresses when
+	// Desktop holds the kind; local to the session server, never reported.
+	VNCTarget string
+	RDPTarget string
+	// PasswordLogins are the Logins whose sessions ask for the login's
+	// password (LocalDevice.PasswordLogins); local to the session server.
+	PasswordLogins []string
+	// SessionAuth, SessionAccount and AllowRootLogin are reported on
+	// Register for display: the launcher's probe, the session_account
+	// opt-in and the allow_root_login opt-in.
+	SessionAuth    string
+	SessionAccount bool
+	AllowRootLogin bool
+	// FullDiskAccess is shared by the run's devices with logins, kept current
+	// by probes and session responses; nil for a device without logins.
+	FullDiskAccess *tunnel.FullDiskAccessState
+	// SessionHandler serves the device's sessions; nil leaves them off.
+	SessionHandler tunnel.SessionHandler
+	// ClipboardNotices queues the clipboard notices of the device's desktop
+	// sessions; nil sends none.
+	ClipboardNotices *tunnel.ClipboardNotices
+	// HintRevoked receives the session CA key ids a RegisterAck names revoked.
+	HintRevoked func(kids []string)
+	// RecordingAnswers verifies the device's signed recording answers; nil
+	// sends no recording.
+	RecordingAnswers *recording.AnswerKeys
+	// OnStatus receives the device tunnel's status on every change; it must not block.
+	OnStatus func(tunnel.Status)
+	// FlushRecordings waits for the device's recordings to reach the server
+	// when an admin's Disconnect drains it.
+	FlushRecordings func(ctx context.Context)
 }
 
 // DefaultDeviceHost is the device host when none is configured.
@@ -70,7 +113,6 @@ func (c *Config) Total() int { return len(c.Tunnels) + len(c.Devices) }
 type fileConfig struct {
 	Version int          `yaml:"version"`
 	Tunnels []tunnelFile `yaml:"tunnels,omitempty"`
-	Fleets  []fleetFile  `yaml:"fleets,omitempty"`
 }
 
 type tunnelFile struct {
@@ -79,23 +121,20 @@ type tunnelFile struct {
 	Upstream string `yaml:"upstream"`
 }
 
-type fleetFile struct {
-	Token   string       `yaml:"token"`
-	Devices []deviceFile `yaml:"devices"`
-}
-
-type deviceFile struct {
-	Name       string   `yaml:"name"`
-	Host       string   `yaml:"host,omitempty"`
-	AllowPorts []string `yaml:"allow_ports,omitempty"`
-}
-
 // Load reads the YAML at path, substitutes environment references and returns
-// a validated Config.
+// a validated Config. Every failure is errcode.TunnelConfigInvalid with the path.
 func Load(path string) (*Config, error) {
+	cfg, err := load(path)
+	if err != nil {
+		return nil, errcode.New(errcode.TunnelConfigInvalid).With(err, path)
+	}
+	return cfg, nil
+}
+
+func load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
+		return nil, err
 	}
 
 	expanded, resolved, err := interpolate(string(raw))
@@ -103,8 +142,7 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 
-	// Unknown keys are errors. A misspelled `host` would default to localhost
-	// and proxy to the wrong machine.
+	// Unknown keys are errors, so a misspelled key is reported, not ignored.
 	dec := yaml.NewDecoder(strings.NewReader(expanded))
 	dec.KnownFields(true)
 
@@ -117,7 +155,7 @@ func Load(path string) (*Config, error) {
 		if len(resolved) > 0 {
 			msg = redactQuoted(msg)
 		}
-		return nil, fmt.Errorf("parse yaml: %s", msg)
+		return nil, errcode.InvalidConfigf("parse yaml: %s", msg)
 	}
 	return build(&fc)
 }
@@ -159,10 +197,10 @@ func TunnelFromFlags(token, region, local, proto, name string) (*Config, error) 
 	switch resolvedProto {
 	case "http", "tcp", "tls":
 	default:
-		return nil, fmt.Errorf("protocol %q is not one of http, tcp, tls", resolvedProto)
+		return nil, errcode.InvalidConfigf("protocol %q is not one of http, tcp, tls", resolvedProto)
 	}
 	if resolvedLocal == "" {
-		return nil, errors.New("no upstream address to forward to")
+		return nil, errcode.InvalidConfigf("no upstream address to forward to")
 	}
 
 	return &Config{Tunnels: []TunnelSpec{{
@@ -174,83 +212,6 @@ func TunnelFromFlags(token, region, local, proto, name string) (*Config, error) 
 	}}}, nil
 }
 
-// DeviceFromFlags builds a one-device config from CLI arguments.
-func DeviceFromFlags(token, region, name, host, allowPorts string) (*Config, error) {
-	if err := validRegion(region); err != nil {
-		return nil, err
-	}
-	if !ValidDeviceName(name) {
-		return nil, fmt.Errorf("--name %q is not a valid device name, expected 1-%d characters of "+
-			"lowercase letters, digits and internal dashes", name, MaxDeviceNameLength)
-	}
-
-	host, err := parseDeviceHost(name, host)
-	if err != nil {
-		return nil, err
-	}
-	allowed, err := ports.ParseFlag(allowPorts)
-	if err != nil {
-		return nil, fmt.Errorf("--allow-ports: %w", err)
-	}
-
-	return &Config{Devices: []DeviceSpec{{
-		Name:       name,
-		Token:      token,
-		Host:       host,
-		Edge:       ResolveEdge(region),
-		AllowPorts: allowed,
-	}}}, nil
-}
-
-// MaxDeviceNameLength matches the control plane limit. A device name becomes a
-// DNS label under the fleet's base label.
-const MaxDeviceNameLength = 48
-
-// ValidDeviceName reports whether the control plane accepts s as a device
-// name. Invalid names are refused and not repaired, because a device name is
-// an address and a grant target.
-func ValidDeviceName(s string) bool {
-	if s == "" || len(s) > MaxDeviceNameLength {
-		return false
-	}
-	if s[0] == '-' || s[len(s)-1] == '-' {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-':
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-// DefaultDeviceName derives a device name from a hostname, for example
-// "MacBook-Pro.local" becomes "macbook-pro". It returns "" when nothing usable
-// remains.
-func DefaultDeviceName(hostname string) string {
-	if i := strings.IndexByte(hostname, '.'); i >= 0 {
-		hostname = hostname[:i]
-	}
-	var b strings.Builder
-	b.Grow(len(hostname))
-	for _, r := range strings.ToLower(strings.TrimSpace(hostname)) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
-			b.WriteRune(r)
-		case b.Len() > 0 && b.String()[b.Len()-1] != '-':
-			b.WriteByte('-')
-		}
-	}
-	out := strings.Trim(b.String(), "-")
-	if len(out) > MaxDeviceNameLength {
-		out = strings.TrimRight(out[:MaxDeviceNameLength], "-")
-	}
-	return out
-}
-
 // maxTunnelNameLength bounds the tunnel name shown in agent output.
 const maxTunnelNameLength = 64
 
@@ -258,10 +219,10 @@ const maxTunnelNameLength = 64
 // are allowed because the control plane slugifies the name.
 func validTunnelName(name string) error {
 	if len(name) > maxTunnelNameLength {
-		return fmt.Errorf("--name is %d characters, over the %d character limit", len(name), maxTunnelNameLength)
+		return errcode.InvalidArgf("--name is %d characters, over the %d character limit", len(name), maxTunnelNameLength)
 	}
 	if name != security.SanitizeDisplay(name) {
-		return errors.New("--name contains control characters")
+		return errcode.InvalidArgf("--name contains control characters")
 	}
 	return nil
 }
@@ -269,11 +230,12 @@ func validTunnelName(name string) error {
 // validRegion accepts a single DNS label. ResolveEdge builds the dial host from
 // it. Unknown regions are allowed so new regions need no agent release.
 func validRegion(region string) error {
-	if region == "" || ValidDeviceName(region) {
+	if region == "" || identity.ValidRegion(region) {
 		return nil
 	}
-	return fmt.Errorf("--region %q is not a valid region, expected lowercase letters, "+
+	return errcode.InvalidArgf("--region %q is not a valid region, expected lowercase letters, "+
 		"digits and internal dashes", region)
+
 }
 
 // ParseLocal splits an upstream value into protocol and address. A scheme
@@ -306,8 +268,8 @@ func normalizeLocalAddr(addr string) string {
 }
 
 // defaultRegion is only where the agent lands when no region is given. A
-// tunnel's region lives on the tunnel, and an edge that does not hold it answers
-// Register with a redirect.
+// tunnel's region lives on the tunnel, and an edge that does not hold it
+// answers Register with a redirect.
 const defaultRegion = "eu"
 
 // ResolveEdge maps a region to its edge address. The "connect." label makes
@@ -334,10 +296,10 @@ func NormProto(p string) string {
 
 func build(fc *fileConfig) (*Config, error) {
 	if fc.Version != 1 {
-		return nil, fmt.Errorf("unsupported config version %d: this agent reads version 1, see https://localport.io/docs/configuration", fc.Version)
+		return nil, errcode.InvalidConfigf("unsupported config version %d: this agent reads version 1, see https://localport.io/docs/configuration", fc.Version)
 	}
-	if len(fc.Tunnels) == 0 && len(fc.Fleets) == 0 {
-		return nil, errors.New("the file lists no tunnels and no fleets")
+	if len(fc.Tunnels) == 0 {
+		return nil, errcode.InvalidConfigf("the file lists no tunnels")
 	}
 
 	out := &Config{}
@@ -348,31 +310,24 @@ func build(fc *fileConfig) (*Config, error) {
 		}
 		out.Tunnels = append(out.Tunnels, *built)
 	}
-	for i, f := range fc.Fleets {
-		devices, err := buildFleet(i+1, f)
-		if err != nil {
-			return nil, err
-		}
-		out.Devices = append(out.Devices, devices...)
-	}
 	return out, nil
 }
 
 func buildTunnel(idx int, t tunnelFile) (*TunnelSpec, error) {
 	if t.Name == "" {
-		return nil, fmt.Errorf("tunnel %d: name is required", idx)
+		return nil, errcode.InvalidConfigf("tunnel %d: name is required", idx)
 	}
 	if t.Token == "" {
-		return nil, fmt.Errorf("tunnel %q: token is required", t.Name)
+		return nil, errcode.InvalidConfigf("tunnel %q: token is required", t.Name)
 	}
 	if t.Upstream == "" {
-		return nil, fmt.Errorf("tunnel %q: upstream is required", t.Name)
+		return nil, errcode.InvalidConfigf("tunnel %q: upstream is required", t.Name)
 	}
 	proto, local := ParseLocal(t.Upstream, "")
 	switch proto {
 	case "http", "tcp", "tls":
 	default:
-		return nil, fmt.Errorf("tunnel %q: upstream scheme %q is not one of http, tcp, tls", t.Name, proto)
+		return nil, errcode.InvalidConfigf("tunnel %q: upstream scheme %q is not one of http, tcp, tls", t.Name, proto)
 	}
 	return &TunnelSpec{
 		Name:     t.Name,
@@ -383,39 +338,6 @@ func buildTunnel(idx int, t tunnelFile) (*TunnelSpec, error) {
 	}, nil
 }
 
-func buildFleet(idx int, f fleetFile) ([]DeviceSpec, error) {
-	if f.Token == "" {
-		return nil, fmt.Errorf("fleet %d: token is required", idx)
-	}
-	if len(f.Devices) == 0 {
-		return nil, fmt.Errorf("fleet %d: at least one device is required", idx)
-	}
-
-	seen := make(map[string]struct{}, len(f.Devices))
-	out := make([]DeviceSpec, 0, len(f.Devices))
-	for _, d := range f.Devices {
-		if d.Name == "" {
-			return nil, fmt.Errorf("fleet %d: every device needs a name", idx)
-		}
-		key := strings.ToLower(d.Name)
-		if _, dup := seen[key]; dup {
-			return nil, fmt.Errorf("fleet %d: device %q is listed twice", idx, d.Name)
-		}
-		seen[key] = struct{}{}
-
-		host, err := parseDeviceHost(d.Name, d.Host)
-		if err != nil {
-			return nil, err
-		}
-		allowed, err := ports.Parse(d.AllowPorts)
-		if err != nil {
-			return nil, fmt.Errorf("device %q: allow_ports: %w", d.Name, err)
-		}
-		out = append(out, DeviceSpec{Name: d.Name, Token: f.Token, Host: host, Edge: ResolveEdge(""), AllowPorts: allowed})
-	}
-	return out, nil
-}
-
 // parseDeviceHost accepts an address without port or scheme. Ports and their
 // protocols come from the dashboard.
 func parseDeviceHost(name, host string) (string, error) {
@@ -424,10 +346,10 @@ func parseDeviceHost(name, host string) (string, error) {
 		return DefaultDeviceHost, nil
 	}
 	if strings.Contains(host, "://") {
-		return "", fmt.Errorf("device %q: host takes an address without a scheme", name)
+		return "", errcode.InvalidConfigf("device %q: host takes an address without a scheme", name)
 	}
 	if hasExplicitPort(host) {
-		return "", fmt.Errorf("device %q: host takes an address without a port, ports are set in the dashboard", name)
+		return "", errcode.InvalidConfigf("device %q: host takes an address without a port, ports are set in the dashboard", name)
 	}
 	return host, nil
 }

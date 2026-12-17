@@ -1,14 +1,42 @@
 package netmon
 
 import (
+	"errors"
+	"io"
+	"log/slog"
 	"net"
 	"testing"
 )
 
-// addrKey must include only routable global-unicast addresses, sorted and
-// stable, so the same set always produces the same key and only a real change
-// flips it. Loopback, link-local, and multicast are noise that must never fire
-// a reconnect.
+// A failed address listing keeps the last addresses: neither the failure nor
+// the recovery to the same addresses reports a change, and a real change after
+// it reports one.
+func TestFailedListingKeepsTheLastAddresses(t *testing.T) {
+	home := []net.Addr{&net.IPAddr{IP: net.ParseIP("192.0.2.10")}}
+	moved := []net.Addr{&net.IPAddr{IP: net.ParseIP("198.51.100.7")}}
+	errList := errors.New("route socket: no buffer space available")
+	steps := []struct {
+		addrs []net.Addr
+		err   error
+		want  bool
+	}{
+		{home, nil, true},
+		{nil, errList, false},
+		{nil, errList, false},
+		{home, nil, false},
+		{moved, nil, true},
+	}
+	prev := interfaceAddrs
+	t.Cleanup(func() { interfaceAddrs = prev })
+	w := addrWatch{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	for i, s := range steps {
+		interfaceAddrs = func() ([]net.Addr, error) { return s.addrs, s.err }
+		if got := w.refresh(); got != s.want {
+			t.Fatalf("step %d (err %v): refresh = %v, want %v", i, s.err, got, s.want)
+		}
+	}
+}
+
 func TestAddrKeyFiltersNoise(t *testing.T) {
 	ipnet := func(s string) net.Addr {
 		ip, n, err := net.ParseCIDR(s)
@@ -30,14 +58,12 @@ func TestAddrKeyFiltersNoise(t *testing.T) {
 	}
 
 	got := addrKey(addrs)
-	want := "10.0.0.8,192.168.1.50,2001:db8::5" // sorted, only the three keepers
+	want := "10.0.0.8,192.168.1.50,2001:db8::5"
 	if got != want {
 		t.Fatalf("addrKey = %q, want %q", got, want)
 	}
 }
 
-// The key must be order-independent: the same address set in any order yields
-// the same key (a network change is a set change, not a list change).
 func TestAddrKeyOrderIndependent(t *testing.T) {
 	a := addrKey([]net.Addr{&net.IPAddr{IP: net.ParseIP("1.1.1.1")}, &net.IPAddr{IP: net.ParseIP("2.2.2.2")}})
 	b := addrKey([]net.Addr{&net.IPAddr{IP: net.ParseIP("2.2.2.2")}, &net.IPAddr{IP: net.ParseIP("1.1.1.1")}})
@@ -46,8 +72,6 @@ func TestAddrKeyOrderIndependent(t *testing.T) {
 	}
 }
 
-// An empty address set is a valid, stable key (host went fully offline), it
-// must not panic and must equal itself.
 func TestAddrKeyEmpty(t *testing.T) {
 	if k := addrKey(nil); k != "" {
 		t.Fatalf("empty set key = %q, want empty", k)

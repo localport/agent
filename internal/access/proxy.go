@@ -2,13 +2,14 @@ package access
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
-	"fmt"
 	"io"
 	"net"
-	"strings"
 	"sync"
 	"syscall"
+
+	"github.com/localport/agent/internal/errcode"
 )
 
 // Forward is one local listener mapped to one port on the device.
@@ -27,8 +28,7 @@ type Proxy struct {
 	Session  *Session
 	Forwards []Forward
 
-	// OnListen reports the bound address of each forward, including
-	// OS-assigned ports.
+	// OnListen reports each forward's bound address, OS-assigned ports included.
 	OnListen func(f Forward, addr string)
 	OnConn   func(local string, port uint16)
 	OnError  func(err error)
@@ -49,7 +49,7 @@ func (p *Proxy) Run(ctx context.Context) error {
 	for _, f := range p.Forwards {
 		ln, err := f.listen()
 		if err != nil {
-			return fmt.Errorf("listen %s: %w", f.LocalAddr, err)
+			return errcode.New(errcode.ForwardListenFailed).With(err, f.LocalAddr)
 		}
 		listeners = append(listeners, ln)
 		if p.OnListen != nil {
@@ -88,15 +88,13 @@ func (p *Proxy) serve(ctx context.Context, ln net.Listener, f Forward, wg *sync.
 				return
 			}
 			if p.OnError != nil {
-				p.OnError(fmt.Errorf("accept: %w", err))
+				p.OnError(errcode.New(errcode.ForwardListenFailed).With(err, "accept"))
 			}
 			continue
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			p.handle(ctx, conn, f)
-		}()
+		})
 	}
 }
 
@@ -142,8 +140,11 @@ func (p *Proxy) handle(ctx context.Context, local net.Conn, f Forward) {
 	}
 }
 
-// ServeStdio forwards stdin and stdout to a device port, for
-// `ssh -o ProxyCommand`.
+// ServeStdio forwards in and out to a device port, for `ssh -o
+// ProxyCommand`. It returns once the device-to-out direction ends (EOF, reset
+// or alert), as `ssh -W` ends with its channel, and closes the stream. The
+// copy from in is not waited for: the caller owns in and ends a read still
+// blocked on it, as process exit does for stdin.
 func (p *Proxy) ServeStdio(ctx context.Context, in io.Reader, out io.Writer, port uint16) error {
 	stream, err := p.Session.Open(ctx, port)
 	if err != nil {
@@ -151,30 +152,20 @@ func (p *Proxy) ServeStdio(ctx context.Context, in io.Reader, out io.Writer, por
 	}
 	defer stream.Close()
 
-	var wg sync.WaitGroup
-	var remoteErr error
-	wg.Go(func() {
-		_, err := io.Copy(out, stream)
-		if !isNormalClose(err) {
-			remoteErr = err
-		}
-	})
-	wg.Go(func() {
+	go func() {
 		_, _ = io.Copy(stream, in)
 		// Half-close only when the stream supports it, as in halfCopy.
 		if cw, ok := stream.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
-	})
-	wg.Wait()
-
-	if remoteErr != nil {
-		return streamError(p.Session.Device, remoteErr)
+	}()
+	if _, err := io.Copy(out, stream); !isNormalClose(err) {
+		return streamError(p.Session.Device, err)
 	}
 	return nil
 }
 
-// halfCopy copies until EOF and reports anything that was not an ordinary close.
+// halfCopy copies src to dst, half-closes dst and returns any error but an ordinary close.
 func halfCopy(dst, src net.Conn) error {
 	_, err := io.Copy(dst, src)
 	if cw, ok := dst.(interface{ CloseWrite() error }); ok {
@@ -186,8 +177,7 @@ func halfCopy(dst, src net.Conn) error {
 	return err
 }
 
-// isNormalClose reports whether err is an ordinary end of stream. Keep in sync
-// with tunnel.ignoreClosed.
+// isNormalClose reports an ordinary end of stream; keep it in step with tunnel.ignoreClosed.
 func isNormalClose(err error) bool {
 	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 		return true
@@ -196,41 +186,89 @@ func isNormalClose(err error) bool {
 	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }
 
-// streamError maps a mid-stream TLS alert to an actionable error.
-//
-// Matching is by message text. A post-handshake alert arrives as a net.OpError
-// wrapping the unexported crypto/tls alert type, and tls.AlertError exists only
-// during the handshake. The strings come from crypto/tls alertText.
-func streamError(device string, err error) error {
-	msg := err.Error()
-	switch {
-	case strings.Contains(msg, "tls: bad certificate"),
-		strings.Contains(msg, "tls: unknown certificate"),
-		strings.Contains(msg, "tls: certificate required"),
-		strings.Contains(msg, "tls: unknown certificate authority"):
-		return fmt.Errorf("%s refused this certificate: check that the identity has access to the device, and run `localport identity list`: %w", device, err)
-	case strings.Contains(msg, "tls: revoked certificate"):
-		return fmt.Errorf("%s reports this certificate as revoked: it cannot be renewed, so obtain a new one with `localport setup <TOKEN>` or `localport login`: %w", device, err)
-	case strings.Contains(msg, "tls: access denied"):
-		return fmt.Errorf("%s denied this identity: its access to the device was withdrawn or narrowed, check the grants in the dashboard: %w", device, err)
-	case strings.Contains(msg, "tls: certificate expired"),
-		strings.Contains(msg, "tls: expired certificate"):
-		return fmt.Errorf("%s rejected the certificate as expired: for a sign-in, run `localport login` again; for a machine credential, run `localport identity renew`: %w", device, err)
-	default:
-		return fmt.Errorf("connection to %s ended: %w", device, err)
+// RFC 8446 alert codes the edge sends to refuse a client certificate.
+const (
+	alertBadCertificate      tls.AlertError = 42
+	alertRevokedCertificate  tls.AlertError = 44
+	alertExpiredCertificate  tls.AlertError = 45
+	alertUnknownCertificate  tls.AlertError = 46
+	alertUnknownCA           tls.AlertError = 48
+	alertAccessDenied        tls.AlertError = 49
+	alertCertificateRequired tls.AlertError = 116
+)
+
+var refusalAlerts = []tls.AlertError{
+	alertBadCertificate, alertRevokedCertificate, alertExpiredCertificate, alertUnknownCertificate,
+	alertUnknownCA, alertAccessDenied, alertCertificateRequired,
+}
+
+// receivedAlert returns the refusal alert the peer sent, if err carries one.
+// crypto/tls reports a received alert as a *net.OpError with Op "remote
+// error" around its unexported alert type, whose Error text is the same table
+// as tls.AlertError's; only the codes in refusalAlerts are recognised. An
+// outer *net.OpError, such as the "readfrom" of a copy into a TCP socket, is
+// passed through to the one it wraps.
+func receivedAlert(err error) (tls.AlertError, bool) {
+	var op *net.OpError
+	for errors.As(err, &op) {
+		if op.Op != "remote error" {
+			err = op.Err
+			continue
+		}
+		if op.Err == nil {
+			return 0, false
+		}
+		got := op.Err.Error()
+		for _, code := range refusalAlerts {
+			if got == code.Error() {
+				return code, true
+			}
+		}
+		return 0, false
 	}
+	return 0, false
+}
+
+// refusalError maps a refusal alert to an actionable error.
+func refusalError(device string, code tls.AlertError, err error) error {
+	var msg string
+	switch code {
+	case alertRevokedCertificate:
+		msg = device + " reports this certificate as revoked: it cannot be renewed, so obtain a new one with `localport setup <TOKEN>` or `localport login`"
+	case alertAccessDenied:
+		msg = device + " denied this identity: its access to the device was withdrawn or narrowed, check the grants in the dashboard"
+	case alertExpiredCertificate:
+		msg = device + " rejected the certificate as expired: an expired credential cannot be renewed, so run `localport login` again for a sign-in, or `localport setup` with a new setup token for a machine credential"
+	default:
+		msg = device + " refused this certificate: check that the identity has access to the device, and run `localport identity list`"
+	}
+	return errcode.New(errcode.DeviceRefused).With(err, msg)
+}
+
+// streamError maps a failure after the handshake, such as a refusal alert, to
+// an actionable error.
+func streamError(device string, err error) error {
+	if code, ok := receivedAlert(err); ok {
+		return refusalError(device, code, err)
+	}
+	return errcode.New(errcode.DeviceUnreachable).With(err, "the connection to "+device+" ended")
 }
 
 // dialError reports an unreachable device.
 func dialError(device string, err error) error {
-	return fmt.Errorf("cannot reach %s: device offline or unknown address: %w", device, err)
+	return errcode.New(errcode.DeviceUnreachable).With(err, device+": device offline or unknown address")
 }
 
-// handshakeError reports a refusal during the handshake.
+// handshakeError maps a failed handshake: a refusal alert, a peer that does
+// not speak TLS, or an unreachable device.
 func handshakeError(device string, err error) error {
-	msg := err.Error()
-	if strings.Contains(msg, "first record does not look like a TLS handshake") {
-		return fmt.Errorf("%s is not answering with TLS on this port: %w", device, err)
+	if code, ok := receivedAlert(err); ok {
+		return refusalError(device, code, err)
 	}
-	return fmt.Errorf("cannot reach %s: device offline or unknown address: %w", device, err)
+	// Conn is set only when the first record from the peer was not TLS.
+	var rhe tls.RecordHeaderError
+	if errors.As(err, &rhe) && rhe.Conn != nil {
+		return errcode.New(errcode.DeviceUnreachable).With(err, device+" is not answering with TLS on this port")
+	}
+	return errcode.New(errcode.DeviceUnreachable).With(err, device+": device offline or unknown address")
 }

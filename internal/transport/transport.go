@@ -2,22 +2,24 @@
 //
 // Both carriers end on the edge HTTPS port, which routes them by SNI and ALPN.
 //
-//   - "raw" sends the wire protocol directly over TLS with the lowest
-//     overhead.
+//   - "raw" sends the wire protocol directly over TLS, with the least overhead.
 //   - "ws" sends the same bytes in binary WebSocket frames, which pass DPI
 //     and TLS-inspecting proxies.
 //
 // The data plane multiplexes over one HTTP/2 connection on the same carrier
-// as the control connection. The edge identifies it by its first frame,
-// MuxBind. See internal/tunnel/mux_session.go.
+// as the control connection, and a device's session mux uses a second one.
+// The edge identifies each by its first frame, MuxBind. See
+// internal/tunnel/mux_session.go and internal/tunnel/session_mux.go.
 package transport
 
 import (
 	"context"
-	"errors"
+	"crypto/tls"
 	"net"
 	"strings"
 	"time"
+
+	"github.com/localport/agent/internal/errcode"
 )
 
 // ALPN identifiers must stay in sync with the edge's agent handler.
@@ -26,11 +28,10 @@ const (
 	ALPNWS  = "localport-ws/1"
 )
 
-// DefaultPort is used when an edge address omits an explicit port. The
-// agent only ever speaks through the HTTPS-friendly port.
+// DefaultPort is used when an edge address has no port.
 const DefaultPort = "443"
 
-// DefaultWSPath is the HTTP path used for the WebSocket upgrade.
+// DefaultWSPath is the HTTP path of the WebSocket upgrade.
 const DefaultWSPath = "/v1/control"
 
 // Kind identifies one transport flavor.
@@ -53,10 +54,10 @@ type Dialer interface {
 
 // ErrNoTransport is returned by Probe when every configured transport
 // failed within the probe budget.
-var ErrNoTransport = errors.New("no transport available: every candidate failed (check edge reachability and firewall)")
+var ErrNoTransport = errcode.New(errcode.NoTransport)
 
-// SplitHostPort splits an edge address into host and port. When the port
-// is missing, DefaultPort is used.
+// SplitHostPort splits an edge address into host and port, DefaultPort when
+// it has none.
 func SplitHostPort(addr string) (host, port string) {
 	if h, p, err := net.SplitHostPort(addr); err == nil {
 		return h, p
@@ -73,4 +74,16 @@ type Options struct {
 	// ServerName overrides the TLS SNI and verification name. A dial to a
 	// per-edge host uses the zone connect host. Empty uses the dial host.
 	ServerName string
+
+	// ClientCert is the TLS client certificate a fleet device presents. The
+	// zero value presents none.
+	ClientCert ClientCert
+}
+
+// ClientCert is a TLS client certificate and the session cache reserved for
+// it. SessionCache must not be shared with dials presenting another
+// certificate; nil disables resumption.
+type ClientCert struct {
+	Certificate  *tls.Certificate
+	SessionCache tls.ClientSessionCache
 }

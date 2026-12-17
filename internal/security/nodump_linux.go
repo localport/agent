@@ -8,12 +8,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// HardenProcess marks the process non-dumpable with PR_SET_DUMPABLE. The agent
-// keeps its bearer token in memory for reconnects. This disables core dumps
-// and same-user ptrace and /proc/<pid>/mem access. Only root can attach.
-//
-// Set LOCALPORT_ALLOW_COREDUMP=1 to stay dumpable for debugging. Errors are
-// ignored.
+// HardenProcess marks the process non-dumpable (PR_SET_DUMPABLE), so the bearer
+// token the agent keeps for reconnects is out of core dumps and of same-user
+// ptrace and /proc/<pid>/mem; only root can attach. LOCALPORT_ALLOW_COREDUMP=1
+// keeps the process dumpable for debugging. Errors are ignored.
 func HardenProcess() {
 	if os.Getenv("LOCALPORT_ALLOW_COREDUMP") == "1" {
 		return

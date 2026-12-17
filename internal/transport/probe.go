@@ -10,13 +10,9 @@ import (
 	"time"
 )
 
-// Probe walks dialers in priority order. The first one whose TLS
-// handshake plus ALPN negotiation succeeds within the per-attempt budget
-// wins; the caller caches that dialer and reuses it for data dial-backs
-// in the same session.
-//
-// Probing is single-attempt. Callers that need retries should drive
-// them from a reconnect loop.
+// Probe tries each dialer once, in order, with budget per attempt, and
+// returns the first connection whose TLS handshake and ALPN succeed, with its
+// dialer. Retries belong to the caller.
 func Probe(
 	ctx context.Context,
 	edgeAddr string,
@@ -32,7 +28,8 @@ func Probe(
 	}
 
 	host, port := SplitHostPort(edgeAddr)
-	var attempts []string
+	var tried []string
+	var failures []error
 
 	for _, d := range dialers {
 		attemptCtx, cancel := context.WithTimeout(ctx, budget)
@@ -48,7 +45,8 @@ func Probe(
 			return conn, d, nil
 		}
 
-		attempts = append(attempts, fmt.Sprintf("%s=%v", d.Kind(), err))
+		tried = append(tried, d.Kind().String())
+		failures = append(failures, fmt.Errorf("%s: %w", d.Kind(), err))
 		if logger != nil {
 			logger.Debug("transport probe failed",
 				slog.String("transport", d.Kind().String()),
@@ -59,18 +57,19 @@ func Probe(
 			break
 		}
 	}
-	return nil, nil, fmt.Errorf("%w (tried: %s)", ErrNoTransport, strings.Join(attempts, "; "))
+	// The dial errors carry addresses and TLS text, so they are the cause
+	// (--verbose and logs), and the user text names only the kinds tried.
+	return nil, nil, ErrNoTransport.With(errors.Join(failures...), "tried "+strings.Join(tried, ", "))
 }
 
-// DefaultDialers returns the priority-ordered set of dialers: raw first
-// (lowest overhead), then ws (firewall-tolerant fallback).
+// DefaultDialers returns raw, then ws for networks where raw fails.
 func DefaultDialers(opts Options) []Dialer {
 	timeout := opts.DialTimeout
 	if timeout == 0 {
 		timeout = 2 * time.Second
 	}
 	return []Dialer{
-		&RawDialer{DialTimeout: timeout, ServerName: opts.ServerName},
-		&WSDialer{DialTimeout: timeout, Path: opts.WSPath, ServerName: opts.ServerName},
+		&RawDialer{DialTimeout: timeout, ServerName: opts.ServerName, ClientCert: opts.ClientCert},
+		&WSDialer{DialTimeout: timeout, Path: opts.WSPath, ServerName: opts.ServerName, ClientCert: opts.ClientCert},
 	}
 }

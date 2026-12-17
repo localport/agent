@@ -27,7 +27,10 @@ const (
 	muxUploadBufferPerConnection = 16 << 20
 	muxUploadBufferPerStream     = 4 << 20
 
-	// Timeout for the bind exchange.
+	// muxMaxReadFrameSize is the largest frame the agent accepts, the HTTP/2
+	// minimum (RFC 9113 §6.5.2).
+	muxMaxReadFrameSize = 16 << 10
+
 	muxBindTimeout = 10 * time.Second
 
 	// muxIdleTimeout closes a connection the edge stopped using. It exceeds
@@ -35,16 +38,17 @@ const (
 	muxIdleTimeout = 5 * time.Minute
 )
 
-// startMux starts the multiplexed data connection for the current session in
-// the background and returns a function that stops it. The tunnel serves over
-// dial-back meanwhile.
+// startMux starts the current session's multiplexed data connection in the
+// background, dial-back serving until it binds, and returns its stop function.
 func (t *Tunnel) startMux(ctx context.Context) func() {
 	if t.opts.DisableMux {
 		return func() {}
 	}
 
+	// Read together, so the mux binds the session this registration created,
+	// using the dialer and client certificate that registered it.
 	t.mu.RLock()
-	addr, session := t.edgeAddr, t.sessionID
+	addr, session, dialer := t.edgeAddr, t.sessionID, t.dialer
 	t.mu.RUnlock()
 
 	muxCtx, cancel := context.WithCancel(ctx)
@@ -52,7 +56,7 @@ func (t *Tunnel) startMux(ctx context.Context) func() {
 
 	go func() {
 		defer close(done)
-		t.runMux(muxCtx, addr, session)
+		t.runMux(muxCtx, addr, session, dialer)
 	}()
 
 	return func() {
@@ -64,10 +68,10 @@ func (t *Tunnel) startMux(ctx context.Context) func() {
 // runMux keeps a multiplexed connection up for the session. The first bind is
 // attempted once, and on failure the tunnel stays on dial-back. A connection
 // that bound and then dropped is retried.
-func (t *Tunnel) runMux(ctx context.Context, addr, session string) {
-	conn, err := t.dialAndBindMux(ctx, addr, session)
+func (t *Tunnel) runMux(ctx context.Context, addr, session string, dialer transport.Dialer) {
+	conn, err := t.dialAndBindMux(ctx, addr, session, dialer, "")
 	if err != nil {
-		// Debug level. The tunnel still serves over dial-back.
+		// Debug only: the tunnel still serves over dial-back.
 		slog.Default().Debug("multiplexed transport unavailable, using dial-back",
 			slog.String("tunnel", t.opts.Label),
 			slog.Any("error", err))
@@ -75,33 +79,36 @@ func (t *Tunnel) runMux(ctx context.Context, addr, session string) {
 	}
 
 	for attempt := 0; ; attempt++ {
+		start := t.now()
 		t.serveConnUntilClosed(ctx, conn)
 		if ctx.Err() != nil {
 			return
+		}
+		// Only a mux that stayed up resets the backoff: an edge can ack each
+		// bind and drop the conn at once.
+		if t.now().Sub(start) >= sessionMuxStableAfter {
+			attempt = 0
 		}
 
 		slog.Default().Debug("multiplexed transport dropped, re-establishing",
 			slog.String("tunnel", t.opts.Label))
 
-		if !sleepCtx(ctx, muxRetryBackoff(attempt)) {
+		if !t.sleep(ctx, muxRetryBackoff(attempt)) {
 			return
 		}
 
-		conn, err = t.dialAndBindMux(ctx, addr, session)
+		conn, err = t.dialAndBindMux(ctx, addr, session, dialer, "")
 		if err != nil {
 			slog.Default().Debug("multiplexed transport could not be re-established, using dial-back",
 				slog.String("tunnel", t.opts.Label),
 				slog.Any("error", err))
 			return
 		}
-		attempt = -1 // reset backoff after a successful bind
 	}
 }
 
-// serveConnUntilClosed serves the connection and guarantees it is closed on the
-// way out, including when the session is torn down while it sits idle. Closing
-// is what ends serveMux, so teardown runs through the connection rather
-// than through the server.
+// serveConnUntilClosed serves conn and closes it on return, or when ctx ends
+// while it sits idle. Closing conn is what ends serveMux.
 func (t *Tunnel) serveConnUntilClosed(ctx context.Context, conn net.Conn) {
 	stopped := make(chan struct{})
 	go func() {
@@ -117,9 +124,8 @@ func (t *Tunnel) serveConnUntilClosed(ctx context.Context, conn net.Conn) {
 	conn.Close()
 }
 
-// muxRetryBackoff spaces re-establishment attempts. It stays short because the
-// tunnel serves over dial-back meanwhile, so the only cost of waiting is the
-// optimisation being off a little longer.
+// muxRetryBackoff spaces re-establishment attempts. It stays short: dial-back
+// serves meanwhile, so waiting only delays the faster path.
 func muxRetryBackoff(attempt int) time.Duration {
 	const (
 		base = 500 * time.Millisecond
@@ -149,19 +155,16 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// dialAndBindMux opens and binds the multiplexed data connection for a
-// registered session. It authenticates with the token and the RegisterAck
-// session id. Errors are not fatal to the tunnel.
-func (t *Tunnel) dialAndBindMux(ctx context.Context, edgeAddr, sessionID string) (net.Conn, error) {
+// dialAndBindMux opens and binds the multiplexed data connection of a
+// registered session through the dialer that registered it. A tunnel
+// authenticates with its token, a device with that dialer's client
+// certificate; both send the RegisterAck session id. purpose is empty for the
+// port mux and proto.MuxBindPurposeSession for the session mux.
+func (t *Tunnel) dialAndBindMux(ctx context.Context, edgeAddr, sessionID string, dialer transport.Dialer, purpose string) (net.Conn, error) {
 	if sessionID == "" {
 		return nil, errors.New("mux bind: edge did not issue a session id")
 	}
 
-	// Dial with the transport the control connection uses, raw TLS or
-	// WebSocket. The MuxBind frame identifies the connection to the edge.
-	t.mu.RLock()
-	dialer := t.dialer
-	t.mu.RUnlock()
 	if dialer == nil {
 		return nil, errors.New("mux dial: control connection has not selected a transport")
 	}
@@ -178,47 +181,59 @@ func (t *Tunnel) dialAndBindMux(ctx context.Context, edgeAddr, sessionID string)
 		return nil, err
 	}
 
-	pc := proto.NewConn(conn)
 	bind := &proto.MuxBindPayload{
 		Token:     t.opts.Token,
 		SessionID: sessionID,
 		Timestamp: time.Now().Unix(),
 		Nonce:     nonce,
+		Purpose:   purpose,
 	}
-	if err := pc.SendMuxBind(bind); err != nil {
+
+	// Closing the conn is what ends a send or ack read blocked when ctx ends.
+	// The conn is then closed by the AfterFunc only; on any other failure it is
+	// closed here, and on success the caller owns it.
+	closeOnDone := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	err = exchangeMuxBind(conn, bind)
+	if !closeOnDone() {
+		return nil, fmt.Errorf("mux bind: %w", context.Cause(ctx))
+	}
+	if err != nil {
 		conn.Close()
-		return nil, fmt.Errorf("mux bind send: %w", err)
+		return nil, err
+	}
+	return conn, nil
+}
+
+// exchangeMuxBind sends bind on conn and reads the MuxBindAck within
+// muxBindTimeout. It never closes conn.
+func exchangeMuxBind(conn net.Conn, bind *proto.MuxBindPayload) error {
+	pc := proto.NewConn(conn)
+	if err := pc.SendMuxBind(bind); err != nil {
+		return fmt.Errorf("mux bind send: %w", err)
 	}
 
 	if err := conn.SetReadDeadline(time.Now().Add(muxBindTimeout)); err != nil {
-		conn.Close()
-		return nil, err
+		return err
 	}
 	msgType, body, err := pc.Recv()
 	if err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("mux bind response: %w", err)
+		return fmt.Errorf("mux bind response: %w", err)
 	}
 	if err := conn.SetReadDeadline(time.Time{}); err != nil {
-		conn.Close()
-		return nil, err
+		return err
 	}
 
 	if msgType != proto.MsgMuxBindAck {
-		conn.Close()
-		return nil, fmt.Errorf("mux bind: unexpected %s from edge", msgType)
+		return fmt.Errorf("mux bind: unexpected %s from edge", msgType)
 	}
 	ack, err := proto.ParseMuxBindAck(body)
 	if err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("mux bind ack: %w", err)
+		return fmt.Errorf("mux bind ack: %w", err)
 	}
 	if !ack.Success {
-		conn.Close()
-		return nil, fmt.Errorf("mux bind refused: %s", ack.Error)
+		return fmt.Errorf("mux bind refused: %s", ack.Error)
 	}
-
-	return conn, nil
+	return nil
 }
 
 // serveMux serves streams until the connection drops.
@@ -240,7 +255,10 @@ func (t *Tunnel) serveMux(conn net.Conn) {
 		Handler:   handler,
 		Protocols: &protocols,
 		HTTP2: &http.HTTP2Config{
-			MaxConcurrentStreams:          maxConcurrentDataConns,
+			MaxConcurrentStreams: maxConcurrentDataConns,
+			// The minimum: a Go HTTP/2 client peer holds a request-body buffer
+			// of this size for every open stream (golang/go#79831).
+			MaxReadFrameSize:              muxMaxReadFrameSize,
 			MaxReceiveBufferPerConnection: muxUploadBufferPerConnection,
 			MaxReceiveBufferPerStream:     muxUploadBufferPerStream,
 		},
@@ -252,9 +270,8 @@ func (t *Tunnel) serveMux(conn net.Conn) {
 			}
 		},
 	}
-	// Serve returns once the listener is exhausted. The connection is served
-	// on its own goroutine until it closes. Any other error means it was
-	// never accepted.
+	// Serve returns errMuxListenerDone once its one connection is accepted,
+	// which it serves until it closes; any other error means it never was.
 	if err := server.Serve(&muxListener{conn: plainConn{conn}}); !errors.Is(err, errMuxListenerDone) {
 		_ = conn.Close()
 		return
@@ -287,9 +304,8 @@ func (l *muxListener) Accept() (net.Conn, error) {
 func (l *muxListener) Close() error   { return nil }
 func (l *muxListener) Addr() net.Addr { return l.conn.LocalAddr() }
 
-// newStreamID labels a stream in the live connection view. The dial-back path
-// takes its id from the edge's NewConnection frame; a stream has no such frame,
-// so the agent mints one. It is display-only and never leaves the process.
+// newStreamID labels a stream in the live connection view, as NewConnection
+// labels a dial-back connection. The label never leaves the process.
 func newStreamID() string {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -318,7 +334,7 @@ func (t *Tunnel) Begin(remote string, target connTarget, localConn net.Conn) *ac
 	t.totalConns.Add(1)
 
 	if h := t.opts.Handler; h != nil {
-		h.OnDataConn(t.opts.Label, DataConnInfo{
+		h.OnDataConn(t.EventKey(), DataConnInfo{
 			ConnID:   ac.id,
 			Target:   local,
 			Remote:   remote,
@@ -338,7 +354,7 @@ func (t *Tunnel) End(ac *activeConn, err error) {
 	t.removeActiveConn(ac.id)
 
 	if h := t.opts.Handler; h != nil {
-		h.OnDataClose(t.opts.Label, ac.id, ac.local, ac.remote,
+		h.OnDataClose(t.EventKey(), ac.id, ac.local, ac.remote,
 			ac.bytesIn.Load(), ac.bytesOut.Load(), time.Since(ac.startedAt), err)
 	}
 }

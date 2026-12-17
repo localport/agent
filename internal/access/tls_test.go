@@ -18,6 +18,8 @@ import (
 	"time"
 
 	pkcs12 "software.sslmate.com/src/go-pkcs12"
+
+	"github.com/localport/agent/internal/errcode"
 )
 
 func TestBuildTLSConfigBundle(t *testing.T) {
@@ -76,9 +78,7 @@ func TestResolveServerName(t *testing.T) {
 	}
 }
 
-// The PEM file holds a private key, so any group or other permission bit is
-// refused. Browsers save downloads as 0644, which the setup docs fix with
-// `chmod 600`.
+// A private key PEM at 0644, the mode browsers save downloads with, is refused.
 func TestBuildTLSConfigRejectsLoosePermissions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("permission bits not enforced on Windows")
@@ -104,6 +104,10 @@ func TestPKCS12IsReadThroughThePrivateFilePath(t *testing.T) {
 
 	if _, err := BuildTLSConfig("", archive, "hunter2", "host:1", ""); err != nil {
 		t.Fatalf("a 0600 archive must load: %v", err)
+	}
+	_, err := BuildTLSConfig("", archive, "wrong", "host:1", "")
+	if text, hidden := errcode.Render(err); !strings.Contains(text, "password incorrect") || hidden {
+		t.Fatalf("wrong password: Render = %q, %v; want the reason shown", text, hidden)
 	}
 
 	if err := os.Chmod(archive, 0o644); err != nil {
@@ -199,10 +203,8 @@ func TestPEMBundleWithoutACARefuses(t *testing.T) {
 	}
 }
 
-// writePEMBundle creates a self-signed CA, signs a leaf with it, and
-// writes [leaf, key, ca] into a single PEM file with 0600 perms.
-// ---------------------------------------------------------------------------
-
+// testCA returns a self-signed P-256 CA with the given serial, valid for an
+// hour either side of now, and its DER.
 func testCA(t *testing.T, serial int64) (*ecdsa.PrivateKey, []byte) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -281,8 +283,7 @@ func writePEMBundleWithSerials(t *testing.T, dir, name string, caSerial, leafSer
 	return path
 }
 
-// writePKCS12 writes a password-protected archive holding leaf, key and chain,
-// at 0600.
+// writePKCS12 writes a password-protected archive of leaf, key and chain at 0600.
 func writePKCS12(t *testing.T, dir, name, password string) string {
 	t.Helper()
 
@@ -313,8 +314,8 @@ func writePKCS12(t *testing.T, dir, name, password string) string {
 	return path
 }
 
-// A certificate whose validity starts in the future is refused with the local
-// clock in the message, since a wrong clock is the usual cause.
+// A certificate that is not yet valid is refused with the local clock in the
+// message, since a wrong clock is the usual cause.
 func TestAssertLeafFreshRefusesANotYetValidCertificate(t *testing.T) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

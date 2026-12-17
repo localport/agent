@@ -137,7 +137,7 @@ func TestReceiveLoopIdleDisconnect(t *testing.T) {
 	edgeIdleTimeout = 300 * time.Millisecond
 	defer func() { edgeIdleTimeout = oldIdle }()
 
-	// An open pipe that never delivers a frame simulates a dead link with no error.
+	// An open pipe that never delivers a frame stands in for a silent dead link.
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
@@ -167,11 +167,7 @@ func startReceiveLoop(tn *Tunnel) *sync.WaitGroup {
 	tn.mu.RUnlock()
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		tn.receiveLoop(sessionDone)
-	}()
+	wg.Go(func() { tn.receiveLoop(sessionDone) })
 	return &wg
 }
 
@@ -277,8 +273,7 @@ func TestNetworkChangeSkipsBackoff(t *testing.T) {
 	}
 }
 
-// Wire values shown to the operator are stripped of terminal control
-// characters.
+// Wire values shown to the operator lose their terminal control characters.
 func TestSanitizeDisplayStripsTerminalControl(t *testing.T) {
 	cases := map[string]string{
 		// The escape is removed and its text kept.
@@ -339,16 +334,15 @@ func TestIgnoreClosedSwallowsOrdinaryDisconnects(t *testing.T) {
 	if got := ignoreClosed(real); got == nil {
 		t.Fatal("a genuine failure must survive ignoreClosed")
 	}
-	if got := firstCopyError(nil, io.EOF, real); got != real {
-		t.Fatalf("firstCopyError = %v, want the genuine failure", got)
+	if got := firstCopyError(nil, io.EOF, real); !errors.Is(got, real) || !errors.Is(got, ErrRelayFailed) {
+		t.Fatalf("firstCopyError = %v, want the genuine failure under %v", got, ErrRelayFailed)
 	}
 	if got := firstCopyError(io.EOF, syscall.ECONNRESET); got != nil {
 		t.Fatalf("firstCopyError = %v, want nil when every copy ended normally", got)
 	}
 }
 
-// The copy allocates nothing. The reader is reset outside the measured
-// closure.
+// The copy allocates nothing; the reader is reset outside the measured closure.
 func TestCopyWithCountersTakesItsBufferFromThePool(t *testing.T) {
 	payload := bytes.Repeat([]byte("x"), 256*1024)
 	src := bytes.NewReader(nil)
@@ -380,7 +374,7 @@ func TestDispatchBoundsInFlightDataConnections(t *testing.T) {
 	tn.opts.Handler = handlerFunc{onError: func(_ string, err error) { refused = append(refused, err) }}
 
 	before := runtime.NumGoroutine()
-	tn.dispatch(proto.MsgNewConnection, []byte(`{"connection_id":"conn_over","remote_addr":"203.0.113.9:1"}`))
+	tn.dispatch(proto.MsgNewConnection, []byte(`{"connection_id":"conn_over","remote_addr":"203.0.113.9:1"}`), nil)
 
 	if len(refused) != 1 {
 		t.Fatalf("got %d error events, want exactly 1 refusal", len(refused))
@@ -411,6 +405,8 @@ func (h handlerFunc) OnDataConn(string, DataConnInfo)                           
 func (h handlerFunc) OnHTTPRequest(string, RequestInfo)                              {}
 func (h handlerFunc) OnRedirect(string, string, string)                              {}
 func (h handlerFunc) OnPortsUpdate(string, []proto.DevicePort)                       {}
+func (h handlerFunc) OnStart(string, string)                                         {}
+func (h handlerFunc) OnWaiting(string, string, time.Time)                            {}
 func (h handlerFunc) OnShutdownPolicy(string, string, string, proto.LimitType, bool) {}
 func (h handlerFunc) OnDataClose(string, string, string, string, int64, int64, time.Duration, error) {
 }

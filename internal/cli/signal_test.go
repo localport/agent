@@ -1,7 +1,6 @@
 //go:build unix
 
-// These tests signal the test process with syscall.Kill and SIGUSR1, which
-// Windows lacks.
+// These tests send SIGUSR1 to the test process with syscall.Kill: Unix only.
 
 package cli
 

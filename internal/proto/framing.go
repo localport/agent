@@ -10,11 +10,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/localport/agent/internal/netdeadline"
 	"github.com/localport/agent/internal/security"
 )
 
-// sanitize strips control and invisible formatting characters from wire
-// values.
+// sanitize strips control and invisible formatting characters from wire values.
 func sanitize(s string) string { return security.SanitizeDisplay(s) }
 
 // Frame layout on the wire:
@@ -26,20 +26,17 @@ func sanitize(s string) string { return security.SanitizeDisplay(s) }
 //
 // length is big-endian and counts the type byte plus payload.
 
-// defaultWriteTimeout bounds every framed control write. A peer that stops
-// draining (dead link, zero receive window after a network change) would
-// otherwise block the write (and, under wmu, every other send) for the
-// kernel's multi-minute retransmission timeout. Control frames are tiny, so
-// any write that can't finish in this window means the session is over.
+// defaultWriteTimeout bounds each frame write. A peer that stops reading (dead
+// link, zero receive window) would otherwise block every sender behind wmu
+// until TCP gives up, minutes later.
 const defaultWriteTimeout = 10 * time.Second
 
 // maxRetainedWriteBuffer bounds the send buffer kept between frames. A larger
 // buffer is released after use.
 const maxRetainedWriteBuffer = 4 << 10
 
-// Conn wraps a net.Conn with framed JSON messages. Sends and receives are
-// serialized separately, so one reader and several writers may run
-// concurrently.
+// Conn wraps a net.Conn with framed JSON messages. Sends and receives lock
+// separately: one reader and several writers may run concurrently.
 type Conn struct {
 	raw net.Conn
 	wmu sync.Mutex
@@ -75,12 +72,13 @@ func (c *Conn) Send(t MessageType, payload any) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 
-	// The deadline keeps a stuck socket from blocking every sender behind wmu.
-	// It is cleared afterwards because the data path reuses raw for io.Copy
-	// after ConnectionReady.
+	// Cleared after the write: the data path reuses raw for io.Copy after
+	// ConnectionReady. A failed set or clear closes raw and the session ends.
 	if c.writeTimeout > 0 {
-		_ = c.raw.SetWriteDeadline(time.Now().Add(c.writeTimeout))
-		defer func() { _ = c.raw.SetWriteDeadline(time.Time{}) }()
+		if err := netdeadline.Set(c.raw, c.raw.SetWriteDeadline, time.Now().Add(c.writeTimeout)); err != nil {
+			return err
+		}
+		defer func() { _ = netdeadline.Set(c.raw, c.raw.SetWriteDeadline, time.Time{}) }()
 	}
 
 	// Write header and body in one call. Separate writes cost two TLS records,
@@ -127,8 +125,6 @@ func (c *Conn) Recv() (MessageType, []byte, error) {
 	return t, body, nil
 }
 
-// Typed send helpers, these are the only ones the agent emits today.
-
 func (c *Conn) SendRegister(p *RegisterPayload) error { return c.Send(MsgRegister, p) }
 func (c *Conn) SendConnectionReady(p *ConnectionReadyPayload) error {
 	return c.Send(MsgConnectionReady, p)
@@ -146,18 +142,17 @@ func (c *Conn) SendMuxBind(p *MuxBindPayload) error { return c.Send(MsgMuxBind, 
 func (c *Conn) SendPortsAck(p *PortsAckPayload) error {
 	return c.Send(MsgPortsAck, p)
 }
+func (c *Conn) SendDeviceReport(p *DeviceReportPayload) error {
+	return c.Send(MsgDeviceReport, p)
+}
 
-// Payload parsers validate the JSON, strip control characters from displayed
-// fields and return a typed payload. They are the sanitization boundary for
-// inbound strings.
-//
-// These fields are matched or dialed, so they stay verbatim.
+// Payload parsers strip control characters from displayed fields. Fields that
+// are matched or dialed stay verbatim:
 //
 //   - SessionID, compared byte for byte by the edge on resume.
 //   - TunnelID, EdgeID.
 //   - EdgeAddr, a dial target checked by allowedRedirectHost.
-//   - ConnectionID, echoed in ConnectionReady and sanitized for display in
-//     ui.shortID.
+//   - ConnectionID, echoed in ConnectionReady and shown sanitized (ui.shortID).
 
 func ParseRegisterAck(b []byte) (*RegisterAckPayload, error) {
 	p, err := parse[RegisterAckPayload](b)

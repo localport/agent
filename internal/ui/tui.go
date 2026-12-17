@@ -50,13 +50,19 @@ type TUI struct {
 // tState holds per-tunnel state from EventHandler callbacks. Live counters and
 // remote addresses are read from the tunnel at render time.
 type tState struct {
-	name        string
-	tunnelName  string
-	region      string
-	regionName  string
-	proto       string
-	local       string
-	state       tunnel.State
+	// key is the tunnel's EventKey (device identity or tunnel label), which
+	// events and live counters are keyed on; name is what the row shows.
+	key        string
+	name       string
+	tunnelName string
+	region     string
+	regionName string
+	proto      string
+	local      string
+	state      tunnel.State
+	// waitCode and nextRetry are the refusal and retry time of StateWaiting.
+	waitCode    string
+	nextRetry   time.Time
 	url         string
 	urls        []string
 	subdomain   string
@@ -67,16 +73,14 @@ type tState struct {
 	lastCode    string
 	connected   bool
 
-	// device marks a fleet device. ports are the allowed ports and local is the
-	// target host.
+	// device marks a fleet device; ports are its allowed ports, local its host.
 	device bool
 	ports  []proto.DevicePort
 	// allowed is the device's --allow-ports, nil for none.
 	allowed ports.Ceiling
 
 	// events is a device's log of connection and request rows, newest last.
-	// openConns keeps each open connection's port and consumer for its close
-	// row.
+	// openConns keeps an open connection's port and consumer for its close row.
 	events    []devEvent
 	openConns map[string]devEvent
 }
@@ -117,7 +121,6 @@ const (
 	spinnerInterval = 120 * time.Millisecond
 )
 
-// Braille spinner frames. 10 frames @ 120ms ≈ 1.2s rotation.
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 var _ tunnel.EventHandler = (*TUI)(nil)
@@ -144,14 +147,27 @@ func (t *TUI) SetTunnelProvider(p func() []*tunnel.Tunnel) {
 func (t *TUI) Banner(version string, cfg *config.Config) {
 	t.mu.Lock()
 	t.version = version
-	add := func(name, protocol, local string, device bool, allowed ports.Ceiling) {
+	t.registerLocked(cfg)
+	t.cols, t.rows = TermSize(t.out)
+	t.mu.Unlock()
+
+	t.start()
+}
+
+// registerLocked adds a row per configured tunnel and device; mu is held.
+func (t *TUI) registerLocked(cfg *config.Config) {
+	add := func(key, name, protocol, local string, device bool, allowed ports.Ceiling) {
 		if name == "" {
 			name = "default"
 		}
-		if _, ok := t.tunnels[name]; !ok {
-			t.order = append(t.order, name)
+		if key == "" {
+			key = name
 		}
-		t.tunnels[name] = &tState{
+		if _, ok := t.tunnels[key]; !ok {
+			t.order = append(t.order, key)
+		}
+		t.tunnels[key] = &tState{
+			key:     key,
 			name:    name,
 			proto:   protocol,
 			local:   local,
@@ -164,18 +180,14 @@ func (t *TUI) Banner(version string, cfg *config.Config) {
 		if t.edge == "" {
 			t.edge = spec.Edge
 		}
-		add(spec.Name, spec.Protocol, spec.Local, false, nil)
+		add(spec.Name, spec.Name, spec.Protocol, spec.Local, false, nil)
 	}
 	for _, device := range cfg.Devices {
 		if t.edge == "" {
 			t.edge = device.Edge
 		}
-		add(device.Name, "", device.Host, true, device.AllowPorts)
+		add(device.Identity, device.Name, "", device.Host, true, device.AllowPorts)
 	}
-	t.cols, t.rows = TermSize(t.out)
-	t.mu.Unlock()
-
-	t.start()
 }
 
 func (t *TUI) start() {
@@ -189,8 +201,7 @@ func (t *TUI) start() {
 
 	fmt.Fprint(t.out, AltScreenOn+CursorHide+ClearScreen)
 
-	// Set the teardown hooks under the lock. Shutdown reads them from the
-	// signal goroutine.
+	// Under the lock: Shutdown reads the hooks from the signal goroutine.
 	if IsTTY(os.Stdin) {
 		if restore, err := enterRaw(os.Stdin); err == nil {
 			t.mu.Lock()
@@ -253,7 +264,7 @@ func (t *TUI) animPace() animPace {
 		switch ts.state {
 		case tunnel.StateConnecting, tunnel.StateRegistering, tunnel.StateReconnecting:
 			return paceSpinner
-		case tunnel.StateActive:
+		case tunnel.StateActive, tunnel.StateWaiting:
 			pace = paceSlow
 		}
 	}
@@ -277,8 +288,7 @@ func (t *TUI) drainStdin() {
 func (t *TUI) Shutdown() {
 	t.stopOnce.Do(func() {
 		close(t.stopCh)
-		// Read under the lock and call outside it, since both hooks block on
-		// syscalls.
+		// Called outside the lock: both hooks block on syscalls.
 		t.mu.Lock()
 		resizeStop, rawRestore := t.resizeStop, t.rawRestore
 		t.mu.Unlock()
@@ -329,6 +339,15 @@ func (t *TUI) resizeLoop(ch <-chan os.Signal) {
 
 // EventHandler implementation.
 
+func (t *TUI) OnWaiting(label, code string, nextRetry time.Time) {
+	t.mu.Lock()
+	if ts := t.ensure(label); ts != nil {
+		ts.waitCode, ts.nextRetry = code, nextRetry
+	}
+	t.mu.Unlock()
+	t.requestRender()
+}
+
 func (t *TUI) OnStateChange(label string, _, to tunnel.State) {
 	t.mu.Lock()
 	if ts := t.ensure(label); ts != nil {
@@ -373,8 +392,7 @@ func (t *TUI) OnDisconnected(label string, _ error) {
 	t.mu.Lock()
 	if ts := t.ensure(label); ts != nil {
 		ts.connected = false
-		// The session's connections are gone. Drop entries without a close
-		// event.
+		// The session's connections are gone, close events or not.
 		clear(ts.openConns)
 	}
 	t.mu.Unlock()
@@ -436,7 +454,6 @@ func (t *TUI) OnDataClose(label, connID, _, remote string, bytesIn, bytesOut int
 			dur:    dur,
 			bytes:  bytesIn + bytesOut,
 		}
-		// Take port and consumer from the open row.
 		if opened, ok := ts.openConns[connID]; ok {
 			ev.port, ev.consumer = opened.port, opened.consumer
 			delete(ts.openConns, connID)
@@ -503,17 +520,34 @@ func (t *TUI) OnShutdownPolicy(label, reason, code string, lt proto.LimitType, _
 
 // Internals.
 
-func (t *TUI) ensure(label string) *tState {
-	if label == "" {
-		label = "default"
+// OnStart names the row of key (a tunnel added by a reload has none yet).
+func (t *TUI) OnStart(key, label string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if ts := t.ensure(key); label != "" {
+		ts.name = label
 	}
-	ts, ok := t.tunnels[label]
+}
+
+// ensure returns the row of the tunnel whose EventKey is key, adding one
+// named key when neither Banner nor OnStart registered it.
+func (t *TUI) ensure(key string) *tState {
+	key = rowKey(key)
+	ts, ok := t.tunnels[key]
 	if !ok {
-		ts = &tState{name: label, state: tunnel.StateIdle}
-		t.tunnels[label] = ts
-		t.order = append(t.order, label)
+		ts = &tState{key: key, name: key, state: tunnel.StateIdle}
+		t.tunnels[key] = ts
+		t.order = append(t.order, key)
 	}
 	return ts
+}
+
+// rowKey is the row key of an EventKey; an unnamed tunnel is "default".
+func rowKey(key string) string {
+	if key == "" {
+		return "default"
+	}
+	return key
 }
 
 func (t *TUI) snapshot() snap {
@@ -539,10 +573,10 @@ func (t *TUI) snapshot() snap {
 	reqs := make(map[string][]tunnel.RequestInfo, len(tunnels))
 	if t.provider != nil {
 		for _, tun := range t.provider() {
-			label := tun.Label()
-			conns[label] = tun.ActiveConnections()
-			stats[label] = tun.Stats()
-			reqs[label] = tun.RecentRequests()
+			key := rowKey(tun.EventKey())
+			conns[key] = tun.ActiveConnections()
+			stats[key] = tun.Stats()
+			reqs[key] = tun.RecentRequests()
 		}
 	}
 
@@ -560,8 +594,7 @@ func (t *TUI) snapshot() snap {
 
 	status, uptime := buildRightCaps(tunnels, time.Since(t.startedAt))
 
-	// The bottom-right capsule shows the last error code while a tunnel is
-	// inactive.
+	// The bottom-right capsule shows an inactive tunnel's last error code.
 	errCode := ""
 	for _, ts := range tunnels {
 		if ts.lastCode != "" && ts.state != tunnel.StateActive {

@@ -22,32 +22,33 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/localport/agent/internal/errcode"
 )
 
-// The renewal digest is the one value the agent and the control plane must
-// compute identically. A mismatch is silent, renewal simply never succeeds and
-// the credential expires weeks later, so this vector is pinned here and checked
-// against the same one on the far side.
+// goldenDigest is the renewal digest the control plane's tests pin too. A
+// mismatch is silent: renewal never succeeds and the credential expires.
 const goldenDigest = "bb21b93bb7ddd5f72c67c1a2b127f99322456fd06b00242a65791b6b9cbe80ff"
 
 func TestRenewalDigestMatchesTheServerVector(t *testing.T) {
-	got := hex.EncodeToString(renewalDigest([]byte("csr-der-bytes"), 29000000, "beef"))
+	got := hex.EncodeToString(RenewalDigest([]byte("csr-der-bytes"), 29000000, "beef"))
 	if got != goldenDigest {
 		t.Fatalf("renewal digest drifted from the server:\n got %s\nwant %s", got, goldenDigest)
 	}
 }
 
 func TestRenewalDigestBindsToTheCertificateAndTheMinute(t *testing.T) {
-	base := renewalDigest([]byte("csr"), 100, "aa")
+	base := RenewalDigest([]byte("csr"), 100, "aa")
 	for _, tc := range []struct {
 		name   string
 		digest []byte
 	}{
-		{"different csr", renewalDigest([]byte("other"), 100, "aa")},
-		{"different minute", renewalDigest([]byte("csr"), 101, "aa")},
-		{"different serial", renewalDigest([]byte("csr"), 100, "bb")},
+		{"different csr", RenewalDigest([]byte("other"), 100, "aa")},
+		{"different minute", RenewalDigest([]byte("csr"), 101, "aa")},
+		{"different serial", RenewalDigest([]byte("csr"), 100, "bb")},
 	} {
 		if string(tc.digest) == string(base) {
 			t.Errorf("%s produced the same digest: a captured renewal would replay", tc.name)
@@ -71,7 +72,7 @@ func TestRefFromCertReadsTheCertificate(t *testing.T) {
 		{
 			// A device carries its tunnel between kind and identity.
 			"spiffe://01kpq7x2abcd34.mtls.localport.dev/device/tun12345/gw-01",
-			Ref{Team: "01kpq7x2abcd34", Kind: KindDevice, Identity: "gw-01"},
+			Ref{Team: "01kpq7x2abcd34", Kind: KindDevice, Identity: "tun12345.gw-01"},
 		},
 	} {
 		got, err := RefFromCert(selfSigned(t, tc.uri))
@@ -85,9 +86,8 @@ func TestRefFromCertReadsTheCertificate(t *testing.T) {
 }
 
 func TestRefFromCertRefusesAForeignURI(t *testing.T) {
-	// A trusted CA can put arbitrary URIs in a SAN. Anything that is not our
-	// trust-domain shape must not be mistaken for a team, or the credential
-	// lands in a directory named after someone else's string.
+	// A trusted CA can put any URI in a SAN. One outside Localport's trust-domain
+	// shape is not a team, or the credential would land in a directory it names.
 	leaf := selfSigned(t, "spiffe://example.com/client/whoever")
 	if _, err := RefFromCert(leaf); err == nil {
 		t.Fatal("expected a non-Localport SPIFFE ID to be refused")
@@ -96,7 +96,7 @@ func TestRefFromCertRefusesAForeignURI(t *testing.T) {
 
 func TestSaveWritesKeyMaterialUnreadableByOthers(t *testing.T) {
 	store := &Store{Root: t.TempDir()}
-	ref, err := store.Save(credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod"))
+	ref, err := store.Save(context.Background(), credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod"))
 	if err != nil {
 		t.Fatalf("Save: %v", err)
 	}
@@ -105,7 +105,7 @@ func TestSaveWritesKeyMaterialUnreadableByOthers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// on windows Go derives mode bits from FILE_ATTRIBUTE_READONLY only. The
+	// On Windows Go derives mode bits from FILE_ATTRIBUTE_READONLY only. The
 	// DACL is checked by Load below.
 	if runtime.GOOS != "windows" {
 		for _, name := range []string{meta.Key.File, meta.Cert, metaFile} {
@@ -135,8 +135,7 @@ func TestSaveWritesKeyMaterialUnreadableByOthers(t *testing.T) {
 	}
 }
 
-// `localport login` and `localport setup` credentials resolve to different
-// directories.
+// `localport login` and `localport setup` credentials live in different directories.
 func TestSignInAndSetupTokenDoNotOverwriteEachOther(t *testing.T) {
 	store := &Store{Root: t.TempDir()}
 
@@ -145,11 +144,11 @@ func TestSignInAndSetupTokenDoNotOverwriteEachOther(t *testing.T) {
 	person := credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/user/0mkppnsc7lsdcv")
 	person.Meta.Source = SourceSSO
 
-	machineRef, err := store.Save(machine)
+	machineRef, err := store.Save(context.Background(), machine)
 	if err != nil {
 		t.Fatal(err)
 	}
-	personRef, err := store.Save(person)
+	personRef, err := store.Save(context.Background(), person)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +163,6 @@ func TestSignInAndSetupTokenDoNotOverwriteEachOther(t *testing.T) {
 	if len(refs) != 2 {
 		t.Fatalf("store holds %d credentials, want 2: %+v", len(refs), refs)
 	}
-	// Both credentials are unchanged.
 	for ref, want := range map[Ref]Source{machineRef: SourceToken, personRef: SourceSSO} {
 		m, err := store.Load(ref)
 		if err != nil {
@@ -182,7 +180,7 @@ func TestResolveRefusesToGuessBetweenIdentities(t *testing.T) {
 		"spiffe://02mfr8y3bcde45.mtls.localport.dev/client/deploy-prod",
 		"spiffe://03ngs9z4cdef56.mtls.localport.dev/client/deploy-prod",
 	} {
-		if _, err := store.Save(credentialFor(t, uri)); err != nil {
+		if _, err := store.Save(context.Background(), credentialFor(t, uri)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -206,7 +204,7 @@ func TestResolveRefusesToGuessBetweenIdentities(t *testing.T) {
 // the identity, so a change means another credential replaced the file.
 func TestReloadRefusesASwappedPrincipal(t *testing.T) {
 	store := &Store{Root: t.TempDir()}
-	ref, err := store.Save(credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod"))
+	ref, err := store.Save(context.Background(), credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +217,6 @@ func TestReloadRefusesASwappedPrincipal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Overwrite the file with a different principal.
 	other := credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/user/0mkppnsc7lsdcv")
 	otherKeyPEM, err := other.Key.(persistentKey).marshal()
 	if err != nil {
@@ -272,8 +269,7 @@ func TestRefRefusesComponentsThatEscapeTheStore(t *testing.T) {
 	}
 }
 
-// The setup token is a bearer secret. Sending it over http is the one mistake
-// that cannot be undone afterwards, so there is no host it is allowed for.
+// A setup token sent over http cannot be recalled, so no host is exempt from https.
 func TestNewClientRefusesPlaintext(t *testing.T) {
 	for _, raw := range []string{
 		"http://api.example.com",
@@ -289,20 +285,7 @@ func TestNewClientRefusesPlaintext(t *testing.T) {
 	}
 }
 
-func TestDefaultRenewAfterLeavesARetryBudget(t *testing.T) {
-	start := time.Now()
-	end := start.Add(30 * 24 * time.Hour)
-	got := defaultRenewAfter(start, end)
-	if !got.After(start) || !got.Before(end) {
-		t.Fatalf("renew_after %s is outside the certificate lifetime", got)
-	}
-	if remaining := end.Sub(got); remaining < 9*24*time.Hour {
-		t.Fatalf("retry budget %s is under a third of the lifetime", remaining)
-	}
-}
-
-// A sign-in must never reach the renewal endpoint. The server refuses it; this
-// is what stops the agent from asking.
+// The server refuses to renew a sign-in or CI workload credential; the agent never asks.
 func TestRenewNeverCallsTheServerForASignInCredential(t *testing.T) {
 	var calls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -311,24 +294,31 @@ func TestRenewNeverCallsTheServerForASignInCredential(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Built directly rather than through NewClient, which enforces https. This
-	// test is about the refusal, not transport policy.
 	client := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
 
-	signIn := &Material{
-		CertPEM: []byte("unused: the refusal happens before anything is parsed"),
-		Meta:    Meta{Identity: "jane@acme.com", Source: SourceSSO},
-	}
-	_, err := client.Renew(context.Background(), signIn)
-	if !errors.Is(err, ErrNotRenewable) {
-		t.Fatalf("Renew(sso) = %v, want ErrNotRenewable", err)
+	for _, source := range []Source{SourceSSO, SourceOIDC} {
+		cred := &Material{
+			CertPEM: []byte("unused: the refusal happens before anything is parsed"),
+			Meta:    Meta{Identity: "jane@acme.com", Source: source},
+		}
+		if _, err := client.Renew(context.Background(), cred); !errors.Is(err, ErrNotRenewable) {
+			t.Fatalf("Renew(%s) = %v, want ErrNotRenewable", source, err)
+		}
 	}
 	if calls != 0 {
-		t.Fatalf("the agent made %d request(s) to renew a sign-in; it must make none", calls)
+		t.Fatalf("the agent made %d request(s) to renew a sign-in or workload credential; it must make none", calls)
 	}
 
-	// A property of the source, not of a caller remembering to check.
-	machine := &Material{Meta: Meta{Source: SourceToken}}
+	// A token credential the control plane gave no renew_after (its setup
+	// token's renewal stop comes first) is refused the same way, so
+	// `localport identity renew` sends nothing either.
+	stopped := &Material{CertPEM: []byte("unused"), Meta: Meta{Identity: "deploy-prod", Kind: KindClient, Source: SourceToken}}
+	if _, err := client.Renew(context.Background(), stopped); !errors.Is(err, ErrNotRenewable) || calls != 0 {
+		t.Fatalf("Renew(token without renew_after) = %v after %d request(s), want ErrNotRenewable and none", err, calls)
+	}
+
+	// A token credential with a renewal time still renews.
+	machine := &Material{Meta: Meta{Kind: KindClient, Source: SourceToken, RenewAfter: new(time.Now())}}
 	if _, err := client.Renew(context.Background(), machine); errors.Is(err, ErrNotRenewable) {
 		t.Fatal("a token credential must still renew")
 	}
@@ -338,7 +328,7 @@ func TestRenewNeverCallsTheServerForASignInCredential(t *testing.T) {
 func TestSignInMaterialCarriesNoRenewalDeadline(t *testing.T) {
 	leaf := selfSigned(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/user/0mkppnsc7lsdcv")
 	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}))
-	client := &Client{BaseURL: "https://api.localport.io"}
+	client := &Client{BaseURL: testAPIURL}
 
 	signIn, err := client.assemble(fileKey{testKey(t)}, issuedMaterial{CertPEM: certPEM, Source: SourceSSO})
 	if err != nil {
@@ -356,13 +346,41 @@ func TestSignInMaterialCarriesNoRenewalDeadline(t *testing.T) {
 		t.Fatal("a sign-in must report that it does not renew, not a timestamp")
 	}
 
-	// A setup token credential still gets the fallback deadline.
-	machine, err := client.assemble(fileKey{testKey(t)}, issuedMaterial{CertPEM: certPEM, Source: SourceToken})
-	if err != nil {
-		t.Fatalf("assemble: %v", err)
+}
+
+// The control plane's renew_after decides whether a credential renews: a
+// token credential without one does not, a workload credential never does,
+// and a value that does not parse is a broken answer.
+func TestRenewalTimeComesOnlyFromTheControlPlane(t *testing.T) {
+	leaf := selfSigned(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/ci-runner")
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}))
+	client := &Client{BaseURL: testAPIURL}
+	assemble := func(source Source, renewAfter string) (*Material, error) {
+		return client.assemble(fileKey{testKey(t)}, issuedMaterial{CertPEM: certPEM, Source: source, RenewAfter: renewAfter})
 	}
-	if _, renews := machine.Meta.NextRenewal(); !renews {
-		t.Fatal("a machine credential lost its renewal fallback")
+
+	for _, source := range []Source{SourceToken, SourceOIDC} {
+		m, err := assemble(source, "")
+		if err != nil {
+			t.Fatalf("assemble(%s, absent): %v", source, err)
+		}
+		if _, renews := m.Meta.NextRenewal(); renews || m.Meta.RenewAfter != nil {
+			t.Fatalf("a %s credential without renew_after renews at %v", source, m.Meta.RenewAfter)
+		}
+	}
+	const at = "2026-12-01T10:00:00Z"
+	m, err := assemble(SourceToken, at)
+	if err != nil {
+		t.Fatalf("assemble(token, %s): %v", at, err)
+	}
+	if due, renews := m.Meta.NextRenewal(); !renews || due.Format(time.RFC3339) != at {
+		t.Fatalf("token renewal = %v %v, want %s", due, renews, at)
+	}
+	if m, err := assemble(SourceOIDC, at); err != nil || m.Meta.RenewAfter != nil {
+		t.Fatalf("a workload credential stored renew_after %v (%v)", m.Meta.RenewAfter, err)
+	}
+	if _, err := assemble(SourceToken, "next tuesday"); !errors.Is(err, errcode.New(errcode.ControlPlaneAnswer)) {
+		t.Fatalf("an unparsable renew_after = %v, want %s", err, errcode.ControlPlaneAnswer)
 	}
 }
 
@@ -412,7 +430,7 @@ func TestLoginPollingIsDrivenByControlPlaneErrorCodes(t *testing.T) {
 		if r.URL.Path == "/v1/mtls/device/start" {
 			w.WriteHeader(http.StatusCreated)
 			// Short interval to keep the test fast.
-			fmt.Fprint(w, `{"device_code":"dc","user_code":"ABCD-EFGH","interval":1,"expires_in":600}`)
+			fmt.Fprint(w, `{"device_code":"dc","user_code":"ABCD-EFGH","verification_uri":"https://127.0.0.1/device","verification_uri_complete":"https://127.0.0.1/device?code=ABCD-EFGH","interval":1,"expires_in":600}`)
 			return
 		}
 		polls++
@@ -425,18 +443,17 @@ func TestLoginPollingIsDrivenByControlPlaneErrorCodes(t *testing.T) {
 			fmt.Fprint(w, `{"code":"SE022","error":"Polling Too Fast","message":"Polling faster than the interval"}`)
 		default:
 			w.WriteHeader(http.StatusOK)
-			fmt.Fprintf(w, `{"cert_pem":%q,"identity":"jane@acme.com"}`, certPEM)
+			fmt.Fprintf(w, `{"cert_pem":%q,"identity":"jane@acme.com","signing_root":%q}`, certPEM, encodeB64(testRootPub))
 		}
 	}))
 	defer srv.Close()
 
-	// Built directly to bypass the https check in NewClient.
 	client := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
 	// The poll floor is 5s, so the test sets its own deadline.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	material, err := client.Login(ctx, nil)
+	material, err := client.Login(ctx, nil, RootPins{})
 	if err != nil {
 		t.Fatalf("Login: %v", err)
 	}
@@ -448,36 +465,33 @@ func TestLoginPollingIsDrivenByControlPlaneErrorCodes(t *testing.T) {
 	}
 }
 
-// An error the agent does not recognise must stop the loop. Treating an unknown
-// refusal as "keep waiting" would poll a refusing endpoint until the sign-in
-// expired, with nothing on screen explaining why.
+// An unrecognised error ends the poll; waiting on it would poll a refusing
+// endpoint until the sign-in expires, with nothing on screen.
 func TestLoginStopsOnAnUnrecognisedError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/v1/mtls/device/start" {
 			w.WriteHeader(http.StatusCreated)
-			fmt.Fprint(w, `{"device_code":"dc","user_code":"ABCD-EFGH","interval":1,"expires_in":600}`)
+			fmt.Fprint(w, `{"device_code":"dc","user_code":"ABCD-EFGH","verification_uri":"https://127.0.0.1/device","verification_uri_complete":"https://127.0.0.1/device?code=ABCD-EFGH","interval":1,"expires_in":600}`)
 			return
 		}
 		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprint(w, `{"code":"VAL001","error":"Input Error","message":"That sign-in is no longer valid."}`)
+		fmt.Fprint(w, `{"code":"VAL001","error":"Input Error","message":"That sign-in has expired."}`)
 	}))
 	defer srv.Close()
 
-	// Built directly to bypass the https check in NewClient.
 	client := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	if _, err := client.Login(ctx, nil); err == nil {
+	if _, err := client.Login(ctx, nil, RootPins{}); err == nil {
 		t.Fatal("expected an unrecognised refusal to end the loop")
 	} else if !strings.Contains(err.Error(), "VAL001") {
 		t.Fatalf("the support code must reach the operator, got %v", err)
 	}
 }
 
-// credentialFor builds a self-signed leaf and its key for Save and Load round
-// trips.
+// credentialFor builds a self-signed leaf and key for Save and Load round trips.
 func credentialFor(t *testing.T, uri string) Material {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -507,7 +521,7 @@ func credentialFor(t *testing.T, uri string) Material {
 		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
 		Key:     fileKey{key},
 		// Save validates Source.
-		Meta: Meta{APIURL: "https://api.localport.io", Source: SourceToken},
+		Meta: Meta{APIURL: testAPIURL, Source: SourceToken},
 	}
 }
 
@@ -516,7 +530,7 @@ func credentialFor(t *testing.T, uri string) Material {
 // description, so a second holder conflicts within one process.
 func TestRenewalLockAdmitsOneWriter(t *testing.T) {
 	store := &Store{Root: t.TempDir()}
-	ref, err := store.Save(credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod"))
+	ref, err := store.Save(context.Background(), credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -541,31 +555,16 @@ func TestRenewalLockAdmitsOneWriter(t *testing.T) {
 	release2()
 }
 
-// systemd sets $HOME only for a unit that names a User=, so a service without
-// one runs with none. Failing there would leave the most common machine
-// deployment unable to hold a credential at all.
-func TestDefaultRootFallsBackWhenThereIsNoHome(t *testing.T) {
+// Without a home the unprivileged store has no root. A machine-wide fallback
+// would collide with the privileged root, which differs only in case.
+func TestDefaultRootRefusesWithoutAHome(t *testing.T) {
 	t.Setenv(HomeEnv, "")
 	t.Setenv("HOME", "")
 	t.Setenv("USERPROFILE", "")
-	t.Setenv("ProgramData", `C:\ProgramData`)
+	t.Setenv("home", "")
 
-	root, chosen, err := defaultRoot()
-	if err != nil {
-		t.Fatalf("defaultRoot with no home: %v", err)
-	}
-	if chosen {
-		t.Error("the machine-wide default was reported as chosen, so a link planted there would be followed")
-	}
-	want := map[string]string{
-		"windows": filepath.Join(`C:\ProgramData`, "localport"),
-		"darwin":  "/Library/Application Support/localport",
-	}[runtime.GOOS]
-	if want == "" {
-		want = "/var/lib/localport"
-	}
-	if root != want {
-		t.Fatalf("defaultRoot = %q, want %q", root, want)
+	if root, _, err := defaultRoot(); err == nil {
+		t.Fatalf("defaultRoot with no home = %q, want an error naming %s", root, HomeEnv)
 	}
 }
 
@@ -590,11 +589,10 @@ func testKey(t *testing.T) *ecdsa.PrivateKey {
 	return key
 }
 
-// Signing the renewal proof through crypto.Signer verifies the same as
-// ecdsa.SignASN1.
+// A renewal proof signed through crypto.Signer verifies like ecdsa.SignASN1.
 func TestSignerProducesTheSameSignatureFormatAsSignASN1(t *testing.T) {
 	key := testKey(t)
-	digest := renewalDigest([]byte("csr-der-bytes"), 29000000, "beef")
+	digest := RenewalDigest([]byte("csr-der-bytes"), 29000000, "beef")
 
 	viaSigner, err := fileKey{key}.Sign(rand.Reader, digest, crypto.SHA256)
 	if err != nil {
@@ -616,7 +614,7 @@ func TestSignerProducesTheSameSignatureFormatAsSignASN1(t *testing.T) {
 // Load reads what Save wrote through the names in meta.json.
 func TestSaveRoundTripsTheKeyBacking(t *testing.T) {
 	store := &Store{Root: t.TempDir()}
-	ref, err := store.Save(credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod"))
+	ref, err := store.Save(context.Background(), credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -647,7 +645,7 @@ func TestStoredMetadataNeverCarriesAZeroTimestamp(t *testing.T) {
 	cred := credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/user/0mkppnsc7lsdcv")
 	cred.Meta.Source = SourceSSO
 
-	ref, err := store.Save(cred)
+	ref, err := store.Save(context.Background(), cred)
 	if err != nil {
 		t.Fatalf("save: %v", err)
 	}
@@ -676,16 +674,15 @@ func TestStoredMetadataNeverCarriesAZeroTimestamp(t *testing.T) {
 	}
 }
 
-// Parsing is not validation. A record that survives json.Unmarshal but names an
-// enum this build does not know describes a credential that cannot work, and it
-// fails later, at a handshake, far from the file that caused it.
+// A record json.Unmarshal accepts but that names an enum value this build does
+// not know is refused when read, not at a later handshake.
 func TestUnusableMetadataIsRefusedOnRead(t *testing.T) {
 	for name, meta := range map[string]Meta{
 		"unknown kind":        {Identity: "a", Team: "t", Kind: "sideways", Source: SourceToken, NotAfter: time.Now()},
 		"unknown source":      {Identity: "a", Team: "t", Kind: KindClient, Source: "magic", NotAfter: time.Now()},
 		"no expiry":           {Identity: "a", Team: "t", Kind: KindClient, Source: SourceToken},
 		"no identity":         {Team: "t", Kind: KindClient, Source: SourceToken, NotAfter: time.Now()},
-		"sso with a deadline": {Identity: "a", Team: "t", Kind: KindUser, Source: SourceSSO, NotAfter: time.Now(), RenewAfter: ptr(time.Now())},
+		"sso with a deadline": {Identity: "a", Team: "t", Kind: KindUser, Source: SourceSSO, NotAfter: time.Now(), RenewAfter: new(time.Now())},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -704,7 +701,66 @@ func TestUnusableMetadataIsRefusedOnRead(t *testing.T) {
 	}
 }
 
-func ptr[T any](v T) *T { return &v }
+// The server's message and code reach terminals and logs: control and bidi
+// characters are dropped where the error response is decoded.
+func TestAPIErrorDropsControlCharacters(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"code":"SE011\n","message":"Renewal \u001b[2Jdenied`+"\xe2\x80\xae"+`\nerror: fake line"}`)
+	}))
+	defer srv.Close()
+	client := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	leaf := selfSigned(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod")
+	cur := &Material{
+		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}),
+		Key:     fileKey{testKey(t)},
+		Meta:    Meta{Identity: "deploy-prod", Source: SourceToken, RenewAfter: new(time.Now()), SigningRoot: encodeB64(testRootPub)},
+	}
+	_, err := client.Renew(context.Background(), cur)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("Renew = %v, want an APIError", err)
+	}
+	if apiErr.Code != "SE011" || apiErr.Message != "Renewal [2Jdeniederror: fake line" {
+		t.Fatalf("code %q, message %q; want control and bidi characters dropped", apiErr.Code, apiErr.Message)
+	}
+}
+
+// A 403 on a device renew keeps the server code and names the new join
+// command as the remedy.
+func TestDeviceRenewRefusalNamesANewJoinCommand(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"code":"SE031","message":"device removed from the team"}`)
+	}))
+	defer srv.Close()
+	client := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	leaf := selfSigned(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/device/tun12345.gw-01")
+	_, err := client.RenewDevice(context.Background(), leaf, []byte("csr"), func() ([]byte, error) { return []byte("proof"), nil })
+	text, _ := errcode.Render(err)
+	if !strings.Contains(text, errcode.NewJoinCommand) || !strings.Contains(text, "[SE031]") {
+		t.Fatalf("Render = %q, want the server code and the join command remedy", text)
+	}
+}
+
+// A renewable credential that pinned no team signing root is refused before
+// any request: the answer's root could not be checked.
+func TestRenewRefusesACredentialWithoutAPinnedRoot(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer srv.Close()
+	leaf := selfSigned(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod")
+	cur := &Material{
+		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}),
+		Key:     fileKey{testKey(t)},
+		Meta:    Meta{Identity: "deploy-prod", Source: SourceToken, RenewAfter: new(time.Now())},
+	}
+	_, err := (&Client{BaseURL: srv.URL, HTTP: srv.Client()}).Renew(context.Background(), cur)
+	if !errors.Is(err, ErrSigningRootUntrusted) || calls.Load() != 0 {
+		t.Fatalf("Renew = %v after %d requests; want ErrSigningRootUntrusted and none", err, calls.Load())
+	}
+}
 
 // A 403 on renew keeps the APIError code and adds the `localport setup` hint.
 func TestRenewRefusalSaysToRunSetupAgain(t *testing.T) {
@@ -720,14 +776,14 @@ func TestRenewRefusalSaysToRunSetupAgain(t *testing.T) {
 	cur := &Material{
 		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}),
 		Key:     fileKey{testKey(t)},
-		Meta:    Meta{Identity: "deploy-prod", Source: SourceToken},
+		Meta:    Meta{Identity: "deploy-prod", Source: SourceToken, RenewAfter: new(time.Now()), SigningRoot: encodeB64(testRootPub)},
 	}
 	_, err := client.Renew(context.Background(), cur)
 	if err == nil {
 		t.Fatal("a refused renewal returned no error")
 	}
-	if !strings.Contains(err.Error(), "localport setup") {
-		t.Fatalf("error does not say how to recover: %v", err)
+	if text, _ := errcode.Render(err); !strings.Contains(text, "localport setup") || !strings.Contains(text, "[SE011]") {
+		t.Fatalf("Render = %q, want the server code and how to recover", text)
 	}
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != "SE011" {

@@ -43,8 +43,7 @@ func TestListenSocketIsOwnerOnly(t *testing.T) {
 	}
 }
 
-// A stale socket is replaced. A live socket or a regular file is refused and
-// left intact.
+// A stale socket is replaced; a live socket or a regular file is refused and kept.
 func TestListenSocketHandlesWhatIsAlreadyThere(t *testing.T) {
 	dir := shortTempDir(t)
 
@@ -73,7 +72,7 @@ func TestListenSocketHandlesWhatIsAlreadyThere(t *testing.T) {
 		t.Fatal("a regular file was replaced by a socket")
 	}
 	if kept, _ := os.ReadFile(file); string(kept) != "keep" {
-		t.Fatal("the regular file was changed")
+		t.Fatal("the regular file changed")
 	}
 }
 

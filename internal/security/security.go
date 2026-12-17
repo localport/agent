@@ -1,10 +1,11 @@
 package security
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/localport/agent/internal/errcode"
 )
 
 // ResolveToken returns a token from the flag value, the environment variable or
@@ -20,30 +21,65 @@ func ResolveToken(flagValue, envName string) (string, error) {
 	return token, nil
 }
 
-// ResolveOptionalToken is like ResolveToken but returns an empty token when no
-// source is set.
-//
-// The `<NAME>_FILE` form keeps the secret out of /proc/<pid>/environ and
-// works with systemd LoadCredential= and Docker secrets. An explicit value
-// takes precedence over the file.
+// ResolveOptionalToken is ResolveToken returning "" when no source is set. It
+// removes both variables from the environment, as TakeEnvToken does, whichever
+// source wins. The <NAME>_FILE form keeps the secret out of /proc/<pid>/environ
+// and works with systemd LoadCredential= and Docker secrets.
 func ResolveOptionalToken(flagValue, envName string) (string, error) {
+	env := TakeEnvToken(envName)
 	if v := strings.TrimSpace(flagValue); v != "" {
 		return v, nil
 	}
+	return env.Resolve()
+}
+
+// EnvToken is a token the environment offers: Value from the variable Name,
+// or the file the variable Name_FILE names.
+type EnvToken struct {
+	Name, Value, File string
+}
+
+// TakeEnvToken reads envName and envName_FILE and removes both from the
+// environment, so no child process (a re-executed run, a service manager call,
+// a helper) inherits the secret or its path. An empty envName takes nothing.
+func TakeEnvToken(envName string) EnvToken {
 	if envName == "" {
+		return EnvToken{}
+	}
+	t := EnvToken{
+		Name:  envName,
+		Value: strings.TrimSpace(os.Getenv(envName)),
+		File:  strings.TrimSpace(os.Getenv(envName + "_FILE")),
+	}
+	_ = os.Unsetenv(envName)
+	_ = os.Unsetenv(envName + "_FILE")
+	return t
+}
+
+// Given reports whether either variable was set.
+func (t EnvToken) Given() bool { return t.Value != "" || t.File != "" }
+
+// Source names the variable the token comes from: Name when it holds a
+// value, else Name_FILE. Refusals name it instead of echoing the value.
+func (t EnvToken) Source() string {
+	if t.Value != "" || t.File == "" {
+		return t.Name
+	}
+	return t.Name + "_FILE"
+}
+
+// Resolve returns the variable's value, else the content of the file
+// Name_FILE names, else "".
+func (t EnvToken) Resolve() (string, error) {
+	if t.Value != "" {
+		return t.Value, nil
+	}
+	if t.File == "" {
 		return "", nil
 	}
-	if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
-		return v, nil
-	}
-	path := strings.TrimSpace(os.Getenv(envName + "_FILE"))
-	if path == "" {
-		return "", nil
-	}
-	// Token files follow the owner-only rules for private keys.
-	data, err := ReadPrivateFile(path)
+	data, err := ReadSecretFile(t.File)
 	if err != nil {
-		return "", fmt.Errorf("read %s_FILE: %w", envName, err)
+		return "", errcode.New(errcode.TokenFileUnreadable).With(err, t.Name+"_FILE")
 	}
 	return strings.TrimSpace(string(data)), nil
 }
@@ -61,15 +97,25 @@ func RedactString(text string, secrets ...string) string {
 	return out
 }
 
-// SanitizeError wraps an error with its message redacted of the given
-// secrets. The returned error is a plain string; the original is discarded
-// because keeping the underlying err exposes the secret through %+v.
-func SanitizeError(err error, secrets ...string) error {
+// RedactError wraps err so its Error() and errcode.Render text show each secret
+// as [REDACTED]; errors.Is and errors.As still reach the chain. A caller that
+// formats an inner error directly bypasses the wrapper, so code that builds an
+// error from text holding a secret redacts it there too.
+func RedactError(err error, secrets ...string) error {
 	if err == nil {
 		return nil
 	}
-	return errors.New(RedactString(err.Error(), secrets...))
+	return &redactedError{err: err, secrets: secrets}
 }
+
+type redactedError struct {
+	err     error
+	secrets []string
+}
+
+func (e *redactedError) Error() string             { return RedactString(e.err.Error(), e.secrets...) }
+func (e *redactedError) Unwrap() error             { return e.err }
+func (e *redactedError) Redact(text string) string { return RedactString(text, e.secrets...) }
 
 // SanitizeDisplay strips characters that a terminal or log viewer could
 // interpret, such as escape sequences for title changes, hidden text or OSC 52

@@ -1,9 +1,9 @@
 name: Packaging
 
-# Release dry run with throwaway keys: packages, signed repositories and
-# install tests. Every check here is required on main. The dry run runs on a
-# pull request only when it changes release files, and a skipped job counts
-# as passed.
+# Every check here is required on main. The OpenWrt build runs on a pull
+# request only when it changes release files, and a skipped job counts as
+# passed. The release dry run is in ci.yml, beside the session builds it
+# consumes.
 
 on:
   push:
@@ -47,23 +47,19 @@ jobs:
             echo "release=false" >>"$GITHUB_OUTPUT"
           fi
 
-  dryrun:
-    name: Release dry run
+  # One arch of the release OpenWrt build, so a broken SDK pin, feed or
+  # package Makefile fails here instead of at a tag.
+  openwrt:
+    name: OpenWrt build (x86_64)
     needs: changes
     if: needs.changes.outputs.release == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
-      - run: go install github.com/google/go-licenses/v2@v2.0.1
-      - run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.47.0
-      - run: make release-dryrun
+      - run: packaging/openwrt/sdk.sh build x86_64 0.0.0 out
 
   shellcheck:
     name: ShellCheck
@@ -73,4 +69,4 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck -x scripts/*.sh scripts/release/*.sh
+      - run: git ls-files -z '*.sh' | xargs -0 shellcheck -x

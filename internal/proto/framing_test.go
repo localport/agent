@@ -8,8 +8,7 @@ import (
 	"time"
 )
 
-// deadlineConn records write-deadline calls and discards writes, so a test can
-// assert Send bounds its write and then clears the deadline.
+// deadlineConn records write deadlines and discards writes.
 type deadlineConn struct {
 	net.Conn
 	setCalls []time.Time
@@ -21,9 +20,8 @@ func (c *deadlineConn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-// Send must arm a write deadline before writing and clear it (zero time) after,
-// so a stuck socket can't wedge the write, and the data path can reuse the raw
-// conn for io.Copy with no lingering deadline.
+// Send clears its write deadline after the write, so the data path can reuse
+// the connection for io.Copy.
 func TestSendBoundsAndClearsWriteDeadline(t *testing.T) {
 	dc := &deadlineConn{}
 	c := NewConn(dc)
@@ -36,19 +34,15 @@ func TestSendBoundsAndClearsWriteDeadline(t *testing.T) {
 	if len(dc.setCalls) != 2 {
 		t.Fatalf("SetWriteDeadline called %d times, want 2 (arm + clear)", len(dc.setCalls))
 	}
-	// First call arms a future deadline within the configured window.
 	armed := dc.setCalls[0]
 	if !armed.After(before) || armed.After(before.Add(defaultWriteTimeout+time.Second)) {
 		t.Fatalf("armed deadline %v not within (now, now+%v]", armed, defaultWriteTimeout)
 	}
-	// Second call clears it (zero time).
 	if !dc.setCalls[1].IsZero() {
 		t.Fatalf("deadline not cleared: %v", dc.setCalls[1])
 	}
 }
 
-// A zero writeTimeout disables the deadline entirely (no SetWriteDeadline
-// calls), the escape hatch for callers that opt out.
 func TestSendNoDeadlineWhenDisabled(t *testing.T) {
 	dc := &deadlineConn{}
 	c := NewConn(dc)
@@ -112,8 +106,7 @@ type readOnlyConn struct {
 
 func (c *readOnlyConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
-// Parsers sanitize displayed fields and keep matched or dialed fields byte for
-// byte.
+// Parsers sanitize displayed fields and keep matched or dialed fields verbatim.
 func TestParsersStripDisplayFieldsAndPreserveIdentifiers(t *testing.T) {
 	// JSON strings carry control bytes only as escapes. escJSON is the wire
 	// form and esc the decoded value.

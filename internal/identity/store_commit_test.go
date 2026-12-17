@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,7 +16,7 @@ func TestSaveCommitsThroughMetaJSON(t *testing.T) {
 	store := &Store{Root: t.TempDir()}
 
 	first := credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod")
-	ref, err := store.Save(first)
+	ref, err := store.Save(context.Background(), first)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +36,7 @@ func TestSaveCommitsThroughMetaJSON(t *testing.T) {
 	}
 
 	// A second Save sweeps the previous pair and keeps the lock.
-	if _, err := store.Save(credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod")); err != nil {
+	if _, err := store.Save(context.Background(), credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, meta.Cert)); !os.IsNotExist(err) {
@@ -46,13 +47,71 @@ func TestSaveCommitsThroughMetaJSON(t *testing.T) {
 	}
 }
 
-// If a crash leaves a new pair without meta.json, the previous credential
-// still loads.
+// A commit between Load's read of meta.json and of the files it names (a
+// cron `identity renew` while `localport access` loads) sweeps the files
+// Load was about to read; Load reads meta.json again and loads the new pair.
+func TestLoadDuringACommitLoadsTheNewCredential(t *testing.T) {
+	store := &Store{Root: t.TempDir()}
+	const uri = "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod"
+	ref, err := store.Save(context.Background(), credentialFor(t, uri))
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewed := credentialFor(t, uri)
+	committed := false
+	store.afterLoadMeta = func() {
+		if committed {
+			return
+		}
+		committed = true
+		if _, err := store.Save(context.Background(), renewed); err != nil {
+			t.Error(err)
+		}
+	}
+	m, err := store.Load(ref)
+	if err != nil {
+		t.Fatalf("Load across a commit = %v, want the new credential", err)
+	}
+	if string(m.CertPEM) != string(renewed.CertPEM) {
+		t.Fatal("Load returned another certificate than the committed one")
+	}
+}
+
+// A commit between DeviceCerts' read of the metadata and of the certificates
+// (the holder's own renewal, or a cron `identity renew`) sweeps the files it
+// was about to read; DeviceCerts reads the metadata again and returns the new
+// certificate, so the holder never takes a renewal for a removed credential.
+func TestDeviceCertsDuringACommitReadsTheNewCredential(t *testing.T) {
+	ca := newTestCA(t)
+	now := time.Now()
+	store, _ := savedDevice(t, ca, now.Add(-time.Hour), now.Add(time.Hour))
+	committed := false
+	store.afterLoadMeta = func() {
+		if committed {
+			return
+		}
+		committed = true
+		savedDeviceIn(t, store, ca, now.Add(-time.Minute), now.Add(2*time.Hour))
+	}
+	cur, _, err := store.DeviceCerts(deviceRef)
+	if err != nil {
+		t.Fatalf("DeviceCerts across a commit = %v, want the new credential", err)
+	}
+	after, err := store.Load(deviceRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(cur.CertPEM) != string(after.CertPEM) {
+		t.Fatal("DeviceCerts returned another certificate than the committed one")
+	}
+}
+
+// A crash that leaves a new pair without meta.json keeps the previous credential loadable.
 func TestInterruptedSaveLeavesThePreviousCredentialLoadable(t *testing.T) {
 	store := &Store{Root: t.TempDir()}
 
 	original := credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod")
-	ref, err := store.Save(original)
+	ref, err := store.Save(context.Background(), original)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +138,7 @@ func TestInterruptedSaveLeavesThePreviousCredentialLoadable(t *testing.T) {
 
 	loaded, err := store.Load(ref)
 	if err != nil {
-		t.Fatalf("the previous credential no longer loads: %v", err)
+		t.Fatalf("the previous credential does not load: %v", err)
 	}
 	if loaded.Meta.Serial != committed.Serial {
 		t.Fatalf("loaded serial %s, want the committed %s", loaded.Meta.Serial, committed.Serial)
@@ -92,7 +151,7 @@ func TestInterruptedSaveLeavesThePreviousCredentialLoadable(t *testing.T) {
 // A key that does not match the certificate fails locally.
 func TestTLSCertificateRefusesAMismatchedPair(t *testing.T) {
 	store := &Store{Root: t.TempDir()}
-	ref, err := store.Save(credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod"))
+	ref, err := store.Save(context.Background(), credentialFor(t, "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/deploy-prod"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,13 +210,12 @@ func TestMetaValidateRejectsAHalfNamedPair(t *testing.T) {
 	}
 }
 
-// Ref components match the server grammar of lowercase alphanumerics and
-// internal dashes.
+// Ref components follow the server grammar: lowercase alphanumerics and internal dashes.
 func TestRefValidMatchesTheServerIdentityGrammar(t *testing.T) {
 	ok := []Ref{
 		{Team: "01kpq7x2abcd34", Kind: KindClient, Identity: "gw-01"},
 		{Team: "01kpq7x2abcd34", Kind: KindUser, Identity: "0mkppnsc7lsdcv"},
-		{Team: "01kpq7x2abcd34", Kind: KindDevice, Identity: "plc-01-factory"},
+		{Team: "01kpq7x2abcd34", Kind: KindDevice, Identity: "tun12345.plc-01-factory"},
 	}
 	for _, r := range ok {
 		if !r.valid() {
@@ -166,6 +224,11 @@ func TestRefValidMatchesTheServerIdentityGrammar(t *testing.T) {
 	}
 
 	bad := []Ref{
+		{Team: "01kpq7x2abcd34", Kind: KindDevice, Identity: "plc-01-factory"},
+		{Team: "01kpq7x2abcd34", Kind: KindDevice, Identity: "tun.plc.01"},
+		{Team: "01kpq7x2abcd34", Kind: KindDevice, Identity: ".plc-01"},
+		{Team: "01kpq7x2abcd34", Kind: KindDevice, Identity: "tun12345."},
+		{Team: "01kpq7x2abcd34", Kind: KindClient, Identity: "tun12345.plc-01"},
 		{Team: "", Kind: KindClient, Identity: "gw-01"},
 		{Team: "..", Kind: KindClient, Identity: "gw-01"},
 		{Team: ".", Kind: KindClient, Identity: "gw-01"},

@@ -87,6 +87,13 @@ type recorder struct {
 	shutdown []string
 	conns    []DataConnInfo
 	closed   []string
+	waits    []waitEvent
+}
+
+// waitEvent is one OnWaiting call.
+type waitEvent struct {
+	label, code string
+	next        time.Time
 }
 
 func (r *recorder) OnStateChange(string, State, State) {}
@@ -118,6 +125,14 @@ func (r *recorder) OnShutdownPolicy(_, reason, _ string, _ proto.LimitType, _ bo
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.shutdown = append(r.shutdown, reason)
+}
+
+func (r *recorder) OnStart(string, string) {}
+
+func (r *recorder) OnWaiting(label, code string, next time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.waits = append(r.waits, waitEvent{label: label, code: code, next: next})
 }
 
 func (r *recorder) OnPortsUpdate(_ string, ports []proto.DevicePort) {
@@ -246,9 +261,10 @@ func TestNonRetryableShutdownStopsTheTunnel(t *testing.T) {
 		return len(shutdowns) > 0
 	}, "the shutdown was never published")
 
+	// The handler hears the shutdown before Stop closes tn.shutdown.
 	select {
 	case <-tn.shutdown:
-	default:
+	case <-time.After(3 * time.Second):
 		t.Fatal("a non-retryable shutdown left the tunnel willing to reconnect")
 	}
 	_, _, shutdowns, _ := rec.snapshot()
@@ -260,8 +276,7 @@ func TestNonRetryableShutdownStopsTheTunnel(t *testing.T) {
 	}
 }
 
-// A retryable shutdown ends only the session, for example during an edge
-// deploy.
+// A retryable shutdown, as in an edge deploy, ends only the session.
 func TestRetryableShutdownEndsOnlyTheSession(t *testing.T) {
 	tn, edge := connectedTunnel(t, Options{Local: "127.0.0.1:1"})
 
@@ -280,7 +295,6 @@ func TestRetryableShutdownEndsOnlyTheSession(t *testing.T) {
 	}
 }
 
-// A shutdown without the retryable field is retryable.
 func TestShutdownWithoutARetryableFieldIsRetryable(t *testing.T) {
 	tn, edge := connectedTunnel(t, Options{Local: "127.0.0.1:1"})
 
@@ -298,7 +312,6 @@ func TestShutdownWithoutARetryableFieldIsRetryable(t *testing.T) {
 	}
 }
 
-// An Error frame is reported and the session continues.
 func TestErrorFrameIsReportedWithoutEndingTheSession(t *testing.T) {
 	rec := &recorder{}
 	tn, edge := connectedTunnel(t, Options{Local: "127.0.0.1:1", Handler: rec})
@@ -344,7 +357,6 @@ func TestAdvisoryFramesAreAcceptedSilently(t *testing.T) {
 	}
 }
 
-// Unknown frame types are ignored.
 func TestUnknownFrameTypeIsIgnored(t *testing.T) {
 	rec := &recorder{}
 	tn, edge := connectedTunnel(t, Options{Local: "127.0.0.1:1", Handler: rec})
@@ -384,8 +396,7 @@ func TestMalformedPayloadIsDropped(t *testing.T) {
 	}
 }
 
-// A NewConnection starts a dial-back that reports its result under the frame's
-// connection ID.
+// A NewConnection starts a dial-back reporting its result under the frame's connection ID.
 func TestNewConnectionIsProxiedUnderItsConnectionID(t *testing.T) {
 	rec := &recorder{}
 	tn, edge := connectedTunnel(t, Options{Local: "127.0.0.1:1", Protocol: "tcp", Handler: rec})
@@ -571,5 +582,24 @@ func (d *recordingDialer) accept(t *testing.T) net.Conn {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the agent never dialed back")
 		return nil
+	}
+}
+
+// A wait before the next registration reaches the event handler with the
+// tunnel's label, the refusal code and the retry time, so the UI can show
+// why the tunnel waits and until when.
+func TestWaitingReachesTheEventHandler(t *testing.T) {
+	rec := &recorder{}
+	tn := New(Options{Token: "tok", Edge: "connect.eu.localport.dev:443", Label: "api", Handler: rec})
+	next := time.Now().Add(30 * time.Second)
+	tn.setWaiting("TU015", next)
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.waits) != 1 {
+		t.Fatalf("%d waits reported, want 1", len(rec.waits))
+	}
+	if got := rec.waits[0]; got.label != "api" || got.code != "TU015" || !got.next.Equal(next) {
+		t.Fatalf("wait %+v, want label api, code TU015, next %s", got, next)
 	}
 }

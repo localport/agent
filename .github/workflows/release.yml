@@ -16,16 +16,14 @@ concurrency:
 env:
   TAG: ${{ github.ref_name }}
   IMAGE: ghcr.io/localport/agent
+  HOST_IMAGE: ghcr.io/localport/agent-host
 
 jobs:
-  build:
-    name: Build draft
+  tag:
+    name: Check tag
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    permissions:
-      contents: write # create the draft release
-      id-token: write # Sigstore signing and build provenance
-      attestations: write
+    timeout-minutes: 5
+    permissions: {}
     outputs:
       prerelease: ${{ steps.tag.outputs.prerelease }}
     steps:
@@ -41,17 +39,154 @@ jobs:
             exit 1
           fi
 
+  # The cgo localport-session builds and the ad-hoc signed darwin binaries;
+  # the build job ships the Linux ones with the rest of the release set, and
+  # sign-darwin re-signs the darwin ones.
+  sessions:
+    uses: ./.github/workflows/session.yml
+    permissions:
+      contents: read
+    with:
+      version: ${{ github.ref_name }}
+      cache: false
+      macos-release: true
+
+  # Signs the darwin CLI and Localport.app with the macOS release identity
+  # (scripts/release/macos-sign.sh): a self-signed certificate,
+  # release/keys/macos-signing.pem, whose PKCS#12 is a secret of the
+  # macos-signing environment, which needs a maintainer's approval. The key
+  # lives in a temporary keychain this job deletes; no build job sees it.
+  sign-darwin:
+    name: Sign darwin
+    needs: sessions
+    runs-on: macos-26
+    timeout-minutes: 15
+    environment: macos-signing
+    permissions:
+      contents: read
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # No caches in release builds.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: darwin
+          path: bin
+
+      # Artifacts do not keep file modes.
+      - run: chmod 0755 bin/localport-darwin-* bin/localport-session_darwin_*
+
+      - name: Sign and verify
+        env:
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+        run: |
+          [ -n "$MACOS_SIGNING_P12" ] || { echo "::error::the macos-signing environment has no MACOS_SIGNING_P12"; exit 1; }
+          kc="$RUNNER_TEMP/release-signing.keychain-db"
+          p12="$RUNNER_TEMP/release-signing.p12"
+          pw="$(openssl rand -hex 32)"
+          trap 'security delete-keychain "$kc" 2>/dev/null || true; rm -f "$p12"' EXIT
+          umask 077
+          printf '%s' "$MACOS_SIGNING_P12" | base64 --decode >"$p12"
+          security create-keychain -p "$pw" "$kc"
+          security set-keychain-settings -lut 900 "$kc"
+          security unlock-keychain -p "$pw" "$kc"
+          security import "$p12" -k "$kc" -P "$MACOS_SIGNING_P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+          unset MACOS_SIGNING_P12 MACOS_SIGNING_P12_PASSWORD
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$kc" >/dev/null
+          MACOS_SIGN_KEYCHAIN="$kc" VERSION="$TAG" ./scripts/release/macos-sign.sh bin
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: darwin-signed
+          path: |
+            bin/localport-darwin-*
+            bin/localport-session-darwin-*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  # OpenWrt packages, built with the OpenWrt SDK of each package arch. The
+  # build job ships them in the release set; publish indexes the feed.
+  # OpenWrt versions are X.Y.Z only (sdk.sh), so a prerelease skips the steps.
+  # The job itself still runs: a skipped job would skip every job after it.
+  openwrt:
+    name: OpenWrt (${{ matrix.arch }})
+    needs: tag
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - x86_64
+          - aarch64_generic
+          - aarch64_cortex-a53
+          - arm_cortex-a7_neon-vfpv4
+          - arm_arm1176jzf-s_vfp
+          - mipsel_24kc
+          - mips_24kc
+          - riscv64_generic
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.tag.outputs.prerelease == 'false'
+        with:
+          persist-credentials: false
+
+      - name: Build
+        if: needs.tag.outputs.prerelease == 'false'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: packaging/openwrt/sdk.sh build "$ARCH" "${TAG#v}" out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: needs.tag.outputs.prerelease == 'false'
+        with:
+          name: openwrt-${{ matrix.arch }}
+          path: out/localport-openwrt-*.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    name: Build draft
+    needs: [tag, sessions, sign-darwin, openwrt]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      prerelease: ${{ needs.tag.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A cache another workflow run wrote could poison a release build.
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
           cache: false
 
       - run: go install github.com/google/go-licenses/v2@v2.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{session-*,darwin-signed}"
+          path: bin
+          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.tag.outputs.prerelease == 'false'
+        with:
+          pattern: openwrt-*
+          path: openwrt
+          merge-multiple: true
+
+      # Artifacts do not keep file modes.
+      - run: chmod 0755 bin/localport-*
 
       - name: Build
         run: |
@@ -60,14 +195,125 @@ jobs:
             BUILDVCS=true \
             SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
 
+      - name: OpenWrt packages
+        if: needs.tag.outputs.prerelease == 'false'
+        run: cp openwrt/localport-openwrt-*.apk dist/
+
       - name: SBOM
-        uses: anchore/sbom-action@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26 # v0.24.2
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
           path: .
           format: spdx-json
           output-file: dist/localport.spdx.json
           upload-artifact: false
           upload-release-assets: false
+
+      # The Windows executables leave dist: the packaging job signs them and
+      # returns the signed copies with the installer and the zip.
+      - name: Windows stage
+        run: |
+          mkdir windows-stage
+          mv dist/localport-windows-amd64.exe windows-stage/localport.exe
+          mv dist/localport-session-windows-amd64.exe windows-stage/localport-session.exe
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES windows-stage/
+          rm -f dist/checksums.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-stage
+          path: windows-stage/
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Windows installer and zip, unsigned; the signed checksums.txt covers them.
+  package-windows:
+    name: Windows packages
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      NSIS_VERSION: "3.13"
+      # SHA-256 of the official download; SourceForge publishes no checksum.
+      NSIS_ZIP_SHA256: ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-stage
+          path: stage
+
+      - name: Install NSIS
+        run: |
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/nsis.zip" \
+            "https://downloads.sourceforge.net/project/nsis/NSIS%203/$NSIS_VERSION/nsis-$NSIS_VERSION.zip"
+          echo "$NSIS_ZIP_SHA256  $RUNNER_TEMP/nsis.zip" | sha256sum --check --strict -
+          pwsh -NoProfile -Command "Expand-Archive -LiteralPath \"$RUNNER_TEMP/nsis.zip\" -DestinationPath \"$RUNNER_TEMP/nsis\""
+          echo "MAKENSIS=$RUNNER_TEMP/nsis/nsis-$NSIS_VERSION/makensis.exe" >>"$GITHUB_ENV"
+
+      - name: Uninstaller
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: scripts/release/windows-package.sh uninstaller stage
+
+      - name: Installer and zip
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
+            scripts/release/windows-package.sh installer stage out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-packaged
+          path: out/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Checksums, provenance and the Sigstore signature cover the final files,
+  # the packaged Windows ones included.
+  draft:
+    name: Draft release
+    needs: [build, package-windows]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # create the draft release
+      id-token: write # Sigstore signing and build provenance
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-packaged
+          path: dist
 
       - name: Checksums
         run: scripts/release/checksums.sh dist
@@ -77,9 +323,9 @@ jobs:
         with:
           subject-path: dist/*
 
-      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
         with:
-          cosign-release: v3.1.3
+          cosign-release: v3.1.4
 
       - name: Sign checksums (Sigstore)
         run: cosign sign-blob --yes --bundle dist/checksums.txt.sigstore.json dist/checksums.txt
@@ -87,7 +333,7 @@ jobs:
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
-          PRERELEASE: ${{ steps.tag.outputs.prerelease }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
         run: |
           flags=(--draft --verify-tag --title "$TAG" --generate-notes)
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
@@ -95,7 +341,7 @@ jobs:
 
   publish:
     name: Publish
-    needs: build
+    needs: [build, draft]
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     environment:
@@ -130,18 +376,20 @@ jobs:
 
       - name: Install nfpm
         if: env.STABLE == 'true'
-        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.47.0
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
 
       - name: Load signing keys
         if: env.STABLE == 'true'
         env:
           REPO_GPG_PRIVATE_KEY: ${{ secrets.REPO_GPG_PRIVATE_KEY }}
           APK_PRIVATE_KEY: ${{ secrets.APK_PRIVATE_KEY }}
+          OPENWRT_PRIVATE_KEY: ${{ secrets.OPENWRT_PRIVATE_KEY }}
         run: |
           umask 077
           mkdir -p "$RUNNER_TEMP/keys"
           printf '%s\n' "$REPO_GPG_PRIVATE_KEY" >"$RUNNER_TEMP/keys/repo.asc"
           printf '%s\n' "$APK_PRIVATE_KEY" >"$RUNNER_TEMP/keys/apk.rsa"
+          printf '%s\n' "$OPENWRT_PRIVATE_KEY" >"$RUNNER_TEMP/keys/openwrt.pem"
 
       - name: Packages
         if: env.STABLE == 'true'
@@ -167,10 +415,23 @@ jobs:
         if: env.STABLE == 'true'
         env:
           REPO_GPG_PASSPHRASE: ${{ secrets.REPO_GPG_PASSPHRASE }}
+          # One SDK download serves every arch's index.
+          SDK_DIR: ${{ runner.temp }}/openwrt-sdk
         run: |
           cp release/keys/localport-archive-keyring.gpg release/keys/RPM-GPG-KEY-localport release/keys/*.rsa.pub dist/repo/
           make repo REPO_GPG_KEY_FILE="$RUNNER_TEMP/keys/repo.asc"
           make repo-apk APK_KEY_FILE="$RUNNER_TEMP/keys/apk.rsa"
+          # OpenWrt feed: openwrt/<release series>/<package arch>/, named as
+          # apk fetches it (name-version), with a signed packages.adb per arch.
+          series="$(packaging/openwrt/sdk.sh series)"
+          for f in dist/localport-openwrt-*.apk; do
+            arch="${f#dist/localport-openwrt-}"; arch="${arch%.apk}"
+            dir="dist/repo/openwrt/$series/$arch"
+            mkdir -p "$dir"
+            cp "$f" "$dir/localport-${TAG#v}-r1.apk"
+            packaging/openwrt/sdk.sh index "$dir" "$RUNNER_TEMP/keys/openwrt.pem"
+          done
+          cp release/keys/localport-openwrt.pem dist/repo/openwrt/
 
       - name: Install test
         if: env.STABLE == 'true'
@@ -190,8 +451,10 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/keys"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=docker.io/moby/buildkit:v0.35.0@sha256:aa632b921ef07411d2cb77292cd34213d4f7b384001d6fceef1e1f25bf9752bb
 
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -205,6 +468,10 @@ jobs:
             echo "tags<<EOF"
             echo "$IMAGE:${TAG#v}"
             if [ "$STABLE" = true ]; then echo "$IMAGE:latest"; fi
+            echo "EOF"
+            echo "host_tags<<EOF"
+            echo "$HOST_IMAGE:${TAG#v}"
+            if [ "$STABLE" = true ]; then echo "$HOST_IMAGE:latest"; fi
             echo "EOF"
           } >>"$GITHUB_OUTPUT"
 
@@ -224,9 +491,9 @@ jobs:
           provenance: mode=max
           sbom: true
 
-      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
         with:
-          cosign-release: v3.1.3
+          cosign-release: v3.1.4
 
       - name: Sign image (Sigstore)
         env:
@@ -241,6 +508,38 @@ jobs:
           push-to-registry: true
           create-storage-record: false
 
+      # The agent-host image (packaging/host/Dockerfile): the same binaries
+      # plus the session builds, signed and attested as the image above.
+      - name: Host image
+        id: push_host
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: dist
+          file: packaging/host/Dockerfile
+          build-contexts: host=packaging/host
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          tags: ${{ steps.image.outputs.host_tags }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ steps.image.outputs.created }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Sign host image (Sigstore)
+        env:
+          DIGEST: ${{ steps.push_host.outputs.digest }}
+        run: cosign sign --yes "$HOST_IMAGE@$DIGEST"
+
+      - name: Host image provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.HOST_IMAGE }}
+          subject-digest: ${{ steps.push_host.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -252,7 +551,7 @@ jobs:
       - name: Package manager token
         id: app
         if: env.STABLE == 'true'
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -276,8 +575,8 @@ jobs:
     environment: winget
     permissions: {}
     env:
-      KOMAC_VERSION: 2.16.0
-      KOMAC_SHA256: 7d2707fa6210f2789a3702de49fbd150b736dbf426ee0b9bc8e098736f9fd82d
+      KOMAC_VERSION: 2.17.2
+      KOMAC_SHA256: b03b020eec98acfb0b53e284a6e21815b884be33de6785b97e7a120f0e748966
     steps:
       - name: Install Komac
         run: |
@@ -292,8 +591,10 @@ jobs:
           IDENTIFIER: ${{ vars.WINGET_IDENTIFIER }}
         run: |
           base="https://github.com/localport/agent/releases"
+          # The machine installer and the command-line zip, as the first
+          # submission's manifest (packaging/windows/winget) lists them.
           "$RUNNER_TEMP/komac" update "$IDENTIFIER" \
             --version "${TAG#v}" \
-            --urls "$base/download/$TAG/localport-windows-amd64.exe" \
+            --urls "$base/download/$TAG/localport-setup-${TAG#v}-windows-amd64.exe" "$base/download/$TAG/localport-windows-amd64.zip" \
             --release-notes-url "$base/tag/$TAG" \
             --submit

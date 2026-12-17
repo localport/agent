@@ -1,0 +1,21 @@
+# localport service uninstall stops and disables this service.
+
+[Unit]
+X-Managed-By=localport
+X-Localport-Unit-Dir=/usr/lib/systemd/system
+Description=Localport session launcher
+Documentation=https://localport.io/docs
+Requires=localport-session.socket localport-status.socket
+After=localport-session.socket localport-status.socket
+
+[Service]
+ExecStart=/usr/bin/localport-session launcher
+# Both sockets are passed whichever one starts the launcher; it tells them
+# apart by FileDescriptorName.
+Sockets=localport-session.socket localport-status.socket
+Restart=on-failure
+# Sessions are children of the launcher; a stop or restart leaves them
+# running, each with its own channel to the agent.
+KillMode=process
+# No sandboxing: every session inherits the launcher's, and a session must
+# reach the network, devices and setuid programs as a login does.

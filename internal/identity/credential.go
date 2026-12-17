@@ -34,7 +34,7 @@ type Credential struct {
 	onSwap func(string)
 }
 
-// Open resolves a selector to one credential and returns a reloading view of it.
+// Open resolves sel to one credential and returns a reloading view of it.
 func Open(store *Store, sel Selector) (*Credential, error) {
 	ref, err := store.Resolve(sel)
 	if err != nil {
@@ -43,10 +43,12 @@ func Open(store *Store, sel Selector) (*Credential, error) {
 	return OpenRef(store, ref)
 }
 
-// OpenRef opens exactly the credential a Ref names. Resolving a Ref through a
-// selector would list the whole store to rediscover an answer the caller holds,
-// and re-run the ambiguity check on a choice already made.
+// OpenRef opens the credential ref names, without listing the store. A device
+// credential is refused with ErrDeviceCredential.
 func OpenRef(store *Store, ref Ref) (*Credential, error) {
+	if ref.Kind == KindDevice {
+		return nil, ErrDeviceCredential.With(nil, ref.String())
+	}
 	c := &Credential{store: store, ref: ref}
 	if err := c.reload(); err != nil {
 		return nil, err
@@ -118,9 +120,8 @@ func (c *Credential) staleLocked() bool {
 }
 
 func (c *Credential) reload() error {
-	// Stamped before the read. Stamping after would record a renewal that landed
-	// mid-read as already loaded, and this view would keep serving the superseded
-	// certificate. The older stamp costs one redundant reload.
+	// Stamped before the read, so a renewal that lands mid-read causes one
+	// more reload instead of passing as loaded.
 	var modTime time.Time
 	if info, statErr := os.Stat(c.commitPoint()); statErr == nil {
 		modTime = info.ModTime()
@@ -140,12 +141,12 @@ func (c *Credential) reload() error {
 		if c.onSwap != nil {
 			c.onSwap(fmt.Sprintf("refused reload: %s now holds %s, not %s", c.store.dir(c.ref), got, c.spiffeID))
 		}
-		return fmt.Errorf("credential at %s was replaced with a different identity (%s, expected %s)",
-			c.store.dir(c.ref), got, c.spiffeID)
+		return errUnreadable.With(nil, fmt.Sprintf("%s was replaced with a different identity (%s, expected %s)",
+			c.store.dir(c.ref), got, c.spiffeID))
 	}
 	cert, err := m.TLSCertificate()
 	if err != nil {
-		return fmt.Errorf("load credential %s: %w", c.ref, err)
+		return errUnreadable.With(err, c.ref.String())
 	}
 
 	c.mu.Lock()
@@ -154,9 +155,8 @@ func (c *Credential) reload() error {
 	return nil
 }
 
-// GetClientCertificate is the tls.Config hook. The error is not swallowed: a
-// handshake with no client certificate draws an opaque refusal from the far
-// side instead of a local message naming the file.
+// GetClientCertificate is the tls.Config hook. It returns the load error,
+// which names the file; sending no certificate would draw an opaque refusal.
 func (c *Credential) GetClientCertificate(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 	return c.Certificate()
 }

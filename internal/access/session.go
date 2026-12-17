@@ -3,7 +3,6 @@ package access
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +11,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/localport/agent/internal/errcode"
 )
 
 // connectTimeout bounds one dial and TLS handshake, so an unreachable device
@@ -30,8 +31,7 @@ const (
 // edge, with one CONNECT stream per accepted local connection. A dropped
 // connection is dialed again by the next forward.
 type Session struct {
-	// Device is the device host. It is the TLS server name and the CONNECT
-	// authority.
+	// Device is the device host, used as TLS server name and CONNECT authority.
 	Device string
 	// Addr is the host:port to dial.
 	Addr string
@@ -110,7 +110,7 @@ func (s *Session) clientConn(ctx context.Context) (*http.ClientConn, error) {
 	}
 
 	if s.TLSConfig == nil {
-		return nil, errors.New("no certificate to present")
+		return nil, errcode.New(errcode.ClientCertUnusable).With(nil, "no certificate to present")
 	}
 	if s.transport == nil {
 		var protocols http.Protocols
@@ -127,8 +127,7 @@ func (s *Session) clientConn(ctx context.Context) (*http.ClientConn, error) {
 		}
 	}
 
-	// ctx lives as long as the process. The dial holds s.mu, so it needs its
-	// own bound.
+	// ctx lives as long as the process; the dial holds s.mu, so bound it here.
 	dialCtx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
 
@@ -165,7 +164,7 @@ func (s *Session) dialTLS(ctx context.Context, network, addr string) (net.Conn, 
 	}
 	if tlsConn.ConnectionState().NegotiatedProtocol != "h2" {
 		_ = tlsConn.Close()
-		return nil, fmt.Errorf("%s is not answering as a Localport edge: it did not accept HTTP/2", s.Device)
+		return nil, errcode.New(errcode.DeviceUnreachable).With(nil, s.Device+" is not answering as a Localport edge: it did not accept HTTP/2")
 	}
 	s.dialed = newReadErrConn(tlsConn)
 	return s.dialed, nil
@@ -268,16 +267,17 @@ func (a streamAddr) String() string  { return string(a) }
 func statusError(port uint16, status int) error {
 	switch status {
 	case http.StatusForbidden:
-		return fmt.Errorf("not allowed: check this identity's access to the device, and that port %d is allowed on it", port)
+		return errcode.New(errcode.DeviceRefused).With(nil, fmt.Sprintf("not allowed: check this identity's access to the device, and that port %d is allowed on it", port))
 	case http.StatusMisdirectedRequest:
-		return errors.New("address does not match the device")
+		return errcode.New(errcode.DeviceRefused).With(nil, "the address does not match the device")
 	case http.StatusMethodNotAllowed:
-		return errors.New("not a fleet device address")
+		return errcode.New(errcode.DeviceRefused).With(nil, "not a fleet device address")
 	case http.StatusBadGateway:
-		return fmt.Errorf("nothing is listening on port %d on the device", port)
+		return errcode.New(errcode.DeviceRefused).With(nil, fmt.Sprintf("nothing is listening on port %d on the device", port))
 	case http.StatusServiceUnavailable:
-		return errors.New("device is busy, retry")
+		return errcode.New(errcode.DeviceRefused).With(nil, "the device is busy, retry")
 	default:
-		return fmt.Errorf("edge refused the connection: %d", status)
+		// An unmapped status is transport detail: the cause, for --verbose.
+		return errcode.New(errcode.DeviceRefused).With(fmt.Errorf("the edge answered HTTP %d", status), "the edge refused the stream")
 	}
 }

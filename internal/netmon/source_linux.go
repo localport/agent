@@ -10,11 +10,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// rtnetlink multicast groups for link state and IPv4/IPv6 address changes.
-const rtnetlinkAllAddrs = unix.RTMGRP_LINK | unix.RTMGRP_IPV4_IFADDR | unix.RTMGRP_IPV6_IFADDR
+// rtnetlinkGroups subscribes to link state and IPv4 and IPv6 address changes.
+const rtnetlinkGroups = unix.RTMGRP_LINK | unix.RTMGRP_IPV4_IFADDR | unix.RTMGRP_IPV6_IFADDR
 
-// netlinkSource reads link and address changes from an AF_NETLINK route
-// socket. The read blocks with no CPU cost until a message arrives.
+// netlinkSource wakes the monitor on each rtnetlink link or address message.
 type netlinkSource struct {
 	f *os.File
 }
@@ -31,7 +30,7 @@ func newSource(logger *slog.Logger) source {
 	}
 	addr := &unix.SockaddrNetlink{
 		Family: unix.AF_NETLINK,
-		Groups: rtnetlinkAllAddrs,
+		Groups: rtnetlinkGroups,
 	}
 	if err := unix.Bind(fd, addr); err != nil {
 		unix.Close(fd)
@@ -52,7 +51,6 @@ func newSource(logger *slog.Logger) source {
 func (s *netlinkSource) watch(ctx context.Context, wake chan<- struct{}) {
 	buf := make([]byte, 8192)
 	for {
-		// Blocks until a change arrives or Close interrupts it.
 		n, err := s.f.Read(buf)
 		if err != nil {
 			return

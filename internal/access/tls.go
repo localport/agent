@@ -7,14 +7,15 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net"
 	"os"
 	"strings"
 	"time"
 
-	"github.com/localport/agent/internal/security"
 	pkcs12 "software.sslmate.com/src/go-pkcs12"
+
+	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/security"
 )
 
 // BuildTLSConfig builds a mutual TLS client config from exactly one of
@@ -69,24 +70,24 @@ func loadPEM(path string) (tls.Certificate, error) {
 	// open descriptor and must not be a symlink.
 	data, err := security.ReadPrivateFile(path)
 	if err != nil {
-		return tls.Certificate{}, classify("read pem file", err)
+		return tls.Certificate{}, errcode.New(errcode.ClientCertUnusable).With(err, "read pem file")
 	}
 	cert, err := tls.X509KeyPair(data, data)
 	if err != nil {
-		// The identity store's certificate file has no key. crypto/tls reports that as
-		// a PEM block type error, so replace it with a specific message.
+		// The identity store's certificate file has no key; crypto/tls would report
+		// a PEM block type error, so say so directly.
 		if bytes.Contains(data, []byte("BEGIN CERTIFICATE")) && !bytes.Contains(data, []byte("PRIVATE KEY")) {
-			return tls.Certificate{}, fmt.Errorf( //nolint:staticcheck // ST1005, multi-line message
-				"%s holds certificates but no private key.\n"+
+			return tls.Certificate{}, errcode.New(errcode.ClientCertUnusable).With(nil,
+				path+" holds certificates but no private key\n"+
 					"  --pem wants ONE file containing the leaf, its chain and the key.\n"+
 					"  If this came from the identity store, drop --pem entirely: "+
-					"`localport access` presents a stored credential on its own.", path)
+					"`localport access` presents a stored credential on its own.")
 		}
-		return tls.Certificate{}, classify("parse pem file", err)
+		return tls.Certificate{}, unparsable(path, err)
 	}
 	leaf, err := x509.ParseCertificate(cert.Certificate[0])
 	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("parse leaf: %w", err)
+		return tls.Certificate{}, unparsable(path, err)
 	}
 	// Set Leaf so crypto/tls does not parse it on each handshake.
 	cert.Leaf = leaf
@@ -102,17 +103,17 @@ func loadPEM(path string) (tls.Certificate, error) {
 		if block.Type != "CERTIFICATE" {
 			continue
 		}
-		// Compare DER. A serial is unique only within its CA (RFC 5280 4.1.2.2).
+		// Compare DER: a serial is unique only within its CA (RFC 5280 4.1.2.2).
 		if bytes.Equal(block.Bytes, cert.Certificate[0]) {
 			continue
 		}
 		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-			return tls.Certificate{}, fmt.Errorf("parse certificate in %s: %w", path, err)
+			return tls.Certificate{}, unparsable(path, err)
 		}
 		cas++
 	}
 	if cas == 0 {
-		return tls.Certificate{}, fmt.Errorf("pem file %s does not contain any CA certificates", path)
+		return tls.Certificate{}, errcode.New(errcode.ClientCertUnusable).With(nil, path+" holds no CA certificate")
 	}
 	return cert, nil
 }
@@ -123,14 +124,14 @@ func loadFromPKCS12(path, password string) (tls.Certificate, error) {
 	// Owner-only, as for PEM. Archive passwords are often weak or shared.
 	raw, err := security.ReadPrivateFile(path)
 	if err != nil {
-		return tls.Certificate{}, classify("read pkcs12", err)
+		return tls.Certificate{}, errcode.New(errcode.ClientCertUnusable).With(err, "read pkcs12")
 	}
 	key, leaf, chain, err := pkcs12.DecodeChain(raw, password)
 	if err != nil {
-		return tls.Certificate{}, classify("decode pkcs12", err)
+		return tls.Certificate{}, unparsable(path, err)
 	}
 	if len(chain) == 0 {
-		return tls.Certificate{}, fmt.Errorf("pkcs12 %s carries no CA chain", path)
+		return tls.Certificate{}, errcode.New(errcode.ClientCertUnusable).With(nil, path+" carries no CA chain")
 	}
 	cert := tls.Certificate{
 		PrivateKey:  key,
@@ -147,24 +148,25 @@ func loadFromPKCS12(path, password string) (tls.Certificate, error) {
 
 func assertLeafFresh(cert tls.Certificate) error {
 	if len(cert.Certificate) == 0 {
-		return errors.New("certificate is empty")
+		return errcode.New(errcode.ClientCertUnusable).With(nil, "the certificate is empty")
 	}
 	// Both loaders set Leaf. Parse only for certificates built elsewhere.
 	leaf := cert.Leaf
 	if leaf == nil {
 		parsed, err := x509.ParseCertificate(cert.Certificate[0])
 		if err != nil {
-			return fmt.Errorf("parse leaf: %w", err)
+			return errcode.New(errcode.ClientCertUnusable).With(err, "parse the leaf certificate")
 		}
 		leaf = parsed
 	}
 	if now := time.Now(); now.Before(leaf.NotBefore) {
 		// Usually a wrong clock. A device without RTC or NTP boots in the past.
-		return fmt.Errorf("client cert is not valid until %s, and this machine's clock reads %s",
-			leaf.NotBefore.Format(time.RFC3339), now.Format(time.RFC3339))
+		return errcode.New(errcode.ClientCertUnusable).With(nil, fmt.Sprintf("not valid until %s, and this machine's clock reads %s",
+			leaf.NotBefore.Format(time.RFC3339), now.Format(time.RFC3339)))
+
 	}
 	if time.Now().After(leaf.NotAfter) {
-		return fmt.Errorf("client cert expired at %s", leaf.NotAfter.Format(time.RFC3339))
+		return errcode.New(errcode.ClientCertUnusable).With(nil, "expired at "+leaf.NotAfter.Format(time.RFC3339))
 	}
 	if d := time.Until(leaf.NotAfter); d < 24*time.Hour {
 		fmt.Fprintf(os.Stderr, "warning: client cert expires in %s\n", d.Round(time.Minute))
@@ -172,22 +174,16 @@ func assertLeafFresh(cert tls.Certificate) error {
 	return nil
 }
 
-// classify names the two failures an operator can act on.
-func classify(prefix string, err error) error {
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return fmt.Errorf("%s: file not found: %w", prefix, err)
-	case errors.Is(err, fs.ErrPermission):
-		return fmt.Errorf("%s: permission denied: %w", prefix, err)
-	}
-	return fmt.Errorf("%s: %w", prefix, err)
+// unparsable codes a credential file its parser refused. The parser's text
+// describes the local file (a wrong pkcs12 password included) and is shown.
+func unparsable(path string, err error) error {
+	return errcode.New(errcode.ClientCertUnusable).With(errcode.InvalidConfigf("%w", err), "parse "+path)
 }
 
 // resolveServerName returns the name used to verify the server certificate.
 //
-// An IP literal is kept as ServerName. crypto/tls refuses an empty
-// ServerName, omits SNI for an IP (RFC 6066) and verifies it against the IP
-// SANs.
+// An IP literal is kept as ServerName: crypto/tls refuses an empty one, omits
+// SNI for an IP (RFC 6066) and verifies it against the IP SANs.
 func resolveServerName(remote, override string) string {
 	if override != "" {
 		return override

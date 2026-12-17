@@ -8,10 +8,6 @@ on:
 permissions:
   contents: read
 
-# Test the matrix Go version, not the toolchain named in go.mod.
-env:
-  GOTOOLCHAIN: local
-
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -22,14 +18,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-26.04, macos-26]
         go: [stable]
         include:
           # Minimum version from go.mod, as stated in the README.
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             go: "1.27"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    # Test the matrix Go version, not the toolchain named in go.mod.
+    env:
+      GOTOOLCHAIN: local
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,15 +36,17 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ matrix.go }}
-          cache-dependency-path: go.sum
+          cache-dependency-path: |
+            go.sum
+            tools/errwrapcheck/go.sum
       - run: make test
       - run: make smoke
 
   # internal/security has windows-only code paths (owner SID, reparse points,
   # DACL, lock file) that the other runners never build.
   test-windows:
-    name: Test (windows-latest, Go stable)
-    runs-on: windows-latest
+    name: Test (windows-2025)
+    runs-on: windows-2025
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,13 +54,70 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: stable
+          go-version-file: go.mod
           cache-dependency-path: go.sum
       - run: go test ./...
 
+  windows-installer:
+    name: Windows installer
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      VERSION: v0.0.0-ci
+      NSIS_VERSION: "3.13"
+      # SHA-256 of the official download, as in release.yml.
+      NSIS_ZIP_SHA256: ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Build
+        run: |
+          scripts/release/winres.sh "$VERSION"
+          mkdir stage
+          for c in localport localport-session; do
+            go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "stage/$c.exe" "./cmd/$c"
+          done
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES stage/
+      - name: Install NSIS
+        run: |
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/nsis.zip" \
+            "https://downloads.sourceforge.net/project/nsis/NSIS%203/$NSIS_VERSION/nsis-$NSIS_VERSION.zip"
+          echo "$NSIS_ZIP_SHA256  $RUNNER_TEMP/nsis.zip" | sha256sum --check --strict -
+          pwsh -NoProfile -Command "Expand-Archive -LiteralPath \"$RUNNER_TEMP/nsis.zip\" -DestinationPath \"$RUNNER_TEMP/nsis\""
+          echo "MAKENSIS=$RUNNER_TEMP/nsis/nsis-$NSIS_VERSION/makensis.exe" >>"$GITHUB_ENV"
+      - name: Package
+        run: |
+          scripts/release/windows-package.sh uninstaller stage
+          SOURCE_DATE_EPOCH=0 scripts/release/windows-package.sh installer stage out
+      - name: Install, upgrade, uninstall
+        shell: pwsh
+        run: scripts/ci/test-windows-installer.ps1 -Installer "out/localport-setup-0.0.0-ci-windows-amd64.exe" -Version "0.0.0-ci"
+
+  packaging:
+    name: Packaging check
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - run: make check-packaging
+
   vet:
     name: Vet (all platforms)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,13 +125,13 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: stable
+          go-version-file: go.mod
           cache-dependency-path: go.sum
       - run: make vet-all
 
   lint:
     name: Lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,15 +139,255 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: stable
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      # Linux lints natively with cgo; darwin's cgo files lint in its macOS job.
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.15.0
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        env:
+          GOOS: windows
+        with:
+          version: v2.15.0
+      - run: make errwrapcheck
+
+  lint-macos:
+    name: Lint (macOS)
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
           cache-dependency-path: go.sum
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
-          version: v2.14.0
+          version: v2.15.0
+
+  # Ubuntu 26.04 has no utmp, so its utmp tests skip.
+  test-root:
+    name: Test as root (PAM, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            no-utmp: ""
+          - os: ubuntu-26.04
+            no-utmp: "1"
+    env:
+      # TestRootHelperKeepsThePAMFileLimit: the test login's nofile soft
+      # limit, unlike the runner's default, so the test passes only when
+      # pam_limits applied it.
+      LOCALPORT_TEST_NOFILE: "4099"
+      LOCALPORT_TEST_NO_UTMP: ${{ matrix.no-utmp }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: libpam and the test login
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends libpam0g-dev >/dev/null
+          sudo useradd --create-home --shell /bin/sh lptest
+      - name: the test login's nofile limit
+        run: |
+          printf 'lptest soft nofile %s\nlptest hard nofile %s\n' "$LOCALPORT_TEST_NOFILE" "$((LOCALPORT_TEST_NOFILE * 2))" | sudo tee /etc/security/limits.d/lptest.conf >/dev/null
+          echo "runner ulimit -n under sudo: $(sudo sh -c 'ulimit -n')"
+      - name: the localport accounts, as the package creates them
+        run: |
+          sudo install -m 0644 packaging/nfpm/sysusers.conf /usr/lib/sysusers.d/localport.conf
+          sudo sh packaging/nfpm/postinstall.sh
+      # A binary install has no localport PAM service: the root setup step
+      # writes it, and the TestRoot sessions below open PAM through it.
+      - name: the setup step writes the PAM service
+        run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootSystemLayoutWritesThePAMService$' ./internal/cli
+      - name: localport up accepts the accounts the package created
+        run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootSystemLayout$' ./internal/cli
+      - run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_LOGIN=lptest "LOCALPORT_TEST_NOFILE=$LOCALPORT_TEST_NOFILE" "LOCALPORT_TEST_NO_UTMP=$LOCALPORT_TEST_NO_UTMP" LOCALPORT_TEST_SESSION_ACCOUNT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 make test-root
+
+  test-root-macos:
+    name: Test as root (PAM, macOS)
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: The test account
+        run: sudo sysadminctl -addUser lptest -shell /bin/sh -password "$(openssl rand -base64 24)"
+      - name: the localport accounts, as localport up creates them on a fresh host
+        run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootSystemLayout$' ./internal/cli
+      - name: the PAM services, as localport service install writes them
+        run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootPAMServices$' ./internal/service
+      - run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_LOGIN=lptest LOCALPORT_TEST_SESSION_ACCOUNT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 make test-root
+
+  # The helper's password logon (LogonUser) for real local accounts, a
+  # standard user and a member of Administrators, created with generated
+  # passwords, and the helper's allow_root_login admission on the
+  # Administrators and the elevated runner tokens. The full helper needs
+  # SYSTEM, which a runner step does not have.
+  test-windows-logon:
+    name: Password logon (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: The test account
+        # Windows PowerShell 5.1: Microsoft.PowerShell.LocalAccounts is native there.
+        shell: powershell
+        run: |
+          $bytes = New-Object byte[] 24
+          [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+          $pw = [Convert]::ToBase64String($bytes) + 'aA1!'
+          Write-Output "::add-mask::$pw"
+          New-LocalUser -Name lptest -Password (ConvertTo-SecureString $pw -AsPlainText -Force) -PasswordNeverExpires | Out-Null
+          "LOCALPORT_TEST_PASSWORD=$pw" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+          $apw = [Convert]::ToBase64String($bytes) + 'aA1!'
+          Write-Output "::add-mask::$apw"
+          New-LocalUser -Name lptestadmin -Password (ConvertTo-SecureString $apw -AsPlainText -Force) -PasswordNeverExpires | Out-Null
+          Add-LocalGroupMember -SID 'S-1-5-32-544' -Member lptestadmin
+          "LOCALPORT_TEST_ADMIN_PASSWORD=$apw" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - run: go test -count=1 -v -run '^(TestRootPasswordLogon|TestRootPasswordLogonOfAnAdministratorNeedsAllowRootLogin|TestRootAdministratorsTokenNeedsAllowRootLogin)$' ./internal/sessionhelper/
+        env:
+          GOTOOLCHAIN: local
+          LOCALPORT_TEST_LOGIN: lptest
+          LOCALPORT_TEST_ADMIN_LOGIN: lptestadmin
+          LOCALPORT_REQUIRE_ROOT_TESTS: "1"
+
+  selinux:
+    name: SELinux module
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    container:
+      image: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: dnf -y -q install selinux-policy-targeted policycoreutils setools-console
+      - run: semodule -n -s targeted -X 200 -i packaging/selinux/localport.cil
+      - run: semodule -n -s targeted -l | grep -qx localport
+      # The built policy (not loaded: the container has no SELinux) holds the
+      # labels root's runtime-created files get and the agent's lock access,
+      # and the agent cannot write its root-owned config.
+      - name: Policy rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          policies=(/etc/selinux/targeted/policy/policy.*)
+          [ "${#policies[@]}" -eq 1 ] || { echo "expected one policy file: ${policies[*]}"; exit 1; }
+          policy="${policies[0]}"
+          expect() { sesearch "$@" "$policy" | grep -qxF "$want" || { echo "missing: $want"; exit 1; }; }
+          for c in unconfined_t sysadm_t; do
+            want="type_transition $c etc_t:dir localport_etc_t localport-device;" expect -T -s "$c" -t etc_t -c dir
+            want="type_transition $c localport_etc_t:dir localport_state_t identity;" expect -T -s "$c" -t localport_etc_t -c dir
+            want="type_transition $c localport_etc_t:file localport_lock_t run.lock;" expect -T -s "$c" -t localport_etc_t -c file
+            want="type_transition $c var_lib_t:dir localport_var_lib_t localport;" expect -T -s "$c" -t var_lib_t -c dir
+          done
+          want="type_transition init_t var_lib_t:dir localport_var_lib_t localport;" expect -T -s init_t -t var_lib_t -c dir
+          want="allow localport_t localport_lock_t:file { getattr lock open read write };" expect -A -s localport_t -t localport_lock_t -c file
+          want="allow localport_t localport_etc_t:dir { getattr lock open read search };" expect -A -s localport_t -t localport_etc_t -c dir
+          denied="$(sesearch -A -s localport_t -t localport_etc_t -c file -p write,append,lock,setattr,create,unlink,rename "$policy")"
+          if [ -n "$denied" ]; then echo "localport_t can modify localport_etc_t files:"; echo "$denied"; exit 1; fi
+          denied="$(sesearch -A -s localport_t -t localport_etc_t -c dir -p write,add_name,remove_name,rmdir,setattr "$policy")"
+          if [ -n "$denied" ]; then echo "localport_t can modify the localport_etc_t directory:"; echo "$denied"; exit 1; fi
+          # The identity directory is the launcher's: the agent domain has no
+          # access to it. The base policy grants map on every file type, which
+          # is no access without open.
+          rules="$(sesearch -A -s localport_t -t localport_state_t "$policy")"
+          denied="$(grep -vE '^allow [^ ]+ [^ ]+:[a-z_]+ map;' <<<"$rules" || true)"
+          if [ -n "$denied" ]; then echo "localport_t can reach the identity directory:"; echo "$denied"; exit 1; fi
+          want="allow localport_session_t localport_state_t:file { append create getattr lock map open read rename setattr unlink write };" expect -A -s localport_session_t -t localport_state_t -c file
+
+  # systemd's exposure score of the packaged device unit (packaging/systemd,
+  # pinned by TestPackagedSystemdUnitsMatchTheGenerator) and of the documented
+  # example unit. Each threshold is the unit's score, 0 to 100, measured with
+  # systemd 259, so a weaker unit fails.
+  unit-hardening:
+    name: systemd unit hardening
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: systemd-analyze security --offline=true --threshold=13 packaging/systemd/localport-device.service
+      - run: systemd-analyze security --offline=true --threshold=12 deploy/localport.service
+
+  # RustSec advisories for the Rust golden generators of the RDP tests.
+  cargo-deny:
+    name: Rust advisories
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    env:
+      CARGO_DENY_VERSION: 0.20.2
+      CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        run: |
+          name="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/cargo-deny.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$name.tar.gz"
+          echo "$CARGO_DENY_SHA256  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP" "$name/cargo-deny"
+          echo "$RUNNER_TEMP/$name" >>"$GITHUB_PATH"
+      - run: make cargo-deny
+
+  sessions:
+    uses: ./.github/workflows/session.yml
+
+  dryrun:
+    name: Release dry run
+    needs: sessions
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - run: go install github.com/google/go-licenses/v2@v2.0.1
+      - run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{session-*,darwin}"
+          path: bin
+          merge-multiple: true
+      # Artifacts do not keep file modes.
+      - run: chmod 0755 bin/localport-*
+      - run: make release-dryrun
 
   notices:
     name: Third-party notices
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,7 +395,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: stable
+          go-version-file: go.mod
           cache-dependency-path: go.sum
       - run: go install github.com/google/go-licenses/v2@v2.0.1
       - run: make notices-check

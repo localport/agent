@@ -3,6 +3,7 @@
 package identity
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -18,7 +19,7 @@ const trustTestSubject = "spiffe://01kpq7x2abcd34.mtls.localport.dev/client/depl
 func savedCredential(t *testing.T) (*Store, Ref, string, Meta) {
 	t.Helper()
 	store := &Store{Root: t.TempDir()}
-	ref, err := store.Save(credentialFor(t, trustTestSubject))
+	ref, err := store.Save(context.Background(), credentialFor(t, trustTestSubject))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,8 +31,7 @@ func savedCredential(t *testing.T) (*Store, Ref, string, Meta) {
 	return store, ref, dir, meta
 }
 
-// replaceWithLink renames path and puts a symlink to the renamed file in its
-// place.
+// replaceWithLink renames path and puts a symlink to the renamed file in its place.
 func replaceWithLink(t *testing.T, path string) {
 	t.Helper()
 	moved := filepath.Join(t.TempDir(), filepath.Base(path))
@@ -43,7 +43,6 @@ func replaceWithLink(t *testing.T, path string) {
 	}
 }
 
-// Load accepts everything Save writes.
 func TestLoadAcceptsWhatSaveWrites(t *testing.T) {
 	store, ref, _, _ := savedCredential(t)
 	if _, err := store.Load(ref); err != nil {
@@ -79,11 +78,14 @@ func TestLoadRefusesAGroupWritableMeta(t *testing.T) {
 	}
 }
 
-// A symlinked renewal lock is refused before O_CREATE or O_RDWR reach its
-// target.
+// A symlinked renewal lock is refused before O_CREATE or O_RDWR reach its target.
 func TestRenewLockRefusesSymlink(t *testing.T) {
-	store, ref, dir, _ := savedCredential(t)
+	store, ref, _, _ := savedCredential(t)
 	victim := filepath.Join(t.TempDir(), "victim")
+	dir, err := store.LockDir(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_ = os.Remove(filepath.Join(dir, lockFile))
 	if err := os.Symlink(victim, filepath.Join(dir, lockFile)); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
@@ -122,6 +124,26 @@ func TestLoadAndListRefuseALinkedDirectory(t *testing.T) {
 				t.Fatalf("List through a linked %s: refs = %v, skipped = %+v; want the credential skipped as untrusted", name, refs, skipped)
 			}
 		})
+	}
+}
+
+// The recording spool shares the store root on a device: its
+// recordings/<uuid>/meta.json is neither listed nor reported as skipped.
+func TestListIgnoresTheRecordingSpool(t *testing.T) {
+	store, ref, _, _ := savedCredential(t)
+	spool := filepath.Join(store.Root, "recordings", "0f1e2d3c")
+	if err := os.MkdirAll(spool, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool, metaFile), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refs, skipped, err := store.ListWithSkipped()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) != 1 || refs[0] != ref || len(skipped) != 0 {
+		t.Fatalf("List = %v, skipped %+v; want only %s", refs, skipped, ref)
 	}
 }
 

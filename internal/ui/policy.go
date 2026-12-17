@@ -10,8 +10,7 @@ import (
 )
 
 func errorCode(err error) string {
-	var regErr *tunnel.RegistrationError
-	if errors.As(err, &regErr) {
+	if regErr, ok := errors.AsType[*tunnel.RegistrationError](err); ok {
 		return regErr.Code
 	}
 	return ""
@@ -48,8 +47,8 @@ func FirstEndpoint(urls []string, publicURL, edgeAddr string, port uint16) strin
 		return ""
 	}
 	host := edgeAddr
-	if i := strings.LastIndex(edgeAddr, ":"); i >= 0 {
-		host = edgeAddr[:i]
+	if before, _, ok := strings.CutLast(edgeAddr, ":"); ok {
+		host = before
 	}
 	if host == "" {
 		return ""

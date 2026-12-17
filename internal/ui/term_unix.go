@@ -10,8 +10,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// TermSize returns the terminal columns and rows, or 80x24 when f is not a
-// terminal.
+// TermSize returns f's columns and rows, or 80x24 when f is not a terminal.
 func TermSize(f *os.File) (cols, rows int) {
 	if f == nil {
 		return 80, 24
@@ -22,6 +21,10 @@ func TermSize(f *os.File) (cols, rows int) {
 	}
 	return int(ws.Col), int(ws.Row)
 }
+
+// enableTerminalOutput reports true: a Unix terminal interprets escape
+// sequences as it is.
+func enableTerminalOutput(*os.File) bool { return true }
 
 // notifyResize delivers a signal each time the terminal is resized.
 func notifyResize() (<-chan os.Signal, func()) {

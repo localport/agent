@@ -44,9 +44,8 @@ type snap struct {
 	palette    Palette
 }
 
-// buildRightCaps builds the two top-right capsules. With one tunnel they show
-// its state and uptime. With several they show the connected count and agent
-// uptime.
+// buildRightCaps builds the two top-right capsules: one tunnel's state and
+// uptime, or for several the connected count and the agent's uptime.
 func buildRightCaps(tunnels []tState, agentUptime time.Duration) (status, uptime string) {
 	if len(tunnels) == 0 {
 		return "starting…", HumanDuration(agentUptime)
@@ -64,6 +63,8 @@ func buildRightCaps(tunnels []tState, agentUptime time.Duration) (status, uptime
 			return "Reconnecting…", HumanDuration(agentUptime)
 		case ts.state == tunnel.StateStopped:
 			return "Stopped", HumanDuration(agentUptime)
+		case ts.state == tunnel.StateWaiting:
+			return "Waiting", HumanDuration(agentUptime)
 		}
 		return "Idle", HumanDuration(agentUptime)
 	}
@@ -120,8 +121,7 @@ func buildFrame(s snap) []string {
 	return frame
 }
 
-// renderHeader picks between the single-tunnel status card and the
-// multi-tunnel table.
+// renderHeader renders one tunnel's status card or the table of several.
 func renderHeader(s snap) []string {
 	pal := s.palette
 	if len(s.tunnels) == 0 {
@@ -183,7 +183,7 @@ func headerSingle(s snap, ts tState) []string {
 	localLine := pal.ForegroundDim(padRight("Local", labelW)) + pal.Foreground(local)
 	lines = append(lines, localLine)
 
-	st := s.stats[ts.name]
+	st := s.stats[ts.key]
 	bandwidth := pal.ForegroundDim("↓ ") + pal.Foreground(HumanBytes(st.BytesIn)) +
 		pal.ForegroundDim("   ↑ ") + pal.Foreground(HumanBytes(st.BytesOut))
 	lines = append(lines,
@@ -205,8 +205,7 @@ func headerSingle(s snap, ts tState) []string {
 	return lines
 }
 
-// deviceHeader renders the header of a fleet device, its target host and its
-// ports.
+// deviceHeader renders a fleet device's header: its target host and ports.
 func deviceHeader(s snap, ts tState, row func(label, value string) string, labelW int) []string {
 	pal := s.palette
 	lines := make([]string, 0, 10)
@@ -243,7 +242,7 @@ func deviceHeader(s snap, ts tState, row func(label, value string) string, label
 			pal.Warning("none: any port the dashboard allows (set --allow-ports)"))
 	}
 
-	st := s.stats[ts.name]
+	st := s.stats[ts.key]
 	lines = append(lines,
 		pal.ForegroundDim(padRight("Bandwidth", labelW))+
 			pal.ForegroundDim("\u2193 ")+pal.Foreground(HumanBytes(st.BytesIn))+
@@ -264,8 +263,7 @@ func deviceHeader(s snap, ts tState, row func(label, value string) string, label
 	return append(lines, "")
 }
 
-// buildLocalURL composes the local-side address as a scheme://host:port
-// string for display. http/https/tcp/tls all map 1:1 to their scheme.
+// buildLocalURL formats the local address for display.
 func buildLocalURL(proto, addr string) string {
 	if addr == "" {
 		return proto
@@ -339,8 +337,23 @@ func statePill(ts tState, pal Palette) string {
 		return pal.Warning("↻ reconnecting")
 	case tunnel.StateStopped:
 		return pal.Destructive("✕ stopped")
+	case tunnel.StateWaiting:
+		return pal.Warning("◷ waiting")
 	}
 	return pal.Muted("· idle")
+}
+
+// waitingText words a wait as `localport status` does for a device.
+func waitingText(code string, nextRetry time.Time) string {
+	refusal := "refused"
+	if code = security.SanitizeDisplay(code); code != "" {
+		refusal = "refused with " + code
+	}
+	retry := ""
+	if !nextRetry.IsZero() {
+		retry = ", next try " + nextRetry.Local().Format(time.TimeOnly)
+	}
+	return "waiting: " + refusal + "; it retries on its own" + retry
 }
 
 func protoTarget(ts *tState) string {
@@ -360,7 +373,7 @@ func protoTarget(ts *tState) string {
 
 // renderConnections lays out the bottom panel, using at most `capacity` lines.
 // An http tunnel shows one row per HTTP request; every other protocol shows one
-// row per live connection, as before.
+// row per live connection.
 func renderConnections(s snap, capacity int) []string {
 	if capacity <= 0 {
 		return nil
@@ -418,10 +431,10 @@ func renderConnections(s snap, capacity int) []string {
 // requests for a single http tunnel and live connections otherwise.
 func panelDivider(s snap) (label, count string) {
 	if len(s.tunnels) == 1 && s.tunnels[0].device {
-		return "connections", strconv.FormatInt(s.stats[s.tunnels[0].name].ConnectionsServed, 10)
+		return "connections", strconv.FormatInt(s.stats[s.tunnels[0].key].ConnectionsServed, 10)
 	}
 	if len(s.tunnels) == 1 && httpProto(s.tunnels[0].proto) {
-		return "requests", strconv.FormatInt(s.stats[s.tunnels[0].name].RequestsServed, 10)
+		return "requests", strconv.FormatInt(s.stats[s.tunnels[0].key].RequestsServed, 10)
 	}
 	total := 0
 	for _, list := range s.conns {
@@ -437,9 +450,9 @@ func bottomCount(ts tState, s snap) int {
 		return len(ts.events)
 	}
 	if httpProto(ts.proto) {
-		return len(s.reqs[ts.name])
+		return len(s.reqs[ts.key])
 	}
-	return len(s.conns[ts.name])
+	return len(s.conns[ts.key])
 }
 
 func bottomEmptyMsg(ts tState, pal Palette) string {
@@ -459,9 +472,9 @@ func bottomRows(ts tState, s snap, capacity, cols int, pal Palette) []string {
 		return renderDeviceLog(ts, capacity, cols, pal)
 	}
 	if httpProto(ts.proto) {
-		return renderRequestTable(s.reqs[ts.name], capacity, cols, pal)
+		return renderRequestTable(s.reqs[ts.key], capacity, cols, pal)
 	}
-	return renderConnTable(s.conns[ts.name], capacity, cols, pal)
+	return renderConnTable(s.conns[ts.key], capacity, cols, pal)
 }
 
 func connectingPhrase(ts tState, spin string, pal Palette) string {
@@ -474,6 +487,8 @@ func connectingPhrase(ts tState, spin string, pal Palette) string {
 		return pal.Warning(spin) + " " + pal.ForegroundMid("reconnecting…")
 	case tunnel.StateStopped:
 		return pal.Destructive("✕ stopped")
+	case tunnel.StateWaiting:
+		return pal.Warning("◷") + " " + pal.ForegroundMid(waitingText(ts.waitCode, ts.nextRetry))
 	}
 	return pal.Muted("· idle")
 }
@@ -567,8 +582,7 @@ func renderRequestTable(reqs []tunnel.RequestInfo, capacity, cols int, pal Palet
 			padLeftVisible(pal.Foreground(humanLatency(r.Duration)), durW)
 		rows = append(rows, row)
 	}
-	// Mark hidden older requests on the first body row, unless only the
-	// header fits.
+	// The first body row, if any, counts the hidden older requests.
 	if start > 0 && len(rows) > 1 {
 		rows[1] = pal.Muted(fmt.Sprintf("…%d earlier", start))
 	}
@@ -679,7 +693,7 @@ func boxBottom(cols int, code string, pal Palette) string {
 	if cols < 2 {
 		return pal.Border("└┘")
 	}
-	code = sanitizeForDisplay(code)
+	code = security.SanitizeDisplay(code)
 	if code == "" {
 		return pal.Border("└" + strings.Repeat("─", cols-2) + "┘")
 	}
@@ -691,9 +705,6 @@ func boxBottom(cols int, code string, pal Palette) string {
 	return pal.Border("└"+strings.Repeat("─", fill)+"[ ") +
 		pal.ForegroundDim(code) + pal.Border(" ]─┘")
 }
-
-// sanitizeForDisplay strips terminal control characters from an external value.
-func sanitizeForDisplay(s string) string { return security.SanitizeDisplay(s) }
 
 // boxDivider renders:  ├─[ live connections ]──────[ N ]─┤
 func boxDivider(label, right string, cols int, pal Palette) string {
@@ -869,9 +880,8 @@ func HumanDuration(d time.Duration) string {
 	return fmt.Sprintf("%dh%02dm", h, m)
 }
 
-// renderDeviceLog renders the bottom panel of a fleet device, oldest first.
-// Connection open and close rows and HTTP request rows share one log to keep
-// their order.
+// renderDeviceLog renders a fleet device's bottom panel, oldest first.
+// Connection and request rows share one log, so they keep their order.
 //
 //	TIME      PORT      EVENT                      STATUS   DUR    BYTES
 //	15:04:05  tcp 502   open  203.0.113.4 gw-ci                        -

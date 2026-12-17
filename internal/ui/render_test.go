@@ -22,9 +22,8 @@ func sampleReqs(n int) []tunnel.RequestInfo {
 	return reqs
 }
 
-// TestRenderRequestTableSqueezed guards the render path against a squeezed bottom
-// panel: capacity 1 leaves room for the header alone, so the overflow marker must
-// not be written to a body row that does not exist.
+// With capacity 1 only the header fits, so the overflow marker must not
+// address a body row.
 func TestRenderRequestTableSqueezed(t *testing.T) {
 	pal := NewPalette(ColorOff)
 	for _, capacity := range []int{0, 1, 2, 3} {

@@ -1,0 +1,21 @@
+# localport service uninstall stops and disables this socket.
+
+[Unit]
+X-Managed-By=localport
+X-Localport-Unit-Dir=/usr/lib/systemd/system
+Description=Localport device status socket
+Documentation=https://localport.io/docs
+
+[Socket]
+ListenStream=/run/localport/status.sock
+FileDescriptorName=status
+SocketUser=root
+SocketGroup=localport-status
+SocketMode=0660
+DirectoryMode=0755
+# A stopped socket leaves no file behind (uninstall, upgrade restart).
+RemoveOnStop=yes
+Service=localport-session.service
+
+[Install]
+WantedBy=sockets.target

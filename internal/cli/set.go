@@ -1,0 +1,236 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/identity"
+	"github.com/localport/agent/internal/security"
+)
+
+// runSet changes one enrolled device's settings in the local config. As root
+// or an elevated Administrator it logs its outcome to the system log and
+// makes the run serving the devices apply them, restarting only that device.
+func runSet(args []string) (err error) {
+	var who invoker
+	defer func() {
+		if who.privileged {
+			logOutcome(append([]string{"set"}, args...), err, true)
+		}
+	}()
+	fs := flag.NewFlagSet("set", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	device := addDeviceFlags(fs)
+	// These act on the device's pinned keys, not its config, so up has none.
+	resetRDPPin := fs.Bool("rdp-reset-pin", false, "forget the RDP server certificate key trusted for this device; the next connection asks to trust it again")
+	resetVNCPin := fs.Bool("vnc-reset-pin", false, "forget the VNC server key trusted for this device; the next connection asks to trust the key again")
+	fs.Usage = func() { usageSet(fs) }
+
+	name, rest := "", args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		name, rest = args[0], args[1:]
+	}
+	if err := fs.Parse(rest); err != nil {
+		return errcode.UsageError(err)
+	}
+	if name == "" {
+		fs.Usage()
+		return errcode.InvalidArgf("name the device to change")
+	}
+	if fs.NArg() > 0 {
+		return errExtraArgument.With(nil, fmt.Sprintf("%q", security.SanitizeDisplay(fs.Arg(0))))
+	}
+
+	who = currentInvoker(false)
+	if who.privileged {
+		// The reload can end the localport session this command runs in.
+		ignoreHangup()
+	}
+	file, err := who.localConfigFile()
+	if err != nil {
+		return err
+	}
+	var resetKinds []string
+	if *resetRDPPin {
+		resetKinds = append(resetKinds, "rdp")
+	}
+	if *resetVNCPin {
+		resetKinds = append(resetKinds, "vnc")
+	}
+	configFlags := false
+	fs.Visit(func(f *flag.Flag) {
+		configFlags = configFlags || (f.Name != "rdp-reset-pin" && f.Name != "vnc-reset-pin")
+	})
+	if len(resetKinds) > 0 && !configFlags {
+		// A pin reset alone changes no setting: no config write, no reload.
+		ref, err := lookupDevice(file, name)
+		if err != nil {
+			return err
+		}
+		return resetPins(file, who, ref, resetKinds)
+	}
+	ref, err := updateDevice(file, fs, device, who, name)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "  updated %s in %s\n", ref, file.Path)
+	applyErr := applySettings(who)
+	if len(resetKinds) > 0 {
+		// After the config lock is released (the two locks never nest), and
+		// after the saved settings were applied, so a failed reset leaves no
+		// setting saved but unapplied.
+		return errors.Join(applyErr, resetPins(file, who, ref, resetKinds))
+	}
+	return applyErr
+}
+
+// applySettings applies saved settings: as root through applyConfig, which
+// leaves a stopped service stopped; otherwise it asks to restart the user's
+// run, which reads its config only at start.
+func applySettings(who invoker) error {
+	if !who.privileged {
+		fmt.Fprintf(os.Stderr, "  restart the `localport run` or `localport up` serving your devices to apply it\n")
+		return nil
+	}
+	_, err := applyConfig(false)
+	return err
+}
+
+// updateDevice applies the flags to one device's entry under the local
+// config's lock, released before the service reloads.
+func updateDevice(file config.LocalConfigFile, fs *flag.FlagSet, device *deviceFlags, who invoker, name string) (identity.Ref, error) {
+	unlock, err := config.LockLocal(file)
+	if err != nil {
+		return identity.Ref{}, err
+	}
+	defer unlock()
+	local, err := config.LoadLocal(file)
+	if err != nil {
+		return identity.Ref{}, err
+	}
+	i, err := matchDevice(local.Devices, name)
+	if err != nil {
+		return identity.Ref{}, err
+	}
+	d := local.Devices[i]
+	if err := device.apply(fs, &d, who); err != nil {
+		return identity.Ref{}, err
+	}
+	local.Devices[i] = d
+	if err := config.WriteLocal(file, local, d.Identity); err != nil {
+		return identity.Ref{}, err
+	}
+	return d.Identity, nil
+}
+
+// lookupDevice reads the local config and returns the device name refers to.
+func lookupDevice(file config.LocalConfigFile, name string) (identity.Ref, error) {
+	local, err := config.LoadLocal(file)
+	if err != nil {
+		return identity.Ref{}, err
+	}
+	i, err := matchDevice(local.Devices, name)
+	if err != nil {
+		return identity.Ref{}, err
+	}
+	return local.Devices[i].Identity, nil
+}
+
+// runPinsChild is runAsAgentAccount; tests record the dispatch.
+var runPinsChild = runAsAgentAccount
+
+// resetPins resets the pins of kinds for ref: as root on the system layout
+// in the set-pins agent child, which owns the agent state directory,
+// otherwise in process.
+func resetPins(file config.LocalConfigFile, who invoker, ref identity.Ref, kinds []string) error {
+	if needsAgentChild(file) {
+		return runPinsChild(append([]string{"set-pins", ref.String()}, kinds...), nil, os.Stdout)
+	}
+	return resetDesktopPins(who, ref, kinds)
+}
+
+// desktopKeyNames names each desktop kind's pinned key in set's output.
+var desktopKeyNames = map[string]string{"rdp": "RDP server certificate key", "vnc": "VNC server key"}
+
+// resetDesktopPins forgets the server keys of kinds pinned for ref in the
+// agent state directory beside the invoker's config. Open sessions continue;
+// the next connection asks to trust the server's key again. An unreadable pin
+// file is removed by the first reset, which leaves nothing for the rest.
+func resetDesktopPins(who invoker, ref identity.Ref, kinds []string) error {
+	state, err := who.agentState()
+	if err != nil {
+		return err
+	}
+	pins, err := state.ResetPins(ref)
+	if err != nil {
+		return err
+	}
+	for _, kind := range kinds {
+		name := desktopKeyNames[kind]
+		result, err := pins.Reset(context.Background(), kind)
+		if err != nil {
+			return errcode.New(errcode.PinResetFailed).With(err, fmt.Sprintf("the %s of %s", name, ref))
+		}
+		switch result {
+		case identity.ResetForgot:
+			fmt.Fprintf(os.Stderr, "  forgot the %s trusted for %s; the next connection asks to trust the key\n", name, ref)
+		case identity.ResetDiscarded:
+			fmt.Fprintf(os.Stderr, "  removed the unreadable desktop_pins.json of %s with every server key it held; the next connection asks to trust the key\n", ref)
+			return nil
+		default:
+			fmt.Fprintf(os.Stderr, "  no %s was trusted for %s\n", name, ref)
+		}
+	}
+	return nil
+}
+
+// findDevice locates a device by its full identity, its
+// <tunnelIdentifier>.<prefix> form, or its prefix alone when that is unique.
+func findDevice(devices []config.LocalDevice, name string) (int, error) {
+	found := -1
+	for i, d := range devices {
+		_, prefix, _ := strings.Cut(d.Identity.Identity, ".")
+		if name != d.Identity.String() && name != d.Identity.Identity && name != prefix {
+			continue
+		}
+		if found >= 0 {
+			return -1, errcode.New(errcode.DeviceAmbiguous).With(nil, fmt.Sprintf("%q; use the full identity from the local config", name))
+		}
+		found = i
+	}
+	if found < 0 {
+		return -1, errcode.New(errcode.DeviceNotFound).With(nil, fmt.Sprintf("%q in the local config", name))
+	}
+	return found, nil
+}
+
+func usageSet(fs *flag.FlagSet) {
+	fmt.Fprint(os.Stderr, `Usage: localport set <device> [--enable LIST] [--logins LIST] [--files-root DIR]
+                     [--rdp[=HOST:PORT]] [--vnc[=HOST:PORT]] [--host HOST] [--allow-ports LIST]
+                     [--permit-open LIST] [--allow-root-login[=false]]
+                     [--rdp-reset-pin] [--vnc-reset-pin]
+
+  Change what an enrolled device allows, in the local config. <device> is its
+  identity, <fleet>.<device>, or the device name when unique. Only the flags
+  given change; a list flag replaces the whole list. As root (Administrator on
+  Windows) set makes the process serving the devices apply the change: a
+  localport run or up --foreground in a terminal, else the running device
+  service. Only the changed device restarts and its open sessions end. A
+  stopped service applies it when it starts; a run without root applies it
+  when restarted.
+
+  --rdp-reset-pin and --vnc-reset-pin forget the RDP server certificate key or
+  the VNC server key trusted on the device's first browser connection, after
+  the server's key changed on purpose; alone they change no setting and reload
+  nothing. An unreadable desktop_pins.json is removed with every key it held.
+
+Flags:
+`)
+	fs.PrintDefaults()
+}

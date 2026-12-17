@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -9,13 +8,14 @@ import (
 
 	"github.com/localport/agent/internal/agent"
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/tunnel"
 	"github.com/localport/agent/internal/ui"
 )
 
-// tunnelUI is the renderer interface of the tunnel command, EventHandler plus
-// banner and shutdown hooks. display and ui both implement it.
+// tunnelUI renders a tunnel run: its events, the banner and the shutdown.
+// ui.Plain and ui.TUI implement it.
 type tunnelUI interface {
 	tunnel.EventHandler
 	Banner(version string, cfg *config.Config)
@@ -46,7 +46,7 @@ func runTunnel(version string, args []string) error {
 	fs.Usage = func() { usageTunnel(fs) }
 
 	if err := fs.Parse(rest); err != nil {
-		return err
+		return errcode.UsageError(err)
 	}
 
 	if err := refuseBesideConfig(fs, *configPath, "token", "t", "region", "local", "l", "proto", "name"); err != nil {
@@ -54,10 +54,10 @@ func runTunnel(version string, args []string) error {
 	}
 	if posProto != "" {
 		if *configPath != "" {
-			return errors.New("a positional protocol and port cannot be combined with --config: set it in the config file")
+			return errcode.InvalidArgf("a positional protocol and port cannot be combined with --config: set it in the config file")
 		}
 		if *local != "" {
-			return errors.New("--local cannot be combined with positional protocol/address")
+			return errcode.InvalidArgf("--local cannot be combined with positional protocol/address")
 		}
 		*proto = posProto
 		*local = posLocal
@@ -75,7 +75,6 @@ func runTunnel(version string, args []string) error {
 	if *noMux {
 		cfg.NoMux = true
 	}
-	// Build version from ldflags, sent on registration.
 	cfg.AgentVersion = version
 	mode := ui.DetectMode(*noUI, os.Stderr)
 	cfg.NoInspect = inspectDisabled(mode, *noInspect, *logRequests)
@@ -93,18 +92,13 @@ func runTunnel(version string, args []string) error {
 
 	err = a.Run(ctx, renderer)
 	renderer.Shutdown()
-	// Print one line for a fatal error. The sanitized message is followed by
-	// the opaque debug code for support.
-	var regErr *tunnel.RegistrationError
-	if errors.As(err, &regErr) && regErr.Code != "" {
-		return fmt.Errorf("%s [%s]", regErr.Error(), regErr.Code)
-	}
+	// An edge refusal prints as its message and code (errcode.Render).
 	return err
 }
 
 // inspectDisabled reports whether the HTTP request view is off. --no-inspect
 // turns it off. Otherwise it is on in the TUI, and in plain mode only with
-// --log-requests. Used by connect and the flat tunnel form.
+// --log-requests. Used by up --config and the flat tunnel form.
 func inspectDisabled(mode ui.Mode, noInspect, logRequests bool) bool {
 	switch {
 	case noInspect:
@@ -129,8 +123,7 @@ func warnTokenFlag(renderer tunnelUI, fromFlag bool) {
 }
 
 // warnNoPortCeiling logs one warning per device without --allow-ports, the
-// only port limit enforced locally. Plain mode only, the TUI shows it in the
-// device header.
+// only port limit enforced locally; plain mode only, the TUI shows it itself.
 func warnNoPortCeiling(renderer tunnelUI, devices []config.DeviceSpec) {
 	p, ok := renderer.(*ui.Plain)
 	if !ok {
@@ -145,15 +138,17 @@ func warnNoPortCeiling(renderer tunnelUI, devices []config.DeviceSpec) {
 	}
 }
 
-// refuseBesideConfig reports the named flags given alongside --config. The file
-// describes everything that runs, so a flag that would otherwise set the
-// endpoint is dropped; refusing it is what stops a person believing a
-// `--name` they typed took effect. Visit sees only flags actually passed, so a
-// default such as --proto=http is never mistaken for one.
+// refuseBesideConfig refuses the named flags when --config is given: the file
+// describes everything that runs, so they would be ignored.
 func refuseBesideConfig(fs *flag.FlagSet, configPath string, names ...string) error {
 	if configPath == "" {
 		return nil
 	}
+	return refuseGiven(fs, "cannot be combined with --config: set it in the config file", names...)
+}
+
+// refuseGiven reports the named flags that were passed, followed by reason.
+func refuseGiven(fs *flag.FlagSet, reason string, names ...string) error {
 	conflicting := make(map[string]bool, len(names))
 	for _, n := range names {
 		conflicting[n] = true
@@ -172,7 +167,7 @@ func refuseBesideConfig(fs *flag.FlagSet, configPath string, names ...string) er
 	if len(given) == 0 {
 		return nil
 	}
-	return fmt.Errorf("%s cannot be combined with --config: set it in the config file", strings.Join(given, ", "))
+	return errcode.InvalidArgf("%s %s", strings.Join(given, ", "), reason)
 }
 
 func pickRenderer(mode ui.Mode, a *agent.Agent) tunnelUI {
@@ -193,7 +188,7 @@ func buildTunnelConfig(path, flagToken, region, local, proto, name string) (*con
 		return nil, err
 	}
 	if local == "" {
-		return nil, errors.New("--local is required for token-based tunnel mode")
+		return nil, errcode.InvalidArgf("--local is required for token-based tunnel mode")
 	}
 	return config.TunnelFromFlags(token, region, local, proto, name)
 }
@@ -203,7 +198,7 @@ func usageTunnel(fs *flag.FlagSet) {
        localport --token <token> --local <address> [flags]
 
   Config file (it sets every endpoint, so endpoint flags beside it are refused):
-    localport connect --config localport.yaml
+    localport up --config localport.yaml
 
   Single endpoint, scheme in --local sets the protocol:
     localport --token <token> --local tcp://localhost:18789
@@ -218,24 +213,29 @@ Environment:
   LOCALPORT_TOKEN        tunnel token (alternative to --token)
   LOCALPORT_TOKEN_FILE   file to read the token from, for systemd LoadCredential=
                          and docker secrets
-  NO_COLOR          disable colored output
+  NO_COLOR               disable colored output
 
 Flags:
 `)
 	fs.PrintDefaults()
 }
 
-// extractPositional consumes a leading "<proto> <port|host:port>" pair
-// when present so callers can write `localport tcp 18789 -t tok`. The
-// recognised protocols are http, https, tcp, tls; anything else leaves
-// args untouched so the regular flag parser sees them.
+// isTunnelProto reports whether word is a positional tunnel protocol.
+func isTunnelProto(word string) bool {
+	switch strings.ToLower(word) {
+	case "http", "https", "tcp", "tls":
+		return true
+	}
+	return false
+}
+
+// extractPositional takes a leading "<proto> <port|host:port>" pair, as in
+// `localport tcp 18789 -t tok`; otherwise it returns args unchanged.
 func extractPositional(args []string) (proto, local string, rest []string) {
 	if len(args) < 2 || strings.HasPrefix(args[0], "-") {
 		return "", "", args
 	}
-	switch strings.ToLower(args[0]) {
-	case "http", "https", "tcp", "tls":
-	default:
+	if !isTunnelProto(args[0]) {
 		return "", "", args
 	}
 	if strings.HasPrefix(args[1], "-") {

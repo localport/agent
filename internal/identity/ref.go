@@ -5,7 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
+	"slices"
 	"strings"
+
+	"github.com/localport/agent/internal/errcode"
 )
 
 // Kind mirrors the SPIFFE path prefix. `user` and `client` are separate
@@ -52,16 +56,41 @@ func (r Ref) dir() string {
 	return r.Team + "/" + string(r.Kind) + "-" + r.Identity
 }
 
+// Path is the Ref's relative path in the platform's separator, the layout of
+// the store and of state kept per credential beside it.
+func (r Ref) Path() string { return filepath.FromSlash(r.dir()) }
+
 // maxRefComponent bounds a path component for path safety. The control plane
 // applies its own, stricter limits.
 const maxRefComponent = 64
 
-// valid reports whether every component is a safe path segment. Components
-// come from certificates, so they must match the server grammar of lowercase
-// alphanumerics and internal dashes. Invalid components are refused and not
-// repaired.
+// valid reports whether every component is a safe path segment in the server
+// grammar: lowercase alphanumerics and internal dashes. Components come from
+// certificates and are refused, never repaired. A device identity is
+// `<tunnelIdentifier>.<prefix>`, each half a component.
 func (r Ref) valid() bool {
-	return r.Kind.Valid() && validRefComponent(r.Team) && validRefComponent(r.Identity)
+	if !r.Kind.Valid() || !validRefComponent(r.Team) {
+		return false
+	}
+	if r.Kind == KindDevice {
+		tunnel, prefix, ok := strings.Cut(r.Identity, ".")
+		return ok && validRefComponent(tunnel) && validRefComponent(prefix)
+	}
+	return validRefComponent(r.Identity)
+}
+
+// ParseDeviceRef reads a device credential in its selector form,
+// `<team>/device/<tunnelIdentifier>.<prefix>`, as the local config names it.
+func ParseDeviceRef(raw string) (Ref, error) {
+	parts := strings.Split(raw, "/")
+	if len(parts) != 3 || Kind(parts[1]) != KindDevice {
+		return Ref{}, errcode.InvalidArgf("identity %q is not of the form <team>/device/<tunnel>.<prefix>", raw)
+	}
+	ref := Ref{Team: parts[0], Kind: KindDevice, Identity: parts[2]}
+	if !ref.valid() {
+		return Ref{}, errcode.InvalidArgf("identity %q is not of the form <team>/device/<tunnel>.<prefix>", raw)
+	}
+	return ref, nil
 }
 
 func validRefComponent(s string) bool {
@@ -134,10 +163,8 @@ func ParseSelector(raw string) (Selector, error) {
 		return Selector{}, nil
 	}
 	parts := strings.Split(raw, "/")
-	for _, p := range parts {
-		if p == "" {
-			return Selector{}, fmt.Errorf("identity %q has an empty part; use <identity>, <team>/<identity> or <team>/<kind>/<identity>", raw)
-		}
+	if slices.Contains(parts, "") {
+		return Selector{}, errcode.InvalidArgf("identity %q has an empty part; use <identity>, <team>/<identity> or <team>/<kind>/<identity>", raw)
 	}
 	switch len(parts) {
 	case 1:
@@ -147,11 +174,11 @@ func ParseSelector(raw string) (Selector, error) {
 	case 3:
 		kind := Kind(parts[1])
 		if !kind.Valid() {
-			return Selector{}, fmt.Errorf("unknown identity kind %q (want user, client or device)", parts[1])
+			return Selector{}, errcode.InvalidArgf("unknown identity kind %q (want user, client or device)", parts[1])
 		}
 		return Selector{Team: parts[0], Kind: kind, Identity: parts[2]}, nil
 	default:
-		return Selector{}, fmt.Errorf("identity %q has too many parts; use <identity>, <team>/<identity> or <team>/<kind>/<identity>", raw)
+		return Selector{}, errcode.InvalidArgf("identity %q has too many parts; use <identity>, <team>/<identity> or <team>/<kind>/<identity>", raw)
 	}
 }
 
@@ -167,19 +194,19 @@ func RefFromCert(leaf *x509.Certificate) (Ref, error) {
 			continue
 		}
 		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-		// A device path has the tunnel between kind and identity.
+		// A device path is `/device/<tunnelIdentifier>/<prefix>`; its identity
+		// joins both, since a prefix is unique only within its fleet.
 		switch {
 		case len(parts) == 2:
 			return Ref{Team: team, Kind: Kind(parts[0]), Identity: parts[1]}, nil
 		case len(parts) == 3 && Kind(parts[0]) == KindDevice:
-			return Ref{Team: team, Kind: KindDevice, Identity: parts[2]}, nil
+			return Ref{Team: team, Kind: KindDevice, Identity: parts[1] + "." + parts[2]}, nil
 		}
 	}
 	return Ref{}, errors.New("certificate carries no Localport SPIFFE identity")
 }
 
-// SpiffeURI returns the certificate's SPIFFE URI SAN, for display and for the
-// principal pin.
+// SpiffeURI returns the certificate's SPIFFE URI SAN, for display and the principal pin.
 func SpiffeURI(leaf *x509.Certificate) string {
 	for _, u := range leaf.URIs {
 		if u.Scheme == "spiffe" {
