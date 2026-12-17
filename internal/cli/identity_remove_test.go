@@ -244,24 +244,22 @@ func TestIdentityRemoveWithoutARunStatus(t *testing.T) {
 		}
 		return release
 	}
-	finished := func(t *testing.T, f removeFixture, err error, took time.Duration) {
+	// finished needs no time check: a wait that reached the bound is an error.
+	finished := func(t *testing.T, f removeFixture, err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatalf("remove after the run ended = %v, want it finished", err)
 		}
-		if took >= bound {
-			t.Fatalf("remove took %v, want it to finish once run.lock was free, before the %v bound", took, bound)
-		}
 		requireGone(t, f.state)
 		requireGone(t, f.home.store.Dir(gw01))
 	}
-	refused := func(t *testing.T, f removeFixture, err error, took time.Duration, waits bool) {
+	refused := func(t *testing.T, f removeFixture, err error, took time.Duration, reads int, waits bool) {
 		t.Helper()
 		if waits && took < bound {
 			t.Fatalf("remove gave up after %v, want it to wait the %v bound", took, bound)
 		}
-		if !waits && took >= bound/2 {
-			t.Fatalf("remove waited %v, want it to refuse at once", took)
+		if !waits && reads != 1 {
+			t.Fatalf("remove read the status %d times, want it to refuse after the first read", reads)
 		}
 		if !errors.Is(err, errcode.New(errcode.SettingsNotApplied)) {
 			t.Fatalf("remove = %v, want AG116", err)
@@ -277,10 +275,17 @@ func TestIdentityRemoveWithoutARunStatus(t *testing.T) {
 			return nil, noStatus
 		}
 	}
-	timed := func() (time.Duration, error) {
+	// timed returns the removal's duration, status read count and error.
+	timed := func() (time.Duration, int, error) {
+		reads := 0
+		read := readDocument
+		readDocument = func(ctx context.Context) (*status.Document, error) {
+			reads++
+			return read(ctx)
+		}
 		start := time.Now()
 		err := removeGW01()
-		return time.Since(start), err
+		return time.Since(start), reads, err
 	}
 	installedService := func(mainPID int) *fakeManager { return &fakeManager{installed: true, mainPID: mainPID} }
 
@@ -298,8 +303,8 @@ func TestIdentityRemoveWithoutARunStatus(t *testing.T) {
 					}
 					return nil, noStatus
 				}
-				took, err := timed()
-				finished(t, f, err, took)
+				_, _, err := timed()
+				finished(t, f, err)
 			})
 			// A launcher without a publisher may yet get one from a
 			// foreground run, so only no launcher refuses it at once.
@@ -307,21 +312,21 @@ func TestIdentityRemoveWithoutARunStatus(t *testing.T) {
 			t.Run("foreground run holds the lock", func(t *testing.T) {
 				f := setup(t, installedService(1), noStatus)
 				holdServingRunLock(t, f.file)
-				took, err := timed()
-				refused(t, f, err, took, foregroundWaits)
+				took, reads, err := timed()
+				refused(t, f, err, took, reads, foregroundWaits)
 			})
 			t.Run("no device service installed", func(t *testing.T) {
 				f := setup(t, &fakeManager{}, noStatus)
 				holdServingRunLock(t, f.file)
-				took, err := timed()
-				refused(t, f, err, took, foregroundWaits)
+				took, reads, err := timed()
+				refused(t, f, err, took, reads, foregroundWaits)
 			})
 			t.Run("no service manager", func(t *testing.T) {
 				f := setup(t, installedService(1), noStatus)
 				holdServingRunLock(t, f.file)
 				inWait(noStatus, func() (service.Manager, error) { return nil, service.ErrUnsupported })
-				took, err := timed()
-				refused(t, f, err, took, foregroundWaits)
+				took, reads, err := timed()
+				refused(t, f, err, took, reads, foregroundWaits)
 			})
 			t.Run("foreground run dies during the check", func(t *testing.T) {
 				if foregroundWaits {
@@ -340,20 +345,20 @@ func TestIdentityRemoveWithoutARunStatus(t *testing.T) {
 					}
 					return m, nil
 				})
-				took, err := timed()
-				finished(t, f, err, took)
+				_, _, err := timed()
+				finished(t, f, err)
 			})
 			t.Run("device service holds the lock", func(t *testing.T) {
 				f := setup(t, installedService(os.Getpid()), noStatus)
 				holdServingRunLock(t, f.file)
-				took, err := timed()
-				refused(t, f, err, took, true)
+				took, reads, err := timed()
+				refused(t, f, err, took, reads, true)
 			})
 			t.Run("device service starting or stopping", func(t *testing.T) {
 				f := setup(t, installedService(0), noStatus)
 				holdServingRunLock(t, f.file)
-				took, err := timed()
-				refused(t, f, err, took, true)
+				took, reads, err := timed()
+				refused(t, f, err, took, reads, true)
 			})
 			t.Run("holder check fails", func(t *testing.T) {
 				f := setup(t, installedService(1), noStatus)
@@ -361,16 +366,16 @@ func TestIdentityRemoveWithoutARunStatus(t *testing.T) {
 				inWait(noStatus, func() (service.Manager, error) {
 					return nil, errcode.New(errcode.AccountNotChanged).With(nil, "service manager unreachable")
 				})
-				took, err := timed()
-				refused(t, f, err, took, true)
+				took, reads, err := timed()
+				refused(t, f, err, took, reads, true)
 			})
 		})
 	}
 	t.Run("other status error", func(t *testing.T) {
 		f := setup(t, installedService(os.Getpid()), launcher.ErrStatusFrame)
 		holdServingRunLock(t, f.file)
-		took, err := timed()
-		refused(t, f, err, took, false)
+		took, reads, err := timed()
+		refused(t, f, err, took, reads, false)
 	})
 }
 
