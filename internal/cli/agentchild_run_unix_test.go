@@ -223,7 +223,7 @@ func TestRelayedChildWatchesSignsAndProbesThroughTheRunLauncher(t *testing.T) {
 		t.Fatal(err)
 	}
 	ref := identity.Ref{Team: "01kpq7x2abcd34", Kind: identity.KindDevice, Identity: "tun12345.gw-01"}
-	storeDeviceCredential(t, store, ref, "eu")
+	storeCredential(t, store, ref, "eu")
 	var watchErr, signErr, probeErr error
 	var watched int
 	var probed launcher.Probe

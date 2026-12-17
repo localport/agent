@@ -1568,7 +1568,7 @@ unacknowledged segments in memory.
 
 - Layout: `recordings/` in the agent state directory
   ([Agent state](#agent-state)), directories 0700 and files 0600, each file
-  written to a unique temporary name, fsynced and renamed. `<id>/meta.json`
+  written to `<name>.tmp`, fsynced and renamed over the name. `<id>/meta.json`
   holds the device identifier, `wrapped_dek`, key hash, policy, counters,
   chain, the segment object version as `object_version`, and the complete
   fields once known; `<id>/<index>.seg` holds a segment.
@@ -2028,15 +2028,22 @@ WebSocket URL on the device's edge; and the device host key
 (`ecdsa-sha2-nistp256`). Transport failures, `5xx` and `429` are retried within
 the retry budget.
 
-Files, under the state root (the directory holding `identity/`), in
-`ssh/<team>/<kind>-<identity>/`:
+Files, in `ssh/` inside the credential's directory
+(`identity/<team>/<kind>-<identity>/ssh/`):
 
 - `<login>@<device-host>`: the client key (ed25519, OpenSSH format, 0600,
   generated on first use, never sent);
 - `<login>@<device-host>-cert.pub` and `<login>@<device-host>.url`: its
   certificate and edge URL, one set per device and login, so two logins never
   replace each other's certificate;
-- `known_hosts`: one line per device host.
+- `<device-host>.known_hosts`: the device's host key, one line.
+
+A per-credential lock serializes every write and the removal. `localport
+identity remove` deletes these files, then the credential. When a file cannot
+be deleted (on Windows, a file an ssh session holds open), the command keeps
+the credential and fails with AG105; running the command again finishes the
+removal. A running `ssh-proxy` keeps its connection: the certificate is in
+memory, and removal is local only.
 
 A login is refused when the device's login rule refuses it, when it starts
 with `-` or holds any of ``' ` " ; & < > | ( ) { } $``, on a Windows client
@@ -2045,13 +2052,16 @@ when it holds `\`, `*` or `?`, and elsewhere when it ends in `\` or holds
 `localport ssh` splits `[login@]<device-host>` at the last `@`.
 
 `ssh-cert` mints only when the stored certificate is not for this key and
-login, or has under 60 s left. It checks the answer (a user certificate for
-the client key and exactly the login, not expired, an `ecdsa-sha2-nistp256`
-host key, a `wss` URL), then replaces the device's `known_hosts` line and
-writes the URL and the certificate, each atomically, under the lock
-`ssh/.lock`, so concurrent connections mint once. `ssh-proxy` only reads
-these files; without a certificate, URL or client key it fails with AG101
-and names the `ssh-cert` command.
+login, or has under 2 minutes left. Under the lock it checks that the
+credential still exists, checks the answer (a user certificate for the client
+key and exactly the login, not expired, an `ecdsa-sha2-nistp256` host key, a
+`wss` URL), then writes `known_hosts` if the host key changed, the
+certificate, then the URL, each atomically, so concurrent connections mint
+once. Win32-OpenSSH opens files without delete sharing, so on Windows a
+replace fails while ssh reads the file: when a renewal fails and the stored
+certificate has 60 s or more left, `ssh-cert` warns and keeps that certificate. `ssh-proxy`
+only reads these files; without a certificate, URL or client key it fails with
+AG101 and names the `ssh-cert` command.
 
 Stream: `ssh-proxy` dials the URL, sends the certificate in SSH wire form as
 the first binary WebSocket message, runs the first connect's prelude with the
@@ -2080,7 +2090,7 @@ written to the certificate file.
       ProxyCommand "localport" ssh-proxy --identity <ref> "%r" "%h"
       IdentityFile <client dir>/%r@<device-host>
       CertificateFile <client dir>/%r@<device-host>-cert.pub
-      UserKnownHostsFile <client dir>/known_hosts
+      UserKnownHostsFile <client dir>/<device-host>.known_hosts
       HostKeyAlias <device-host>
       StrictHostKeyChecking yes
       IdentitiesOnly yes

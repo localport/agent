@@ -132,7 +132,7 @@ func Load(path string) (*Config, error) {
 }
 
 func load(path string) (*Config, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) //nolint:forbidigo // the user's tunnel config; the agent never replaces it
 	if err != nil {
 		return nil, err
 	}

@@ -3,9 +3,17 @@ version: "2"
 linters:
   default: standard
   enable:
+    - forbidigo
     - modernize
 
   settings:
+    forbidigo:
+      forbid:
+        # On Windows a reader without delete sharing makes every replace of
+        # the file fail.
+        - pattern: ^os\.(ReadFile|Open|OpenFile)$
+          msg: read a file the agent replaces with security.ReadPrivateFile, ReadSystemFile or OpenNoFollow, which share delete on Windows; otherwise add //nolint:forbidigo with the reason
+
     errcheck:
       # A Close in a deferred cleanup, or a write to an already-failing or
       # in-memory sink, has no error a caller could act on; every other error
@@ -28,6 +36,11 @@ linters:
       - path: _test\.go
         linters:
           - errcheck
+          - forbidigo
+      # The packages that read files the agent replaces.
+      - path-except: (internal/cli/ssh\.go|internal/cli/system\.go|internal/identity/|internal/config/|internal/recording/)
+        linters:
+          - forbidigo
 
 formatters:
   enable:

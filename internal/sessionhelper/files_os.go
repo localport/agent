@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/pkg/sftp"
+
+	"github.com/localport/agent/internal/security"
 )
 
 // osFS serves the real file system as the login, as OpenSSH's sftp-server
@@ -112,7 +114,9 @@ func (f osFS) Rename(oldname, newname string) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(from, to)
+	// ReplaceFile, as os.Root.Rename does for confined sessions, replaces a
+	// target another process holds open with delete sharing.
+	return security.ReplaceFile(from, to)
 }
 
 func (f osFS) RenameNoReplace(oldname, newname string) error {

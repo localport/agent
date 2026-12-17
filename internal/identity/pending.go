@@ -306,14 +306,10 @@ func lockStillLinked(f *os.File, path string) (bool, error) {
 	return os.SameFile(held, named), nil
 }
 
-// WaitLockFile takes the file lock at path, retrying for up to wait. It
-// returns busy if the lock is still held then, or ctx.Err() if ctx ends.
-func WaitLockFile(ctx context.Context, path string, wait time.Duration, busy error) (func(), error) {
-	return waitLockFile(ctx, path, false, wait, busy, nil)
-}
-
-// waitLockFile is WaitLockFile for a shared or exclusive lock; onAttempt,
-// when set, runs after each attempt with whether it took the lock.
+// waitLockFile takes the shared or exclusive file lock at path, retrying for up
+// to wait. It returns busy if the lock is still held then, or ctx.Err() if ctx
+// ends. onAttempt, when set, runs after each attempt with whether the attempt
+// took the lock.
 func waitLockFile(ctx context.Context, path string, shared bool, wait time.Duration, busy error, onAttempt func(held bool)) (func(), error) {
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()

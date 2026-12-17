@@ -330,7 +330,7 @@ var registry = []Entry{
 	{SSHFilesBusy, "SSH client files busy", "another localport ssh-cert is still minting a certificate for this credential", ""},
 	{SSHLoginRefused, "Login refused for SSH", "this login cannot be used with localport's SSH commands", ""},
 	{SSHConfigPathUnsafe, "Path unusable in ssh_config", "a localport path holds a character ssh_config cannot carry safely", ""},
-	{SSHClientFiles, "SSH client files unusable", "the SSH client files of this credential cannot be read or written", ""},
+	{SSHClientFiles, "SSH client files unusable", "the SSH client files of this credential cannot be read, written or removed", ""},
 	{SessionCertRefused, "Session certificate answer refused", "the control plane's session certificate answer is not usable", ""},
 	{SessionMintFailed, "Session certificate not issued", "the control plane did not issue a session certificate", ""},
 	{SessionConnectFailed, "Session connection failed", "the connection to the device's session failed", ""},

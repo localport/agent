@@ -236,7 +236,7 @@ func WriteSystemFileAtomic(path string, data []byte, _ int) error {
 			_ = os.Remove(tmp)
 		}
 	}()
-	// The *os.File and os.Rename errors carry their paths.
+	// The *os.File and rename errors carry their paths.
 	if _, err := f.Write(data); err != nil {
 		return err
 	}
@@ -246,7 +246,7 @@ func WriteSystemFileAtomic(path string, data []byte, _ int) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := replaceFile(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		committed = true
 		return err

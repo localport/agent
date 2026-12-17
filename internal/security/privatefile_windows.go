@@ -26,9 +26,9 @@ func openNoFollow(path string) (*os.File, error) {
 	if err != nil {
 		return nil, &fs.PathError{Op: "open", Path: path, Err: err}
 	}
-	// FILE_SHARE_DELETE lets WritePrivateFileAtomic rename over this path
-	// while it is open. Without it the rename fails with "Access is denied".
-	// Replacing the file still requires the rights the DACL grants.
+	// FILE_SHARE_DELETE lets ReplaceFile replace this path while it is open;
+	// this handle keeps reading the old content. Replacing the file still
+	// requires the rights the DACL grants.
 	h, err := windows.CreateFile(p,
 		windows.GENERIC_READ,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE,
