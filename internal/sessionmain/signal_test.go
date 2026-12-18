@@ -1,6 +1,6 @@
 //go:build cgo && (linux || darwin)
 
-package main
+package sessionmain
 
 import (
 	"fmt"

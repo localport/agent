@@ -1,6 +1,6 @@
 //go:build cgo && (linux || darwin)
 
-package main
+package sessionmain
 
 import (
 	"context"
@@ -48,10 +48,9 @@ func runEndpoint(t *testing.T) (e *runStatusEndpoint, binds *atomic.Int32) {
 	return &runStatusEndpoint{s: s, logger: log.New(io.Discard, "", 0), path: path, bind: bind}, binds
 }
 
-// The broker serves while the status decision waits on the service manager:
-// a status request pending past the launcher's request timeout (5 s) is
-// refused status_pending, and one after the decision publishes to the bound
-// endpoint, whose socket the run's end removes.
+// The broker serves while the service manager is still being asked who owns the
+// status path. A status request is refused status_pending after the 5 s request
+// timeout. Once decided, it publishes to a socket that is removed with the run.
 func TestRunServesTheBrokerWhileTheStatusDecisionWaits(t *testing.T) {
 	e, binds := runEndpoint(t)
 	parent, child, err := launcher.NewBrokerPair()

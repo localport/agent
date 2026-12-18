@@ -1,16 +1,20 @@
 //go:build cgo && (linux || darwin)
 
-// Command localport-session is the root session launcher and its per-session helper.
+// Package sessionmain runs the session modes of the localport binary:
 //
-//	localport-session launcher                  the daemon the service manager starts
-//	localport-session launcher --broker         one root foreground run's launcher, serving the broker on descriptor 3; started only by the CLI
-//	localport-session helper                    one session; started only by the launcher
-//	localport-session files-server <access> <privacy>  one file session as the login, root and home in its environment; started only by a helper
-//	localport-session forward-server            one connection's port forwards as the login; started only by a helper
-//	localport-session shell-exec <path> <argv0> [args...]  replaces itself with a session's shell, its own responsible process (macOS); started only by a helper
+//	__launcher [--log-file <path>]         the root daemon
+//	__launcher --broker                    the launcher of one root foreground run
+//	__helper                               one session, as root
+//	__files-server <access> <privacy>      one files session, as the login
+//	__forward-server                       one connection's port forwards, as the login
+//	__shell-exec <path> <argv0> [<arg>...] execs a session's shell (macOS)
+//	__load-check                           proves that the host can load this build (Linux)
+//
+// The service manager starts the daemon, and the CLI the --broker launcher. A
+// launcher starts each helper, which starts the modes that run as the login.
 //
 // Protocol: internal/launcher. Session setup: internal/sessionhelper.
-package main
+package sessionmain
 
 import (
 	"context"
@@ -40,99 +44,98 @@ import (
 const agentAccount = launcher.AgentAccount
 
 func init() {
-	// The helper's PAM modules and the shell's fork act on the calling OS
-	// thread; main keeps the thread init ran on.
-	runtime.LockOSThread()
+	// PAM modules and the shell's fork act on the calling OS thread, so these
+	// modes stay on the main one.
+	if len(os.Args) > 1 && IsMode(os.Args[1]) {
+		runtime.LockOSThread()
+	}
 }
 
-func main() {
+// IsMode reports whether name is a mode Run serves.
+func IsMode(name string) bool {
+	switch name {
+	case launcher.LauncherMode, launcher.HelperMode, sessionhelper.FilesServerMode,
+		sessionhelper.ForwardServerMode, sessionhelper.ShellExecMode:
+		return true
+	}
+	return isLoadCheck(name)
+}
+
+// Run runs mode with its arguments and returns the exit status. The caller
+// calls security.HardenProcess first.
+func Run(_, mode string, args []string) int {
 	// A host loader's load check (sessionhelper.LoadCheckMode) ends here.
 	sessionhelper.RunLoadCheck()
 	sessionhelper.AdoptHostProgram()
 	logger := log.New(os.Stderr, "", 0)
-	if len(os.Args) < 2 {
-		logger.Print("usage: localport-session launcher [--log-file <path>] | helper")
-		os.Exit(2)
-	}
+	switch mode {
 	// The file server runs as the login, not as root: the helper starts it
 	// with the event pipe on descriptor 3.
-	if os.Args[1] == sessionhelper.FilesServerMode {
-		os.Exit(sessionhelper.FilesServerMain(os.Args[2:], func(format string, args ...any) {
-			logger.Printf("localport-session: "+format, args...)
-		}))
-	}
+	case sessionhelper.FilesServerMode:
+		return sessionhelper.FilesServerMain(args, func(format string, a ...any) {
+			logger.Printf("localport: "+format, a...)
+		})
 	// The shell-exec mode runs as the login: the helper starts it in place of
 	// the shell, and it replaces itself with the shell (macOS).
-	if os.Args[1] == sessionhelper.ShellExecMode {
-		os.Exit(sessionhelper.ShellExecMain(os.Args[2:]))
-	}
+	case sessionhelper.ShellExecMode:
+		return sessionhelper.ShellExecMain(args)
 	// The forward server runs as the login; the forward channel is descriptor
 	// 3 and the permit_open entries are in sessionhelper.PermitOpenEnvVar.
-	if os.Args[1] == sessionhelper.ForwardServerMode {
-		if err := sessionhelper.RunForwardServer(os.Args[2:], logger.Printf); err != nil {
-			logger.Printf("localport-session: forward: %v", err)
-			os.Exit(1)
+	case sessionhelper.ForwardServerMode:
+		if err := sessionhelper.RunForwardServer(args, logger.Printf); err != nil {
+			logger.Printf("localport: forward: %v", err)
+			return 1
 		}
-		os.Exit(0)
+		return 0
+	case launcher.HelperMode, launcher.LauncherMode:
+	default:
+		logger.Printf("localport: unknown mode %q", mode)
+		return 2
 	}
 	if os.Geteuid() != 0 {
-		logger.Print("localport-session: must run as root")
-		os.Exit(1)
+		logger.Printf("localport: %s must run as root", mode)
+		return 1
 	}
-	prepareRoot()
-	switch os.Args[1] {
-	case "helper":
-		if len(os.Args) != 2 {
-			os.Exit(2)
-		}
-		os.Exit(sessionhelper.Run(logger.Printf))
-	case "launcher":
-		fs := flag.NewFlagSet("launcher", flag.ContinueOnError)
-		logFile := fs.String("log-file", "", "write the log to this file and rotate it (launchd, OpenRC)")
-		broker := fs.Bool("broker", false, "serve the broker on descriptor 3 for one root foreground run, logging to stderr")
-		if err := fs.Parse(os.Args[2:]); err != nil || fs.NArg() != 0 || (*broker && *logFile != "") {
-			os.Exit(2)
-		}
-		// The CLI ran the same preflight before it started this launcher; the
-		// launcher checks again, as it is what starts sessions on the host.
-		if hostmode.Enabled() {
-			if err := hostmode.Check(); err != nil {
-				logger.Printf("localport-session: %v", err)
-				os.Exit(1)
-			}
-		}
-		if *broker {
-			if err := runBrokerLauncher(logger); err != nil {
-				logger.Printf("localport-session: %v", err)
-				os.Exit(1)
-			}
-			os.Exit(0)
-		}
-		if *logFile != "" {
-			l, err := logfile.Open(*logFile)
-			if err != nil {
-				logger.Printf("localport-session: %v", err)
-				os.Exit(1)
-			}
-			go l.Run(context.Background())
-		}
-		if err := runLauncher(logger); err != nil {
-			logger.Printf("localport-session: %v", err)
-			os.Exit(1)
-		}
-	default:
-		logger.Printf("localport-session: unknown mode %q", os.Args[1])
-		os.Exit(2)
-	}
-}
-
-// prepareRoot readies the launcher and helper modes: the process is made
-// non-dumpable, since the launcher holds the device keys and the helper a
-// session's PAM state, and SIGHUP and SIGPIPE are caught. A session the
-// helper execs is dumpable again by the kernel's rules.
-func prepareRoot() {
-	security.HardenProcess()
 	catchHangupAndPipe()
+	if mode == launcher.HelperMode {
+		if len(args) != 0 {
+			return 2
+		}
+		return sessionhelper.Run(logger.Printf)
+	}
+	fs := flag.NewFlagSet(launcher.LauncherMode, flag.ContinueOnError)
+	logFile := fs.String("log-file", "", "write the log to this file and rotate it (launchd, OpenRC)")
+	broker := fs.Bool("broker", false, "serve the broker on descriptor 3 for one root foreground run, logging to stderr")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || (*broker && *logFile != "") {
+		return 2
+	}
+	// The CLI has checked this too, but sessions start here.
+	if hostmode.Enabled() {
+		if err := hostmode.Check(); err != nil {
+			logger.Printf("localport: %v", err)
+			return 1
+		}
+	}
+	if *broker {
+		if err := runBrokerLauncher(logger); err != nil {
+			logger.Printf("localport: %v", err)
+			return 1
+		}
+		return 0
+	}
+	if *logFile != "" {
+		l, err := logfile.Open(*logFile)
+		if err != nil {
+			logger.Printf("localport: %v", err)
+			return 1
+		}
+		go l.Run(context.Background())
+	}
+	if err := runLauncher(logger); err != nil {
+		logger.Printf("localport: %v", err)
+		return 1
+	}
+	return 0
 }
 
 // catchHangupAndPipe keeps SIGHUP and SIGPIPE from ending the launcher and
@@ -161,11 +164,12 @@ func checkSessionAccount(ctx context.Context) error {
 
 const probeAccountTimeout = 10 * time.Second
 
-// probeRefusals lists what refuses sessions on a goos host install when the
-// probe runs, each with the sessions it covers: every session when unavailable
-// is set (pamRefusalCode), the sessions of a PAM service checkPAM finds missing
-// (CodePAMServiceMissing), and session-account sessions when checkAccount
-// fails (CodeSessionAccountUnsafe).
+// probeRefusals lists what refuses sessions on a goos host install, each with the
+// sessions it covers:
+//
+//	pamRefusalCode            every session, when unavailable is set
+//	CodePAMServiceMissing     those of a PAM service that checkPAM finds missing
+//	CodeSessionAccountUnsafe  session-account sessions, when checkAccount fails
 func probeRefusals(goos string, pam bool, unavailable error, checkPAM func(string) error, checkAccount func(context.Context) error) []launcher.ProbeRefusal {
 	var out []launcher.ProbeRefusal
 	if unavailable != nil {
@@ -215,7 +219,7 @@ func pamUnavailable(pam, hostPAM bool, cause error) error {
 		return nil
 	}
 	if cause == nil {
-		cause = errors.New("this localport-session build does not load libpam")
+		cause = errors.New("this localport build does not load libpam")
 	}
 	return errcode.New(errcode.PAMUnavailable).With(cause, "")
 }
@@ -311,7 +315,7 @@ func newServer(logger *log.Logger) (*launcher.Server, error) {
 			pam, err := sessionhelper.HostPAM(hostmode.HostRoot, hostmode.HostBuilds, logger.Printf)
 			p := launcher.Probe{PAM: pam}
 			if err == nil {
-				err = hostPAMUnavailable(hostmode.HostRoot, pam, errors.New("no localport-session build loads on the host with its libpam"))
+				err = hostPAMUnavailable(hostmode.HostRoot, pam, errors.New("no localport build loads on the host with its libpam"))
 			}
 			if err != nil {
 				p.Refusals = []launcher.ProbeRefusal{{Code: pamRefusalCode(err), Scope: launcher.RefusalScopeAll, Detail: err.Error()}}
@@ -370,7 +374,7 @@ func serveRun(ctx context.Context, sock *os.File, e *runStatusEndpoint, choose f
 // its membership check as runLauncher sets them, or the Cause it logged.
 func chooseRunStatus(installed func() (bool, error), logger *log.Logger) launcher.RunStatus {
 	unavailable := func(cause string) launcher.RunStatus {
-		logger.Printf("localport-session: status endpoint unavailable: %s", cause)
+		logger.Printf("localport: status endpoint unavailable: %s", cause)
 		return launcher.RunStatus{Cause: cause}
 	}
 	statusGID, err := security.StatusGroupID()
@@ -386,7 +390,7 @@ func chooseRunStatus(installed func() (bool, error), logger *log.Logger) launche
 		return unavailable(fmt.Sprintf("the service manager: %v", err))
 	}
 	if in {
-		logger.Printf("localport-session: the installed launcher owns %s; the run publishes its status there", launcher.StatusSocketPath)
+		logger.Printf("localport: the installed launcher owns %s; the run publishes its status there", launcher.StatusSocketPath)
 		return launcher.RunStatus{Elsewhere: true}
 	}
 	return launcher.RunStatus{Serve: true, AgentUID: uid, StatusGID: uint32(statusGID), GroupMember: groupMember}
@@ -422,7 +426,7 @@ func (e *runStatusEndpoint) decide(st launcher.RunStatus) {
 		ln, err := e.bind(e.path, st.StatusGID)
 		if err != nil {
 			cause := fmt.Sprintf("bind %s: %v", e.path, err)
-			e.logger.Printf("localport-session: status endpoint unavailable: %s", cause)
+			e.logger.Printf("localport: status endpoint unavailable: %s", cause)
 			st = launcher.RunStatus{Cause: cause}
 		} else {
 			e.ln = ln
@@ -437,7 +441,7 @@ func (e *runStatusEndpoint) decide(st launcher.RunStatus) {
 	go func() {
 		defer close(e.served)
 		if err := e.s.ServeStatus(ctx, e.ln.UnixListener); err != nil {
-			e.logger.Printf("localport-session: status endpoint: %v", err)
+			e.logger.Printf("localport: status endpoint: %v", err)
 		}
 	}()
 }
@@ -455,7 +459,7 @@ func (e *runStatusEndpoint) end() {
 		return
 	}
 	if err := ln.remove(); err != nil {
-		e.logger.Printf("localport-session: remove %s: %v", e.path, err)
+		e.logger.Printf("localport: remove %s: %v", e.path, err)
 	}
 	e.stopServe()
 	<-e.served
@@ -485,13 +489,13 @@ func runLauncher(logger *log.Logger) error {
 	// The status endpoint never stops the launcher: a missing endpoint or a
 	// failed accept loop is logged and session requests keep being served.
 	if statusErr != nil {
-		logger.Printf("localport-session: launcher serving %s for uid %d; status endpoint unavailable: %v; reinstall the service: sudo localport service install",
+		logger.Printf("localport: launcher serving %s for uid %d; status endpoint unavailable: %v; reinstall the service: sudo localport service install",
 			launcher.SocketPath, uid, statusErr)
 	} else {
-		logger.Printf("localport-session: launcher serving %s for uid %d and %s", launcher.SocketPath, uid, launcher.StatusSocketPath)
+		logger.Printf("localport: launcher serving %s for uid %d and %s", launcher.SocketPath, uid, launcher.StatusSocketPath)
 		go func() {
 			if err := s.ServeStatus(ctx, statusLn); err != nil {
-				logger.Printf("localport-session: status endpoint: %v", err)
+				logger.Printf("localport: status endpoint: %v", err)
 			}
 		}()
 	}

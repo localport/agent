@@ -1,6 +1,6 @@
 //go:build cgo && (linux || darwin)
 
-package main
+package sessionmain
 
 import (
 	"context"
@@ -13,9 +13,8 @@ import (
 	"github.com/localport/agent/internal/launcher"
 )
 
-// The probe names each missing PAM service sessions run (both macOS
-// services, the one Linux service) and an unsafe session account; with no
-// PAM it checks no service.
+// The probe reports each missing PAM service (two on macOS, one on Linux) and an
+// unsafe session account. Without PAM it checks no service.
 func TestProbeRefusals(t *testing.T) {
 	missing := errors.New("missing [AG185]")
 	unsafe := errors.New("member of wheel [AG147]")

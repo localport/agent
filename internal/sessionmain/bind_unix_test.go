@@ -1,6 +1,6 @@
 //go:build cgo && (linux || darwin)
 
-package main
+package sessionmain
 
 import (
 	"errors"
@@ -45,9 +45,8 @@ type installManager struct {
 
 func (m installManager) StatusPathOwned() (bool, error) { return m.installed, m.err }
 
-// The status path is the installed launcher's whenever the device service is
-// installed, answering or not; with no supported service manager nobody owns
-// it; a failed check binds nothing.
+// An installed device service owns the status path. Without a supported service
+// manager nobody does, and a failed check is an error.
 func TestStatusPathInstalled(t *testing.T) {
 	checkErr := errors.New("systemctl failed")
 	for _, c := range []struct {
@@ -71,8 +70,8 @@ func TestStatusPathInstalled(t *testing.T) {
 	}
 }
 
-// remove deletes the socket file only while it is the inode bound here: a
-// path another listener bound since is left, a missing one is no error.
+// remove deletes only the socket file this listener bound. A socket bound by
+// another listener since then stays, and a missing file is no error.
 func TestRunStatusSocketRemove(t *testing.T) {
 	dir := shortDir(t)
 	path := filepath.Join(dir, "status.sock")

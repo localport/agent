@@ -1,12 +1,14 @@
-// Command localport-session is the Windows launcher service and its per-session helper.
+// Package sessionmain runs the session modes of the localport binary:
 //
-//	localport-session launcher                          the LocalSystem service localport-session
-//	localport-session helper                            one session; started only by the launcher
-//	localport-session files-server <access> <root> <home> <handle>  one file session as the login; started only by a helper
-//	localport-session forward-server                    one connection's port forwards as the login; started only by a helper
+//	__launcher                                      the localport-session service, as SYSTEM
+//	__helper                                        one session, as SYSTEM
+//	__files-server <access> <root> <home> <handle>  one files session, as the login
+//	__forward-server                                one connection's port forwards, as the login
+//
+// The launcher starts each helper, which starts the modes that run as the login.
 //
 // Protocol: internal/launcher. Session setup: internal/sessionhelper.
-package main
+package sessionmain
 
 import (
 	"context"
@@ -28,63 +30,72 @@ import (
 	"github.com/localport/agent/internal/sessionhelper"
 )
 
-// version is set at build time (-X main.version); the crash report names it.
-var version = "dev"
+// IsMode reports whether name is a mode Run serves.
+func IsMode(name string) bool {
+	switch name {
+	case launcher.LauncherMode, launcher.HelperMode, sessionhelper.FilesServerMode, sessionhelper.ForwardServerMode:
+		return true
+	}
+	return false
+}
 
-func main() {
+// Run runs mode and returns the exit status. Crash reports name version.
+func Run(version, mode string, args []string) int {
 	logger := newLogger()
+	switch mode {
 	// The file server runs as the login: the helper passes the event pipe's
 	// inherited handle as the last argument.
-	if len(os.Args) == 6 && os.Args[1] == sessionhelper.FilesServerMode {
-		access, ok := sessionhelper.ParseFilesAccess(os.Args[2])
+	case sessionhelper.FilesServerMode:
+		if len(args) != 4 {
+			return 2
+		}
+		access, ok := sessionhelper.ParseFilesAccess(args[0])
 		if !ok {
-			os.Exit(2)
+			return 2
 		}
-		h, err := strconv.ParseUint(os.Args[5], 10, 64)
+		h, err := strconv.ParseUint(args[3], 10, 64)
 		if err != nil {
-			os.Exit(2)
+			return 2
 		}
-		if err := sessionhelper.ServeFiles(stdio{}, os.Args[3], os.Args[4], false, access, os.NewFile(uintptr(h), "file-events")); err != nil {
-			logger.Printf("localport-session: files: %v", err)
-			os.Exit(1)
+		if err := sessionhelper.ServeFiles(stdio{}, args[1], args[2], false, access, os.NewFile(uintptr(h), "file-events")); err != nil {
+			logger.Printf("localport: files: %v", err)
+			return 1
 		}
-		os.Exit(0)
-	}
+		return 0
 	// The forward server runs as the login on the helper's pipes, with the
 	// permit_open entries in sessionhelper.PermitOpenEnvVar.
-	if len(os.Args) >= 2 && os.Args[1] == sessionhelper.ForwardServerMode {
-		if err := sessionhelper.RunForwardServer(os.Args[2:], logger.Printf); err != nil {
-			logger.Printf("localport-session: forward: %v", err)
-			os.Exit(1)
+	case sessionhelper.ForwardServerMode:
+		if err := sessionhelper.RunForwardServer(args, logger.Printf); err != nil {
+			logger.Printf("localport: forward: %v", err)
+			return 1
 		}
-		os.Exit(0)
+		return 0
+	case launcher.HelperMode, launcher.LauncherMode:
+	default:
+		logger.Printf("localport: unknown mode %q", mode)
+		return 2
 	}
-	if len(os.Args) != 2 {
-		logger.Print("usage: localport-session launcher | helper")
-		os.Exit(2)
+	if len(args) != 0 {
+		return 2
 	}
 	if !isLocalSystem() {
-		logger.Print("localport-session: must run as LocalSystem")
-		os.Exit(1)
+		logger.Printf("localport: %s must run as LocalSystem", mode)
+		return 1
 	}
-	switch os.Args[1] {
-	case "helper":
-		os.Exit(sessionhelper.Run(logger.Printf))
-	case "launcher":
-		underSCM, err := service.RunLauncherUnderSCM(version, func(ctx context.Context, running func()) error {
-			return runLauncher(ctx, running, logger)
-		})
-		if err == nil && !underSCM {
-			err = errors.New("the launcher runs only as the localport-session service")
-		}
-		if err != nil {
-			logger.Printf("localport-session: %v", err)
-			os.Exit(1)
-		}
-	default:
-		logger.Printf("localport-session: unknown mode %q", os.Args[1])
-		os.Exit(2)
+	if mode == launcher.HelperMode {
+		return sessionhelper.Run(logger.Printf)
 	}
+	underSCM, err := service.RunLauncherUnderSCM(version, func(ctx context.Context, running func()) error {
+		return runLauncher(ctx, running, logger)
+	})
+	if err == nil && !underSCM {
+		err = errors.New("the launcher runs only as the localport-session service")
+	}
+	if err != nil {
+		logger.Printf("localport: %v", err)
+		return 1
+	}
+	return 0
 }
 
 // newLogger returns the log package's standard logger without a prefix or
@@ -153,17 +164,17 @@ func runLauncher(ctx context.Context, running func(), logger *log.Logger) error 
 		statusLn, err := launcher.ListenRetrying(ctx, time.Second, time.Minute,
 			func() (*launcher.PipeListener, error) { return launcher.ListenStatusPipe(agent) },
 			func(err error, retryIn time.Duration) {
-				logger.Printf("localport-session: status endpoint %s: %v; retrying in %v", launcher.StatusPipePath, err, retryIn)
+				logger.Printf("localport: status endpoint %s: %v; retrying in %v", launcher.StatusPipePath, err, retryIn)
 			})
 		if err != nil {
 			return
 		}
 		if err := s.ServeStatus(ctx, statusLn); err != nil {
-			logger.Printf("localport-session: status endpoint: %v", err)
+			logger.Printf("localport: status endpoint: %v", err)
 		}
 	}()
 	running()
-	logger.Printf("localport-session: launcher serving %s for %s", launcher.PipePath, agent)
+	logger.Printf("localport: launcher serving %s for %s", launcher.PipePath, agent)
 	if err := s.Serve(ctx, ln); err != nil {
 		return fmt.Errorf("serve: %w", err)
 	}
