@@ -22,9 +22,9 @@
 
 ARG TOOLCHAIN
 
-FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS go-glibc
+FROM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS go-glibc
 
-FROM golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS go-musl
+FROM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS go-musl
 
 FROM ghcr.io/localport/session-builder:glibc-el8@sha256:b069bffe183ecb08029093617c92d1d0a0ce607e50e26bbed15a82b91031c4ba AS glibc-el8
 COPY --from=go-glibc /usr/local/go /usr/local/go
