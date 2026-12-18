@@ -9,7 +9,7 @@
 #   glibc-el8   AlmaLinux 8.10 (glibc 2.28), linux/amd64 and linux/arm64
 #   musl        Alpine 3.24, linux/amd64, linux/arm64 and linux/arm/v6
 
-FROM almalinux:8.10@sha256:2d0f2eb2a83cc09dbc2eb92fade4dbe8f709628149e81aa00aec70630406603b AS glibc-el8
+FROM almalinux:10.3@sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375 AS glibc-el8
 RUN dnf -y -q install \
 		gcc-8.5.0-31.el8_10.alma.1 \
 		pam-devel-1.3.1-40.el8_10 \
