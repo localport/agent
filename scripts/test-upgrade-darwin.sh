@@ -62,9 +62,12 @@ step() { echo "--- $*"; }
 work="$(mktemp -d)"
 kc="$work/upgrade-check.keychain-db"
 own_pid=
+keychains=()
+while IFS= read -r k; do keychains+=("$k"); done < <(security list-keychains -d user | xargs -n1)
 cleanup() {
 	local status=$?
 	if [ -n "$own_pid" ]; then kill "$own_pid" 2>/dev/null || true; wait "$own_pid" 2>/dev/null || true; fi
+	security list-keychains -d user -s "${keychains[@]}" || true
 	security delete-keychain "$kc" 2>/dev/null || true
 	rm -rf "$work"
 	exit "$status"
@@ -98,6 +101,8 @@ EOF
 	security import "$work/id.p12" -k "$kc" -P "$pw" -T /usr/bin/codesign >/dev/null
 	rm -f "$work/id.p12"
 	security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kpw" "$kc" >/dev/null
+	# codesign --keychain finds an identity only in a keychain on the search list.
+	security list-keychains -d user -s "$kc" "${keychains[@]}"
 )
 
 for v in 1 2; do
