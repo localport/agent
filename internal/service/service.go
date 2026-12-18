@@ -1,9 +1,10 @@
 // Package service installs, restarts and removes the fleet device service and
-// the session launcher beside it: systemd units, OpenRC or OpenWrt procd init
-// scripts on Linux, launchd daemons on macOS and Windows services. It is the
-// single source of their definitions and of the Windows Event Log source.
-// Device service definitions run `<binary> run --service` and launcher
-// definitions `<session binary> launcher`, by absolute path, never via PATH.
+// its session launcher: systemd units, OpenRC or OpenWrt procd init scripts on
+// Linux, launchd daemons on macOS and Windows services. It is the single
+// source of their definitions and of the Windows Event Log source. Device
+// service definitions run `<binary> run --service` and launcher definitions
+// `<binary> __launcher` (on macOS the Localport.app executable), by absolute
+// path, never via PATH.
 //
 // A definition this package writes records ManagedBy: an exact marker line in
 // a unit file, plist or init script, or the ManagedBy value of the service's
@@ -97,7 +98,8 @@ type Manager interface {
 	// whatever the later steps returned (it waits for a ready launcher), and
 	// the error joins every failure. After a failure the definitions for exe
 	// may be written and a launcher job stopped; the old binary is never
-	// restored. Windows returns ErrUnsupported: its installer owns upgrades.
+	// restored. Windows returns ErrUnsupported: a running localport.exe
+	// cannot be replaced.
 	Upgrade(ctx context.Context, exe string) error
 	// Restart restarts the installed service.
 	Restart(ctx context.Context) error
@@ -131,8 +133,8 @@ var (
 	// stays registered until every handle to it closes.
 	ErrMarkedForDelete = errcode.New(errcode.MarkedForDelete)
 	// ErrUnsafeExecutable refuses an executable path the definition cannot
-	// carry verbatim. It is security.ErrUnsafeExecutable, which also refuses
-	// a binary someone other than root could replace.
+	// carry verbatim. It is security.ErrUnsafeExecutable, the error for a
+	// binary someone other than root could replace.
 	ErrUnsafeExecutable = security.ErrUnsafeExecutable
 
 	// errManager is a service manager command, query or call that failed.
@@ -174,8 +176,8 @@ func (e *CommandError) Error() string {
 func (e *CommandError) Unwrap() error { return e.Err }
 
 // commandTimeout bounds each command, so a hung systemctl, launchctl or
-// useradd never stalls up, set or uninstall.
-const commandTimeout = 60 * time.Second
+// useradd never stalls up, set or uninstall. A variable for tests.
+var commandTimeout = 60 * time.Second
 
 // runner runs one service manager or account tool command, given by absolute
 // path, and returns its standard output; tests replace it.
@@ -184,6 +186,11 @@ type runner func(ctx context.Context, name string, args ...string) (string, erro
 func execRun(ctx context.Context, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
+	return runCommand(ctx, name, args...)
+}
+
+// runCommand is execRun without commandTimeout: ctx alone bounds the command.
+func runCommand(ctx context.Context, name string, args ...string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -211,7 +218,11 @@ func execRun(ctx context.Context, name string, args ...string) (string, error) {
 // managerRun is execRun for the service managers: a failed command is AG135
 // with the command as detail. The account tools use execRun, under AG138.
 func managerRun(ctx context.Context, name string, args ...string) (string, error) {
-	out, err := execRun(ctx, name, args...)
+	return asManagerError(execRun(ctx, name, args...))
+}
+
+// asManagerError makes a failed command AG135 with the command as detail.
+func asManagerError(out string, err error) (string, error) {
 	if cmdErr, ok := errors.AsType[*CommandError](err); ok {
 		return out, errManager.With(err, cmdErr.Command)
 	}
@@ -241,39 +252,6 @@ const AgentAccount = launcher.AgentAccount
 // AgentLogDir is the agent's own log directory under launchd and OpenRC,
 // owned by AgentAccount.
 const AgentLogDir = "/var/log/localport"
-
-// SessionExecutable is the session launcher, localport-session with exe's
-// extension (.exe on Windows), installed beside the agent executable exe.
-func SessionExecutable(exe string) string {
-	return filepath.Join(filepath.Dir(exe), "localport-session"+filepath.Ext(exe))
-}
-
-// checkSessionBinary and sessionExecutable are security.CheckServiceBinary and
-// CheckedSessionExecutable, which gives the launcher path the Linux managers
-// write; tests replace them.
-var (
-	checkSessionBinary = security.CheckServiceBinary
-	sessionExecutable  = CheckedSessionExecutable
-)
-
-// CheckedSessionExecutable returns the real path of the session launcher
-// beside exe, every symlink resolved, once security.CheckServiceBinary
-// accepts it: the launcher runs as root, so only root may be able to replace
-// it. A missing launcher is SessionLauncherMissing.
-func CheckedSessionExecutable(exe string) (string, error) {
-	path := SessionExecutable(exe)
-	real, err := filepath.EvalSymlinks(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", errcode.New(errcode.SessionLauncherMissing).With(nil, path)
-	}
-	if err != nil {
-		return "", errcode.New(errcode.ExecutableUnknown).With(err, path)
-	}
-	if err := checkSessionBinary(real); err != nil {
-		return "", err
-	}
-	return real, nil
-}
 
 // anyOwned reports whether any of paths is a definition recording marker.
 func anyOwned(marker string, paths ...string) (bool, error) {

@@ -256,7 +256,7 @@ func TestSystemdEtcFallbackWritesAndRemovesAroundAMask(t *testing.T) {
 			continue
 		}
 		maskIntact("after upgrade")
-		generated, err := systemdUnits(s.dirs.etc, binary, SessionExecutable(binary))
+		generated, err := systemdUnits(s.dirs.etc, binary)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -292,7 +292,7 @@ func TestSystemdEtcFallbackInstallWithTheAgentMasked(t *testing.T) {
 		if err := os.Symlink(os.DevNull, path); err != nil {
 			t.Fatal(err)
 		}
-		writeFile(t, filepath.Join(dir, SystemdLauncherService), "[Unit]\n"+systemdMarker+"\n"+unitDirLine(dir)+"\n\n[Service]\nExecStart="+SessionExecutable(binary)+" launcher\n")
+		writeFile(t, filepath.Join(dir, SystemdLauncherService), "[Unit]\n"+systemdMarker+"\n"+unitDirLine(dir)+"\n\n[Service]\nExecStart="+binary+" __launcher\n")
 		return path
 	}
 
@@ -572,13 +572,12 @@ func TestSystemdPackageInstalled(t *testing.T) {
 }
 
 // The session launcher decides its status socket from StatusPathOwned,
-// which in package mode reads the service state from any binary, the
-// package's /usr/bin/localport-session included; only a binary install's
-// units beside the package refuse it. Installed still refuses a binary that
-// is not the package's.
+// which in package mode reads the service state from any binary; only a
+// binary install's units beside the package refuse it. Installed still
+// refuses a binary that is not the package's.
 func TestSystemdPackageStatusPathFromTheSessionLauncher(t *testing.T) {
 	unixInitOnly(t)
-	for _, exe := range []string{SessionExecutable(PackageExecutable), "/usr/local/bin/localport-session"} {
+	for _, exe := range []string{"/usr/local/bin/localport", "/opt/bin/localport"} {
 		t.Run(exe, func(t *testing.T) {
 			r := &recorder{out: map[string]string{systemdStateQuery: systemdShow("active", "active", "active", "inactive")}}
 			s := newPackageSystemd(t, r)

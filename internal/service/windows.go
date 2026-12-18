@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sys/windows/svc/eventlog"
 	"golang.org/x/sys/windows/svc/mgr"
 
+	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/security"
 )
 
@@ -341,9 +342,9 @@ func (s scmService) SetPreshutdownTimeout(timeout time.Duration) error {
 	return setPreshutdownTimeout(s.Handle, timeout)
 }
 
-// LauncherName is the session launcher service: localport-session.exe
-// launcher as LocalSystem. It has no dependency on the device service, so
-// stopping either leaves the other, and running sessions, alone.
+// LauncherName is the session launcher service, `localport.exe __launcher` as
+// LocalSystem. It has no dependency on the device service, so stopping either
+// leaves the other, and running sessions, alone.
 const LauncherName = "localport-session"
 
 // launcherRequiredPrivileges are the only privileges the launcher service
@@ -369,7 +370,7 @@ func agentDef(exe string) serviceDef {
 
 func launcherDef(exe string) serviceDef {
 	return serviceDef{name: LauncherName, display: "Localport session launcher", description: "Localport session launcher.", account: "LocalSystem",
-		exe: SessionExecutable(exe), args: []string{"launcher"}, privileges: launcherRequiredPrivileges}
+		exe: exe, args: []string{launcher.LauncherMode}, privileges: launcherRequiredPrivileges}
 }
 
 // Install registers or updates the session launcher service, then the
@@ -507,8 +508,8 @@ func (c scm) Restart(ctx context.Context) error {
 	})
 }
 
-// Upgrade is the installer's: its transaction re-registers and restarts the
-// services (localport system apply).
+// Upgrade is unsupported: a running localport.exe cannot be replaced, so an
+// upgrade stops both services, replaces the file and runs Install.
 func (c scm) Upgrade(context.Context, string) error { return ErrUnsupported }
 
 // Uninstall stops and deletes the device service and then the launcher service,
@@ -590,8 +591,8 @@ func stop(ctx context.Context, name string, s winService) error {
 	}
 }
 
-// ownedServiceNames are the services the installer stops and starts around a
-// commit, the launcher after the device service that uses it.
+// ownedServiceNames are the services StopOwned stops, the launcher after the
+// device service that uses it.
 var ownedServiceNames = []string{WindowsName, LauncherName}
 
 // recoveryRestartDelay is the delay of the owned services' recovery restart.

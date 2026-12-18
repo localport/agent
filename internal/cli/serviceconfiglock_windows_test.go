@@ -18,7 +18,7 @@ import (
 // configuration lock until its stdin closes, reporting on stdout "waiting"
 // with the namespace and mutex open, "held" once it owns the mutex, or
 // "error: <text>". A private namespace opens once per process, so a second
-// holder must be another process, as the installer and the CLI are.
+// holder must be another process, as two CLI commands are.
 const configHolderEnv = "LOCALPORT_TEST_SERVICE_CONFIG_HOLDER"
 
 func TestMain(m *testing.M) {

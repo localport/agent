@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -160,13 +159,13 @@ func runUp(version string, args []string) (retErr error) {
 			return err
 		}
 	}
-	// The relayed foreground run's root side is the session launcher beside
-	// this executable (runHeldAsAgent): checked here, before the spend.
-	var launcherPath string
+	// Prepared before the token is spent, since it can fail.
+	var runL service.RunLauncher
 	if relayRun && *foreground {
-		if launcherPath, err = runLauncherExecutable(); err != nil {
+		if runL, err = prepareRunLauncher(); err != nil {
 			return err
 		}
+		defer func() { retErr = errors.Join(retErr, runL.Close()) }()
 	}
 	// A root foreground run that serves the devices takes the new device on a
 	// reload, and no service is installed beside it. Decided before the spend.
@@ -240,7 +239,7 @@ func runUp(version string, args []string) (retErr error) {
 	// held above; an unprivileged run serves its own.
 	serveAfterUp := func(devices []config.LocalDevice) error {
 		if relayRun {
-			return runHeldAsAgent(upRunArgs(true, *noUI, false), os.Stdin, os.Stdout, heldRun, heldControl, launcherPath)
+			return runHeldAsAgent(upRunArgs(true, *noUI, false), os.Stdin, os.Stdout, heldRun, heldControl, runL.Path)
 		}
 		if who.privileged {
 			return run.serve(func(ctx context.Context) error {
@@ -404,13 +403,14 @@ type deviceService struct {
 
 // Seams that tests replace, each the function it is set to.
 var (
-	newServiceManager      = service.Default
-	checkServiceBinary     = security.CheckServiceBinary
-	checkedSessionLauncher = service.CheckedSessionExecutable
-	enrolDevice            = (*identity.Client).EnrolDevice
-	saveIssued             = (*identity.Store).SaveIssued
-	serveEnrolled          = serveDevices
-	serveHeld              = serveHeldDevices
+	newServiceManager    = service.Default
+	checkServiceBinary   = security.CheckServiceBinary
+	enrolDevice          = (*identity.Client).EnrolDevice
+	installSELinuxPolicy = service.InstallSELinuxPolicy
+	removeSELinuxPolicy  = service.RemoveSELinuxPolicy
+	saveIssued           = (*identity.Store).SaveIssued
+	serveEnrolled        = serveDevices
+	serveHeld            = serveHeldDevices
 )
 
 // serviceInstallCommand installs the device service for the enrolled
@@ -438,7 +438,7 @@ func prepareService(file config.LocalConfigFile, exe string) (*deviceService, er
 // checkService refuses a foreign service definition under the service's name,
 // an executable someone other than root could replace (exe, or the running
 // binary when exe is ""), and on macOS a missing or unsigned Localport.app
-// beside it. It prints the service's systemd drop-ins. With allowMasked
+// in this CLI. It prints the service's systemd drop-ins. With allowMasked
 // (upgrade), masked foreign systemd units pass and stay stopped.
 func checkService(m service.Manager, exe string, allowMasked bool) (*deviceService, error) {
 	dropIns, err := m.Check()
@@ -458,7 +458,7 @@ func checkService(m service.Manager, exe string, allowMasked bool) (*deviceServi
 		return nil, err
 	}
 	if c, ok := m.(service.AppChecker); ok {
-		if err := c.CheckApp(context.Background(), exe); err != nil {
+		if err := c.CheckApp(context.Background()); err != nil {
 			return nil, err
 		}
 	}
@@ -735,10 +735,10 @@ func holdServiceRunLock(ctx context.Context, file config.LocalConfigFile) (lock 
 }
 
 // unsafeBinaryRemedy follows a security.ErrUnsafeExecutable refusal.
-const unsafeBinaryRemedy = `install localport where only root or Administrators can write and run it by its absolute path: on Linux and macOS run the install script with sudo and use sudo /usr/local/bin/localport up ... (or /opt/localport/bin when /usr/local/bin is not root-owned or is read-only); on Windows run the Localport installer and use & "$env:ProgramFiles\Localport\localport.exe" up .... A Homebrew, Scoop, winget portable or user-profile install cannot run the device service`
+const unsafeBinaryRemedy = `install localport where only root or Administrators can write and run it by its absolute path: on Linux and macOS run the install script with sudo and use sudo /usr/local/bin/localport up ... (or /opt/localport/bin when /usr/local/bin is not root-owned or is read-only); on Windows place localport.exe in a directory only Administrators can write, such as $env:ProgramFiles\Localport, and use & "$env:ProgramFiles\Localport\localport.exe" up ... elevated. A Homebrew, Scoop, winget portable or user-profile install cannot run the device service`
 
 // packageManagerRemedy follows a security.ErrPackageManagerExecutable refusal.
-const packageManagerRemedy = `install the device with the Localport installer (localport-setup-<version>-windows-amd64.exe, the winget installer package, or install.ps1 run elevated), then use & "$env:ProgramFiles\Localport\localport.exe" up ...`
+const packageManagerRemedy = `place localport.exe in a directory only Administrators can write, such as $env:ProgramFiles\Localport, then run & "$env:ProgramFiles\Localport\localport.exe" up ... elevated`
 
 // runningExecutable is service.Executable; tests replace it.
 var runningExecutable = service.Executable
@@ -752,24 +752,16 @@ func serviceExecutable() (string, error) {
 	return exe, checkServiceExecutable(exe)
 }
 
-// checkServiceExecutable refuses exe as the device service binary when a
-// package manager installed it or someone other than root or Administrators
-// can replace it; on Linux it checks the root session launcher beside it too.
-// Windows checks its launcher at install, macOS the signed Localport.app.
+// checkServiceExecutable refuses exe as the device service binary, which
+// both services run, when a package manager installed it or someone other
+// than root or Administrators can replace it. macOS checks the signed
+// Localport.app the CLI carries too (service.AppChecker).
 func checkServiceExecutable(exe string) error {
 	if err := security.CheckPackageManagerBinary(exe); err != nil {
 		return errcode.WithRemedy(err, packageManagerRemedy)
 	}
 	if err := checkServiceBinary(exe); err != nil {
 		return errcode.WithRemedy(err, unsafeBinaryRemedy)
-	}
-	if runtime.GOOS != "linux" {
-		return nil
-	}
-	if _, err := checkedSessionLauncher(exe); errors.Is(err, security.ErrUnsafeExecutable) {
-		return errcode.WithRemedy(err, unsafeBinaryRemedy)
-	} else if err != nil {
-		return err
 	}
 	return nil
 }
@@ -842,8 +834,12 @@ func (s *deviceService) ensureServing() error {
 	return nil
 }
 
-// installLocked is install for a caller holding the lock.
+// installLocked is install for a caller holding the lock. The SELinux
+// policy goes first: the launcher unit names its domain.
 func (s *deviceService) installLocked() error {
+	if err := installSELinuxPolicy(context.Background()); err != nil {
+		return err
+	}
 	return s.manager.Install(context.Background(), s.exe)
 }
 

@@ -9,22 +9,20 @@ import (
 	"github.com/localport/agent/internal/service"
 )
 
-// appCheckingManager is a fakeManager that, like launchd, installs a session
-// app from beside the CLI and refuses it with appErr.
+// appCheckingManager is a fakeManager with launchd's session app check.
 type appCheckingManager struct {
 	*fakeManager
 	appErr  error
-	checked []string
+	checked int
 }
 
-func (m *appCheckingManager) CheckApp(_ context.Context, exe string) error {
-	m.checked = append(m.checked, exe)
+func (m *appCheckingManager) CheckApp(context.Context) error {
+	m.checked++
 	return m.appErr
 }
 
-// up refuses a session app Install would refuse before the join token is
-// spent or anything is installed. The test runs up only; service install
-// runs the same check through prepareService.
+// up refuses an invalid session app before it spends the token or installs
+// anything. service install makes the same check through prepareService.
 func TestSessionAppIsCheckedBeforeTheSpend(t *testing.T) {
 	refused := errcode.New(errcode.SessionAppInvalid)
 	fake := &fakeManager{}
@@ -38,7 +36,7 @@ func TestSessionAppIsCheckedBeforeTheSpend(t *testing.T) {
 	if *calls != 0 || fake.installs != 0 {
 		t.Fatalf("the join token was spent %d times, installs %d", *calls, fake.installs)
 	}
-	if len(m.checked) != 1 {
-		t.Fatalf("CheckApp ran %d times, want once", len(m.checked))
+	if m.checked != 1 {
+		t.Fatalf("CheckApp ran %d times, want once", m.checked)
 	}
 }

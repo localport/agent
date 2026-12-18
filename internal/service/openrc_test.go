@@ -25,7 +25,7 @@ func newOpenRC(t *testing.T, r *recorder) openrc {
 
 func TestOpenRCScripts(t *testing.T) {
 	unixInitOnly(t)
-	scripts, err := openrcScripts(exe, SessionExecutable(exe))
+	scripts, err := openrcScripts(exe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,8 +50,8 @@ func TestOpenRCScripts(t *testing.T) {
 			"#!/sbin/openrc-run",
 			scriptMarker,
 			"supervisor=supervise-daemon",
-			`command="/usr/local/bin/localport-session"`,
-			`command_args="launcher --log-file ` + openrcLauncherLog + `"`,
+			`command="/usr/local/bin/localport"`,
+			`command_args="__launcher --log-file ` + openrcLauncherLog + `"`,
 		},
 	} {
 		got := lines(scripts[name])
@@ -69,7 +69,7 @@ func TestOpenRCScripts(t *testing.T) {
 			}
 		}
 	}
-	if _, err := openrcScripts("/opt/a b/localport", "/usr/bin/localport-session"); !errors.Is(err, ErrUnsafeExecutable) {
+	if _, err := openrcScripts("/opt/a b/localport"); !errors.Is(err, ErrUnsafeExecutable) {
 		t.Errorf("unsafe executable = %v, want ErrUnsafeExecutable", err)
 	}
 }

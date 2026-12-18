@@ -15,7 +15,7 @@ var darwinPAMServices = map[string]string{
 	// A device's own logins, as Apple's sshd stack: pam_opendirectory's
 	// account stage refuses an account without a login shell.
 	launcher.PAMService: scriptMarker + `
-# PAM service "localport" for macOS. localport-session runs account, setcred
+# PAM service "localport" for macOS. The session launcher runs account, setcred
 # and the session stack for a device's own logins.
 auth       required       pam_opendirectory.so
 account    required       pam_nologin.so
@@ -26,8 +26,8 @@ session    required       pam_launchd.so
 	// The session account's shell is nologin, so as in Apple's su stack the
 	// account stage skips only the login-shell check; the helper runs /bin/sh.
 	launcher.PAMSessionAccountService: scriptMarker + `
-# PAM service "localport-session-account" for macOS. localport-session runs
-# account, setcred and the session stack for the session account.
+# PAM service "localport-session-account" for macOS. The localport session
+# launcher runs account, setcred and the session stack for the session account.
 auth       required       pam_opendirectory.so
 account    required       pam_nologin.so
 account    required       pam_opendirectory.so no_check_shell

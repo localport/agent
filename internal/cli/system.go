@@ -51,7 +51,7 @@ var (
 
 // productFiles are the files the installer puts in the install directory,
 // replaced together so every one comes from one release.
-var productFiles = []string{"localport.exe", "localport-session.exe", uninstallerFile, "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES"}
+var productFiles = []string{"localport.exe", uninstallerFile, "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES"}
 
 // uninstallerFile is the NSIS uninstaller, the process that runs
 // `system uninstall`. Under `_?=` it runs from this file and holds it open,
@@ -546,8 +546,8 @@ func (t *transaction) apply(ctx context.Context, a *txnAction) error {
 	switch a.Kind {
 	case actStop:
 		stopped, err := t.host.stopServices(ctx)
-		// Every name stays in the record: the inverse starts each one that
-		// was running, whichever this stop reached.
+		// Every name stays in the record: the inverse starts all of them, also
+		// those this stop did not reach.
 		a.Names = mergeNames(a.Names, stopped)
 		return err
 	case actMove:

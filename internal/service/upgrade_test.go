@@ -506,7 +506,8 @@ type fakeLaunchctl struct {
 	l      *launchd
 	loaded map[string]bool
 	events []string
-	// fail is the error of an event ("bootstrap <label>"), which then changes nothing.
+	// fail is the error of an event ("bootstrap <label>"). A failing event
+	// changes nothing.
 	fail map[string]error
 }
 
@@ -572,7 +573,8 @@ func TestLaunchdUpgradeStopsSwapsAndStarts(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.loaded, f.events = c.loaded, nil
-			if err := l.Upgrade(context.Background(), writeTestApp(t, t.TempDir(), "v2")); err != nil {
+			l.app.archive = testArchive(t, "v2")
+			if err := l.Upgrade(context.Background(), testAppExe(t)); err != nil {
 				t.Fatal(err)
 			}
 			if !slices.Equal(f.events, c.want) {
@@ -601,7 +603,8 @@ func TestLaunchdUpgradeStartsTheAgentAfterAFailedLauncherBootstrap(t *testing.T)
 	}
 	f.loaded = map[string]bool{LaunchdLabel: true, LaunchdLauncherLabel: true}
 	f.events, f.fail = nil, map[string]error{"bootstrap " + LaunchdLauncherLabel: failure}
-	if err := l.Upgrade(context.Background(), writeTestApp(t, t.TempDir(), "v2")); !errors.Is(err, failure) {
+	l.app.archive = testArchive(t, "v2")
+	if err := l.Upgrade(context.Background(), testAppExe(t)); !errors.Is(err, failure) {
 		t.Fatalf("Upgrade = %v, want the launcher bootstrap failure", err)
 	}
 	want := []string{"bootout " + LaunchdLabel + " with v1", "bootout " + LaunchdLauncherLabel + " with v1",

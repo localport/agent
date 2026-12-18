@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/localport/agent/internal/agentaccount"
+	"github.com/localport/agent/internal/launcher"
 )
 
 // The OpenRC services: the agent and the session launcher, init scripts in
@@ -101,11 +102,7 @@ func (o openrc) Install(ctx context.Context, exe string) error {
 	if err := checkOwned(scriptMarker, o.paths()...); err != nil {
 		return err
 	}
-	session, err := sessionExecutable(exe)
-	if err != nil {
-		return err
-	}
-	scripts, err := openrcScripts(exe, session)
+	scripts, err := openrcScripts(exe)
 	if err != nil {
 		return err
 	}
@@ -142,11 +139,7 @@ func (o openrc) Upgrade(ctx context.Context, exe string) error {
 	if err := checkOwned(scriptMarker, o.paths()...); err != nil {
 		return err
 	}
-	session, err := sessionExecutable(exe)
-	if err != nil {
-		return err
-	}
-	scripts, err := openrcScripts(exe, session)
+	scripts, err := openrcScripts(exe)
 	if err != nil {
 		return err
 	}
@@ -291,11 +284,9 @@ func (o openrc) runlevelsOf(name string) ([]string, error) {
 // openrcScripts returns the init scripts for the agent at exe and the launcher
 // at session, by service name. The paths go into the scripts unescaped, so
 // they must match systemdSafePath.
-func openrcScripts(exe, session string) (map[string][]byte, error) {
-	for _, p := range []string{exe, session} {
-		if !systemdSafePath.MatchString(p) {
-			return nil, ErrUnsafeExecutable.With(nil, fmt.Sprintf("%q (OpenRC needs an absolute path of letters, digits and ._+@/-)", p))
-		}
+func openrcScripts(exe string) (map[string][]byte, error) {
+	if !systemdSafePath.MatchString(exe) {
+		return nil, ErrUnsafeExecutable.With(nil, fmt.Sprintf("%q (OpenRC needs an absolute path of letters, digits and ._+@/-)", exe))
 	}
 	return map[string][]byte{
 		OpenRCService: fmt.Appendf(nil, `#!/sbin/openrc-run
@@ -346,12 +337,12 @@ mainpid() {
 description="Localport session launcher"
 supervisor=supervise-daemon
 command="%[2]s"
-command_args="launcher --log-file %[3]s"
+command_args="%[4]s --log-file %[3]s"
 respawn_delay=1
 respawn_max=0
 # Sessions are children of the launcher. supervise-daemon stops only its
 # child, so a stop or restart leaves them running, each with its own channel
 # to the agent. The launcher binds its socket itself.
-`, scriptMarker, session, openrcLauncherLog),
+`, scriptMarker, exe, openrcLauncherLog, launcher.LauncherMode),
 	}, nil
 }

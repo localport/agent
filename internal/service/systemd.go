@@ -180,8 +180,8 @@ func unitOurs(path string) (exists, ours bool, err error) {
 	return true, hasLine(content, systemdMarker) && hasLine(content, unitDirLine(filepath.Dir(path))), nil
 }
 
-// unitOwned reports whether the unit file at path exists, refusing one that
-// is not ours with ErrForeignUnit.
+// unitOwned reports whether the unit file at path exists. A file localport did
+// not write is ErrForeignUnit.
 func unitOwned(path string) (bool, error) {
 	exists, ours, err := unitOurs(path)
 	if err == nil && exists && !ours {
@@ -404,9 +404,6 @@ func (s systemd) fullCopy(dir, name, fragment string) (string, error) {
 		exe, err := s.executable()
 		if err != nil {
 			return "", err
-		}
-		if name == SystemdLauncherService {
-			exe = SessionExecutable(exe)
 		}
 		if binary != exe {
 			return "", ErrForeignUnit.With(ErrStaleOverride, fmt.Sprintf("%s is a systemctl edit --full copy of %s that runs %s, not %s; %s, or set its ExecStart with systemctl edit --full %s, then run the command again", fragment, name, binary, exe, remove, name))
@@ -677,29 +674,25 @@ var writeUnit = writeOwned
 // writeUnits writes the units for exe into tarballDir, else dirs.local, or
 // dirs.etc when /usr/local is read-only.
 func (s systemd) writeUnits(exe string) error {
-	session, err := sessionExecutable(exe)
-	if err != nil {
-		return err
-	}
 	dir, err := s.tarballDir()
 	if err != nil {
 		return err
 	}
 	if dir == "" {
-		err := writeUnitFiles(s.dirs.local, exe, session)
+		err := writeUnitFiles(s.dirs.local, exe)
 		if !errors.Is(err, syscall.EROFS) {
 			return err
 		}
 		dir = s.dirs.etc
 	}
-	return writeUnitFiles(dir, exe, session)
+	return writeUnitFiles(dir, exe)
 }
 
 // writeUnitFiles writes the four units into dir, creating it when missing. It
 // refuses before the first write when any unit there is foreign, and leaves
 // masks in place.
-func writeUnitFiles(dir, exe, session string) error {
-	files, err := systemdUnits(dir, exe, session)
+func writeUnitFiles(dir, exe string) error {
+	files, err := systemdUnits(dir, exe)
 	if err != nil {
 		return err
 	}
@@ -965,17 +958,20 @@ func (s systemd) sequence(ctx context.Context, steps ...[]string) error {
 // backslashes, or the % and $ systemd expands.
 var systemdSafePath = regexp.MustCompile(`^/[A-Za-z0-9._+@/-]+$`)
 
+// launcherSELinuxContext is the launcher unit's SELinuxContext=: the session
+// domain with the full range the helper needs to enter user domains, as
+// sshd runs (internal/service/selinux/localport.cil).
+const launcherSELinuxContext = "-system_u:system_r:localport_session_t:s0-s0:c0.c1023"
+
 // unitDirLine marks a unit file written for dir as ours. An `edit --full`
 // copy keeps the line of the directory it was copied from.
 func unitDirLine(dir string) string { return "X-Localport-Unit-Dir=" + dir }
 
-// systemdUnits are the four unit files, written for dir, for the agent at exe
-// and the launcher at session (CheckedSessionExecutable), by unit name.
-func systemdUnits(dir, exe, session string) (map[string][]byte, error) {
-	for _, p := range []string{exe, session} {
-		if !systemdSafePath.MatchString(p) {
-			return nil, ErrUnsafeExecutable.With(nil, fmt.Sprintf("%q (systemd needs an absolute path of letters, digits and ._+@/-)", p))
-		}
+// systemdUnits are the four unit files, written for dir, for the agent and
+// the launcher at exe, by unit name.
+func systemdUnits(dir, exe string) (map[string][]byte, error) {
+	if !systemdSafePath.MatchString(exe) {
+		return nil, ErrUnsafeExecutable.With(nil, fmt.Sprintf("%q (systemd needs an absolute path of letters, digits and ._+@/-)", exe))
 	}
 	header := systemdMarker + "\n" + unitDirLine(dir)
 	identityDir := filepath.Join(systemdDeviceDir, "identity")
@@ -1107,7 +1103,11 @@ Requires=%[3]s %[4]s
 After=%[3]s %[4]s
 
 [Service]
-ExecStart=%[2]s launcher
+ExecStart=%[2]s %[5]s
+# The agent and the launcher are one file, whose SELinux transition from
+# init_t is the agent's domain; the launcher runs in its own. The leading -
+# ignores a host whose policy lacks the localport module.
+SELinuxContext=%[6]s
 # Both sockets are passed whichever one starts the launcher; it tells them
 # apart by FileDescriptorName.
 Sockets=%[3]s %[4]s
@@ -1117,6 +1117,6 @@ Restart=on-failure
 KillMode=process
 # No sandboxing: every session inherits the launcher's, and a session must
 # reach the network, devices and setuid programs as a login does.
-`, header, session, SystemdLauncherSocket, SystemdStatusSocket),
+`, header, exe, SystemdLauncherSocket, SystemdStatusSocket, launcher.LauncherMode, launcherSELinuxContext),
 	}, nil
 }

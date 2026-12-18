@@ -77,7 +77,7 @@ func unixInitOnly(t *testing.T) {
 func TestSystemdUnits(t *testing.T) {
 	unixInitOnly(t)
 	const dir = "/usr/local/lib/systemd/system"
-	units, err := systemdUnits(dir, exe, SessionExecutable(exe))
+	units, err := systemdUnits(dir, exe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,8 @@ func TestSystemdUnits(t *testing.T) {
 			"WantedBy=sockets.target",
 		},
 		SystemdLauncherService: {
-			"ExecStart=/usr/local/bin/localport-session launcher",
+			"ExecStart=/usr/local/bin/localport __launcher",
+			"SELinuxContext=" + launcherSELinuxContext,
 			"KillMode=process",
 			"Requires=" + SystemdLauncherSocket + " " + SystemdStatusSocket,
 			"Sockets=" + SystemdLauncherSocket + " " + SystemdStatusSocket,
@@ -172,7 +173,7 @@ var updateGolden = flag.Bool("update", false, "rewrite packaging/systemd from th
 // uninstall or an upgrade's restart leaves no stale socket in /run/localport.
 func TestSystemdSocketsAreRemovedOnStop(t *testing.T) {
 	unixInitOnly(t)
-	units, err := systemdUnits(systemdVendorDir, PackageExecutable, SessionExecutable(PackageExecutable))
+	units, err := systemdUnits(systemdVendorDir, PackageExecutable)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +188,7 @@ func TestSystemdSocketsAreRemovedOnStop(t *testing.T) {
 // four units the deb and rpm ship. CI scores the agent unit with systemd-analyze security.
 func TestPackagedSystemdUnitsMatchTheGenerator(t *testing.T) {
 	unixInitOnly(t)
-	units, err := systemdUnits(systemdVendorDir, PackageExecutable, SessionExecutable(PackageExecutable))
+	units, err := systemdUnits(systemdVendorDir, PackageExecutable)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +230,7 @@ func TestStopBudgetCoversTheAgentStop(t *testing.T) {
 
 func TestSystemdUnitsRefuseUnsafeExecutable(t *testing.T) {
 	for _, bad := range []string{"localport", "/opt/my tools/localport", "/opt/%h/localport", "/opt/$HOME/localport", "/opt/\"x\"/localport", "/opt/x\n/localport"} {
-		if _, err := systemdUnits("/usr/local/lib/systemd/system", bad, "/usr/bin/localport-session"); !errors.Is(err, ErrUnsafeExecutable) {
+		if _, err := systemdUnits("/usr/local/lib/systemd/system", bad); !errors.Is(err, ErrUnsafeExecutable) {
 			t.Errorf("systemdUnits(%q) = %v, want ErrUnsafeExecutable", bad, err)
 		}
 	}
@@ -238,15 +239,13 @@ func TestSystemdUnitsRefuseUnsafeExecutable(t *testing.T) {
 // The refusal shows the path and the characters each manager allows.
 func TestUnsafeExecutableRefusalsNameThePath(t *testing.T) {
 	const bad = "/opt/my tools/localport"
-	systemdAt := func(exe, session string) (map[string][]byte, error) {
-		return systemdUnits("/usr/local/lib/systemd/system", exe, session)
+	systemdAt := func(exe string) (map[string][]byte, error) {
+		return systemdUnits("/usr/local/lib/systemd/system", exe)
 	}
-	for name, generate := range map[string]func(string, string) (map[string][]byte, error){"systemd": systemdAt, "openrc": openrcScripts, "procd": procdScripts} {
-		for _, paths := range [][2]string{{bad, "/usr/bin/localport-session"}, {"/usr/bin/localport", bad}} {
-			_, err := generate(paths[0], paths[1])
-			if text, _ := errcode.Render(err); !errors.Is(err, ErrUnsafeExecutable) || !strings.Contains(text, bad) || !strings.Contains(text, "._+@/-") {
-				t.Errorf("%s %q: Render = %q, want the path and the allowed characters", name, paths, text)
-			}
+	for name, generate := range map[string]func(string) (map[string][]byte, error){"systemd": systemdAt, "openrc": openrcScripts, "procd": procdScripts} {
+		_, err := generate(bad)
+		if text, _ := errcode.Render(err); !errors.Is(err, ErrUnsafeExecutable) || !strings.Contains(text, bad) || !strings.Contains(text, "._+@/-") {
+			t.Errorf("%s: Render = %q, want the path and the allowed characters", name, text)
 		}
 	}
 }
@@ -560,12 +559,12 @@ func TestLaunchdPlists(t *testing.T) {
 		}
 	}
 
-	session, err := launchdLauncherPlist("/opt/a&b/localport-session", 401, 402)
+	session, err := launchdLauncherPlist("/opt/a&b/localport", 401, 402)
 	if err != nil {
 		t.Fatal(err)
 	}
 	strs = plistStrings(t, session)
-	for _, want := range []string{LaunchdLauncherLabel, "/opt/a&b/localport-session", "launcher", launchdLauncherLog, launchdSocketName, launcher.DarwinSocketPath, launchdStatusSocketName, launcher.DarwinStatusSocketPath, "401", "402", "432"} {
+	for _, want := range []string{LaunchdLauncherLabel, "/opt/a&b/localport", launcher.LauncherMode, launchdLauncherLog, launchdSocketName, launcher.DarwinSocketPath, launchdStatusSocketName, launcher.DarwinStatusSocketPath, "401", "402", "432"} {
 		if !slices.Contains(strs, want) {
 			t.Errorf("launcher plist lacks %q in %q", want, strs)
 		}
@@ -577,7 +576,7 @@ func TestLaunchdPlists(t *testing.T) {
 	if _, err := launchdAgentPlist("bin/localport"); !errors.Is(err, ErrUnsafeExecutable) {
 		t.Errorf("relative executable = %v, want ErrUnsafeExecutable", err)
 	}
-	if _, err := launchdLauncherPlist("bin/localport-session", 401, 402); !errors.Is(err, ErrUnsafeExecutable) {
+	if _, err := launchdLauncherPlist("bin/localport", 401, 402); !errors.Is(err, ErrUnsafeExecutable) {
 		t.Errorf("relative launcher = %v, want ErrUnsafeExecutable", err)
 	}
 }

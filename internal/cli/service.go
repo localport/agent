@@ -50,7 +50,7 @@ func runService(args []string) (err error) {
 		return errExtraArgument.With(nil, fmt.Sprintf("%q", security.SanitizeDisplay(fs.Arg(0))))
 	}
 	if sub == "upgrade" && runtime.GOOS == "windows" {
-		return errcode.WithRemedy(service.ErrUnsupported.With(nil, "service upgrade"), "run the Localport installer of the new release; it upgrades and restarts the services")
+		return errcode.WithRemedy(service.ErrUnsupported.With(nil, "service upgrade"), "from an elevated prompt stop both services (sc.exe stop localport-device, then sc.exe stop localport-session), replace localport.exe with the new release, then run localport service install; it re-registers and starts the services")
 	}
 	who = currentInvoker(false)
 	if !who.privileged {
@@ -122,6 +122,11 @@ func upgradeServiceDefinitions(who invoker) error {
 		return err
 	}
 	defer unlock()
+	// Before the launcher unit, which names the policy's domain, restarts;
+	// a package upgrade with no service installed updates it too.
+	if err := installSELinuxPolicy(context.Background()); err != nil {
+		return upgradeFailed(err)
+	}
 	installed, err := m.Installed()
 	if err != nil {
 		return err
@@ -175,7 +180,7 @@ func installService(who invoker) error {
 
 // installServiceLocked is installService for a caller holding the service
 // configuration lock. exe is the binary the services run, or "" for the
-// running one; the installer passes the installed localport.exe.
+// running one; the install transaction passes the installed localport.exe.
 func installServiceLocked(who invoker, exe string) error {
 	file, err := who.localConfigFile()
 	if err != nil {
@@ -246,11 +251,15 @@ func uninstallService(who invoker, purge bool) error {
 			return err
 		}
 		err = m.Uninstall(context.Background())
-		switch {
-		case errors.Is(err, service.ErrNotInstalled):
-			fmt.Fprintf(os.Stderr, "  %s\n", userText(err))
-		case err != nil:
+		if err != nil && !errors.Is(err, service.ErrNotInstalled) {
 			return err
+		}
+		if err := removeSELinuxPolicy(context.Background()); err != nil {
+			return err
+		}
+		switch {
+		case err != nil:
+			fmt.Fprintf(os.Stderr, "  %s\n", userText(err))
 		case len(kept) > 0:
 			fmt.Fprintf(os.Stderr, "  stopped and disabled %s\n", m.Name())
 			runLockWait = purgeRunLockWait
@@ -367,15 +376,15 @@ const serviceUsage = `Usage: localport service install
   io.localport.device, or the Windows service localport-device. It needs no
   join token. It is refused when the config lists no device, when an account
   other than root (Administrators) can replace the localport binary, on macOS
-  when Localport.app beside it is missing or not signed by Localport, and
+  when this build carries no Localport.app signed by Localport, and
   while a manual localport run serves the devices.
 
   upgrade rewrites the installed device service for this binary after an
   upgrade replaced it, and restarts only the services that were running.
   Package scripts and the install script run it. With no service installed it
   says so and exits 0. It refuses what install refuses, except a manual run
-  serving the devices. On Windows the Localport installer upgrades the
-  services instead.
+  serving the devices. On Windows, from an elevated prompt stop both
+  services, replace localport.exe, then run install instead.
 
   uninstall stops and removes the device service, and refuses a service
   definition localport did not write. With no service installed it says so

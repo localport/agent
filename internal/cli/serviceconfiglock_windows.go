@@ -14,8 +14,8 @@ import (
 )
 
 // The service configuration mutex serializes every writer of the device
-// service definitions: up, service install and uninstall, and the
-// installer's transaction steps. It lives in a private namespace whose
+// service definitions: up, service install and uninstall, and the install
+// transaction's steps (localport system). It lives in a private namespace whose
 // boundary requires the Administrators SID and whose DACL admits only SYSTEM
 // and Administrators, so no other account can take the name first.
 const (
@@ -32,7 +32,7 @@ var serviceConfigLockWait = 2 * time.Minute
 
 // errServiceConfigHeld is the wait for another writer running out, as
 // distinct from failing to open the lock at all.
-var errServiceConfigHeld = errors.New("another installer, up or service command holds the service configuration mutex")
+var errServiceConfigHeld = errors.New("another install step, up or service command holds the service configuration mutex")
 
 // serviceConfigWaiting, when set by a test, runs once a writer holds its
 // namespace and mutex handles and starts waiting.
@@ -67,7 +67,7 @@ func lockServiceConfig(ctx context.Context) (func(), error) {
 }
 
 // lockServiceDefinitions is lockServiceConfig for up and the service
-// commands. It refuses while an interrupted installer transaction is open in
+// commands. It refuses while an interrupted install transaction is open in
 // any directory the open-transaction record lists, since its rollback would
 // undo this command's change.
 func lockServiceDefinitions(ctx context.Context) (func(), error) {

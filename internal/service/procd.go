@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/localport/agent/internal/agentaccount"
+	"github.com/localport/agent/internal/launcher"
 )
 
 // The OpenWrt procd services: init scripts in /etc/init.d through
@@ -91,11 +92,7 @@ func (p procd) Upgrade(ctx context.Context, exe string) error {
 	if err := checkOwned(scriptMarker, p.paths()...); err != nil {
 		return err
 	}
-	session, err := sessionExecutable(exe)
-	if err != nil {
-		return err
-	}
-	scripts, err := procdScripts(exe, session)
+	scripts, err := procdScripts(exe)
 	if err != nil {
 		return err
 	}
@@ -126,11 +123,7 @@ func (p procd) Install(ctx context.Context, exe string) error {
 	if err := checkOwned(scriptMarker, p.paths()...); err != nil {
 		return err
 	}
-	session, err := sessionExecutable(exe)
-	if err != nil {
-		return err
-	}
-	scripts, err := procdScripts(exe, session)
+	scripts, err := procdScripts(exe)
 	if err != nil {
 		return err
 	}
@@ -201,11 +194,9 @@ func (p procd) Uninstall(ctx context.Context) error {
 
 // procdScripts returns the init scripts for the agent at exe and the launcher
 // at session, by service name. START orders the launcher first.
-func procdScripts(exe, session string) (map[string][]byte, error) {
-	for _, p := range []string{exe, session} {
-		if !systemdSafePath.MatchString(p) {
-			return nil, ErrUnsafeExecutable.With(nil, fmt.Sprintf("%q (procd needs an absolute path of letters, digits and ._+@/-)", p))
-		}
+func procdScripts(exe string) (map[string][]byte, error) {
+	if !systemdSafePath.MatchString(exe) {
+		return nil, ErrUnsafeExecutable.With(nil, fmt.Sprintf("%q (procd needs an absolute path of letters, digits and ._+@/-)", exe))
 	}
 	return map[string][]byte{
 		ProcdService: fmt.Appendf(nil, `#!/bin/sh /etc/rc.common
@@ -253,13 +244,13 @@ STOP=11
 
 start_service() {
 	procd_open_instance
-	procd_set_param command %[2]s launcher
+	procd_set_param command %[2]s %[3]s
 	procd_set_param file %[2]s
 	procd_set_param respawn 3600 1 0
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
 }
-`, scriptMarker, session),
+`, scriptMarker, exe, launcher.LauncherMode),
 	}, nil
 }
