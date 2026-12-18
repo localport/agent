@@ -232,8 +232,8 @@ test-root:
 # host: each privileged container is the host, with PAM and a test login.
 # Neither installs a localport PAM service, so sessions open the host's own
 # (hostmode.PAMService: login on both).
-GO_GLIBC_IMAGE = golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea
-GO_MUSL_IMAGE = golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf
+GO_GLIBC_IMAGE = golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
+GO_MUSL_IMAGE = golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868
 # The Docker daemon's own platform (scripts/docker-platform.sh); root and
 # syscall tests fail under emulation. Expanded on first use only, so targets
 # without Docker never call docker.
