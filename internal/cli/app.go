@@ -70,8 +70,11 @@ func (a *App) dispatch(args []string) error {
 	if len(args) == 0 {
 		return runTunnel(a.version, args)
 	}
-	if args[0] == agentChildCommand {
+	switch args[0] {
+	case agentChildCommand:
 		return runAgentChild(a, args[1:])
+	case packageHookCommand:
+		return runPackageHook(args[1:])
 	}
 	if rootRunsAsAgent(args[0]) {
 		return runRunAsAgent(args, os.Stdin, os.Stdout)
@@ -88,7 +91,7 @@ func (a *App) dispatch(args []string) error {
 	case "service":
 		return runService(args[1:])
 	case "system":
-		// The Windows installer's internal steps; not in `localport help`.
+		// The Windows install transaction's steps; not in `localport help`.
 		return runSystem(a.version, args[1:])
 	case "status":
 		return runStatus(args[1:])

@@ -245,3 +245,8 @@ func printFingerprints(w io.Writer, devices []config.LocalDevice) {
 		}
 	}
 }
+
+// IsHiddenCommand reports whether name is a hidden command App.Run serves.
+func IsHiddenCommand(name string) bool {
+	return name == agentChildCommand || name == packageHookCommand
+}
