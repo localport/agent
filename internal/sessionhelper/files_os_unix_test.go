@@ -151,8 +151,8 @@ func TestFilesWithoutRootRenames(t *testing.T) {
 	}
 }
 
-// A missing home, or one that is not a directory, refuses the session before
-// it is served, both at the helper (filesHome) and in the server (startDir).
+// A home that is missing or not a directory refuses the session before it is
+// served, both at the helper (filesHome) and in the server (startDir).
 func TestFilesRefusesABadHome(t *testing.T) {
 	base := t.TempDir()
 	file := filepath.Join(base, "file")

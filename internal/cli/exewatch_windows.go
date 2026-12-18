@@ -1,5 +1,5 @@
 package cli
 
 // watchOwnExecutable does nothing on Windows: a running localport.exe cannot
-// be replaced, and its installer stops and restarts it.
+// be replaced; the services are stopped before it is.
 func watchOwnExecutable(*runStop) (stop func()) { return func() {} }

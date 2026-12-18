@@ -35,7 +35,7 @@ func TestFilesServerArgsFollowFullDiskAccess(t *testing.T) {
 		}
 		// The root and home are in the environment only: the command line is
 		// readable by every local account.
-		want := []string{"localport-session", FilesServerMode, access.Arg(), privacyArg(c.wantPrivacy)}
+		want := []string{"localport", FilesServerMode, access.Arg(), privacyArg(c.wantPrivacy)}
 		if !slices.Equal(args, want) {
 			t.Errorf("fda %q root %q: args %q, want %q", c.fda, c.root, args, want)
 		}

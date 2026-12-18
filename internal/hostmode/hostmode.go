@@ -39,12 +39,11 @@ var validPAMService = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 // ValidPAMService reports whether name is a PAM service name.
 func ValidPAMService(name string) bool { return validPAMService.MatchString(name) }
 
-// HostBuilds are the localport-session builds the agent-host image carries for
-// the host, glibc then musl, each loading the host's libpam at run time. A
-// session helper runs the one the host can load (packaging/host/Dockerfile).
+// HostBuilds are the glibc and musl release builds in the agent-host image. A
+// session helper runs the first one the host can load.
 var HostBuilds = []string{
-	"/usr/lib/localport/localport-session-glibc",
-	"/usr/lib/localport/localport-session-musl",
+	"/usr/lib/localport/localport-glibc",
+	"/usr/lib/localport/localport-musl",
 }
 
 // HostRoot is the host's root directory as a container process sees it

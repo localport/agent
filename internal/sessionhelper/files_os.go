@@ -199,7 +199,7 @@ func filesHome(root, home string) (string, error) {
 }
 
 // startDir is the client form of the login's home with its symlinks
-// resolved, where relative paths start. A missing home or one that is not a
+// resolved, where relative paths start. A home that is missing or not a
 // directory is refused.
 func startDir(home string) (string, error) {
 	if home == "" {

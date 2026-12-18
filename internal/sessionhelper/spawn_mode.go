@@ -10,7 +10,7 @@ import (
 
 // ShellExecMode is the argv[1] of the mode that replaces itself with a
 // session's shell as its own responsible process (ShellExec, macOS).
-const ShellExecMode = "shell-exec"
+const ShellExecMode = "__shell-exec"
 
 // shellStartFailedLine is the only text a failed shell-exec writes to the
 // session; the step and errno go to the start log.

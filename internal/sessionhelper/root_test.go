@@ -24,8 +24,15 @@ import (
 	"github.com/localport/agent/internal/testroot"
 )
 
+// constructorProbeEnv makes TestMain exit at once: the argv of
+// TestHostSessionConstructorArgvBounds has no room for test flags.
+const (
+	constructorProbeEnv    = "LOCALPORT_TEST_CONSTRUCTOR_PROBE"
+	constructorProbePassed = "constructor passed\n"
+)
+
 func init() {
-	// As cmd/localport-session's init: PAM modules such as pam_loginuid write
+	// As internal/sessionmain's init: PAM modules such as pam_loginuid write
 	// /proc/self/loginuid, which the kernel accepts only from the thread-group
 	// leader, so the helper must run on the main OS thread.
 	runtime.LockOSThread()
@@ -34,7 +41,7 @@ func init() {
 // TestMain runs this test binary as the helper when started with the
 // launcher's helper argv.
 func TestMain(m *testing.M) {
-	// As in cmd/localport-session's main: TestLoadCheck needs the load check
+	// As in internal/sessionmain's Run: TestLoadCheck needs the load check
 	// answered, TestRootHostModeSession the host loader's program adopted.
 	RunLoadCheck()
 	AdoptHostProgram()
@@ -47,13 +54,17 @@ func TestMain(m *testing.M) {
 	if os.Getenv(auditProbeEnv) != "" {
 		os.Exit(runAuditProbe())
 	}
+	if os.Getenv(constructorProbeEnv) != "" {
+		os.Stdout.WriteString(constructorProbePassed)
+		os.Exit(0)
+	}
 	// A host-mode helper (TestRootHostModeSession) must replace itself with
 	// the host build it was passed; reaching here means it served nothing.
-	if os.Getenv(hostmode.HelperEnvVar) == "1" {
+	if os.Getenv(hostmode.HelperEnvVar) == "1" && len(os.Args) == 2 && os.Args[1] == launcher.HelperMode {
 		log.Printf("host-mode helper did not execute a host build: %v", execHostBuild())
 		os.Exit(97)
 	}
-	if len(os.Args) == 2 && os.Args[1] == "helper" {
+	if len(os.Args) == 2 && os.Args[1] == launcher.HelperMode {
 		os.Exit(Run(log.New(os.Stderr, "", 0).Printf))
 	}
 	if len(os.Args) > 1 && os.Args[1] == FilesServerMode {
@@ -103,7 +114,7 @@ func TestRootHelperForwardsAsTheLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ours.Close()
-	cmd := &exec.Cmd{Path: copyExe, Args: []string{"localport-session", "helper"}, Env: []string{}, Dir: "/", Stderr: os.Stderr, ExtraFiles: []*os.File{helperEnd, theirs}}
+	cmd := &exec.Cmd{Path: copyExe, Args: []string{"localport", launcher.HelperMode}, Env: []string{}, Dir: "/", Stderr: os.Stderr, ExtraFiles: []*os.File{helperEnd, theirs}}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +211,7 @@ func runRootTerminal(t *testing.T, req launcher.HelperRequest, script string) (s
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := &exec.Cmd{Path: exe, Args: []string{"localport-session", "helper"}, Env: []string{}, Dir: "/", Stderr: os.Stderr, ExtraFiles: []*os.File{helperEnd, theirs}}
+	cmd := &exec.Cmd{Path: exe, Args: []string{"localport", launcher.HelperMode}, Env: []string{}, Dir: "/", Stderr: os.Stderr, ExtraFiles: []*os.File{helperEnd, theirs}}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +289,7 @@ func TestRootHelperRunsAPAMSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := &exec.Cmd{Path: exe, Args: []string{"localport-session", "helper"}, Env: []string{}, Dir: "/", Stderr: os.Stderr, ExtraFiles: []*os.File{helperEnd, theirs}}
+	cmd := &exec.Cmd{Path: exe, Args: []string{"localport", launcher.HelperMode}, Env: []string{}, Dir: "/", Stderr: os.Stderr, ExtraFiles: []*os.File{helperEnd, theirs}}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -529,7 +540,7 @@ func helperReply(t *testing.T, req launcher.HelperRequest) launcher.HelperReply 
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cmd := &exec.Cmd{Path: runnableCopy(t, dir), Args: []string{"localport-session", "helper"}, Env: []string{}, Dir: "/", Stderr: os.Stderr, ExtraFiles: []*os.File{helperEnd, theirs}}
+	cmd := &exec.Cmd{Path: runnableCopy(t, dir), Args: []string{"localport", launcher.HelperMode}, Env: []string{}, Dir: "/", Stderr: os.Stderr, ExtraFiles: []*os.File{helperEnd, theirs}}
 	err = cmd.Start()
 	helperEnd.Close()
 	theirs.Close()
@@ -555,7 +566,7 @@ func helperReply(t *testing.T, req launcher.HelperRequest) launcher.HelperReply 
 	return reply
 }
 
-// runnableCopy copies this test binary into dir as localport-session, mode
+// runnableCopy copies this test binary into dir as localport, mode
 // 0755, so a login that cannot reach the go-build directory can run it.
 func runnableCopy(t *testing.T, dir string) string {
 	t.Helper()
@@ -567,7 +578,7 @@ func runnableCopy(t *testing.T, dir string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(dir, "localport-session")
+	path := filepath.Join(dir, "localport")
 	if err := os.WriteFile(path, bin, 0o755); err != nil {
 		t.Fatal(err)
 	}

@@ -1,6 +1,6 @@
 //go:build windows
 
-// Package sessionhelper is `localport-session helper`: one SYSTEM process per
+// Package sessionhelper is `localport __helper`: one SYSTEM process per
 // session, started by the launcher with its control channel on standard input
 // and output. It opens the agent's session channel pipe, takes the login's
 // token (the inherited password logon token the request names, else an S4U

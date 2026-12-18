@@ -138,7 +138,7 @@ func testRootHostModeSession(t *testing.T, build string) {
 		}
 		// The container: a tmpfs over the container directory, holding the
 		// stub and the host build, the build open on descriptor 5.
-		script := `mount -t tmpfs -o mode=0755 lpcontainer "$1" && cp "$2" "$1/stub" && cp "$3" "$1/build" && exec 5<"$1/build" && exec env -i ` + hostmode.HelperEnvVar + `=1 ` + hostmode.HostBuildsEnvVar + `=1 ` + hostmode.AgentUIDEnvVar + `=` + agentUID + ` ` + hostmode.PAMServiceEnvVar + `=` + service + ` "$1/stub" helper`
+		script := `mount -t tmpfs -o mode=0755 lpcontainer "$1" && cp "$2" "$1/stub" && cp "$3" "$1/build" && exec 5<"$1/build" && exec env -i ` + hostmode.HelperEnvVar + `=1 ` + hostmode.HostBuildsEnvVar + `=1 ` + hostmode.AgentUIDEnvVar + `=` + agentUID + ` ` + hostmode.PAMServiceEnvVar + `=` + service + ` "$1/stub" ` + launcher.HelperMode
 		cmd := exec.Command("unshare", "--mount", "--propagation", "private", "sh", "-c", script, "sh", container, exe, build)
 		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
 		cmd.Dir = "/"

@@ -1,12 +1,12 @@
 // Package launcher is the privilege boundary between the unprivileged network
-// agent and the root session launcher, `localport-session launcher`.
+// agent and the root session launcher, `localport __launcher`.
 //
 // The agent connects to the launcher's Unix socket, sends one Request (with
 // the session channel's file descriptor attached for a session kind) and
 // reads Responses until the connection ends. The launcher authorizes the
 // connection by the peer's uid, re-reads the root-owned device config,
 // refuses anything that config does not enable, and starts one
-// `localport-session helper` per session. The helper and the agent then talk
+// `localport __helper` per session. The helper and the agent then talk
 // over the channel descriptor with the frames in frame.go; the launcher never
 // sees session bytes.
 //

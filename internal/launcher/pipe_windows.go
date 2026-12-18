@@ -217,8 +217,8 @@ func (l *PipeListener) Accept() (*os.File, error) {
 		}
 		if errors.Is(err, errPipeClientGone) {
 			// A client that connected and closed before the connect: the
-			// instance is reset and waits for the next one. One that cannot
-			// be reset is closed; the next Accept creates another.
+			// instance is reset and waits for the next one. If the reset fails,
+			// the instance is closed and the next Accept creates another.
 			if err = windows.DisconnectNamedPipe(h); err == nil {
 				continue
 			}
@@ -452,9 +452,9 @@ func dialPipe(ctx context.Context, name string, owner *windows.SID) (*os.File, e
 }
 
 // NewSessionChannel creates the agent's end of a session channel: a
-// one-instance pipe under a random SessionPipePrefix name, owned by this
-// process's user, which only that user and SYSTEM (the helper) may open.
-// The helper connects before the launcher reports the session started.
+// one-instance pipe under a random SessionPipePrefix name. This process's user
+// owns it; only that user and SYSTEM (the helper) may open it. The helper
+// connects before the launcher reports the session started.
 func NewSessionChannel() (ours *os.File, pipe string, err error) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {

@@ -284,7 +284,7 @@ func TestHostBuildSelection(t *testing.T) {
 		noLibPAM bool
 	}{
 		{name: "host with PAM", root: func(t *testing.T) string { return loaderRoot(t, self.interp, []string{self.path}, true) }, want: self.path},
-		{name: "host without PAM", root: func(t *testing.T) string { return loaderRoot(t, self.interp, []string{self.path}, false) }},
+		{name: "host without PAM", root: func(t *testing.T) string { return loaderRoot(t, self.interp, []string{self.path}, false) }, want: self.path},
 		{name: "PAM configuration without libpam", want: self.path, noLibPAM: true, root: func(t *testing.T) string {
 			return loaderRoot(t, self.interp, []string{self.path}, true, "libpam.so.0")
 		}},
@@ -332,11 +332,9 @@ func TestHostBuildSelection(t *testing.T) {
 			if wantPAM := pam && tc.want != "" && !tc.noLibPAM && pamAvailable(); gotPAM != wantPAM {
 				t.Errorf("HostPAM = %v, want %v", gotPAM, wantPAM)
 			}
-			if !pam {
-				return
-			}
-			loader, got, err := pickHostBuild(root, openAll(t, paths))
-			if tc.want != "" && (tc.noLibPAM || !pamAvailable()) {
+			// A host without PAM takes the first loadable build.
+			loader, got, err := pickHostBuild(root, openAll(t, paths), pam)
+			if pam && tc.want != "" && (tc.noLibPAM || !pamAvailable()) {
 				// The build loads but not with the host's libpam: refused.
 				tc.want, tc.wantErr = "", "does not; install or repair libpam"
 			}
@@ -395,12 +393,12 @@ int lp_v2(void);
 int lp_g(void);
 #endif
 int main(int argc, char **argv) {
-	if (argc == 2 && strcmp(argv[1], "load-check") == 0) {
+	if (argc == 2 && strcmp(argv[1], "` + LoadCheckMode + `") == 0) {
 #ifdef SLOW
 		sleep(5);
 #endif
 #ifndef NO_MARKER
-		fputs("localport-session load-check ok\n", stdout);
+		fputs("localport load-check ok\n", stdout);
 #endif
 		return 0;
 	}

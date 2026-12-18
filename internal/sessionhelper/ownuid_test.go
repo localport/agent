@@ -27,7 +27,7 @@ func runOwnUIDTestMode(args []string) int {
 	switch {
 	case len(args) == 1 && args[0] == "helper":
 		return RunOwnUID([]string{"localport", ownUIDTestCommand}, logf)
-	case args[0] == FilesServerMode:
+	case args[0] == OwnUIDFilesServerMode:
 		return FilesServerMain(args[1:], logf)
 	}
 	return 2

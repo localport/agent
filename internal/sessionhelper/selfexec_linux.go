@@ -29,15 +29,14 @@ var hostProgram *os.File
 // programPath is the program argument naming descriptor fd.
 func programPath(fd int) string { return programFDPrefix + strconv.Itoa(fd) }
 
-// AdoptHostProgram runs first in every localport-session process. When the
-// host's loader runs this binary from an inherited descriptor (argv[0] is
-// /proc/self/fd/<n>, an open descriptor that is not the file /proc/self/exe
-// names), it takes that descriptor as hostProgram and marks it close-on-exec
-// so no session process inherits it.
+// AdoptHostProgram sets hostProgram when the host's loader runs this binary
+// from an inherited descriptor: argv[0] is /proc/self/fd/<n>, an open
+// descriptor that is not the file /proc/self/exe names. It marks the
+// descriptor close-on-exec, so no session process inherits it.
 func AdoptHostProgram() {
 	if fd, ok := loaderProgramFD(os.Args[0]); ok {
 		unix.CloseOnExec(fd)
-		hostProgram = os.NewFile(uintptr(fd), "localport-session program")
+		hostProgram = os.NewFile(uintptr(fd), "localport program")
 	}
 }
 
@@ -71,6 +70,6 @@ func bindSelf(cmd *exec.Cmd) {
 		return
 	}
 	cmd.ExtraFiles = append(cmd.ExtraFiles, hostProgram)
-	args := []string{"localport-session", programPath(2 + len(cmd.ExtraFiles))}
+	args := []string{"localport", programPath(2 + len(cmd.ExtraFiles))}
 	cmd.Args = append(args, cmd.Args[1:]...)
 }

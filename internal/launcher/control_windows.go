@@ -83,8 +83,8 @@ func RequestStatus(ctx context.Context) error {
 
 // RequestUpgrade sends the upgrade request naming installed with
 // RequestReload's checks and errors. A Windows run answers ErrOtherBinary to
-// any upgrade request: a running localport.exe cannot be replaced, and its
-// installer stops and restarts it.
+// any upgrade request: Windows cannot replace a running localport.exe, so an
+// upgrade stops the services first.
 func RequestUpgrade(ctx context.Context, installed string) error {
 	id, err := StatFileID(installed)
 	if err != nil {

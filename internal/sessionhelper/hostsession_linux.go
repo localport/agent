@@ -19,9 +19,15 @@ static const char lp_host_session_env[] = "LOCALPORT_HOST_SESSION";
 
 static const char *lp_host_session_env_name(void) { return lp_host_session_env; }
 
-static void lp_host_ns_fail(const char *what) {
+// lp_helper_mode is launcher.HelperMode; TestHostSessionHelperModeName keeps
+// the two equal.
+static const char lp_helper_mode[] = "__helper";
+
+static const char *lp_helper_mode_name(void) { return lp_helper_mode; }
+
+static void lp_host_ns_exit(const char *what, const char *why) {
 	char msg[256];
-	int n = snprintf(msg, sizeof msg, "localport-session: enter the host namespaces: %s: %s\n", what, strerror(errno));
+	int n = snprintf(msg, sizeof msg, "localport: enter the host namespaces: %s: %s\n", what, why);
 	if (n > 0) {
 		ssize_t ignored = write(2, msg, (size_t)n < sizeof msg ? (size_t)n : sizeof msg - 1);
 		(void)ignored;
@@ -29,16 +35,61 @@ static void lp_host_ns_fail(const char *what) {
 	_exit(1);
 }
 
+static void lp_host_ns_fail(const char *what) { lp_host_ns_exit(what, strerror(errno)); }
+
+// lp_is_helper reports whether argv[1] is the helper mode. It reads
+// /proc/self/cmdline, since musl passes constructors no arguments. When the
+// read does not show all of argv[1], it ends the process instead of guessing:
+// kernels before 4.2 return only the first page.
+static int lp_is_helper(void) {
+	char buf[4096 + sizeof lp_helper_mode + 1];
+	size_t n = 0;
+	int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		lp_host_ns_fail("/proc/self/cmdline");
+	}
+	while (n < sizeof buf) {
+		ssize_t r = read(fd, buf + n, sizeof buf - n);
+		if (r < 0 && errno == EINTR) {
+			continue;
+		}
+		if (r < 0) {
+			lp_host_ns_fail("/proc/self/cmdline");
+		}
+		if (r == 0) {
+			break;
+		}
+		n += (size_t)r;
+	}
+	close(fd);
+	const char *end0 = memchr(buf, '\0', n);
+	if (end0 == NULL) {
+		lp_host_ns_exit("/proc/self/cmdline", "argv[0] incomplete");
+	}
+	const char *arg1 = end0 + 1;
+	size_t left = n - (size_t)(arg1 - buf);
+	if (left == 0) {
+		if (n >= 4096) {
+			lp_host_ns_exit("/proc/self/cmdline", "argv[1] undecided");
+		}
+		return 0;
+	}
+	if (memchr(arg1, '\0', left) == NULL) {
+		lp_host_ns_exit("/proc/self/cmdline", "argv[1] incomplete");
+	}
+	return strcmp(arg1, lp_helper_mode) == 0;
+}
+
 // lp_enter_host_namespaces runs before the Go runtime starts any thread, as
 // setns(CLONE_NEWNS) refuses a process whose threads share its file system
-// context. In a helper the agent-host launcher started (the marker set), it
-// joins PID 1's IPC, UTS and mount namespaces, runc nsexec's order: every
-// descriptor opened first, the process made non-dumpable, then each setns.
-// The PID and network namespaces are already PID 1's (hostmode.Check).
-// Any failure ends the helper before the session starts.
+// context. In a helper of the agent-host launcher (marker set, argv[1] the
+// helper mode) it joins PID 1's IPC, UTS and mount namespaces in runc nsexec's
+// order: open every descriptor, make the process non-dumpable, then setns. The
+// PID and network namespaces are already PID 1's (hostmode.Check). Any failure
+// ends the helper before the session starts.
 __attribute__((constructor)) static void lp_enter_host_namespaces(void) {
 	const char *marker = getenv(lp_host_session_env);
-	if (marker == NULL || strcmp(marker, "1") != 0) {
+	if (marker == NULL || strcmp(marker, "1") != 0 || !lp_is_helper()) {
 		return;
 	}
 	static const struct {
@@ -82,6 +133,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/localport/agent/internal/hostmode"
+	"github.com/localport/agent/internal/launcher"
 )
 
 // hostBuildFD is the first descriptor of the host builds the agent-host
@@ -91,20 +143,21 @@ const hostBuildFD = 5
 // hostSessionEnvName is the marker the constructor reads.
 func hostSessionEnvName() string { return C.GoString(C.lp_host_session_env_name()) }
 
+// hostSessionHelperMode is the argv[1] the constructor requires.
+func hostSessionHelperMode() string { return C.GoString(C.lp_helper_mode_name()) }
+
 // selfExecutable names this binary for the helper's own re-executions;
 // startChild rewrites a command that runs it when hostProgram is set.
 func selfExecutable() (string, error) { return selfExePath, nil }
 
-// errNoHostBuild means the host has a PAM configuration and no build loads
-// there with the host's libpam; the session is refused rather than run
-// without the host's PAM.
-var errNoHostBuild = errors.New("no localport-session build loads on this host with its libpam")
+// errNoHostBuild refuses a session when the host can load none of the image's
+// builds. The image's own libc must not run in the host's namespaces.
+var errNoHostBuild = errors.New("no localport build loads on this host")
 
-// pickHostBuild returns the host's loader and the first of files it loads
-// with the host's libpam. The caller runs it only on a host with a PAM
-// configuration, so a build that loads without libpam (libpam.so.0 missing
-// or broken) is refused: the session would skip the host's PAM policy.
-func pickHostBuild(root string, files []*os.File) (loader string, build *os.File, err error) {
+// pickHostBuild returns the host's loader and the first of files it loads.
+// requirePAM, set on a host with a PAM configuration, refuses a build that
+// loads without libpam: its session would skip the host's PAM policy.
+func pickHostBuild(root string, files []*os.File, requirePAM bool) (loader string, build *os.File, err error) {
 	if loader, err = hostLoader(root); err != nil {
 		return "", nil, fmt.Errorf("%w: %w", errNoHostBuild, err)
 	}
@@ -112,7 +165,7 @@ func pickHostBuild(root string, files []*os.File) (loader string, build *os.File
 	for _, file := range files {
 		pam, err := loadsOn(root, loader, file)
 		switch {
-		case err == nil && pam:
+		case err == nil && (pam || !requirePAM):
 			return loader, file, nil
 		case err == nil:
 			err = errors.New("it loads but the host's libpam.so.0 does not; install or repair libpam")
@@ -122,12 +175,11 @@ func pickHostBuild(root string, files []*os.File) (loader string, build *os.File
 	return "", nil, fmt.Errorf("%w: %w", errNoHostBuild, errors.Join(errs...))
 }
 
-// execHostBuild replaces a host-mode helper, already in the host's mount
-// namespace, with the host build the host's loader loads with its libpam, on
-// the same descriptors 3 and 4, so the session runs with the host's libc and
-// PAM modules as a host install's would. It returns nil outside host mode or
-// on a host without PAM, and the helper serves the session itself; otherwise
-// it returns only on failure.
+// execHostBuild replaces a host-mode helper with the build pickHostBuild
+// returns, so the session uses the host's libc, NSS and PAM modules as on a
+// host install. The helper is already in the host's mount namespace and passes
+// on descriptors 3 and 4. Outside host mode it returns nil; in it, it returns
+// only on failure.
 func execHostBuild() error {
 	if os.Getenv(hostmode.HelperEnvVar) != "1" {
 		return nil
@@ -137,13 +189,13 @@ func execHostBuild() error {
 		return err
 	}
 	hostPAM, err := hostmode.HostHasPAM("/")
-	if !hostPAM || err != nil {
+	if err != nil {
 		for _, b := range builds {
 			_ = b.Close()
 		}
 		return err
 	}
-	loader, b, err := pickHostBuild("/", builds)
+	loader, b, err := pickHostBuild("/", builds, hostPAM)
 	if err != nil {
 		return err
 	}
@@ -161,7 +213,7 @@ func execHostBuild() error {
 			env = append(env, name+"="+v)
 		}
 	}
-	err = unix.Exec(loader, []string{"localport-session", programPath(int(b.Fd())), "helper"}, env)
+	err = unix.Exec(loader, []string{"localport", programPath(int(b.Fd())), launcher.HelperMode}, env)
 	return fmt.Errorf("execute the %s through %s: %w", b.Name(), loader, err)
 }
 

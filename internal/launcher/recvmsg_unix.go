@@ -13,9 +13,9 @@ import (
 // errControlTruncated refuses a message whose descriptors did not fit.
 var errControlTruncated = errors.New("launcher: control message truncated")
 
-// recvmsg runs one non-blocking recvmsg on conn when it is readable. wrap,
-// when not nil, runs each attempt by calling receive, which returns that
-// attempt's control bytes so wrap can act on the descriptors.
+// recvmsg runs one non-blocking recvmsg on conn when it is readable. wrap, when
+// not nil, calls receive for each attempt and handles the descriptors in its
+// control bytes.
 func recvmsg(conn *net.UnixConn, buf, oob []byte, flags int, wrap func(receive func() []byte)) (n, oobn int, err error) {
 	rc, err := conn.SyscallConn()
 	if err != nil {

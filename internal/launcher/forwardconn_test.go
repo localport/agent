@@ -64,9 +64,9 @@ func (r *frameReader) Read(p []byte) (int, error) {
 }
 
 // TestFrameForwardTransportStreams runs the Windows path end to end: the
-// client's messages ride data frames to a peer that, like the Windows
-// forward server, answers a dial with ok and carries the forward as a
-// credit-windowed stream (here an echo); 3 windows of bytes pass both ways.
+// client's messages ride data frames to a peer standing in for the Windows
+// forward server. It answers a dial with ok and echoes over a credit-windowed
+// stream; 3 windows of bytes pass both ways.
 func TestFrameForwardTransportStreams(t *testing.T) {
 	agentEnd, helperEnd := net.Pipe()
 	defer helperEnd.Close()

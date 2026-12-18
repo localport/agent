@@ -63,7 +63,7 @@ func filesServerArgs(access FilesAccess, root, home, fullDiskAccess string) (arg
 	} else if home, err = filesHome(root, home); err != nil {
 		return nil, nil, err
 	}
-	return []string{"localport-session", FilesServerMode, access.Arg(), privacyArg(privacy)},
+	return []string{"localport", FilesServerMode, access.Arg(), privacyArg(privacy)},
 		[]string{FilesRootEnvVar + "=" + root, FilesHomeEnvVar + "=" + home}, nil
 }
 

@@ -225,9 +225,9 @@ func (h *StoreHolder) Key(spki []byte) (HeldKey, error) {
 }
 
 // refreshLocked reads every stored device's held keys again when the store
-// generation changed since the last read, and rebuilds the index. A device
-// whose serials did not change is not read again; one that cannot be read is
-// logged and left out. The caller holds mu.
+// generation changed since the last read, and rebuilds the index. A device with
+// unchanged serials is not read again; an unreadable one is logged and left
+// out. The caller holds mu.
 func (h *StoreHolder) refreshLocked() error {
 	gen := h.store.Generation()
 	if h.indexed && gen.Same(h.gen) {

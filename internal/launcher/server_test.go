@@ -32,7 +32,7 @@ import (
 // with the helper's argv: it answers started, writes one data frame and an
 // exit frame on the channel, and exits.
 func TestMain(m *testing.M) {
-	if len(os.Args) == 2 && os.Args[1] == "helper" {
+	if len(os.Args) == 2 && os.Args[1] == HelperMode {
 		os.Exit(fakeHelper())
 	}
 	// The argv an unprivileged run's in-process launcher gives its helper.

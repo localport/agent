@@ -28,7 +28,7 @@ type Server struct {
 	AgentSID *windows.SID
 	// LoadConfig reads the Administrators-owned device config on each request.
 	LoadConfig func() (*config.LocalConfig, error)
-	// HelperPath is the absolute path of localport-session.exe.
+	// HelperPath is the absolute path of localport.exe.
 	HelperPath string
 	// Probe reports what this host offers sessions.
 	Probe func() Probe
@@ -130,8 +130,8 @@ func (s *Server) RefreshProbe(ctx context.Context, refresh func()) {
 }
 
 // serveStatusConn identifies one status pipe client, reads its operation
-// within requestTimeout and serves it. conn holds a reader slot until it is
-// known to be the publisher, which then holds the publisher slot instead.
+// within requestTimeout and serves it. conn holds a reader slot, and the
+// publisher slot instead once it proves to be the publisher.
 func (s *Server) serveStatusConn(ctx context.Context, conn *os.File) {
 	defer conn.Close()
 	reader := true
@@ -366,7 +366,7 @@ func (s *Server) handle(ctx context.Context, conn *os.File) {
 // always uses, so no other process the launcher starts inherits it;
 // closeToken closes the launcher's copy once the helper started or failed to.
 func (s *Server) run(conn *os.File, req HelperRequest, closeToken func()) {
-	cmd := exec.Command(s.HelperPath, "helper")
+	cmd := exec.Command(s.HelperPath, HelperMode)
 	cmd.Env = []string{}
 	cmd.Stderr = os.Stderr
 	if req.Token != 0 {

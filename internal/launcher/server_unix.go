@@ -46,10 +46,9 @@ type Server struct {
 	CheckPAMService func(service string) error
 	// LoadConfig reads the root-owned device config; called per request.
 	LoadConfig func() (*config.LocalConfig, error)
-	// HelperPath is the absolute path of the helper's executable:
-	// localport-session, or the CLI for an unprivileged run's own-uid helper.
+	// HelperPath is the absolute path of the localport the helpers run.
 	HelperPath string
-	// HelperArgs is the helper's argv; nil is `localport-session helper`.
+	// HelperArgs is the helper's argv; nil is `localport __helper`.
 	HelperArgs []string
 	// HelperEnv is the helper's whole environment; nil is empty. Never
 	// derived from a request.
@@ -557,7 +556,7 @@ func (s *Server) run(ctx context.Context, conn *net.UnixConn, req HelperRequest,
 	defer ours.Close()
 	args := s.HelperArgs
 	if args == nil {
-		args = []string{"localport-session", "helper"}
+		args = []string{"localport", HelperMode}
 	}
 	builds := openHostBuilds(s.HostBuilds, s.Log)
 	cmd := &exec.Cmd{
