@@ -39,7 +39,7 @@ const (
 )
 
 // The Sockets keys the launcher checks in with (launch_activate_socket): the
-// launcher socket and the status endpoint, as cmd/localport-session names them.
+// launcher socket and the status endpoint, as internal/sessionmain names them.
 const (
 	launchdSocketName       = "Listeners"
 	launchdStatusSocketName = "Status"
@@ -203,14 +203,14 @@ func (l launchd) render(exe string) (launchdDefinitions, error) {
 	return launchdDefinitions{acct: acct, plists: plists}, nil
 }
 
-// write prepares the log directory, installs the launcher bundle beside exe
-// and writes both plists. The PAM services the helper runs are the setup
+// write prepares the log directory, installs the launcher bundle this CLI
+// carries and writes both plists. The PAM services the helper runs are the setup
 // step's (WritePAMServices), which every caller runs first.
 func (l launchd) write(ctx context.Context, exe string, defs launchdDefinitions) error {
 	if err := prepareLogDir(l.logDir, defs.acct); err != nil {
 		return err
 	}
-	if err := l.app.install(ctx, exe); err != nil {
+	if err := l.app.install(ctx); err != nil {
 		return err
 	}
 	for _, j := range l.jobs() {
@@ -554,7 +554,7 @@ func launchdLauncherPlist(session string, agentGID, statusGID int) ([]byte, erro
   <key>ProgramArguments</key>
   <array>
     <string>%s</string>
-    <string>launcher</string>
+    <string>%s</string>
     <string>--log-file</string>
     <string>%s</string>
   </array>
@@ -588,6 +588,6 @@ func launchdLauncherPlist(session string, agentGID, statusGID int) ([]byte, erro
   <true/>
 </dict>
 </plist>
-`, plistMarker, LaunchdLauncherLabel, program, launchdLauncherLog, launchdSocketName, launcher.DarwinSocketPath, agentGID,
+`, plistMarker, LaunchdLauncherLabel, program, launcher.LauncherMode, launchdLauncherLog, launchdSocketName, launcher.DarwinSocketPath, agentGID,
 		launchdStatusSocketName, launcher.DarwinStatusSocketPath, statusGID), nil
 }

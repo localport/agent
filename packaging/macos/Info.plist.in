@@ -5,7 +5,7 @@
   <key>CFBundleIdentifier</key>
   <string>io.localport.session</string>
   <key>CFBundleExecutable</key>
-  <string>localport-session</string>
+  <string>localport</string>
   <key>CFBundleName</key>
   <string>Localport</string>
   <key>CFBundlePackageType</key>

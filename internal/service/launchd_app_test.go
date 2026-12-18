@@ -1,6 +1,9 @@
 package service
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"os"
@@ -9,46 +12,68 @@ import (
 	"strings"
 	"sync"
 	"testing"
-
-	"github.com/localport/agent/internal/errcode"
 )
 
-// testApp is a sessionApp installing under a temporary directory as the
-// current user. verify nil accepts every bundle.
+// testApp is a sessionApp installing into a temp directory as the current user.
+// Its launcher holds "v1", and a nil verify accepts every bundle.
 func testApp(t *testing.T, verify func(context.Context, string) error) sessionApp {
 	t.Helper()
 	if verify == nil {
 		verify = func(context.Context, string) error { return nil }
 	}
 	return sessionApp{
-		path:   filepath.Join(t.TempDir(), "Localport", AppName),
-		uid:    os.Getuid(),
-		gid:    os.Getgid(),
-		verify: verify,
+		path:     filepath.Join(t.TempDir(), "Localport", AppName),
+		uid:      os.Getuid(),
+		gid:      os.Getgid(),
+		archive:  testArchive(t, "v1"),
+		verify:   verify,
+		checkDir: t.TempDir(),
 	}
 }
 
-// testAppExe is a CLI path beside a bundle whose launcher holds "v1".
+// testAppExe is a CLI path for Install and Upgrade.
 func testAppExe(t *testing.T) string {
 	t.Helper()
-	return writeTestApp(t, t.TempDir(), "v1")
-}
-
-// writeTestApp writes dir/localport and dir/Localport.app with a launcher
-// holding version, and returns the CLI path.
-func writeTestApp(t *testing.T, dir, version string) string {
-	t.Helper()
-	bundle := filepath.Join(dir, AppName)
-	if err := os.MkdirAll(filepath.Join(bundle, "Contents", "MacOS"), 0o777); err != nil {
-		t.Fatal(err)
-	}
-	writeFile(t, filepath.Join(bundle, "Contents", "Info.plist"), "<plist/>")
-	if err := os.WriteFile(filepath.Join(bundle, appExecutable), []byte(version), 0o777); err != nil {
-		t.Fatal(err)
-	}
-	cli := filepath.Join(dir, "localport")
+	cli := filepath.Join(t.TempDir(), "localport")
 	writeFile(t, cli, "cli")
 	return cli
+}
+
+type tarEntry struct {
+	header tar.Header
+	body   string
+}
+
+// testArchive is a gzip tar of a bundle whose launcher holds version, plus extra.
+func testArchive(t *testing.T, version string, extra ...tarEntry) []byte {
+	t.Helper()
+	entries := []tarEntry{
+		{header: tar.Header{Name: AppName + "/", Typeflag: tar.TypeDir, Mode: 0o755}},
+		{header: tar.Header{Name: AppName + "/Contents/", Typeflag: tar.TypeDir, Mode: 0o755}},
+		{header: tar.Header{Name: AppName + "/Contents/MacOS/", Typeflag: tar.TypeDir, Mode: 0o755}},
+		{header: tar.Header{Name: AppName + "/Contents/Info.plist", Typeflag: tar.TypeReg, Mode: 0o644}, body: "<plist/>"},
+		{header: tar.Header{Name: AppName + "/" + appExecutable, Typeflag: tar.TypeReg, Mode: 0o755}, body: version},
+	}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(zw)
+	for _, e := range append(entries, extra...) {
+		h := e.header
+		h.Size = int64(len(e.body))
+		if err := tw.WriteHeader(&h); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(e.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
 func installedVersion(t *testing.T, a sessionApp) string {
@@ -89,7 +114,7 @@ func TestSessionAppInstallsAreSerialized(t *testing.T) {
 	done, finished := make(chan error, 1), make(chan struct{})
 	go func() {
 		defer close(finished)
-		done <- first.install(context.Background(), testAppExe(t))
+		done <- first.install(context.Background())
 	}()
 	// A failure below still ends the first install before its stage is removed.
 	t.Cleanup(func() { releaseFirst(); <-finished })
@@ -101,7 +126,7 @@ func TestSessionAppInstallsAreSerialized(t *testing.T) {
 
 	second := first
 	second.verify = func(context.Context, string) error { return nil }
-	if err := second.install(context.Background(), testAppExe(t)); !errors.Is(err, errInstallBusy) {
+	if err := second.install(context.Background()); !errors.Is(err, errInstallBusy) {
 		t.Fatalf("concurrent install = %v, want errInstallBusy", err)
 	}
 	if err := second.uninstall(); !errors.Is(err, errInstallBusy) {
@@ -193,7 +218,7 @@ func TestInstallLockRetriesAfterAnUnlink(t *testing.T) {
 func TestConcurrentUninstallIsDone(t *testing.T) {
 	unixInitOnly(t)
 	a := testApp(t, nil)
-	if err := a.install(context.Background(), testAppExe(t)); err != nil {
+	if err := a.install(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	saved := openInstallLock
@@ -209,20 +234,35 @@ func TestConcurrentUninstallIsDone(t *testing.T) {
 	}
 }
 
-// A Localport.app beside the CLI that is not a directory is named as such.
-func TestSessionAppNotAFolder(t *testing.T) {
+// An archive entry of another type than directory or regular file, or with a
+// name outside the bundle, is refused before it is written.
+func TestSessionAppRefusesForeignArchiveEntries(t *testing.T) {
 	unixInitOnly(t)
-	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, AppName), "not a bundle")
-	_, err := appBeside(filepath.Join(dir, "localport"))
-	var coded *errcode.Error
-	if !errors.As(err, &coded) || coded.Code != errcode.SessionAppInvalid || !strings.Contains(coded.Detail, "is not a folder") {
-		t.Fatalf("appBeside = %v, want AG014 naming a file that is not a folder", err)
+	for name, e := range map[string]tarEntry{
+		"symlink":          {header: tar.Header{Name: AppName + "/Contents/link", Typeflag: tar.TypeSymlink, Linkname: "/etc/hosts"}},
+		"hard link":        {header: tar.Header{Name: AppName + "/Contents/link", Typeflag: tar.TypeLink, Linkname: AppName + "/Contents/Info.plist"}},
+		"fifo":             {header: tar.Header{Name: AppName + "/Contents/fifo", Typeflag: tar.TypeFifo}},
+		"parent directory": {header: tar.Header{Name: AppName + "/../escape", Typeflag: tar.TypeReg, Mode: 0o644}},
+		"absolute":         {header: tar.Header{Name: "/" + AppName + "/x", Typeflag: tar.TypeReg, Mode: 0o644}},
+		"other bundle":     {header: tar.Header{Name: "Other.app/x", Typeflag: tar.TypeReg, Mode: 0o644}},
+		"unclean name":     {header: tar.Header{Name: AppName + "/Contents//x", Typeflag: tar.TypeReg, Mode: 0o644}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := testApp(t, nil)
+			a.archive = testArchive(t, "v1", e)
+			dst := filepath.Join(t.TempDir(), AppName)
+			if err := a.extract(dst); !errors.Is(err, errAppInvalid) {
+				t.Fatalf("extract = %v, want errAppInvalid", err)
+			}
+			if _, err := os.Lstat(filepath.Join(filepath.Dir(dst), "escape")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("an entry was written outside the bundle: %v", err)
+			}
+		})
 	}
 }
 
-// The installed bundle is a copy of the one beside the CLI, verified while
-// staged, writable by the owner only; an update replaces it whole.
+// The bundle is verified while staged and only its owner can write to it. An
+// update replaces it whole.
 func TestSessionAppInstallsAndReplaces(t *testing.T) {
 	unixInitOnly(t)
 	var verified []string
@@ -230,9 +270,7 @@ func TestSessionAppInstallsAndReplaces(t *testing.T) {
 		verified = append(verified, bundle)
 		return nil
 	})
-	dir := t.TempDir()
-	exe := writeTestApp(t, dir, "v1")
-	if err := a.install(context.Background(), exe); err != nil {
+	if err := a.install(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if got := installedVersion(t, a); got != "v1" {
@@ -255,8 +293,8 @@ func TestSessionAppInstallsAndReplaces(t *testing.T) {
 		t.Fatalf("verified %q, want the staged copy only", verified)
 	}
 
-	writeTestApp(t, dir, "v2")
-	if err := a.install(context.Background(), exe); err != nil {
+	a.archive = testArchive(t, "v2")
+	if err := a.install(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if got := installedVersion(t, a); got != "v2" {
@@ -270,7 +308,7 @@ func TestSessionAppFailureKeepsTheInstalledApp(t *testing.T) {
 	unixInitOnly(t)
 	for name, c := range map[string]struct {
 		verify  func(a sessionApp) func(context.Context, string) error
-		prepare func(t *testing.T, dir string)
+		archive func(t *testing.T) []byte
 		want    error
 		// unwritable is a case that relies on a read-only directory, which
 		// root ignores; its staging directory stays until the next install.
@@ -283,10 +321,8 @@ func TestSessionAppFailureKeepsTheInstalledApp(t *testing.T) {
 			want: errAppInvalid,
 		},
 		"symlink in the bundle": {
-			prepare: func(t *testing.T, dir string) {
-				if err := os.Symlink("/etc/hosts", filepath.Join(dir, AppName, "Contents", "link")); err != nil {
-					t.Fatal(err)
-				}
+			archive: func(t *testing.T) []byte {
+				return testArchive(t, "v2", tarEntry{header: tar.Header{Name: AppName + "/Contents/link", Typeflag: tar.TypeSymlink, Linkname: "/etc/hosts"}})
 			},
 			want: errAppInvalid,
 		},
@@ -314,20 +350,18 @@ func TestSessionAppFailureKeepsTheInstalledApp(t *testing.T) {
 				t.Skip("root writes to a read-only directory")
 			}
 			a := testApp(t, nil)
-			dir := t.TempDir()
-			exe := writeTestApp(t, dir, "v1")
-			if err := a.install(context.Background(), exe); err != nil {
+			if err := a.install(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = os.Chmod(filepath.Dir(a.path), 0o755) })
-			writeTestApp(t, dir, "v2")
-			if c.prepare != nil {
-				c.prepare(t, dir)
+			a.archive = testArchive(t, "v2")
+			if c.archive != nil {
+				a.archive = c.archive(t)
 			}
 			if c.verify != nil {
 				a.verify = c.verify(a)
 			}
-			if err := a.install(context.Background(), exe); !errors.Is(err, c.want) {
+			if err := a.install(context.Background()); !errors.Is(err, c.want) {
 				t.Fatalf("install = %v, want %v", err, c.want)
 			}
 			if err := os.Chmod(filepath.Dir(a.path), 0o755); err != nil {
@@ -344,11 +378,12 @@ func TestSessionAppFailureKeepsTheInstalledApp(t *testing.T) {
 	}
 }
 
-// Without a bundle beside the CLI nothing is created.
+// A build without a bundle creates nothing.
 func TestSessionAppMissingIsRefused(t *testing.T) {
 	unixInitOnly(t)
 	a := testApp(t, nil)
-	if err := a.install(context.Background(), filepath.Join(t.TempDir(), "localport")); !errors.Is(err, errAppInvalid) {
+	a.archive = nil
+	if err := a.install(context.Background()); !errors.Is(err, errAppInvalid) {
 		t.Fatalf("install = %v, want errAppInvalid", err)
 	}
 	if _, err := os.Lstat(filepath.Dir(a.path)); !errors.Is(err, os.ErrNotExist) {
@@ -356,27 +391,109 @@ func TestSessionAppMissingIsRefused(t *testing.T) {
 	}
 }
 
-// CheckApp refuses a missing bundle and one verify refuses, writing nothing.
+// CheckApp refuses a missing or invalid bundle, does not touch the app directory
+// and leaves no scratch copy.
 func TestLaunchdCheckApp(t *testing.T) {
 	unixInitOnly(t)
 	l := newLaunchd(t, &recorder{})
-	if err := l.CheckApp(context.Background(), filepath.Join(t.TempDir(), "localport")); !errors.Is(err, errAppInvalid) {
-		t.Fatalf("missing app = %v, want errAppInvalid", err)
+	archive := l.app.archive
+	l.app.archive = nil
+	if err := l.CheckApp(context.Background()); !errors.Is(err, errAppInvalid) {
+		t.Fatalf("no app = %v, want errAppInvalid", err)
 	}
-	exe := testAppExe(t)
-	if err := l.CheckApp(context.Background(), exe); err != nil {
+	l.app.archive = archive
+	var checked string
+	l.app.verify = func(_ context.Context, bundle string) error {
+		checked = bundle
+		return nil
+	}
+	if err := l.CheckApp(context.Background()); err != nil {
 		t.Fatalf("accepted app = %v", err)
 	}
+	if !strings.HasPrefix(checked, l.app.checkDir+string(filepath.Separator)) {
+		t.Fatalf("checked %q, want a copy in %s", checked, l.app.checkDir)
+	}
 	l.app.verify = func(context.Context, string) error { return errAppInvalid }
-	if err := l.CheckApp(context.Background(), exe); !errors.Is(err, errAppInvalid) {
+	if err := l.CheckApp(context.Background()); !errors.Is(err, errAppInvalid) {
 		t.Fatalf("unsigned app = %v, want errAppInvalid", err)
 	}
 	if _, err := os.Lstat(filepath.Dir(l.app.path)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("CheckApp created the app directory: %v", err)
 	}
+	if entries, _ := os.ReadDir(l.app.checkDir); len(entries) != 0 {
+		t.Fatalf("CheckApp left %v in its scratch directory", entries)
+	}
 }
 
-// The launcher daemon runs the installed bundle, not the copy beside the CLI.
+// A foreground run as root gets its own verified copy beside the installed path,
+// and remove deletes it.
+func TestSessionAppRunCopy(t *testing.T) {
+	unixInitOnly(t)
+	var verified string
+	a := testApp(t, func(_ context.Context, bundle string) error {
+		verified = bundle
+		return nil
+	})
+	exe, remove, err := a.runCopy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(exe))))
+	if filepath.Dir(dir) != filepath.Dir(a.path) || !strings.HasPrefix(filepath.Base(dir), runCopyPrefix) {
+		t.Fatalf("run copy launcher %s, want one in a %s directory beside %s", exe, runCopyPrefix, a.path)
+	}
+	if verified != filepath.Join(dir, AppName) {
+		t.Fatalf("verified %q, want the run copy", verified)
+	}
+	if b, err := os.ReadFile(exe); err != nil || string(b) != "v1" {
+		t.Fatalf("run copy launcher = %q, %v", b, err)
+	}
+	if _, err := os.Lstat(a.path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the run wrote the installed path: %v", err)
+	}
+	if err := remove(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("remove left %s: %v", dir, err)
+	}
+}
+
+func TestSessionAppRunCopyRefusedLeavesNothing(t *testing.T) {
+	unixInitOnly(t)
+	a := testApp(t, func(context.Context, string) error { return errAppInvalid })
+	if _, _, err := a.runCopy(context.Background()); !errors.Is(err, errAppInvalid) {
+		t.Fatalf("runCopy = %v, want errAppInvalid", err)
+	}
+	if dirs, _ := filepath.Glob(filepath.Join(filepath.Dir(a.path), runCopyPrefix+"*")); len(dirs) != 0 {
+		t.Fatalf("a refused run left %v", dirs)
+	}
+}
+
+// The sweep removes a dead run's copy and keeps one whose lock is still held.
+func TestSweepRunCopiesKeepsLiveRuns(t *testing.T) {
+	unixInitOnly(t)
+	a := testApp(t, nil)
+	liveExe, removeLive, err := a.runCopy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer removeLive()
+	parent := filepath.Dir(a.path)
+	stale := filepath.Join(parent, runCopyPrefix+"stale")
+	if err := os.MkdirAll(filepath.Join(stale, AppName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(stale, runLockName), "")
+	sweepRunCopies(parent)
+	if _, err := os.Lstat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the sweep kept a copy no run holds: %v", err)
+	}
+	if _, err := os.Stat(liveExe); err != nil {
+		t.Fatalf("the sweep removed a live run's copy: %v", err)
+	}
+}
+
 func TestLaunchdInstallRunsTheInstalledApp(t *testing.T) {
 	unixInitOnly(t)
 	r := &recorder{fail: notLoaded(LaunchdLabel, LaunchdLauncherLabel)}

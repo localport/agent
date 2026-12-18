@@ -25,7 +25,7 @@ func TestCodesignVerify(t *testing.T) {
 		writeFile(t, filepath.Join(bundle, "Contents", "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>`+identifier+`</string>
-<key>CFBundleExecutable</key><string>localport-session</string>
+<key>CFBundleExecutable</key><string>localport</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>
 `)
