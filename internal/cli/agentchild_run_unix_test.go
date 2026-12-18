@@ -27,6 +27,7 @@ import (
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/security"
+	"github.com/localport/agent/internal/service"
 	"github.com/localport/agent/internal/testroot"
 )
 
@@ -65,7 +66,7 @@ func (e *fakeEndpoint) Close() error {
 
 // inProcessRunLauncher stands in for execRunLauncher: it serves the broker
 // with a launcher.Server over the test's system store in this process, as
-// `localport-session launcher --broker` does, until the child's end closes.
+// `localport __launcher --broker` does, until the child's end closes.
 func inProcessRunLauncher(t *testing.T, file config.LocalConfigFile) func(string, *os.File) (*runLauncher, error) {
 	return func(_ string, sock *os.File) (*runLauncher, error) {
 		store, err := identity.SystemStore(file.Base)
@@ -76,7 +77,7 @@ func inProcessRunLauncher(t *testing.T, file config.LocalConfigFile) func(string
 		s := &launcher.Server{
 			SessionAccount: launcher.SessionAccount,
 			LoadConfig:     func() (*config.LocalConfig, error) { return config.LoadLocal(file) },
-			HelperPath:     "/nonexistent/localport-session",
+			HelperPath:     "/nonexistent/localport",
 			Probe:          func() launcher.Probe { return launcher.Probe{PAM: true} },
 			Holder:         launcher.NewStoreHolder(store, t.Logf),
 			Log:            t.Logf,
@@ -96,9 +97,9 @@ func inProcessRunLauncher(t *testing.T, file config.LocalConfigFile) func(string
 // agent child with in-process fakes; child runs as the agent child.
 func relayedRunSeams(t *testing.T, file config.LocalConfigFile, child func(extra []*os.File) error) (opened *int, endpoint **fakeEndpoint) {
 	t.Helper()
-	prevOpen, prevRun, prevExe, prevStart, prevLayout := openControl, runAgentWith, runLauncherExecutable, startRunLauncher, prepareSystemLayout
+	prevOpen, prevRun, prevExe, prevStart, prevLayout := openControl, runAgentWith, prepareRunLauncher, startRunLauncher, prepareSystemLayout
 	t.Cleanup(func() {
-		openControl, runAgentWith, runLauncherExecutable, startRunLauncher, prepareSystemLayout = prevOpen, prevRun, prevExe, prevStart, prevLayout
+		openControl, runAgentWith, prepareRunLauncher, startRunLauncher, prepareSystemLayout = prevOpen, prevRun, prevExe, prevStart, prevLayout
 	})
 	prepareSystemLayout = func(context.Context, config.LocalConfigFile, bool) error { return nil }
 	// An enrolled machine: a run with no config refuses before it starts.
@@ -107,7 +108,7 @@ func relayedRunSeams(t *testing.T, file config.LocalConfigFile, child func(extra
 		private.System = false
 		writeDevices(t, private)
 	}
-	runLauncherExecutable = func() (string, error) { return "/nonexistent/localport-session", nil }
+	prepareRunLauncher = func() (service.RunLauncher, error) { return service.RunLauncher{Path: "/nonexistent/localport"}, nil }
 	startRunLauncher = inProcessRunLauncher(t, file)
 	var count int
 	var ep *fakeEndpoint
@@ -346,8 +347,8 @@ func TestRelayedRunNeedsItsLauncher(t *testing.T) {
 		t.Error("the child started without a session launcher")
 		return nil
 	})
-	for _, refusal := range []error{errcode.New(errcode.SessionLauncherMissing), security.ErrUnsafeExecutable} {
-		runLauncherExecutable = func() (string, error) { return "", refusal }
+	for _, refusal := range []error{errcode.New(errcode.SessionAppInvalid), security.ErrUnsafeExecutable} {
+		prepareRunLauncher = func() (service.RunLauncher, error) { return service.RunLauncher{}, refusal }
 		if err := runRunAsAgent([]string{"run"}, nil, io.Discard); !errors.Is(err, refusal) || *opened != 0 {
 			t.Fatalf("run with launcher refusal %v = %v, endpoints opened %d; want that refusal and none", refusal, err, *opened)
 		}
@@ -360,14 +361,14 @@ func TestForegroundUpAsRootNeedsItsLauncherBeforeTheSpend(t *testing.T) {
 	file := asRoot(t, &fakeManager{})
 	file.System = true
 	t.Cleanup(security.OverrideSystemOwner(os.Getuid()))
-	prevRoot, prevExe, prevLayout := agentChildRoot, runLauncherExecutable, prepareSystemLayout
-	t.Cleanup(func() { agentChildRoot, runLauncherExecutable, prepareSystemLayout = prevRoot, prevExe, prevLayout })
+	prevRoot, prevExe, prevLayout := agentChildRoot, prepareRunLauncher, prepareSystemLayout
+	t.Cleanup(func() { agentChildRoot, prepareRunLauncher, prepareSystemLayout = prevRoot, prevExe, prevLayout })
 	systemLocalConfig = func() (config.LocalConfigFile, error) { return file, nil }
 	agentChildRoot = func() bool { return true }
 	prepareSystemLayout = func(context.Context, config.LocalConfigFile, bool) error { return nil }
 	calls := fakeEnrol(t, deviceRef("factory.gw-01"))
-	for _, refusal := range []error{errcode.New(errcode.SessionLauncherMissing), security.ErrUnsafeExecutable} {
-		runLauncherExecutable = func() (string, error) { return "", refusal }
+	for _, refusal := range []error{errcode.New(errcode.SessionAppInvalid), security.ErrUnsafeExecutable} {
+		prepareRunLauncher = func() (service.RunLauncher, error) { return service.RunLauncher{}, refusal }
 		if err := runUp("test", []string{"lpj_x", "--foreground", "--wait", "0"}); !errors.Is(err, refusal) || *calls != 0 {
 			t.Fatalf("up --foreground with launcher refusal %v = %v, enrolments %d; want that refusal and none", refusal, err, *calls)
 		}
@@ -432,10 +433,9 @@ func TestRootSystemRunRunsTheSetupStep(t *testing.T) {
 	}
 }
 
-// The relayed run's root side is the real `localport-session launcher
-// --broker`: the child's probe and helper starts reach it through the broker
-// with no launcher socket on the host, and a start is checked against that
-// launcher's own contexts.
+// The child reaches a real `localport __launcher --broker` for its probe and
+// helper starts, with no launcher socket on the host. The launcher checks each
+// start against its own contexts.
 func TestRootRunLauncherServesTheChildThroughTheBroker(t *testing.T) {
 	if os.Getuid() != 0 {
 		testroot.Require(t, "needs root: the run's launcher runs as root")
@@ -443,13 +443,13 @@ func TestRootRunLauncherServesTheChildThroughTheBroker(t *testing.T) {
 	if _, err := os.Stat(launcher.SocketPath); !errors.Is(err, os.ErrNotExist) {
 		t.Skipf("a launcher socket exists at %s (%v): the test needs a host without one", launcher.SocketPath, err)
 	}
-	bin := filepath.Join(t.TempDir(), "localport-session")
-	if out, err := exec.Command("go", "build", "-o", bin, "github.com/localport/agent/cmd/localport-session").CombinedOutput(); err != nil {
-		t.Fatalf("build localport-session: %v\n%s", err, out)
+	bin := filepath.Join(t.TempDir(), "localport")
+	if out, err := exec.Command("go", "build", "-o", bin, "github.com/localport/agent/cmd/localport").CombinedOutput(); err != nil {
+		t.Fatalf("build localport: %v\n%s", err, out)
 	}
 	file := asRoot(t, &fakeManager{})
 	relayedRunSeams(t, file, nil)
-	runLauncherExecutable = func() (string, error) { return bin, nil }
+	prepareRunLauncher = func() (service.RunLauncher, error) { return service.RunLauncher{Path: bin}, nil }
 	startRunLauncher = execRunLauncher
 	var probeErr, startErr error
 	runAgentWith = func(_ []string, _ io.Reader, _ io.Writer, extra []*os.File, _ <-chan struct{}) error {
@@ -512,9 +512,9 @@ func TestRootRunLauncherStoppedBySignalEndsTheRun(t *testing.T) {
 		t.Skipf("a launcher socket exists at %s (%v): the test needs a host without one", launcher.SocketPath, err)
 	}
 	dir := t.TempDir()
-	bin := filepath.Join(dir, "localport-session")
-	if out, err := exec.Command("go", "build", "-o", bin, "github.com/localport/agent/cmd/localport-session").CombinedOutput(); err != nil {
-		t.Fatalf("build localport-session: %v\n%s", err, out)
+	bin := filepath.Join(dir, "localport")
+	if out, err := exec.Command("go", "build", "-o", bin, "github.com/localport/agent/cmd/localport").CombinedOutput(); err != nil {
+		t.Fatalf("build localport: %v\n%s", err, out)
 	}
 	// The wrapper hands the launcher's pid to the test; exec keeps the pid and
 	// descriptor 3. The paths are absolute since hostmode.Environ() gives the
@@ -527,7 +527,7 @@ func TestRootRunLauncherStoppedBySignalEndsTheRun(t *testing.T) {
 	}
 	file := asRoot(t, &fakeManager{})
 	relayedRunSeams(t, file, nil)
-	runLauncherExecutable = func() (string, error) { return wrapper, nil }
+	prepareRunLauncher = func() (service.RunLauncher, error) { return service.RunLauncher{Path: wrapper}, nil }
 	startRunLauncher = execRunLauncher
 	var childErr error
 	stopped := false
@@ -615,20 +615,19 @@ func TestRootRunLauncherServesTheStatusEndpoint(t *testing.T) {
 	runLauncherStatus(t)
 }
 
-// runLauncherStatus runs a root `run` whose launcher is cmd/localport-session
-// built with buildArgs, and returns the status endpoint's reply once it
-// carries the document the child published and the launcher's checked
-// facts. The run must leave no status endpoint behind.
+// runLauncherStatus runs `run` as root with cmd/localport built with buildArgs
+// as its launcher. It returns the status reply once it holds the child's
+// document and the launcher's facts, and fails if the endpoint outlives the run.
 func runLauncherStatus(t *testing.T, buildArgs ...string) launcher.StatusReply {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "localport-session")
-	args := append(append([]string{"build"}, buildArgs...), "-o", bin, "github.com/localport/agent/cmd/localport-session")
+	bin := filepath.Join(t.TempDir(), "localport")
+	args := append(append([]string{"build"}, buildArgs...), "-o", bin, "github.com/localport/agent/cmd/localport")
 	if out, err := exec.Command("go", args...).CombinedOutput(); err != nil {
-		t.Fatalf("build localport-session: %v\n%s", err, out)
+		t.Fatalf("build localport: %v\n%s", err, out)
 	}
 	file := asRoot(t, &fakeManager{})
 	relayedRunSeams(t, file, nil)
-	runLauncherExecutable = func() (string, error) { return bin, nil }
+	prepareRunLauncher = func() (service.RunLauncher, error) { return service.RunLauncher{Path: bin}, nil }
 	startRunLauncher = execRunLauncher
 	var reply launcher.StatusReply
 	var childErr error
@@ -685,8 +684,8 @@ func runLauncherStatus(t *testing.T, buildArgs ...string) launcher.StatusReply {
 }
 
 // execRunLauncher starts the launcher with the broker mode's argv and the
-// broker on descriptor 3; one that ends at the broker's close is a clean end,
-// one that fails is RunLauncherStopped.
+// broker on descriptor 3; an exit at the broker's close is clean, any other
+// exit is RunLauncherStopped.
 func TestExecRunLauncher(t *testing.T) {
 	dir := t.TempDir()
 	stub := func(name, body string) string {
@@ -697,7 +696,7 @@ func TestExecRunLauncher(t *testing.T) {
 		return path
 	}
 	// Exits 3 on another argv, reads the broker to its close, then exits 0.
-	clean := stub("clean", `[ "$1 $2 $#" = "launcher --broker 2" ] || exit 3
+	clean := stub("clean", `[ "$1 $2 $#" = "__launcher --broker 2" ] || exit 3
 cat <&3 >/dev/null
 `)
 	failing := stub("failing", "exit 1\n")

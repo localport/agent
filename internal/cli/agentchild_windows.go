@@ -23,4 +23,6 @@ func runHeldAsAgent([]string, io.Reader, io.Writer, *os.File, *startingControl, 
 	return service.ErrUnsupported
 }
 
-func runLauncherExecutable() (string, error) { return "", service.ErrUnsupported }
+func prepareRunLauncher() (service.RunLauncher, error) {
+	return service.RunLauncher{}, service.ErrUnsupported
+}

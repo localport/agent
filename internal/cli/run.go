@@ -373,8 +373,8 @@ var listenControl = launcher.ListenControl
 var openStatus status.Opener = launcher.DefaultClient().OpenStatus
 
 // statusOpener is how c's run publishes its status: through the run's own
-// launcher when the custody has one that may serve it (publishStatus), else
-// to the installed launcher (openStatus).
+// launcher when it may serve status (publishStatus), else through the installed
+// one (openStatus).
 func (c *deviceCustody) statusOpener() status.Opener {
 	if c.publishStatus != nil {
 		return c.publishStatus

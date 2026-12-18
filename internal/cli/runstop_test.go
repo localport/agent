@@ -128,8 +128,8 @@ func runStopFrom(t *testing.T) (*runStop, launcher.FileID) {
 	return run, id
 }
 
-// A run whose executable path cannot be read answers that it runs from another
-// file and logs why.
+// When a run cannot read its own executable path, it answers as running from
+// another file and logs the reason.
 func TestRunsFromLogsAnUnreadableExecutable(t *testing.T) {
 	run, id := runStopFrom(t)
 	if err := os.Remove(run.exe); err != nil {
