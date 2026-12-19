@@ -61,11 +61,11 @@ func lstatDirOwner(path string) (ownerIDs, bool) {
 }
 
 // createAccount creates the hidden user sa with dscl in the role-account
-// shape, with the ids accountIDs picks for it, and its group when missing. A
-// group of that name that already exists keeps its gid, so files it owns
-// keep their group. stateDir is empty for the session account, which owns
-// no directory. It never runs sysadminctl, which writes a ShadowHash and adds
-// the account to staff.
+// shape, with the ids accountIDs picks for it, and its group when missing. An
+// existing group keeps its gid, and its files their group.
+// stateDir is empty for the session account, since it owns no directory. It
+// never runs sysadminctl, which writes a ShadowHash and adds the account to
+// staff.
 func createAccount(ctx context.Context, run runner, sa systemAccount, stateDir string) error {
 	uids, err := run(ctx, dsclPath, ".", "-list", "/Users", "UniqueID")
 	if err != nil {

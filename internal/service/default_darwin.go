@@ -3,6 +3,8 @@
 package service
 
 import (
+	"path/filepath"
+
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/macapp"
 	"github.com/localport/agent/internal/security"
@@ -15,6 +17,9 @@ func Default() (Manager, error) {
 		account: LookupAccount, statusGroup: security.StatusGroupID, run: managerRun,
 		app: defaultApp()}, nil
 }
+
+// InstallRecordDir is the root-only directory of the binary's install record.
+func InstallRecordDir() string { return filepath.Dir(LaunchdAppPath) }
 
 // defaultApp is the session app this CLI carries, installed at
 // LaunchdAppPath as root; check writes its scratch copy to /private/tmp, a

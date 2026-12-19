@@ -260,9 +260,9 @@ func testSystemdDirs(t *testing.T) systemdDirs {
 	}
 }
 
-// newSystemd is a tarball-mode manager running exe over empty unit directories.
+// newSystemd is a tarball-mode manager over empty unit directories.
 func newSystemd(t *testing.T, r *recorder) systemd {
-	return systemd{dirs: testSystemdDirs(t), executable: func() (string, error) { return exe, nil }, systemctl: "systemctl", run: r.run, deviceDir: t.TempDir()}
+	return systemd{dirs: testSystemdDirs(t), systemctl: "systemctl", run: r.run, deviceDir: t.TempDir()}
 }
 
 // agentUnit is the agent unit a tarball install writes to dirs.local.
@@ -439,7 +439,7 @@ func TestForeignDefinitionIsRefused(t *testing.T) {
 				const foreign = "[Service]\nExecStart=/usr/bin/someone-else\n"
 				writeFile(t, path, foreign)
 
-				if _, err := m.Check(); !errors.Is(err, ErrForeignUnit) {
+				if _, err := m.Check(exe); !errors.Is(err, ErrForeignUnit) {
 					t.Errorf("Check = %v, want ErrForeignUnit", err)
 				}
 				// Installed judges the agent's definition only.
@@ -905,7 +905,7 @@ func TestSystemdCheckRefusesAForeignFragmentAndListsDropIns(t *testing.T) {
 		r := &recorder{out: map[string]string{show: c.out}}
 		s := installed
 		s.run = r.run
-		dropIns, err := s.Check()
+		dropIns, err := s.Check(exe)
 		if c.foreign != errors.Is(err, ErrForeignUnit) || (!c.foreign && err != nil) || c.masked != errors.Is(err, ErrMaskedUnit) {
 			t.Errorf("%s: Check = %v, want foreign %v, masked %v", c.name, err, c.foreign, c.masked)
 		}
@@ -916,7 +916,7 @@ func TestSystemdCheckRefusesAForeignFragmentAndListsDropIns(t *testing.T) {
 	// The launcher units are checked the same way.
 	r := &recorder{out: map[string]string{"systemctl show -p LoadState,FragmentPath,DropInPaths " + SystemdLauncherSocket: masked(SystemdLauncherSocket)}}
 	installed.run = r.run
-	if _, err := installed.Check(); !errors.Is(err, ErrForeignUnit) || !errors.Is(err, ErrMaskedUnit) {
+	if _, err := installed.Check(exe); !errors.Is(err, ErrForeignUnit) || !errors.Is(err, ErrMaskedUnit) {
 		t.Errorf("masked launcher socket: Check = %v, want ErrForeignUnit caused by ErrMaskedUnit", err)
 	}
 	// A foreign fragment is refused as foreign, not as masked, even after a masked unit.
@@ -925,7 +925,7 @@ func TestSystemdCheckRefusesAForeignFragmentAndListsDropIns(t *testing.T) {
 		"systemctl show -p LoadState,FragmentPath,DropInPaths " + SystemdLauncherSocket: "FragmentPath=/lib/systemd/system/" + SystemdLauncherSocket + "\n",
 	}}
 	installed.run = r.run
-	if _, err := installed.Check(); !errors.Is(err, ErrForeignUnit) || errors.Is(err, ErrMaskedUnit) {
+	if _, err := installed.Check(exe); !errors.Is(err, ErrForeignUnit) || errors.Is(err, ErrMaskedUnit) {
 		t.Errorf("masked agent and foreign socket: Check = %v, want ErrForeignUnit without ErrMaskedUnit", err)
 	}
 }
@@ -933,11 +933,11 @@ func TestSystemdCheckRefusesAForeignFragmentAndListsDropIns(t *testing.T) {
 func TestLaunchdCheckRefusesALoadedLabelWithoutOurPlist(t *testing.T) {
 	r := &recorder{}
 	l := newLaunchd(t, r)
-	if _, err := l.Check(); !errors.Is(err, ErrForeignUnit) {
+	if _, err := l.Check(exe); !errors.Is(err, ErrForeignUnit) {
 		t.Fatalf("Check with the label loaded and no plist = %v, want ErrForeignUnit", err)
 	}
 	r.fail = notLoaded(LaunchdLabel, LaunchdLauncherLabel)
-	if _, err := l.Check(); err != nil {
+	if _, err := l.Check(exe); err != nil {
 		t.Fatalf("Check with nothing loaded = %v", err)
 	}
 }

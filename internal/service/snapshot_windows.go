@@ -77,13 +77,13 @@ func SnapshotOwned() ([]ServiceSnapshot, error) {
 
 // RestoreOwned writes the snapshot's definitions back and leaves every owned
 // service stopped: a service that existed is created or rewritten to its
-// recorded configuration, privileges, recovery and Event Log source; one
-// that did not is stopped and deleted with its source. A service whose
-// recorded program would fail the device service binary rule (deleted, or
-// replaceable by another account) is deleted instead, since it would run that
-// program as its account; removed names them. programAt maps the recorded
-// program to the file at its path after the caller's rollback, "" for none.
-// The caller starts the services that were running once their files are back.
+// recorded configuration, privileges, recovery and Event Log source; any other
+// is stopped and deleted with its source. A service whose recorded program
+// would fail the device service binary rule (deleted, or replaceable by another
+// account) is deleted instead, since it would run the program as its account;
+// removed names them. programAt maps the recorded program to the file at its
+// path after the caller's rollback, "" for none. The caller starts the services
+// that were running once their files are back.
 func RestoreOwned(ctx context.Context, snaps []ServiceSnapshot, programAt func(string) string) (removed []string, err error) {
 	var errs []error
 	for _, snap := range snaps {

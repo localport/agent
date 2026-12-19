@@ -173,7 +173,7 @@ func ownedService(name string, s interface {
 // Check refuses a foreign service under the device or the launcher service
 // name, and a launcher service deleted but still held, before anything is
 // spent; Installed reports the device service's own state.
-func (c scm) Check() ([]string, error) {
+func (c scm) Check(string) ([]string, error) {
 	for _, name := range []string{WindowsName, LauncherName} {
 		if err := openService(name, func(_ *mgr.Mgr, s *mgr.Service) error {
 			if s == nil {
@@ -375,7 +375,12 @@ func launcherDef(exe string) serviceDef {
 
 // Install registers or updates the session launcher service, then the
 // device service, and (re)starts both.
-func (c scm) Install(ctx context.Context, exe string) error {
+func (c scm) Install(ctx context.Context, exe string) error { return registerServices(ctx, exe, true) }
+
+// registerServices creates or rewrites the launcher service, then the device
+// service, for exe. start makes both automatic and (re)starts them; without it
+// nothing starts and an existing service keeps its start type.
+func registerServices(ctx context.Context, exe string, start bool) error {
 	launcher := launcherDef(exe)
 	if err := security.CheckServiceBinary(launcher.exe); err != nil {
 		return err
@@ -389,7 +394,7 @@ func (c scm) Install(ctx context.Context, exe string) error {
 			if s != nil {
 				existing = scmService{s}
 			}
-			return installDefinition(ctx, d, existing, func(want mgr.Config) (winService, func(), error) {
+			return installDefinition(ctx, d, existing, start, func(want mgr.Config) (winService, func(), error) {
 				created, err := m.CreateService(d.name, d.exe, want, d.args...)
 				if err != nil {
 					return nil, nil, err
@@ -423,13 +428,14 @@ func openService(name string, fn func(*mgr.Mgr, *mgr.Service) error) error {
 
 // installService installs the device service for exe; see installDefinition.
 func installService(ctx context.Context, exe string, existing winService, create func(mgr.Config) (winService, func(), error)) error {
-	return installDefinition(ctx, agentDef(exe), existing, create)
+	return installDefinition(ctx, agentDef(exe), existing, true, create)
 }
 
 // installDefinition creates the service d through create when existing is
 // nil, otherwise rewrites existing's configuration, then sets its required
-// privileges and recovery actions and (re)starts it.
-func installDefinition(ctx context.Context, d serviceDef, existing winService, create func(mgr.Config) (winService, func(), error)) error {
+// privileges and recovery actions. With start it also sets the automatic start
+// type and (re)starts the service.
+func installDefinition(ctx context.Context, d serviceDef, existing winService, start bool, create func(mgr.Config) (winService, func(), error)) error {
 	want := mgr.Config{
 		DisplayName:      d.display,
 		Description:      d.description,
@@ -461,7 +467,10 @@ func installDefinition(ctx context.Context, d serviceDef, existing winService, c
 			cfg.BinaryPathName += " " + syscall.EscapeArg(a)
 		}
 		cfg.DisplayName, cfg.Description = want.DisplayName, want.Description
-		cfg.StartType, cfg.ServiceStartName, cfg.SidType = want.StartType, want.ServiceStartName, want.SidType
+		cfg.ServiceStartName, cfg.SidType = want.ServiceStartName, want.SidType
+		if start {
+			cfg.StartType = want.StartType
+		}
 		if err := s.UpdateConfig(cfg); err != nil {
 			return markedForDelete(errManager.With(err, "update service "+d.name))
 		}
@@ -481,6 +490,9 @@ func installDefinition(ctx context.Context, d serviceDef, existing winService, c
 	}
 	if err := s.SetRecoveryActionsOnNonCrashFailures(true); err != nil {
 		return errManager.With(err, "set recovery of service "+d.name)
+	}
+	if !start {
+		return nil
 	}
 	return restart(ctx, d.name, s)
 }
@@ -508,9 +520,40 @@ func (c scm) Restart(ctx context.Context) error {
 	})
 }
 
-// Upgrade is unsupported: a running localport.exe cannot be replaced, so an
-// upgrade stops both services, replaces the file and runs Install.
-func (c scm) Upgrade(context.Context, string) error { return ErrUnsupported }
+// Running names the running owned services.
+func (c scm) Running(context.Context) ([]string, error) {
+	snaps, err := SnapshotOwned()
+	if err != nil {
+		return nil, err
+	}
+	var running []string
+	for _, s := range snaps {
+		if s.Running {
+			running = append(running, s.Name)
+		}
+	}
+	return running, nil
+}
+
+// Upgrade stops both services, rewrites their definitions for exe with the
+// start types they have, and starts the ones in running again, the launcher
+// first, also after a failed stop or rewrite.
+func (c scm) Upgrade(ctx context.Context, exe string, running []string) error {
+	_, err := StopOwned(ctx)
+	if err == nil {
+		err = RewriteOwned(ctx, exe)
+	}
+	if len(running) == 0 {
+		return err
+	}
+	return errors.Join(err, StartOwned(running))
+}
+
+// RewriteOwned registers both services for exe without starting them. An
+// existing service keeps its start type.
+func RewriteOwned(ctx context.Context, exe string) error {
+	return registerServices(ctx, exe, false)
+}
 
 // Uninstall stops and deletes the device service and then the launcher service,
 // and removes their Event Log sources, also when a service is already gone.

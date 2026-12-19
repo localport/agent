@@ -68,10 +68,10 @@ type Manager interface {
 	RestartCommand() string
 	// Check refuses with ErrForeignUnit a definition under the service's name
 	// (on macOS also a PAM service file the install writes) without the
-	// ManagedBy marker. It changes nothing and returns the drop-ins and
-	// `systemctl edit --full` copies that extend or replace the definition
-	// (systemd only), which install accepts and lists.
-	Check() (dropIns []string, err error)
+	// ManagedBy marker, and what keeps the service from running exe. It changes
+	// nothing. It returns what install accepts and lists: the systemd drop-ins
+	// and `systemctl edit --full` copies that extend or replace the definition.
+	Check(exe string) (dropIns []string, err error)
 	// Installed reports whether the device service is set up: a definition
 	// recording ManagedBy exists, or, for units a package ships (systemd), any
 	// of them is enabled or runs.
@@ -90,17 +90,17 @@ type Manager interface {
 	// Install writes the definition running exe, enables the service and
 	// starts it, or restarts it when it already runs.
 	Install(ctx context.Context, exe string) error
-	// Upgrade writes the definitions running exe and restarts only what ran
-	// before: the agent stops before the launcher restarts and starts again
-	// after it, so no session start is admitted across releases. Enablement
-	// and a stopped service are left as they were; each job's state is read
-	// before anything is written. Once stopped, the agent is started again
-	// whatever the later steps returned (it waits for a ready launcher), and
-	// the error joins every failure. After a failure the definitions for exe
-	// may be written and a launcher job stopped; the old binary is never
-	// restored. Windows returns ErrUnsupported: a running localport.exe
-	// cannot be replaced.
-	Upgrade(ctx context.Context, exe string) error
+	// Running lists the service manager's names of the running or restarting
+	// agent and launcher jobs.
+	Running(ctx context.Context) ([]string, error)
+	// Upgrade writes the definitions for exe and restarts the jobs in running,
+	// which the caller read from Running before it changed anything. The agent
+	// stops before the launcher restarts and starts after it, so no session
+	// start spans two releases. Enablement and other jobs stay as they were.
+	// A stopped agent is started again even when a later step fails; the error
+	// joins every failure. After a failure the new definitions may be in place
+	// and the launcher stopped.
+	Upgrade(ctx context.Context, exe string, running []string) error
 	// Restart restarts the installed service.
 	Restart(ctx context.Context) error
 	// Reload makes the running service re-read its config: SIGHUP on Linux
@@ -370,4 +370,54 @@ func removeOwned(path, marker string) error {
 		return errDefinition.With(err, "remove "+path)
 	}
 	return nil
+}
+
+// scriptProgram is the first word after prefix in the init script at path,
+// without quotes; "" when the script is missing or not ours.
+func scriptProgram(path, prefix string) (string, error) {
+	ours, err := owned(path, scriptMarker)
+	if err != nil || !ours {
+		return "", err
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", errDefinition.With(err, "read "+path)
+	}
+	for line := range strings.Lines(string(content)) {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), prefix); ok {
+			if fields := strings.Fields(rest); len(fields) > 0 {
+				return strings.Trim(fields[0], `"`), nil
+			}
+		}
+	}
+	return "", nil
+}
+
+// packageInstalled reports whether the package's binary is there and only root
+// can change it; tests replace it.
+var packageInstalled = func() bool { return security.CheckServiceBinary(PackageExecutable) == nil }
+
+// binaryGone reports whether program, from a service definition, was deleted;
+// tests replace it.
+var binaryGone = func(program string) bool {
+	_, err := os.Lstat(program)
+	return filepath.IsAbs(program) && errors.Is(err, fs.ErrNotExist)
+}
+
+// checkPackageOwns refuses, with ErrOtherInstall, init scripts that run program,
+// another binary than an installed package's, unless it is gone. Both installs
+// share the script names, so the one that set the service up keeps it until it
+// is uninstalled.
+func checkPackageOwns(program string) error {
+	if program == "" || program == PackageExecutable || binaryGone(program) || !packageInstalled() {
+		return nil
+	}
+	return errcode.WithRemedy(ErrOtherInstall.With(nil, fmt.Sprintf("the localport package is installed, and the device service runs %s", program)),
+		fmt.Sprintf("to use the package, run sudo %s service uninstall, then sudo %s service install; to keep that binary, remove the localport package", program, PackageExecutable))
+}
+
+// leftToBinary is Uninstall's error when it leaves the service at path to the
+// binary install that owns it.
+func leftToBinary(path, binary string) error {
+	return ErrNotInstalled.With(ErrOtherInstall, fmt.Sprintf("the device service at %s runs %s and was left as it is; remove it with sudo %s service uninstall", path, binary, binary))
 }

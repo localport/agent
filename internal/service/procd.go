@@ -39,8 +39,18 @@ func (p procd) paths() []string {
 	return []string{p.script(ProcdLauncherService), p.script(ProcdService)}
 }
 
-// Check refuses an init script without the ManagedBy marker.
-func (p procd) Check() ([]string, error) { return nil, checkOwned(scriptMarker, p.paths()...) }
+// Check refuses scripts localport did not write and, beside the package,
+// those of a binary install (ErrOtherInstall).
+func (p procd) Check(string) ([]string, error) {
+	if err := checkOwned(scriptMarker, p.paths()...); err != nil {
+		return nil, err
+	}
+	program, err := p.program()
+	if err != nil {
+		return nil, err
+	}
+	return nil, checkPackageOwns(program)
+}
 
 func (p procd) Installed() (bool, error) { return owned(p.script(ProcdService), scriptMarker) }
 
@@ -55,6 +65,11 @@ type procdList map[string]struct {
 		Running bool `json:"running"`
 		PID     int  `json:"pid"`
 	} `json:"instances"`
+}
+
+// program is the binary the agent script runs, "" without one of ours.
+func (p procd) program() (string, error) {
+	return scriptProgram(p.script(ProcdService), "procd_set_param command ")
 }
 
 // MainPID returns the pid of the agent's running instance, 0 without one.
@@ -84,23 +99,19 @@ func (p procd) runningPID(ctx context.Context, name string) (int, error) {
 	return 0, nil
 }
 
-// Upgrade writes both scripts for exe and restarts the services that had a
-// running instance before it: the agent stops, the launcher restarts (which
-// ends its sessions, as every launcher restart under procd does), the agent
-// starts. Enablement is left as it is.
-func (p procd) Upgrade(ctx context.Context, exe string) error {
+// Running names the services with a running instance.
+func (p procd) Running(ctx context.Context) ([]string, error) {
+	return runningOf(func(name string) (bool, error) { return p.running(ctx, name) }, ProcdService, ProcdLauncherService)
+}
+
+// Upgrade writes both scripts for exe and restarts the services in running:
+// the agent stops, the launcher restarts, which ends its sessions, and the agent
+// starts. Enablement does not change.
+func (p procd) Upgrade(ctx context.Context, exe string, running []string) error {
 	if err := checkOwned(scriptMarker, p.paths()...); err != nil {
 		return err
 	}
 	scripts, err := procdScripts(exe)
-	if err != nil {
-		return err
-	}
-	agentRunning, err := p.running(ctx, ProcdService)
-	if err != nil {
-		return err
-	}
-	launcherRunning, err := p.running(ctx, ProcdLauncherService)
 	if err != nil {
 		return err
 	}
@@ -109,7 +120,7 @@ func (p procd) Upgrade(ctx context.Context, exe string) error {
 			return err
 		}
 	}
-	return restartAround(agentRunning, launcherRunning, func(name, verb string) error {
+	return restartAround(running, func(name, verb string) error {
 		_, err := p.run(ctx, p.script(name), verb)
 		return err
 	}, ProcdService, ProcdLauncherService)
@@ -158,10 +169,23 @@ func (p procd) Reload(ctx context.Context) error {
 	return err
 }
 
-// Uninstall stops and disables both services and deletes their scripts.
-// Whichever script a partial install or removal left is removed too;
-// ErrNotInstalled only when neither is there.
+// Uninstall stops and disables both services and deletes their scripts, also a
+// single one a partial install left. Without either it is ErrNotInstalled. When
+// a package is installed it leaves a binary install's service and returns
+// ErrNotInstalled caused by ErrOtherInstall.
 func (p procd) Uninstall(ctx context.Context) error {
+	program, err := p.program()
+	if err != nil {
+		return err
+	}
+	if err := checkPackageOwns(program); err != nil {
+		return leftToBinary(p.script(ProcdService), program)
+	}
+	return p.UninstallBinary(ctx)
+}
+
+// UninstallBinary is Uninstall without the check of who owns the scripts.
+func (p procd) UninstallBinary(ctx context.Context) error {
 	if err := checkOwned(scriptMarker, p.paths()...); err != nil {
 		return err
 	}

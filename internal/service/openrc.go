@@ -56,13 +56,27 @@ func (o openrc) RestartCommand() string { return "rc-service " + OpenRCService +
 
 func (o openrc) script(name string) string { return filepath.Join(o.initDir, name) }
 
+// program is the binary the agent script runs, "" without one of ours.
+func (o openrc) program() (string, error) {
+	return scriptProgram(o.script(OpenRCService), "command=")
+}
+
 func (o openrc) paths() []string {
 	return []string{o.script(OpenRCLauncherService), o.script(OpenRCService)}
 }
 
-// Check refuses an init script without the ManagedBy marker. The script is
-// the whole service definition, so nothing else needs checking.
-func (o openrc) Check() ([]string, error) { return nil, checkOwned(scriptMarker, o.paths()...) }
+// Check refuses scripts localport did not write and, beside the package,
+// those of a binary install (ErrOtherInstall).
+func (o openrc) Check(string) ([]string, error) {
+	if err := checkOwned(scriptMarker, o.paths()...); err != nil {
+		return nil, err
+	}
+	program, err := o.program()
+	if err != nil {
+		return nil, err
+	}
+	return nil, checkPackageOwns(program)
+}
 
 func (o openrc) Installed() (bool, error) { return owned(o.script(OpenRCService), scriptMarker) }
 
@@ -132,10 +146,15 @@ func (o openrc) Install(ctx context.Context, exe string) error {
 	return nil
 }
 
-// Upgrade writes both scripts for exe and restarts the services that were
-// started before it: the agent stops, the launcher restarts, the agent starts.
-// The runlevels are left as they are.
-func (o openrc) Upgrade(ctx context.Context, exe string) error {
+// Running names the started services.
+func (o openrc) Running(ctx context.Context) ([]string, error) {
+	return runningOf(func(name string) (bool, error) { return o.started(ctx, name) }, OpenRCService, OpenRCLauncherService)
+}
+
+// Upgrade writes both scripts for exe and restarts the services in running:
+// the agent stops, the launcher restarts, the agent starts. The runlevels are
+// left as they are.
+func (o openrc) Upgrade(ctx context.Context, exe string, running []string) error {
 	if err := checkOwned(scriptMarker, o.paths()...); err != nil {
 		return err
 	}
@@ -147,14 +166,6 @@ func (o openrc) Upgrade(ctx context.Context, exe string) error {
 	if err != nil {
 		return err
 	}
-	agentRunning, err := o.started(ctx, OpenRCService)
-	if err != nil {
-		return err
-	}
-	launcherRunning, err := o.started(ctx, OpenRCLauncherService)
-	if err != nil {
-		return err
-	}
 	if err := prepareLogDir(o.logDir, acct); err != nil {
 		return err
 	}
@@ -163,17 +174,33 @@ func (o openrc) Upgrade(ctx context.Context, exe string) error {
 			return err
 		}
 	}
-	return restartAround(agentRunning, launcherRunning, func(name, verb string) error {
+	return restartAround(running, func(name, verb string) error {
 		_, err := o.run(ctx, o.rcService, name, verb)
 		return err
 	}, OpenRCService, OpenRCLauncherService)
 }
 
-// restartAround runs Manager.Upgrade's restart order through step: a running
-// agent stops, a running launcher restarts, and the agent starts again
-// whatever the launcher restart returned; the error joins both failures. A
-// failed agent stop returns before anything else runs.
-func restartAround(agentRunning, launcherRunning bool, step func(name, verb string) error, agent, launcher string) error {
+// runningOf returns the names isRunning reports true for.
+func runningOf(isRunning func(name string) (bool, error), names ...string) ([]string, error) {
+	var running []string
+	for _, name := range names {
+		runs, err := isRunning(name)
+		if err != nil {
+			return nil, err
+		}
+		if runs {
+			running = append(running, name)
+		}
+	}
+	return running, nil
+}
+
+// restartAround runs Manager.Upgrade's restart order through step for the
+// services in running: the agent stops, the launcher restarts, and the agent
+// starts again whatever the launcher restart returned; the error joins both
+// failures. A failed agent stop returns before anything else runs.
+func restartAround(running []string, step func(name, verb string) error, agent, launcher string) error {
+	agentRunning, launcherRunning := slices.Contains(running, agent), slices.Contains(running, launcher)
 	if agentRunning {
 		if err := step(agent, "stop"); err != nil {
 			return err
@@ -217,10 +244,23 @@ func (o openrc) Reload(ctx context.Context) error {
 	return err
 }
 
-// Uninstall stops both services, removes them from every runlevel and
-// deletes their scripts. Whichever script a partial install or removal left
-// is removed too; ErrNotInstalled only when neither is there.
+// Uninstall stops both services, removes them from every runlevel and deletes
+// their scripts, also a single one a partial install left. Without either it is
+// ErrNotInstalled. When a package is installed it leaves a binary install's
+// service and returns ErrNotInstalled caused by ErrOtherInstall.
 func (o openrc) Uninstall(ctx context.Context) error {
+	program, err := o.program()
+	if err != nil {
+		return err
+	}
+	if err := checkPackageOwns(program); err != nil {
+		return leftToBinary(o.script(OpenRCService), program)
+	}
+	return o.UninstallBinary(ctx)
+}
+
+// UninstallBinary is Uninstall without the check of who owns the scripts.
+func (o openrc) UninstallBinary(ctx context.Context) error {
 	if err := checkOwned(scriptMarker, o.paths()...); err != nil {
 		return err
 	}

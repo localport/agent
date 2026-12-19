@@ -213,3 +213,66 @@ func TestOpenRCUninstallFinishesAPartialRemoval(t *testing.T) {
 		}
 	}
 }
+
+type binaryUninstaller interface {
+	Manager
+	UninstallBinary(context.Context) error
+}
+
+// Beside the package, Check refuses the scripts of a binary install and Uninstall
+// leaves them. Only UninstallBinary removes them.
+func TestScriptsOfABinaryInstallBesideThePackage(t *testing.T) {
+	unixInitOnly(t)
+	prev, prevGone := packageInstalled, binaryGone
+	t.Cleanup(func() { packageInstalled, binaryGone = prev, prevGone })
+	const byHand = "/usr/local/bin/localport"
+	for name, build := range map[string]func(*recorder) (binaryUninstaller, string){
+		"openrc": func(r *recorder) (binaryUninstaller, string) {
+			o := newOpenRC(t, r)
+			return o, o.initDir
+		},
+		"procd": func(r *recorder) (binaryUninstaller, string) {
+			p := newProcd(t, r)
+			return p, p.initDir
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := &recorder{}
+			m, dir := build(r)
+			binaryGone = func(string) bool { return false }
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			check := func(want error) {
+				t.Helper()
+				if _, err := m.Check(PackageExecutable); !errors.Is(err, want) {
+					t.Fatalf("Check = %v, want %v", err, want)
+				}
+			}
+			packageInstalled = func() bool { return true }
+			check(nil) // no scripts
+			for _, program := range []string{PackageExecutable, byHand} {
+				if err := m.Install(context.Background(), program); err != nil {
+					t.Fatal(err)
+				}
+				if program == PackageExecutable {
+					check(nil)
+				}
+			}
+			check(ErrOtherInstall)
+			r.calls = nil
+			if err := m.Uninstall(context.Background()); !errors.Is(err, ErrNotInstalled) || !errors.Is(err, ErrOtherInstall) || len(r.calls) != 0 {
+				t.Fatalf("Uninstall = %v, ran %q", err, r.calls)
+			}
+			packageInstalled = func() bool { return false }
+			check(nil)
+			packageInstalled = func() bool { return true }
+			binaryGone = func(p string) bool { return p == byHand }
+			check(nil)
+			binaryGone = func(string) bool { return false }
+			if err := m.UninstallBinary(context.Background()); err != nil || len(dirFiles(t, dir)) != 0 {
+				t.Fatalf("UninstallBinary = %v, left %q", err, dirFiles(t, dir))
+			}
+		})
+	}
+}

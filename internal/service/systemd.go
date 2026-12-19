@@ -61,24 +61,22 @@ var systemdDeviceDir = filepath.Join("/etc", security.DeviceDirName)
 // touches only its own fallback units and enablement links; masks, drop-ins
 // and `systemctl edit --full` copies are the administrator's.
 type systemd struct {
-	dirs systemdDirs
-	pkg  bool
-	// executable is the resolved running binary (Executable).
-	executable func() (string, error)
-	systemctl  string
-	run        runner
+	dirs      systemdDirs
+	pkg       bool
+	systemctl string
+	run       runner
 	// deviceDir holds the SocketDigestName record.
 	deviceDir string
 }
 
 // detectSystemd builds the manager: package mode when dirs.vendor holds an
 // agent unit of ours (unitOurs), tarball mode otherwise.
-func detectSystemd(dirs systemdDirs, systemctl string, run runner, executable func() (string, error)) (systemd, error) {
+func detectSystemd(dirs systemdDirs, systemctl string, run runner) (systemd, error) {
 	_, pkg, err := unitOurs(filepath.Join(dirs.vendor, SystemdUnit))
 	if err != nil {
 		return systemd{}, err
 	}
-	return systemd{dirs: dirs, pkg: pkg, executable: executable, systemctl: systemctl, run: run, deviceDir: systemdDeviceDir}, nil
+	return systemd{dirs: dirs, pkg: pkg, systemctl: systemctl, run: run, deviceDir: systemdDeviceDir}, nil
 }
 
 func (s systemd) Name() string { return SystemdUnit }
@@ -265,19 +263,12 @@ func (s systemd) tarballService() (path, binary string, err error) {
 }
 
 // checkOwner returns ErrOtherInstall in package mode when a binary install's
-// device service exists, or the running binary is not PackageExecutable.
-func (s systemd) checkOwner() error {
-	if !s.pkg {
-		return nil
-	}
+// device service exists or the services are to run an exe not the package's.
+func (s systemd) checkOwner(exe string) error {
 	if err := s.checkNoBinaryInstall(); err != nil {
 		return err
 	}
-	exe, err := s.executable()
-	if err != nil {
-		return err
-	}
-	if exe != PackageExecutable {
+	if s.pkg && exe != PackageExecutable {
 		return errcode.WithRemedy(ErrOtherInstall.With(nil, fmt.Sprintf("the deb or rpm package installed the device service, which runs %s, not %s", PackageExecutable, exe)),
 			"use "+PackageExecutable+", or remove the localport package before installing the service from another binary")
 	}
@@ -287,13 +278,20 @@ func (s systemd) checkOwner() error {
 // checkNoBinaryInstall returns ErrOtherInstall in package mode when a binary
 // install's device service exists beside the package's units.
 func (s systemd) checkNoBinaryInstall() error {
+	if !s.pkg {
+		return nil
+	}
 	path, binary, err := s.tarballService()
 	if err != nil {
 		return err
 	}
 	if path != "" {
+		uninstaller := binary
+		if binaryGone(binary) {
+			uninstaller = PackageExecutable
+		}
 		return errcode.WithRemedy(ErrOtherInstall.With(nil, fmt.Sprintf("the deb or rpm package is installed, and %s runs %s", path, binary)),
-			fmt.Sprintf("remove one install: run sudo %s service uninstall, or remove the localport package", binary))
+			fmt.Sprintf("remove one install: run sudo %s service uninstall, or remove the localport package", uninstaller))
 	}
 	return nil
 }
@@ -313,11 +311,11 @@ func unitExecStart(content []byte) string {
 
 // Check refuses a foreign unit file and a unit systemd loads from a file other
 // than ours, and returns the drop-ins and `edit --full` copies to list. A copy
-// that runs another binary is refused as stale (ErrStaleOverride). Masked units
-// alone give ErrForeignUnit caused by ErrMaskedUnit, which Upgrade accepts. In
-// package mode it checks ownership first (ErrOtherInstall).
-func (s systemd) Check() (dropIns []string, err error) {
-	if err := s.checkOwner(); err != nil {
+// for another binary than exe is refused as stale (ErrStaleOverride). Masked
+// units alone give ErrForeignUnit caused by ErrMaskedUnit, which Upgrade
+// accepts. In package mode it checks ownership first (ErrOtherInstall).
+func (s systemd) Check(exe string) (dropIns []string, err error) {
+	if err := s.checkOwner(exe); err != nil {
 		return nil, err
 	}
 	if err := s.checkFiles(); err != nil {
@@ -346,7 +344,7 @@ func (s systemd) Check() (dropIns []string, err error) {
 			continue
 		}
 		if fragment := props["FragmentPath"]; fragment != "" && !sameFile(fragment, dir, name) {
-			override, err := s.fullCopy(dir, name, fragment)
+			override, err := s.fullCopy(dir, name, fragment, exe)
 			if err != nil {
 				return nil, err
 			}
@@ -378,9 +376,9 @@ func sameFile(fragment, dir, name string) bool {
 
 // fullCopy recognises fragment as an `edit --full` copy in dirs.etc: it
 // carries our marker but names another directory. It returns the line Check
-// lists for it, or "" when it is not one, and refuses a copy that runs another
-// binary than the running one, since systemd would keep running that binary.
-func (s systemd) fullCopy(dir, name, fragment string) (string, error) {
+// lists for it, or "" when it is not one, and refuses a copy for another binary
+// than exe, since systemd would keep running it.
+func (s systemd) fullCopy(dir, name, fragment, exe string) (string, error) {
 	if filepath.Dir(fragment) != s.dirs.etc {
 		return "", nil
 	}
@@ -399,15 +397,8 @@ func (s systemd) fullCopy(dir, name, fragment string) (string, error) {
 	if dir == "" {
 		remove = "delete it and run systemctl daemon-reload"
 	}
-	binary := unitExecStart(content)
-	if binary != "" {
-		exe, err := s.executable()
-		if err != nil {
-			return "", err
-		}
-		if binary != exe {
-			return "", ErrForeignUnit.With(ErrStaleOverride, fmt.Sprintf("%s is a systemctl edit --full copy of %s that runs %s, not %s; %s, or set its ExecStart with systemctl edit --full %s, then run the command again", fragment, name, binary, exe, remove, name))
-		}
+	if binary := unitExecStart(content); binary != "" && binary != exe {
+		return "", ErrForeignUnit.With(ErrStaleOverride, fmt.Sprintf("%s is a systemctl edit --full copy of %s that runs %s, not %s; %s, or set its ExecStart with systemctl edit --full %s, then run the command again", fragment, name, binary, exe, remove, name))
 	}
 	return fragment + " (a systemctl edit --full copy that replaces the unit; " + remove + " to remove it)", nil
 }
@@ -420,24 +411,14 @@ func (s systemd) Installed() (bool, error) {
 		dir, err := s.tarballDir()
 		return dir != "", err
 	}
-	if err := s.checkOwner(); err != nil {
-		return false, err
-	}
-	return s.enabledOrRunning(context.Background())
-}
-
-// StatusPathOwned is Installed without the running-binary check: the package's
-// session launcher and other installs' binaries read the service state too.
-func (s systemd) StatusPathOwned() (bool, error) {
-	if !s.pkg {
-		dir, err := s.tarballDir()
-		return dir != "", err
-	}
 	if err := s.checkNoBinaryInstall(); err != nil {
 		return false, err
 	}
 	return s.enabledOrRunning(context.Background())
 }
+
+// StatusPathOwned is Installed: the agent and the launcher install together.
+func (s systemd) StatusPathOwned() (bool, error) { return s.Installed() }
 
 // enabledOrRunning reports whether any of the four units has an enablement
 // link or runs.
@@ -537,7 +518,7 @@ func (s systemd) MainPID(ctx context.Context) (int, error) {
 // is masked the sockets are not restarted, and a stale record is removed so
 // the next Upgrade restarts them.
 func (s systemd) Install(ctx context.Context, exe string) error {
-	if err := s.checkOwner(); err != nil {
+	if err := s.checkOwner(exe); err != nil {
 		return err
 	}
 	if err := s.checkFiles(); err != nil {
@@ -735,24 +716,41 @@ func mkdirAllMode(dir string, mode os.FileMode) error {
 	return os.Chmod(dir, mode)
 }
 
-// Upgrade writes the units (tarball mode only), reloads systemd and restarts
-// the units that were running: the agent stops, the launcher restarts, the
-// agent starts. With unchanged socket definitions only the launcher service
+// Running names the running units, masked ones left out. Like Upgrade, it
+// refuses another install's units before it asks systemd.
+func (s systemd) Running(ctx context.Context) ([]string, error) {
+	if err := s.checkNoBinaryInstall(); err != nil {
+		return nil, err
+	}
+	running, _, err := s.unitStates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(slices.Clone(systemdUnitNames), func(u string) bool { return !running[u] }), nil
+}
+
+// Upgrade writes the units (tarball mode only), reloads systemd and restarts the
+// units in names, masked ones left out: the agent stops, the launcher restarts,
+// the agent starts. With unchanged socket definitions only the launcher service
 // restarts and the sockets keep queueing connections; otherwise the running
 // sockets stop and one start brings them and the launcher back. Restarting
 // each socket instead would start the launcher once per unit on systemd
 // before 262 and hit its start rate limit. While any launcher unit is masked
 // none of them is touched, since the launcher Requires both sockets.
-func (s systemd) Upgrade(ctx context.Context, exe string) error {
-	if err := s.checkOwner(); err != nil {
+func (s systemd) Upgrade(ctx context.Context, exe string, names []string) error {
+	if err := s.checkOwner(exe); err != nil {
 		return err
 	}
 	if err := s.checkFiles(); err != nil {
 		return err
 	}
-	running, masked, err := s.unitStates(ctx)
+	_, masked, err := s.unitStates(ctx)
 	if err != nil {
 		return err
+	}
+	running := map[string]bool{}
+	for _, name := range names {
+		running[name] = !masked[name]
 	}
 	if !s.pkg {
 		if err := s.writeUnits(exe); err != nil {
@@ -889,16 +887,20 @@ func (s systemd) KeptOverrides() ([]string, error) {
 // enablement links a mask leaves, and in tarball mode removes the units; the
 // package's units stay for the package manager, and administrator overrides
 // stay (KeptOverrides). Running sessions end with the agent. In package mode,
-// while a binary install's service exists, it changes nothing and returns
-// ErrNotInstalled naming it, since systemctl would stop that service by name.
+// while a binary install's service exists, it changes nothing, since systemctl
+// would stop that service by name, and returns ErrNotInstalled caused by
+// ErrOtherInstall; a service whose binary is gone is removed.
 func (s systemd) Uninstall(ctx context.Context) error {
 	if s.pkg {
 		path, binary, err := s.tarballService()
 		if err != nil {
 			return err
 		}
+		if path != "" && binaryGone(binary) {
+			return s.UninstallBinary(ctx)
+		}
 		if path != "" {
-			return ErrNotInstalled.With(nil, fmt.Sprintf("the device service at %s belongs to the install of %s and was left as it is; remove it with sudo %s service uninstall", path, binary, binary))
+			return leftToBinary(path, binary)
 		}
 	}
 	if err := s.checkFiles(); err != nil {
@@ -943,6 +945,13 @@ func (s systemd) Uninstall(ctx context.Context) error {
 	}
 	_, err = s.run(ctx, s.systemctl, "daemon-reload")
 	return err
+}
+
+// UninstallBinary is Uninstall for a binary install's service beside the
+// package: its units go, and the package's stay disabled.
+func (s systemd) UninstallBinary(ctx context.Context) error {
+	s.pkg = false
+	return s.Uninstall(ctx)
 }
 
 func (s systemd) sequence(ctx context.Context, steps ...[]string) error {
