@@ -54,7 +54,7 @@ func (c Client) Probe(ctx context.Context) (Probe, error) {
 	}
 	defer conn.Close()
 	if err := writeMessage(conn, Request{V: Version, Kind: KindProbe}); err != nil {
-		return Probe{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		return Probe{}, failedSend(conn, err)
 	}
 	resp, err := readResponse(conn)
 	if err != nil {
@@ -79,8 +79,8 @@ func (c Client) OpenMonitor(ctx context.Context) (*Monitor, error) {
 		return nil, err
 	}
 	if err := writeMessage(conn, Request{V: Version, Kind: KindMonitor}); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		defer conn.Close()
+		return nil, failedSend(conn, err)
 	}
 	resp, err := readResponse(conn)
 	if err != nil {
@@ -123,8 +123,8 @@ func (c Client) Start(ctx context.Context, req Request, channel *os.File) (*Sess
 		return nil, err
 	}
 	if err := writeMessage(conn, req); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		defer conn.Close()
+		return nil, failedSend(conn, err)
 	}
 	resp, err := readResponse(conn)
 	if err != nil {

@@ -573,6 +573,19 @@ func clientRefusal(code string, messages []string, fullDiskAccess string) error 
 	return r
 }
 
+// failedSend returns the error for a request whose send failed with sendErr. A
+// launcher at its pending cap refuses and closes without reading the request,
+// so conn may already hold the refusal.
+func failedSend(conn io.Reader, sendErr error) error {
+	// A request that did not encode was never sent: no answer is coming.
+	if !errors.Is(sendErr, errMessageTooLarge) {
+		if resp, err := readResponse(conn); err == nil && resp.Refused != nil {
+			return clientRefusal(resp.Refused.Code, resp.Messages, resp.FullDiskAccess)
+		}
+	}
+	return fmt.Errorf("%w: %w", ErrUnavailable, sendErr)
+}
+
 // CodeOf returns the refusal code err carries, or CodeInternal.
 func CodeOf(err error) string {
 	if r, ok := errors.AsType[*RefusalError](err); ok {

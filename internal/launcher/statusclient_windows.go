@@ -126,7 +126,10 @@ func openStatusPipe(ctx context.Context, op byte) (*os.File, error) {
 		}
 	}
 	if _, err := conn.Write([]byte{op}); err != nil {
-		conn.Close()
+		defer conn.Close()
+		if op == statusOpPublish {
+			return nil, failedSend(conn, err)
+		}
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	return conn, nil
