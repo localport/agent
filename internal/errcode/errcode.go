@@ -213,7 +213,6 @@ const (
 	InvalidArgument         Code = "AG164"
 	InvalidConfigValue      Code = "AG165"
 	UnsupportedHere         Code = "AG166"
-	SessionLauncherMissing  Code = "AG167"
 	SignedDocumentInvalid   Code = "AG168"
 	SigningRootUntrusted    Code = "AG169"
 	KeySetStale             Code = "AG170"
@@ -238,7 +237,6 @@ const (
 	StatusUntrusted         Code = "AG189"
 	StatusFrame             Code = "AG190"
 	PAMUnavailable          Code = "AG191"
-	SessionGlibcFloor       Code = "AG192"
 	RootChainTooLong        Code = "AG193"
 	SessionRefused          Code = "AG194"
 	PAMConfigUnreadable     Code = "AG195"
@@ -264,7 +262,7 @@ var registry = []Entry{
 	{UnsafeExecutable, "Unsafe service executable", "this executable is not safe to run as the device service", ""},
 	{UntrustedPath, "Untrusted path", "a credential or system file path is a link, has the wrong owner, or is too open", ""},
 	{PackageManagerExecutable, "Package manager executable", "a localport installed by a package manager cannot run as the device service", ""},
-	{SessionAppInvalid, "Session app invalid", "Localport.app beside the localport executable is missing or not signed by Localport", ""},
+	{SessionAppInvalid, "Session app invalid", "the Localport.app this localport carries is missing or not signed by Localport", ""},
 
 	{SessionAccountUnsupported, "session_account on Windows", "session_account is not available on Windows, where sessions log on as the login", ""},
 	{RunLocked, "Devices already running", "localport is already running the devices of this config", ""},
@@ -296,7 +294,7 @@ var registry = []Entry{
 
 	{SessionsLocked, "Device sessions locked", "another localport process serves this device's sessions", ""},
 	{LoginsDisabled, "Logins disabled", "/etc/nologin exists, so only root can log in", ""},
-	{LauncherVersion, "Session launcher from another release", "the session launcher service runs another localport release", "run sudo localport service upgrade"},
+	{LauncherVersion, "Session launcher from another release", "the running session launcher is from another localport release, as during an upgrade", "run sudo localport service upgrade"},
 
 	{SpoolFull, "Recording spool full", "the recording spool is full", ""},
 	{DiskLow, "Disk space low for recordings", "too little free disk space for the recording spool", ""},
@@ -322,7 +320,7 @@ var registry = []Entry{
 	{InstallerStepInvalid, "Installer step invalid", "the installer named an unknown step or wrong arguments", ""},
 	{UninstallNotPrepared, "Uninstall not prepared", "an uninstall step failed; the uninstall was undone", ""},
 	{InstallMixed, "Install rollback failed", "the install failed and undoing it also failed", ""},
-	{ServiceConfigBusy, "Service configuration busy", "another installer or service command is changing the device services", ""},
+	{ServiceConfigBusy, "Service configuration busy", "another install step, up or service command is changing the device services", ""},
 	{UninstallEntryNotSet, "Uninstall entry not written", "the Add/Remove Programs entry was not written; the install was undone", ""},
 	{PurgeFailed, "Device state not purged", "the uninstall finished, but removing the device identities and config failed", ""},
 
@@ -372,7 +370,6 @@ var registry = []Entry{
 	{InvalidArgument, "Invalid argument", "an argument or flag value was refused", ""},
 	{InvalidConfigValue, "Invalid config value", "a config value was refused", ""},
 	{UnsupportedHere, "Not supported on this OS", "not supported on this operating system", ""},
-	{SessionLauncherMissing, "Session launcher missing", "localport-session is missing beside the localport executable", "reinstall localport"},
 	{SignedDocumentInvalid, "Signed answer invalid", "a signed answer from the control plane does not verify", ""},
 	{SigningRootUntrusted, "Team signing root not trusted", "the control plane's team signing root is not the pinned one and no valid rotation chain leads to it", ""},
 	{KeySetStale, "Key set older than stored", "the control plane sent a key set older than the one this device holds", ""},
@@ -401,7 +398,6 @@ var registry = []Entry{
 	{DeviceEnrolledAgain, "Device enrolled again during removal", "the device was enrolled again while it was being removed", ""},
 	{RootChainTooLong, "Signing root chain too long", "the control plane's answer lists more signing root rotations than the agent accepts", "retry later, and contact support if it persists"},
 	{SessionRefused, "Session refused by the device", "the device's own settings refused the session", ""},
-	{SessionGlibcFloor, "glibc too old for the session launcher", "this 32-bit ARM host's glibc is older than 2.36, so the session launcher is not installed and device sessions and root foreground runs are unavailable; tunnels work", "upgrade to Raspberry Pi OS 12, Debian 12, Ubuntu 24.04, Yocto 5.0 or later"},
 	{StatusFrame, "Status reply malformed", "the device status reply is malformed or too large", "restart the device service with sudo localport service install (elevated on Windows)"},
 	{AccountMissing, "System account missing", "a localport system account does not exist", "run sudo localport service install"},
 	{AccountNotChanged, "System account not changed", "a localport system account or group could not be created, looked up or inspected", ""},

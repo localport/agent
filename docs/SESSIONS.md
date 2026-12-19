@@ -14,7 +14,7 @@ At most 8 connections run at once. A connection idle for its certificate's idle 
 
 ## Terminal sessions (Linux and macOS)
 
-The agent hands each terminal session to the root launcher, which checks the request against the root-owned `agent.yaml` (the device must enable the terminal and list the login) and starts a helper, `localport-session helper`, for it.
+The agent hands each terminal session to the root launcher, which checks the request against the root-owned `agent.yaml` (the device must enable the terminal and list the login) and starts a helper, `localport __helper`, for it.
 
 The helper runs the PAM service `localport` (`/etc/pam.d/localport`):
 

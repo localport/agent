@@ -15,10 +15,8 @@ again with `--verbose` (`localport --verbose <command>`) to see them. The
 agent that runs tunnels and devices (`run`, `up`, the tunnel form) writes full
 causes to its log.
 
-The Windows installer and uninstaller exit with the number of their code
-(`AG084` exits 84), except for three Windows Installer codes: 1603, a step
-could not run or take its lock; 1618, another Localport installer or
-uninstaller is running; 1633, the machine is not running 64-bit Windows.
+The Windows install steps (`localport system`) exit with the number of
+their code (`AG084` exits 84).
 
 | Code | Title | What to do |
 |---|---|---|
@@ -32,10 +30,10 @@ uninstaller is running; 1633, the machine is not running 64-bit Windows.
 | AG008 | Desktop target keys unreadable | `desktop_pins.json` in the agent state directory cannot be read, is open to other accounts or is invalid. Make it a regular file owned by the account running the agent, mode 0600, or delete it with `localport set <device> --rdp-reset-pin` (or `--vnc-reset-pin`); the next browser connection asks to trust the server key again. A session started before the device was enrolled again reports this until the device restarts. |
 | AG009 | Desktop target keys busy | Another localport process is changing the device's desktop target keys. Retry. |
 | AG010 | Device credential not saved | The device credential was issued but not saved; the message says why. The join token is spent: fix the cause, then create a new join command in the dashboard and run it. |
-| AG011 | Unsafe service executable | The device service runs only `localport` and the `localport-session` beside it, and only when root alone can replace them (SYSTEM, Administrators or TrustedInstaller on Windows). Install localport with the install script under sudo, or an elevated install.ps1, and run it by that absolute path. |
+| AG011 | Unsafe service executable | The device service runs only a `localport` that root alone can replace (SYSTEM, Administrators or TrustedInstaller on Windows). Install localport with the install script under sudo, or on Windows in a directory only Administrators can write, such as `%ProgramFiles%\Localport`, and run it by that absolute path. |
 | AG012 | Untrusted path | The credential, state or system path the message names is a link, has the wrong owner, or is open to other accounts. Linux and macOS: credential and state paths belong to the account running the agent, mode 0700 for directories and 0600 for files; the machine-wide `identity` directory belongs to root, mode 0700. The device config directory and `agent.yaml` belong to root with the agent group (`localport`, `_localport` on macOS), modes 0750 and 0640 or stricter. Windows: the owner is that account, SYSTEM or Administrators, and no other account may write a directory or read a file; the device service account `NT SERVICE\localport-device` may also read the device config and use the machine-wide `state` directory. A file named by a `*_FILE` variable follows AG146. |
-| AG013 | Package manager executable | A localport installed by winget's portable package or by Scoop cannot run the device service, since the package manager replaces that file without restarting the service. Install with the Localport installer, the winget installer package or an elevated install.ps1, then run `localport up` or `localport service install` as `"%ProgramFiles%\Localport\localport.exe"`. |
-| AG014 | Session app invalid | macOS: `Localport.app` beside `localport` is missing, holds something other than plain files and folders, or is not signed by Localport. Reinstall with the install script under sudo, or extract the release's `localport-session-darwin-<arch>.tar.gz` next to `localport`, then run the command again. |
+| AG013 | Package manager executable | A localport installed by winget's portable package or by Scoop cannot run the device service, since the package manager replaces that file without restarting the service. Place `localport.exe` in a directory only Administrators can write, such as `%ProgramFiles%\Localport`, then run `localport up` or `localport service install` elevated as `"%ProgramFiles%\Localport\localport.exe"`. |
+| AG014 | Session app invalid | macOS: this `localport` carries no `Localport.app` (only release builds do), or the app it carries holds something other than plain files and folders or is not signed by Localport. Install a release build with the install script or Homebrew, then run the command again. |
 | AG020 | session_account on Windows | Windows sessions log on as the login itself. Remove `session_account` from the device in `agent.yaml` and list the logins with `--logins`. |
 | AG021 | Devices already running | Another localport process serves these devices: the device service, `localport run` or `up --foreground`. Stop it, or let it serve them; for the device service the message gives the stop command. |
 | AG022 | Sessions need the device service | On Windows, terminal, files and forwarding sessions run only under the device service. A foreground run with desktop enabled keeps serving desktop sessions and reports this when it starts the device. Install the service with `localport service install` from an elevated prompt. |
@@ -63,7 +61,7 @@ uninstaller is running; 1633, the machine is not running 64-bit Windows.
 | AG045 | Device credentials not purged | The service was removed, but deleting the device credentials or agent state failed at the path the message names. Fix its owner or mode, then run `sudo localport service uninstall --purge` again. |
 | AG053 | Device sessions locked | Another localport process serves this device's sessions. Stop it. |
 | AG054 | Logins disabled | `/etc/nologin` exists, so sessions run only as root. Remove it when maintenance is over. |
-| AG055 | Session launcher from another release | The agent and `localport-session` come from different releases. Run `sudo localport service upgrade`; on Windows, run the Localport installer of the release you want. |
+| AG055 | Session launcher from another release | The running session launcher and the agent come from different releases, as when one of them has not restarted after an upgrade. Run `sudo localport service upgrade`; on Windows, from an elevated prompt stop both services (`sc.exe stop localport-device`, `sc.exe stop localport-session`), replace `localport.exe` and run `localport service install`. |
 | AG061 | Recording spool full | Recordings stop until uploads free space in the spool. Check that the device reaches the edge on TCP 443. |
 | AG062 | Disk space low for recordings | The disk holding the recording spool is nearly full. Free disk space. |
 | AG063 | Recording unavailable | A recording could not start for the reason the message gives. A strict session is refused and a best-effort one runs unrecorded. Retry; contact support if it persists. |
@@ -154,12 +152,11 @@ uninstaller is running; 1633, the machine is not running 64-bit Windows.
 | AG164 | Invalid argument | Correct the argument or flag the message names and run the command again. |
 | AG165 | Invalid config value | Correct the value the message names and run the command again. |
 | AG166 | Not supported on this OS | Leave out the flag or setting the message names. |
-| AG167 | Session launcher missing | `localport-session` must be in the same directory as `localport`. Reinstall localport with the install script or package. |
 | AG168 | Signed answer invalid | Nothing from the answer was stored. Check this machine's clock and retry. If it repeats, something on the network may be rewriting traffic, such as a TLS-inspecting proxy: contact your network administrator and support. A join token used during enrolment may be spent: create a new join command. |
 | AG169 | Team signing root not trusted | Nothing was stored. Compare the fingerprint in the dashboard team settings with the one localport printed. If they match, accept it with `localport login --fingerprint <fingerprint>`; a device or setup-token credential needs a new join command or setup token instead. If they differ, treat it as an attack on the connection and contact support. |
 | AG170 | Key set older than stored | The device keeps its stored key set. Contact support if it repeats. |
 | AG171 | Agent state unusable | The agent state directory cannot be created, read or removed: `/var/lib/localport` on Linux, `/etc/localport-device/state` on OpenWrt, `/Library/Application Support/localport-device/state` on macOS, `%ProgramData%\localport-device\state` on Windows, or `$LOCALPORT_HOME/state` for an unprivileged agent. Fix the path the message names; move a system directory with the wrong owner or permissions aside, then run `sudo localport service install`. |
-| AG172 | Run launcher stopped | The session launcher of a root foreground run could not start or exited; its error is printed above. Check that `localport-session` beside `localport` is intact and from the same release, and reinstall localport if not. |
+| AG172 | Run launcher stopped | The session launcher of a root foreground run could not start or exited; its error is printed above. Reinstall localport if the error names a damaged or replaced file. |
 | AG173 | Host mode under a user namespace | Rootless Docker or user namespace remapping is in use, so sessions cannot become host accounts. Run the image on rootful Docker without remapping, or use `ghcr.io/localport/agent`. Nothing was enrolled. |
 | AG174 | Host mode without host namespaces | Run it with `--pid=host --network=host` (compose: `pid: host`, `network_mode: host`). Nothing was enrolled. |
 | AG175 | Host mode without privileges | Run it with `--privileged` (compose: `privileged: true`). Nothing was enrolled. |
@@ -179,7 +176,6 @@ uninstaller is running; 1633, the machine is not running 64-bit Windows.
 | AG189 | Status endpoint untrusted | The status socket or pipe is not the session launcher's, so `localport status` did not read it. Stop the process that created the path, remove it, and restart the device service with `sudo localport service install` (elevated on Windows). |
 | AG190 | Status reply malformed | `localport status` shows only the config. Restart the device service with `sudo localport service install` (elevated on Windows); if it persists, the launcher and the agent are from different releases. |
 | AG191 | PAM unavailable | The host uses PAM, so sessions are refused without it. Install or repair libpam (Debian, Ubuntu: `libpam0g`; Fedora, RHEL: `pam`; Alpine: `linux-pam`), then restart the device service. Hosts without a PAM configuration, such as OpenWrt, are not affected. |
-| AG192 | glibc too old for the session launcher | On 32-bit ARM with glibc older than 2.36 the install script skips `localport-session`, so device sessions and `sudo localport run` are unavailable; tunnels work. Upgrade to Raspberry Pi OS 12, Debian 12, Ubuntu 24.04, Yocto 5.0 or later. |
 | AG193 | Signing root chain too long | Nothing from the answer was used. Retry later; contact support if it persists. |
 | AG194 | Session refused by the device | The device's settings refused the session; the detail names why, such as `login_not_allowed` or `kind_disabled`. Change the device's settings with `localport set` on the device, or use a login it allows. |
 | AG195 | PAM configuration unreadable | `/etc/pam.d`, `/usr/lib/pam.d` or `/etc/pam.conf` exists but cannot be read, so sessions are refused. Make them readable by root, then restart the device service. |

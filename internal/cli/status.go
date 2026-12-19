@@ -53,9 +53,9 @@ func printStatusHeader(ctx context.Context, w io.Writer) error {
 	return nil
 }
 
-// printStatusDevices prints the config, its devices and the launcher's state
-// to an account that can read the system config, and the status document's
-// devices alone to one that cannot.
+// printStatusDevices prints the config, its devices and the launcher's state.
+// Without access to the system config it prints only the devices of the status
+// document.
 func printStatusDevices(ctx context.Context, w io.Writer) error {
 	file, err := systemLocalConfig()
 	if err != nil {
@@ -339,9 +339,6 @@ func statusUnavailable(err error) string {
 	case errors.Is(err, launcher.ErrStatusVersion):
 		return "status unavailable: the running session launcher is from another localport release, as during an upgrade"
 	case errors.Is(err, launcher.ErrUnavailable):
-		if note := launcherFloorNote(); note != nil {
-			return "status unavailable: " + userText(note)
-		}
 		return "status unavailable: the session launcher is not running"
 	}
 	return "status unavailable: " + userText(err)

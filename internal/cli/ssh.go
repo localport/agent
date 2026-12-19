@@ -821,9 +821,9 @@ func (t sshTarget) sshConfigBlock(exe string) (string, error) {
 	return b.String(), nil
 }
 
-// configCommand is the localport command an ssh_config names: `localport`
-// when PATH resolves it to this binary, which survives package upgrades that
-// move the binary, else this binary's absolute path.
+// configCommand is the localport command an ssh_config names: `localport` when
+// PATH resolves it to this binary, so package upgrades may move it, else this
+// binary's absolute path.
 func configCommand() (string, error) {
 	self, err := os.Executable()
 	if err != nil {

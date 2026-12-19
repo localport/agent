@@ -66,7 +66,7 @@ docker run --rm ghcr.io/localport/agent:latest version
 
 On Debian, Ubuntu, RHEL, Rocky Linux, Amazon Linux, Fedora and Alpine, the install script sets up the signed package repository at `pkg.localport.io`, so upgrades come through `apt`, `dnf` or `apk`. Manual repository setup, direct downloads from the [releases page](https://github.com/localport/agent/releases), and platform-specific notes are in the [installation guide](https://localport.io/docs/installation).
 
-Fleet devices run a service with its own accounts and files ([docs/DEVICES.md](docs/DEVICES.md)). Windows has an installer ([docs/WINDOWS.md](docs/WINDOWS.md)), and container-only hosts have their own image ([docs/CONTAINERS.md](docs/CONTAINERS.md)).
+Fleet devices run a service with its own accounts and files ([docs/DEVICES.md](docs/DEVICES.md)). Windows runs one `localport.exe` placed in an admin-only directory ([docs/WINDOWS.md](docs/WINDOWS.md)), and container-only hosts have their own image ([docs/CONTAINERS.md](docs/CONTAINERS.md)).
 
 Every release is signed and carries SLSA build provenance and an SBOM. [SECURITY.md](SECURITY.md) shows how to verify one, and [RELEASING.md](RELEASING.md) describes how releases are built and signed.
 
@@ -133,7 +133,7 @@ Commands show a message and its error code (`[AG###]`); [docs/ERRORS.md](docs/ER
 - [docs/SESSIONS.md](docs/SESSIONS.md): terminal and file sessions, PAM, the session account, root logins
 - [docs/SSH.md](docs/SSH.md): the system `ssh` client and port forwarding
 - [docs/RECORDING.md](docs/RECORDING.md): session recording
-- [docs/WINDOWS.md](docs/WINDOWS.md): the installer, the Windows service and Windows logins
+- [docs/WINDOWS.md](docs/WINDOWS.md): placing localport.exe, the Windows service and Windows logins
 - [docs/CONTAINERS.md](docs/CONTAINERS.md): container images and join token files
 - [docs/ERRORS.md](docs/ERRORS.md): error codes and what to do
 - [docs/PROTOCOL.md](docs/PROTOCOL.md): the wire protocol

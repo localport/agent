@@ -264,9 +264,9 @@ an unchanged or invalid value.
 the edge. Agents surface it as the originating address in their live-connections
 view.
 
-The last three are set for a device: which of its ports to dial, how to treat
-the stream, and which identity asked. `consumer` is display text for this
-agent's own output and is never forwarded to the local service.
+The last three are set for a device: the port to dial, how to treat the stream,
+and the requesting identity. `consumer` is display text for this agent's own
+output and is never forwarded to the local service.
 
 A device checks the port against its own list and dials the target before it
 sends `ConnectionReady`, which carries the result.
@@ -598,7 +598,7 @@ After a successful `Register` the agent reconnects to the same edge. After 90 s
 of failures it returns to the connect host.
 
 When resolving a host fails (timeout, SERVFAIL, unreachable nameserver), the
-agent dials the IP of its last connection to that host that completed TLS.
+agent dials the IP of its last successful TLS connection to that host.
 
 - A name that resolves is always dialed as resolved.
 - NXDOMAIN is final and never falls back.
@@ -926,12 +926,12 @@ stream:
      one is not read.
    - With it `granted`, a shell runs as the launcher's child and the grant
      applies. Without it the shell starts as its own responsible process
-     (`localport-session shell-exec`), so Apple tools get a silent "Operation
+     (`localport __shell-exec`), so Apple tools get a silent "Operation
      not permitted" on protected folders; a program the user runs is its own
-     responsible process and may still ask on the Mac. A macOS that cannot
-     start it that way refuses the request `full_disk_access_required`. When
-     that start fails, the session's stderr gets
-     `localport: session_start_failed` and it exits 127; no shell runs.
+     responsible process and may still ask on the Mac. Where macOS cannot start
+     it that way, the request is refused `full_disk_access_required`. When that
+     start fails, the session's stderr gets `localport: session_start_failed`
+     and it exits 127; no shell runs.
    - Port forwarding with it `granted` works as on any Unix device.
      Otherwise the networking helper, which gets the reading in its
      environment (`LOCALPORT_FULL_DISK_ACCESS`), refuses a unix socket dial or
@@ -1255,11 +1255,11 @@ agent refuses any other version). The edge relays them like any bytes.
   shared secret, salted with its transcript, info `localport-resume-v1`; it
   never crosses the wire, so a relay cannot resume.
 - The agent verifies a resume's signature with its certificate's key before
-  anything else about it: no CA key refresh, admission or claim of the handle
-  happens for one that does not verify. A resume certificate that no held CA
-  key signs, after one CA key refresh for the unknown key, is refused before
-  the handle is claimed. A hello carries no signature; a certificate of an
-  unknown CA key is refreshed for only after the finish proves its key.
+  anything else about it: an invalid signature triggers no CA key refresh,
+  admission or claim of the handle. A resume certificate that no held CA key
+  signs, after one CA key refresh for the unknown key, is refused before the
+  handle is claimed. A hello carries no signature; a certificate of an unknown
+  CA key is refreshed for only after the finish proves its key.
 - The agent verifies a hello's certificate signed by a held CA key at once
   and refuses it without a reason. It applies the device's own config (kind,
   login, recording key, owner) only after the finish proved the certificate's
@@ -1885,14 +1885,15 @@ launcher finishes each request in flight, waiting at most 5 s.
 ### Broker
 
 A root foreground run on Linux or macOS (`up --foreground`, root `run`)
-needs no installed launcher. The root CLI checks the session launcher beside
-its executable (`localport-session` on Linux, `Localport.app` after its code
-signature check on macOS; AG167 or AG014 when missing, before `up` spends a
-token) and starts it as the run's own launcher, `localport-session launcher
---broker`: as root, in its own session, with no environment, and with one
-end of a Unix socketpair, the broker, as descriptor 3. That launcher holds the
-keys, admits the run's connections and starts their helpers, as the
-installed launcher does for the service. The CLI passes the other end to its
+needs no installed launcher. The root CLI starts its own launcher,
+`localport __launcher --broker`: on Linux its own executable
+(`/proc/self/exe`); on macOS the Localport.app embedded in it, written to a
+root-only directory, checked against its code signature first (AG014, before
+`up` spends a token) and removed when the run ends. The launcher runs as root,
+in its own session, with no environment, and with one end of a Unix socketpair,
+the broker, as descriptor 3. That launcher holds the keys, admits the run's
+connections and starts their helpers, as the installed launcher does for the
+service. The CLI passes the other end to its
 agent-account child as descriptor 5 (after the control socket 3 and run.lock
 4). The inherited socket is the trust: broker requests have no peer check.
 
@@ -2237,7 +2238,7 @@ depends on them.
   person's immutable username, so removing them from the team ends it. The
   control plane refuses `/v1/mtls/certs/renew` for a sign-in certificate and
   sends no `renew_after`; the agent records `source: sso` and never asks.
-  `localport access` prints the expiry and that `localport login` gets a new
+  `localport access` prints the expiry and points to `localport login` for a new
   one.
 
 ### Stored identity (`localport identity`)
@@ -2314,10 +2315,10 @@ deletes lock files: it holds `.store.lock` exclusively, so no lock below it is
 held or awaited, deletes `.locks`, deletes `.generation` when nothing but it and
 `.store.lock` remains, and on Linux and macOS then deletes `.store.lock`. On Windows `.store.lock` stays: a deleted file there
 is delete pending while a handle is open, and opening it meanwhile fails
-instead of waiting. A process that takes a lock checks afterwards that the path
-still names the file it locked, and opens it again when a purge deleted it in
-between. A lock wanted while a purge runs is refused with `AG149`. The hashed
-directory name carries no team or device identifier.
+instead of waiting. After taking a lock, a process checks that the path still
+names the locked file and reopens it if a purge deleted it in between. A lock
+wanted while a purge runs is refused with `AG149`. The hashed directory name
+carries no team or device identifier.
 
 Before every read and write, each directory from the base (`LOCALPORT_HOME`,
 `~/.localport` or the machine-wide config directory) down to the credential is
@@ -2708,8 +2709,7 @@ running with no device until a reload or a stop. `localport down` sets
 
 ### When the control plane cannot be reached
 
-A credential call that fails because nothing answered is retried; one that fails
-because it was refused is not.
+A credential call is retried when nothing answered, not when it was refused.
 
 | condition | behavior |
 |---|---|

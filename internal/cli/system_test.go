@@ -496,9 +496,8 @@ func (f *fakeInstallHost) afterMovesHook(t *testing.T, backup string) {
 	}
 }
 
-// Services that exist with none running (a crash with a recovery restart
-// queued) still go through the stop step, whose disable refuses that
-// restart, on success and on every rolled-back path.
+// The stop step runs even when no service does: after a crash Windows may have a
+// restart queued, which only the stop step's disable refuses.
 func TestSystemStopsExistingServicesWithNoneRunning(t *testing.T) {
 	apply := func(dir string) []string { return []string{"apply", dir, testTxn} }
 	for _, c := range []struct {

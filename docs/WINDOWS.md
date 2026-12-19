@@ -2,40 +2,21 @@
 
 Windows 10 or later, 64-bit. Devices run as Windows services; [DEVICES.md](DEVICES.md) covers what is common to every platform.
 
-## Installer
+## Install
 
-`localport-setup-<version>-windows-amd64.exe` on the [releases page](https://github.com/localport/agent/releases) installs `localport.exe` and `localport-session.exe` for every user in `%ProgramFiles%\Localport` and adds that directory to the machine `PATH`.
+`localport-windows-amd64.exe` on the [releases page](https://github.com/localport/agent/releases) is the whole program; `localport-windows-amd64.zip` holds it with the license notices.
 
-- `/S` runs it silently.
-- `/D=<dir>` chooses another directory, which must be writable only by SYSTEM and Administrators. Without `/D=`, an upgrade stays in the earlier install's directory.
-- `/LOG=<file>` writes each step's output to a file.
+To run devices as a Windows service, place `localport.exe` in a directory only SYSTEM and Administrators can write, such as `%ProgramFiles%\Localport`, and run `localport up <join-token>` from an elevated prompt by that path. The device service refuses to run a copy anyone else can replace (`AG011`).
 
-The installer enrols no device. Run `localport up <join-token>` from an elevated prompt afterwards.
+To upgrade, from an elevated prompt stop both services (`sc.exe stop localport-device`, then `sc.exe stop localport-session`), replace `localport.exe` with the new release and run `localport service install`, which re-registers and starts them. A running `localport.exe` cannot be replaced.
 
-An upgrade stops the device services, replaces every installed file together and starts the services again from the installed path. An old `localport.exe` that is still running (an open tunnel) keeps running; its old file is deleted by the next install or the next restart of Windows.
-
-The install is one transaction. If any step fails, or the installer is interrupted, the machine is put back as it was (on the next run, if interrupted). Exit codes, with 1603 and up taken from Windows Installer:
-
-| Code | Meaning |
-|---|---|
-| 81 to 93 | The step that failed: `AG081` to `AG093` in [ERRORS.md](ERRORS.md) (`AG084` exits 84) |
-| 1603 | A step could not run, or the installer could not take its lock |
-| 1618 | Another Localport installer or uninstaller is running |
-| 1633 | Windows is not 64-bit |
+winget's portable install and Scoop use the zip. Those copies run tunnels and `localport access`, but the device service refuses to run from them (`AG013`), because the package manager replaces and removes them without stopping the service.
 
 ## Uninstall
 
-Uninstall from Settings, Apps, or with `"%ProgramFiles%\Localport\uninstall.exe" /S`.
-
-The uninstaller removes the device services, the `PATH` entry and the installed files as one transaction, undone if a step fails. It keeps the devices in `%ProgramData%\localport-device`; `/PURGE` deletes them too, as `localport service uninstall --purge` does.
-
-It then deletes itself and the install directory, also when only the purge failed. Run in place with `_?=<dir>`, its file is in use, so Windows deletes both at the next restart. Running it again after an interrupted uninstall finishes this cleanup.
+`localport service uninstall`, run elevated, stops and removes both device services. It keeps the devices in `%ProgramData%\localport-device`; `--purge` deletes them too. Then delete `localport.exe`.
 
 While a tool holds a deleted service open, install and purge refuse with `AG044` until that tool closes or Windows restarts.
-
-## Zip package
-
-`localport-windows-amd64.zip` holds both executables and the notices; winget's portable install and Scoop use it. Those copies run tunnels and `localport access`, but the device service refuses to run from them (`AG013`), because the package manager replaces and removes them without stopping the service. Install devices with the installer.
 
 ## Code signing
 
@@ -45,7 +26,7 @@ The Windows files carry no Authenticode signature. They are verified through `ch
 
 The service `localport-device` runs as the virtual account `NT SERVICE\localport-device`, whose token holds only `SeChangeNotifyPrivilege`.
 
-A second service, `localport-session`, runs as LocalSystem with only the privileges a logon needs and starts each terminal session. The agent reaches it over the pipe `\\.\pipe\ProtectedPrefix\Administrators\Localport\session`, which only SYSTEM and Administrators can create and only the agent can open.
+A second service, `localport-session`, runs `localport.exe __launcher` as LocalSystem with only the privileges a logon needs and starts each terminal session. The agent reaches it over the pipe `\\.\pipe\ProtectedPrefix\Administrators\Localport\session`, which only SYSTEM and Administrators can create and only the agent can open.
 
 Files under `%ProgramData%\localport-device`:
 

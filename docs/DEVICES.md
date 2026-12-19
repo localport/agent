@@ -27,34 +27,34 @@ The device unit sets `NoNewPrivileges`, an empty capability set, `ProtectSystem=
 
 ### Session launcher
 
-A root session launcher, `localport-session`, starts each terminal session:
+A root session launcher starts each terminal session. It is the same `localport` binary, run by the service manager as `localport __launcher`:
 
 | Platform | Launcher |
 |---|---|
-| systemd | `localport-session.socket` |
+| systemd | `localport-session.socket` and `localport-session.service` |
 | macOS | launchd `io.localport.session`, running `/Library/Application Support/Localport/Localport.app` |
 | OpenRC, procd | `localport-session` |
 
 The agent reaches it over `/run/localport/session.sock` (`/var/run/localport/session.sock` on macOS), which only the agent group can open.
 
-The launcher runs on musl, or glibc 2.28 or later; on 32-bit ARM it needs glibc 2.36 or later. On an older 32-bit ARM glibc the install script installs no launcher and `localport status` says why (`AG192`); tunnels still work. Upgrade to Raspberry Pi OS 12 (bookworm), Debian 12, Ubuntu 24.04, Yocto Scarthgap (5.0) or later.
+Each Linux release has two builds per architecture: `localport-linux-<arch>` for glibc 2.17 or later and `localport-linux-<arch>-musl` for musl (Alpine, OpenWrt). A glibc build on a musl system fails to start with the shell's "not found", as its loader is missing; use the musl build there. Both load libpam when the host has it and run without it otherwise.
 
 ## Where the binary lives
 
-The service manager runs `localport-session` as root and `localport` as the agent account (on Windows as `NT SERVICE\localport-device`). It runs both binaries from their installed path, so only root (SYSTEM, Administrators or TrustedInstaller on Windows) may be able to replace either.
+The service manager runs `localport` as root for the launcher and as the agent account for the agent (on Windows as `NT SERVICE\localport-device`), from its installed path, so only root (SYSTEM, Administrators or TrustedInstaller on Windows) may be able to replace it.
 
-Install with the install script as root (`/usr/local/bin`, or `/opt/localport/bin` when `/usr/local/bin` is not root-owned or is read-only) or, on Windows, with the installer (`%ProgramFiles%\Localport`). Call it by that absolute path, such as `sudo /usr/local/bin/localport up <join-token>`. A Homebrew, Scoop, winget portable or user-profile install cannot run the device service.
+Install with the install script as root (`/usr/local/bin`, or `/opt/localport/bin` when `/usr/local/bin` is not root-owned or is read-only) or, on Windows, in a directory only Administrators can write, such as `%ProgramFiles%\Localport`. Call it by that absolute path, such as `sudo /usr/local/bin/localport up <join-token>`. A Homebrew, Scoop, winget portable or user-profile install cannot run the device service.
 
 Every privileged `run` repeats this check at start, so a service whose binary changed owner keeps restarting with the reason in its log.
 
-On macOS the launcher ships as `Localport.app` (the release's `localport-session-darwin-<arch>.tar.gz`), which the install script places beside `localport`. `up` and `service install` copy it to `/Library/Application Support/Localport`, root-owned, verify its code signature (identifier `io.localport.session`, and in a release build the Localport signing certificate; `AG014` otherwise), then swap it in whole. `service uninstall` removes it.
+On macOS the launcher runs from `Localport.app`, which is embedded in the release `localport`. `up` and `service install` write it to `/Library/Application Support/Localport`, root-owned, verify its code signature (identifier `io.localport.session`, and in a release build the Localport signing certificate; `AG014` otherwise), then swap it in whole. `service uninstall` removes it. A root foreground run writes its own copy beside that path and removes it when the run ends. Full Disk Access is keyed to the app's signature, so a grant survives upgrades.
 
 Before spending the join token, `up` refuses:
 
 - a service definition under the service's name that it did not write (systemd drop-ins are accepted and listed);
 - another process serving the devices;
 - a binary that fails the ownership check;
-- on macOS, a `Localport.app` beside it that is missing or not signed by Localport.
+- on macOS, a build that carries no `Localport.app` signed by Localport.
 
 A privileged foreground run serving the devices is not refused. `up <join-token>` asks it whether it serves, a request that changes nothing in it, then enrols into it, makes it reload and installs no service, so the service checks do not apply.
 
@@ -78,7 +78,7 @@ On Linux an existing `localport` account is used only in the shape these tools c
 
 On macOS the account has the shape of Apple's own daemon accounts such as `_www`: hidden, a user id in 450-499, no password, no authentication authority, shell `/usr/bin/false`, home `/var/empty`, and no membership in `admin`, `wheel` or `staff`, so it cannot log in or list users' home directories. A group it creates also gets an id in 450-499; an existing `_localport` group keeps its id.
 
-An existing account in any other shape is refused with `AG147` and never changed. A missing one is recreated by `sudo localport service install`; on macOS it takes the user id that owns the agent state directory when that id lies in 450-499 and no other account holds it (`AG137` in [ERRORS.md](ERRORS.md) gives the full rule).
+An existing account in any other shape is refused with `AG147` and never changed. A missing one is recreated by `sudo localport service install`; on macOS it reuses the user id owning the agent state directory when the id is free and in 450-499 (`AG137` in [ERRORS.md](ERRORS.md) gives the full rule).
 
 ## Files (Linux and macOS)
 
@@ -86,7 +86,7 @@ The device directory, `/etc/localport-device` or `/Library/Application Support/l
 
 - The directory is owned by root with the agent group, mode 0750.
 - `agent.yaml` is root and the agent group, mode 0640, and only root changes it. The agent group holds only the agent account.
-- `identity/` holds device keys, certificates and key sets. It is owned by root, mode 0700, and the agent account cannot open it: the session launcher holds the keys and signs for the agent. Root commands (`up <join-token>`, `identity`, `down`, `status`, `service uninstall --purge`) read and write it in process. `up` and `service install` create `identity/` and refuse one owned by another account, a link, or a non-empty one that group or others may write.
+- `identity/` holds device keys, certificates and key sets. It is owned by root, mode 0700, and the agent account cannot open it: the session launcher holds the keys and signs for the agent. Root commands (`up <join-token>`, `identity`, `down`, `status`, `service uninstall --purge`) read and write it in process. `up` and `service install` create `identity/`. They refuse an existing one owned by another account, a link, or a non-empty directory writable by group or others.
 
 Keep the device directory out of backups and configuration management; it holds every device's private key.
 
