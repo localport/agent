@@ -7,7 +7,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/localport/agent/internal/testroot"
 )
 
 func TestCheckRootOnly(t *testing.T) {
@@ -80,5 +83,54 @@ func TestCheckServiceBinaryAcceptsASystemBinary(t *testing.T) {
 	}
 	if err := CheckServiceBinary(sh); err != nil {
 		t.Fatalf("CheckServiceBinary(%s) = %v, want accepted", sh, err)
+	}
+}
+
+// A root-only file in a root-only directory is refused for a directory further
+// up that others can write to, here /tmp.
+func TestRootServiceBinaryIsJudgedWithItsDirectories(t *testing.T) {
+	if os.Geteuid() != 0 {
+		testroot.Require(t, "needs root: the file and its directory are root's")
+	}
+	tmp, err := filepath.EvalSymlinks("/tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp(tmp, "localport-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "localport")
+	if err := os.WriteFile(path, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{CheckServiceBinary(path), CheckServiceDir(dir)} {
+		if !errors.Is(err, ErrUnsafeExecutable) || !strings.Contains(err.Error(), "write to "+tmp+" ") {
+			t.Errorf("a root-only path below %s = %v, want it refused for %s", tmp, err, tmp)
+		}
+	}
+}
+
+// A system directory is accepted; a file, a relative path and a user's
+// directory are refused.
+func TestCheckServiceDir(t *testing.T) {
+	if err := CheckServiceDir("/usr/bin"); err != nil {
+		t.Errorf("CheckServiceDir(/usr/bin) = %v, want accepted", err)
+	}
+	for _, path := range []string{"/usr/bin/env", "usr/bin"} {
+		if err := CheckServiceDir(path); !errors.Is(err, ErrUnsafeExecutable) {
+			t.Errorf("CheckServiceDir(%s) = %v, want ErrUnsafeExecutable", path, err)
+		}
+	}
+	if os.Geteuid() == 0 {
+		return
+	}
+	real, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckServiceDir(real); !errors.Is(err, ErrUnsafeExecutable) {
+		t.Errorf("CheckServiceDir on a user's directory = %v, want ErrUnsafeExecutable", err)
 	}
 }

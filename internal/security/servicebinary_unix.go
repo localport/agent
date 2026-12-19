@@ -13,18 +13,21 @@ import (
 	"syscall"
 )
 
-// CheckPackageManagerBinary is CheckServiceBinary's Windows companion; no
-// package manager root is refused here, as the ownership rule already refuses
-// a user-owned Homebrew prefix.
-func CheckPackageManagerBinary(string) error { return nil }
-
 // CheckServiceBinary refuses path, the resolved executable the device service
 // runs, unless the file and every directory above it are owned by root and
 // writable by nobody else: no other-write bit, and a group-write bit only for
 // gid 0 or, on Linux, the group named staff, which Debian documents as
 // root-equivalent through /usr/local. macOS admin group write is refused.
 // path must have no symlinks left (filepath.EvalSymlinks).
-func CheckServiceBinary(path string) error {
+func CheckServiceBinary(path string) error { return checkRootOnlyChain(path, true) }
+
+// CheckServiceDir is CheckServiceBinary for the directory a service binary
+// will be installed in: dir and every directory above it.
+func CheckServiceDir(dir string) error { return checkRootOnlyChain(dir, false) }
+
+// checkRootOnlyChain applies checkRootOnly to path, a regular file when file
+// is set and a directory otherwise, and to every directory above it.
+func checkRootOnlyChain(path string, file bool) error {
 	if !filepath.IsAbs(path) {
 		return ErrUnsafeExecutable.With(nil, fmt.Sprintf("%s is not an absolute path", path))
 	}
@@ -38,7 +41,7 @@ func CheckServiceBinary(path string) error {
 		if !ok {
 			return fmt.Errorf("inspect %s: the file system reports no owner", p)
 		}
-		if err := checkRootOnly(binaryEntry{path: p, mode: fi.Mode(), uid: uint32(st.Uid), gid: uint32(st.Gid), leaf: p == path}, runtime.GOOS, groupName); err != nil {
+		if err := checkRootOnly(binaryEntry{path: p, mode: fi.Mode(), uid: uint32(st.Uid), gid: uint32(st.Gid), leaf: file && p == path}, runtime.GOOS, groupName); err != nil {
 			return err
 		}
 		if filepath.Dir(p) == p {
