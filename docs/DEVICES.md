@@ -43,7 +43,18 @@ Each Linux release has two builds per architecture: `localport-linux-<arch>` for
 
 The service manager runs `localport` as root for the launcher and as the agent account for the agent (on Windows as `NT SERVICE\localport-device`), from its installed path, so only root (SYSTEM, Administrators or TrustedInstaller on Windows) may be able to replace it.
 
-Install with the install script as root (`/usr/local/bin`, or `/opt/localport/bin` when `/usr/local/bin` is not root-owned or is read-only) or, on Windows, in a directory only Administrators can write, such as `%ProgramFiles%\Localport`. Call it by that absolute path, such as `sudo /usr/local/bin/localport up <join-token>`. A Homebrew, Scoop, winget portable or user-profile install cannot run the device service.
+`up` and `service install` see to that. They can run from any copy, a download or a Homebrew, Scoop or winget install included, and the service then runs:
+
+| Case | Binary |
+|---|---|
+| a deb, rpm, apk or opkg package is installed | the package's `/usr/bin/localport`, which localport never writes |
+| Linux | a copy in `/usr/local/bin`, or in `/opt/bin` when `/usr/local/bin` is read-only or not root's alone |
+| macOS | a copy in `/usr/local/bin`, or in `/Library/Application Support/Localport/bin` when `/usr/local/bin` is read-only or not root's alone, as with Homebrew on Intel |
+| Windows | a copy in `%ProgramFiles%\Localport` |
+
+A root-only `localport` you put in one of those Linux or macOS directories is used where it is when you run it, and upgraded there when you run a newer copy; in a read-only directory it has to be upgraded by hand. With no safe directory `up` refuses (`AG203`).
+
+The copy's path, release and SHA-256 are recorded in `install.json` in `/var/lib/localport-install` (`/etc/localport-install` on OpenWrt, `/Library/Application Support/Localport` on macOS), which every user can read and only root can write.
 
 Every privileged `run` repeats this check at start, so a service whose binary changed owner keeps restarting with the reason in its log.
 
@@ -53,8 +64,8 @@ Before spending the join token, `up` refuses:
 
 - a service definition under the service's name that it did not write (systemd drop-ins are accepted and listed);
 - another process serving the devices;
-- a binary that fails the ownership check;
-- on macOS, a build that carries no `Localport.app` signed by Localport.
+- an installed copy that is newer (`AG201`), or the same release with other content (`AG202`);
+- on macOS, a build without a `Localport.app` signed by Localport.
 
 A privileged foreground run serving the devices is not refused. `up <join-token>` asks it whether it serves, a request that changes nothing in it, then enrols into it, makes it reload and installs no service, so the service checks do not apply.
 
@@ -175,21 +186,25 @@ For a user device, `identity remove` refuses while a `localport run` of that con
 
 ## Upgrade
 
-On Linux and macOS a package upgrade or a rerun of the install script runs `localport service upgrade`. It points the device service at the new binary and restarts only what was running; a stopped service stays stopped. Live sessions end when the agent restarts. Packages: deb, rpm, apk, and the OpenWrt apk package for OpenWrt 25.12 and later; OpenWrt 24.10 and older install the static binary.
+A package upgrade restarts the package's device service on the new release by itself. Packages: deb, rpm, apk, and the OpenWrt apk package for OpenWrt 25.12 and later; OpenWrt 24.10 and older install the musl build.
 
-After replacing the binary by hand, run `sudo localport service upgrade`.
+Elsewhere run `sudo <new localport> service upgrade` from the new release, or enrol with it: `up` upgrades an older copy too. It replaces the installed copy and restarts only what was running; a stopped service stays stopped. Live sessions end when the agent restarts. The same file changes nothing, and an older release is refused (`AG201`).
+
+On Linux and macOS the agent must then stay up for 10 seconds within a minute. Otherwise the previous release is put back and restarted, and the command fails with the cause. The next `up` or `service` command undoes an interrupted upgrade.
+
+Any command run from a copy newer than the installed one prints a line naming the upgrade command.
 
 A foreground `localport run` or `up --foreground` of the upgraded copy restarts itself on the new release once the new file is complete. A run of another copy keeps its release.
 
 ## Uninstall
 
-`sudo localport service uninstall` stops and removes the service and the session launcher, and keeps the devices and the recording spool.
+`sudo localport service uninstall` stops and removes the service, the session launcher and the copy `up` installed, and keeps the devices and the recording spool. A package's binary stays, as does one root placed by hand or changed since; a changed one is named.
 
 On systemd it keeps an administrator's masks and `systemctl edit` files, and a package's unit files stay for the package manager. It lists each kept `edit --full` copy and drop-in, which systemd still loads, with the remedy: delete it and run `systemctl daemon-reload`.
 
 `--purge` also deletes `agent.yaml`, the device credentials under `identity/` and everything in the agent state directory (recording spool, desktop key pins). Machine credentials from `setup` stay. On Linux and macOS, when `identity/` is then empty, it, the agent state directory and `/var/log/localport` are removed too. The agent account and group always stay; `--purge` prints the commands that remove them.
 
-Removing the package removes the device service and keeps the device identity. `apt purge` also deletes the whole device directory `/etc/localport-device` (setup and sign-in credentials included), the agent state in `/var/lib/localport` and the logs in `/var/log/localport`. When a binary install's device service uses the same directories, `apt purge` deletes nothing and says why. On other systems, run `sudo localport service uninstall --purge` before removing the package.
+Removing the package removes its device service and keeps the device identity; the service of a binary install stays. `apt purge` also deletes the whole device directory `/etc/localport-device` (setup and sign-in credentials included), the agent state in `/var/lib/localport` and the logs in `/var/log/localport`. When a binary install's device service uses the same directories, `apt purge` deletes nothing and says why. On other systems, run `sudo localport service uninstall --purge` before removing the package.
 
 ## Logs
 

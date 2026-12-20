@@ -577,8 +577,8 @@ func clientRefusal(code string, messages []string, fullDiskAccess string) error 
 // launcher at its pending cap refuses and closes without reading the request,
 // so conn may already hold the refusal.
 func failedSend(conn io.Reader, sendErr error) error {
-	// A request that did not encode was never sent: no answer is coming.
-	if !errors.Is(sendErr, errMessageTooLarge) {
+	// With the launcher still connected, a read would block.
+	if peerClosed(sendErr) {
 		if resp, err := readResponse(conn); err == nil && resp.Refused != nil {
 			return clientRefusal(resp.Refused.Code, resp.Messages, resp.FullDiskAccess)
 		}

@@ -176,7 +176,13 @@ func runUp(version string, args []string) (retErr error) {
 			return err
 		}
 		if !intoRun {
-			if svc, err = prepareService(file, ""); err != nil {
+			unlock, err := lockServiceDefinitions(context.Background())
+			if err != nil {
+				return err
+			}
+			svc, err = prepareService(file, version)
+			unlock()
+			if err != nil {
 				return err
 			}
 		}
@@ -417,15 +423,27 @@ var (
 // devices without a join token.
 var serviceInstallCommand = elevatedLocalport() + " service install" + elevatedNote()
 
-// prepareService refuses, before the token is spent, what would fail the
-// install: no supported service manager, a checkService refusal, or a manual
-// run holding run.lock, which would block the service.
-func prepareService(file config.LocalConfigFile, exe string) (*deviceService, error) {
+// prepareService puts the binary of release version where the services run it,
+// then refuses, before the token is spent, what would fail the install: no
+// supported service manager (before the copy), a checkService refusal, or a
+// manual run holding run.lock, which would block the service. The caller holds
+// the service-definition lock.
+func prepareService(file config.LocalConfigFile, version string) (*deviceService, error) {
 	m, err := newServiceManager()
 	if err != nil {
 		return nil, errcode.WithRemedy(err, "run the device in the foreground with --foreground")
 	}
-	svc, err := checkService(m, exe, false)
+	p, err := placeServiceBinary(context.Background(), version, m, false)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case p.Replaced:
+		fmt.Fprintf(os.Stderr, "  installed  %s, release %s\n", p.Exe, p.Version)
+	case p.Package:
+		printPackageNewer(p, version)
+	}
+	svc, err := checkService(m, p.Exe, false)
 	if err != nil {
 		return nil, err
 	}
@@ -436,12 +454,12 @@ func prepareService(file config.LocalConfigFile, exe string) (*deviceService, er
 }
 
 // checkService refuses a foreign service definition under the service's name,
-// an executable someone other than root could replace (exe, or the running
-// binary when exe is ""), and on macOS a missing or unsigned Localport.app
-// in this CLI. It prints the service's systemd drop-ins. With allowMasked
-// (upgrade), masked foreign systemd units pass and stay stopped.
+// an exe someone other than root could replace, and on macOS a missing or
+// unsigned Localport.app in this CLI. It prints the service's systemd drop-ins.
+// With allowMasked (upgrade), masked foreign systemd units pass and stay
+// stopped.
 func checkService(m service.Manager, exe string, allowMasked bool) (*deviceService, error) {
-	dropIns, err := m.Check()
+	dropIns, err := m.Check(exe)
 	if allowMasked && errors.Is(err, service.ErrMaskedUnit) {
 		fmt.Fprintf(os.Stderr, "  masked device service units stay masked and stopped (systemctl list-unit-files 'localport*' lists them)\n")
 		err = nil
@@ -449,12 +467,7 @@ func checkService(m service.Manager, exe string, allowMasked bool) (*deviceServi
 	if err != nil {
 		return nil, err
 	}
-	if exe == "" {
-		exe, err = serviceExecutable()
-	} else {
-		err = checkServiceExecutable(exe)
-	}
-	if err != nil {
+	if err := checkServiceExecutable(exe); err != nil {
 		return nil, err
 	}
 	if c, ok := m.(service.AppChecker); ok {
@@ -735,31 +748,13 @@ func holdServiceRunLock(ctx context.Context, file config.LocalConfigFile) (lock 
 }
 
 // unsafeBinaryRemedy follows a security.ErrUnsafeExecutable refusal.
-const unsafeBinaryRemedy = `install localport where only root or Administrators can write and run it by its absolute path: on Linux and macOS run the install script with sudo and use sudo /usr/local/bin/localport up ... (or /opt/localport/bin when /usr/local/bin is not root-owned or is read-only); on Windows place localport.exe in a directory only Administrators can write, such as $env:ProgramFiles\Localport, and use & "$env:ProgramFiles\Localport\localport.exe" up ... elevated. A Homebrew, Scoop, winget portable or user-profile install cannot run the device service`
-
-// packageManagerRemedy follows a security.ErrPackageManagerExecutable refusal.
-const packageManagerRemedy = `place localport.exe in a directory only Administrators can write, such as $env:ProgramFiles\Localport, then run & "$env:ProgramFiles\Localport\localport.exe" up ... elevated`
+const unsafeBinaryRemedy = `give the path the message names to root (Administrators on Windows) and let nobody else write it; sudo localport service install (elevated on Windows) puts a safe copy in /usr/local/bin, /opt/bin or %ProgramFiles%\Localport and runs the devices from it`
 
 // runningExecutable is service.Executable; tests replace it.
 var runningExecutable = service.Executable
 
-// serviceExecutable is the running binary after checkServiceExecutable.
-func serviceExecutable() (string, error) {
-	exe, err := runningExecutable()
-	if err != nil {
-		return "", err
-	}
-	return exe, checkServiceExecutable(exe)
-}
-
-// checkServiceExecutable refuses exe as the device service binary, which
-// both services run, when a package manager installed it or someone other
-// than root or Administrators can replace it. macOS checks the signed
-// Localport.app the CLI carries too (service.AppChecker).
+// checkServiceExecutable refuses an exe an unprivileged user can replace.
 func checkServiceExecutable(exe string) error {
-	if err := security.CheckPackageManagerBinary(exe); err != nil {
-		return errcode.WithRemedy(err, packageManagerRemedy)
-	}
 	if err := checkServiceBinary(exe); err != nil {
 		return errcode.WithRemedy(err, unsafeBinaryRemedy)
 	}
@@ -834,10 +829,11 @@ func (s *deviceService) ensureServing() error {
 	return nil
 }
 
-// installLocked is install for a caller holding the lock. The SELinux
-// policy goes first: the launcher unit names its domain.
+// installLocked is install for a caller holding the lock. It checks the binary
+// again: up releases the lock while it enrols, and a service uninstall in
+// between removes the copy.
 func (s *deviceService) installLocked() error {
-	if err := installSELinuxPolicy(context.Background()); err != nil {
+	if err := checkServiceExecutable(s.exe); err != nil {
 		return err
 	}
 	return s.manager.Install(context.Background(), s.exe)
@@ -1104,10 +1100,9 @@ func usageUp(fs *flag.FlagSet) {
   leaves the token unused and runs the enrolled devices, so a restarted
   container keeps its device.
 
-  The service runs this binary, so only root (Administrators) may be able to
-  replace it. Install it with the install script under sudo or an elevated
-  install.ps1, and call it by that absolute path. A Homebrew, Scoop, winget
-  or user-profile install cannot run the device service.
+  The service runs a copy of localport only root (Administrators) can change.
+  up makes it from this binary, wherever that is, and upgrades an older copy;
+  localport service --help names the directories.
 
   --foreground runs the devices in this terminal instead, and is refused
   while the device service or a manual run serves them. As root or

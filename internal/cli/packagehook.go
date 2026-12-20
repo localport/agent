@@ -8,24 +8,56 @@ import (
 	"github.com/localport/agent/internal/service"
 )
 
-// packageHookCommand is the hidden step the deb, rpm, apk and opkg scripts
-// run as root once the package's files are in place:
+// packageHookCommand runs as root from an installed binary, for the package
+// scripts and for another release undoing its own upgrade:
 //
-//	localport __package-hook install   first install: the SELinux policy
-//	localport __package-hook upgrade   upgrade: service upgrade, policy included
-//
-// It never takes a join token.
+//	install             installs this release's SELinux policy
+//	upgrade             moves the services to this release, policy included
+//	restore [<job>...]  rewrites the policy and services of this release and
+//	                    restarts the jobs; the caller holds the
+//	                    service-definition lock
 const packageHookCommand = "__package-hook"
 
-func runPackageHook(args []string) error {
-	if len(args) != 1 || (args[0] != "install" && args[0] != "upgrade") {
-		return &service.ExitError{Code: 2, Err: fmt.Errorf("usage: localport %s install|upgrade", packageHookCommand)}
+const (
+	hookInstall = "install"
+	hookUpgrade = "upgrade"
+	hookRestore = "restore"
+)
+
+func runPackageHook(version string, args []string) error {
+	if len(args) == 0 || (args[0] != hookRestore && (len(args) != 1 || (args[0] != hookInstall && args[0] != hookUpgrade))) {
+		return &service.ExitError{Code: 2, Err: fmt.Errorf("usage: localport %s %s|%s|%s [<job>...]", packageHookCommand, hookInstall, hookUpgrade, hookRestore)}
 	}
 	if os.Geteuid() != 0 {
 		return &service.ExitError{Code: 1, Err: fmt.Errorf("%s must run as root", packageHookCommand)}
 	}
-	if args[0] == "install" {
+	switch args[0] {
+	case hookInstall:
 		return installSELinuxPolicy(context.Background())
+	case hookRestore:
+		return restoreServices(context.Background(), args[1:])
 	}
-	return upgradeService(currentInvoker(false))
+	return upgradeService(currentInvoker(false), version, true)
+}
+
+func restoreServices(ctx context.Context, running []string) error {
+	if err := installSELinuxPolicy(ctx); err != nil {
+		return err
+	}
+	m, err := newServiceManager()
+	if err != nil {
+		return err
+	}
+	installed, err := m.Installed()
+	if err != nil || !installed {
+		return err
+	}
+	exe, err := runningExecutable()
+	if err != nil {
+		return err
+	}
+	if err := checkServiceExecutable(exe); err != nil {
+		return err
+	}
+	return m.Upgrade(ctx, exe, running)
 }

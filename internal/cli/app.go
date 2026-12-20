@@ -54,6 +54,11 @@ func (a *App) ErrorText(err error) string {
 // Run parses the global flags, then runs the command. A foreground run that
 // stopped for an upgrade returns here with every lock released and re-executes.
 func (a *App) Run(args []string) error {
+	command := args
+	for len(command) > 0 && strings.TrimLeft(command[0], "-") == "verbose" {
+		command = command[1:]
+	}
+	a.warnNewerCopy(command)
 	err := a.dispatch(args)
 	if restart, ok := errors.AsType[*upgradeRestart](err); ok {
 		return restart.finish()
@@ -74,7 +79,7 @@ func (a *App) dispatch(args []string) error {
 	case agentChildCommand:
 		return runAgentChild(a, args[1:])
 	case packageHookCommand:
-		return runPackageHook(args[1:])
+		return runPackageHook(a.version, args[1:])
 	}
 	if rootRunsAsAgent(args[0]) {
 		return runRunAsAgent(args, os.Stdin, os.Stdout)
@@ -89,10 +94,7 @@ func (a *App) dispatch(args []string) error {
 	case "set":
 		return runSet(args[1:])
 	case "service":
-		return runService(args[1:])
-	case "system":
-		// The Windows install transaction's steps; not in `localport help`.
-		return runSystem(a.version, args[1:])
+		return runService(a.version, args[1:])
 	case "status":
 		return runStatus(args[1:])
 	case "access":

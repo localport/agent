@@ -68,9 +68,8 @@ func TestClientRequestsReadARefusalAfterAFailedSend(t *testing.T) {
 	}
 }
 
-// A request that cannot be encoded never reached the launcher, so its error
-// returns at once, without waiting for an answer.
-func TestClientReturnsAnEncodingErrorWithoutReading(t *testing.T) {
+// A send failing for a local reason returns its error without a read.
+func TestClientReturnsALocalSendErrorWithoutReading(t *testing.T) {
 	ours, theirs, err := SocketPair()
 	if err != nil {
 		t.Fatal(err)
@@ -84,8 +83,10 @@ func TestClientReturnsAnEncodingErrorWithoutReading(t *testing.T) {
 	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
-	if err := failedSend(conn, errMessageTooLarge); !errors.Is(err, errMessageTooLarge) || time.Since(start) > 5*time.Second {
-		t.Fatalf("failedSend for an encoding error = %v after %v, want it at once", err, time.Since(start))
+	for _, sendErr := range []error{errMessageTooLarge, syscall.EBADF, syscall.ETOOMANYREFS} {
+		start := time.Now()
+		if err := failedSend(conn, sendErr); !errors.Is(err, sendErr) || time.Since(start) > 5*time.Second {
+			t.Fatalf("failedSend for %v = %v after %v, want it at once", sendErr, err, time.Since(start))
+		}
 	}
 }

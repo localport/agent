@@ -9,8 +9,7 @@ import (
 	"github.com/localport/agent/internal/service"
 )
 
-// The package hook refuses a caller that is not root before it changes
-// anything, and any argument but install or upgrade.
+// The package hook refuses an unknown step and a non-root caller up front.
 func TestPackageHookRefusesBeforeAnyChange(t *testing.T) {
 	prev := installSELinuxPolicy
 	t.Cleanup(func() { installSELinuxPolicy = prev })
@@ -19,14 +18,16 @@ func TestPackageHookRefusesBeforeAnyChange(t *testing.T) {
 
 	for _, args := range [][]string{nil, {"remove"}, {"install", "extra"}} {
 		var exit *service.ExitError
-		if err := runPackageHook(args); !errors.As(err, &exit) || exit.Code != 2 {
+		if err := runPackageHook("test", args); !errors.As(err, &exit) || exit.Code != 2 {
 			t.Errorf("runPackageHook(%q) = %v, want exit status 2", args, err)
 		}
 	}
 	if os.Geteuid() != 0 {
-		var exit *service.ExitError
-		if err := runPackageHook([]string{"install"}); !errors.As(err, &exit) || exit.Code != 1 {
-			t.Errorf("runPackageHook(install) as uid %d = %v, want exit status 1", os.Geteuid(), err)
+		for _, args := range [][]string{{"install"}, {"upgrade"}, {"restore", "localport-device"}} {
+			var exit *service.ExitError
+			if err := runPackageHook("test", args); !errors.As(err, &exit) || exit.Code != 1 {
+				t.Errorf("runPackageHook(%q) as uid %d = %v, want exit status 1", args, os.Geteuid(), err)
+			}
 		}
 	}
 	if calls != 0 {

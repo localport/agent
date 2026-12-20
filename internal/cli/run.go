@@ -117,7 +117,11 @@ func runEnrolledDevices(ctx context.Context, version string, who invoker, asServ
 		return err
 	}
 	if who.privileged {
-		if _, err := serviceExecutable(); err != nil {
+		exe, err := runningExecutable()
+		if err != nil {
+			return err
+		}
+		if err := checkServiceExecutable(exe); err != nil {
 			return err
 		}
 	}

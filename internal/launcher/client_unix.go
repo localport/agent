@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"syscall"
 	"time"
 
 	"github.com/localport/agent/internal/netdeadline"
@@ -143,4 +144,9 @@ func (c Client) Start(ctx context.Context, req Request, channel *os.File) (*Sess
 	}
 	conn.Close()
 	return nil, errors.New("launcher: unexpected response to a session request")
+}
+
+// peerClosed reports whether a send failed because the other end had closed.
+func peerClosed(err error) bool {
+	return errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)
 }
