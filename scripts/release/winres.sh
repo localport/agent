@@ -18,7 +18,7 @@ version4="$(printf '%s' "$version" | sed -nE 's/^([0-9]+)\.([0-9]+)\.([0-9]+).*/
 version4="${version4:-0.0.0.0}"
 
 mkdir -p bin
-for c in "localport:Localport agent" "localport-session:Localport session launcher"; do
+for c in "localport:Localport agent"; do
 	name="${c%%:*}"
 	desc="${c#*:}"
 	sed -e "s|@VERSION@|$version|g" -e "s|@VERSION4@|$version4|g" \
