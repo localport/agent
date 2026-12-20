@@ -238,6 +238,9 @@ const (
 	PAMConfigUnreadable     Code = "AG195"
 	DeviceRemovalPending    Code = "AG196"
 	DeviceEnrolledAgain     Code = "AG197"
+	ElevationUnavailable    Code = "AG198"
+	ElevationFailed         Code = "AG199"
+	ElevationChannel        Code = "AG200"
 	InstalledNewer          Code = "AG201"
 	SameReleaseDiffers      Code = "AG202"
 	NoInstallDir            Code = "AG203"
@@ -392,6 +395,9 @@ var registry = []Entry{
 	{PAMConfigUnreadable, "PAM configuration unreadable", "the session launcher cannot read the host's PAM configuration, so sessions are refused", "make /etc/pam.d, /usr/lib/pam.d and /etc/pam.conf readable by root, then restart the device service"},
 	{DeviceRemovalPending, "Device removal pending", "the removal of this device has not finished", ""},
 	{DeviceEnrolledAgain, "Device enrolled again during removal", "the device was enrolled again while it was being removed", ""},
+	{ElevationUnavailable, "Cannot ask for administrator rights", "this command needs root or an Administrator, and localport cannot ask for it here", ""},
+	{ElevationFailed, "Elevation did not start", "localport was not started with administrator rights", ""},
+	{ElevationChannel, "Elevation hand-off failed", "the hand-off between localport and its elevated copy failed", ""},
 	{InstalledNewer, "Installed copy is newer", "the localport installed on this machine is newer than this one", "to go back to an older release, run localport service uninstall as root or an Administrator, then run localport up from that release; the devices are kept"},
 	{SameReleaseDiffers, "Installed copy differs", "the localport installed on this machine is the same release with other content", "download the release again and compare its checksum; to replace the installed copy anyway, run localport service uninstall as root or an Administrator first"},
 	{NoInstallDir, "No safe install directory", "no directory on this machine is safe to install localport in", ""},
