@@ -5,9 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"slices"
+	"path/filepath"
 	"time"
 	"unsafe"
 
@@ -15,14 +14,11 @@ import (
 	"golang.org/x/sys/windows/registry"
 
 	"github.com/localport/agent/internal/security"
+	"github.com/localport/agent/internal/selfinstall"
 	"github.com/localport/agent/internal/service"
 )
 
-// runSystem is `localport system <step>` on Windows (see system.go).
-func runSystem(version string, args []string) error {
-	return systemExitError(runSystemSteps(context.Background(), windowsInstallHost{}, version, args))
-}
-
+// windowsInstallHost is the machine the install transaction (system.go) changes.
 type windowsInstallHost struct{}
 
 const (
@@ -30,20 +26,10 @@ const (
 	machineEnvironmentKey = `SYSTEM\CurrentControlSet\Control\Session Manager\Environment`
 	// uninstallKey is the Add/Remove Programs entry winget also reads.
 	uninstallKey = `Software\Microsoft\Windows\CurrentVersion\Uninstall\Localport`
-	// installerKey's openTransactionsValue (REG_MULTI_SZ) lists the
-	// install directories with an open transaction, as Windows Installer's
-	// InProgress key marks its own. Under HKLM\SOFTWARE only Administrators
-	// and SYSTEM can write it; readers only use it to find directories,
-	// each checked admin-only before its journal is read.
-	productKey            = `SOFTWARE\Localport`
-	installerKey          = productKey + `\Installer`
-	openTransactionsValue = "OpenTransactions"
 	// broadcastTimeout bounds the wait for each top-level window to take the
 	// environment change, as setx does.
 	broadcastTimeout = 5000 // milliseconds
 )
-
-func (windowsInstallHost) elevated() bool { return privileged() }
 
 func (windowsInstallHost) prepareInstallDir(dir string) error {
 	if err := security.EnsureInstallDir(dir); err != nil {
@@ -58,6 +44,13 @@ func (windowsInstallHost) checkInstallDir(dir string) error {
 
 func (windowsInstallHost) lockServiceConfig(ctx context.Context) (func(), error) {
 	return lockServiceConfig(ctx)
+}
+
+func (windowsInstallHost) versionOf(ctx context.Context, exe string) string {
+	if security.CheckServiceBinary(exe) != nil {
+		return ""
+	}
+	return selfinstall.ReportedVersion(ctx, exe)
 }
 
 func (windowsInstallHost) snapshotServices() (json.RawMessage, []string, bool, error) {
@@ -103,10 +96,8 @@ func (windowsInstallHost) restoreServices(ctx context.Context, raw json.RawMessa
 	return service.RestoreOwned(ctx, snaps, programAt)
 }
 
-// installServices runs the `service install` path in process for exe, the
-// installed localport.exe; the caller holds the service configuration lock.
-func (windowsInstallHost) installServices(_ context.Context, exe string) error {
-	return installServiceLocked(currentInvoker(false), exe)
+func (windowsInstallHost) rewriteServices(ctx context.Context, exe string) error {
+	return service.RewriteOwned(ctx, exe)
 }
 
 func (windowsInstallHost) deleteServices(ctx context.Context) error {
@@ -120,16 +111,23 @@ func (windowsInstallHost) deleteServices(ctx context.Context) error {
 	return nil
 }
 
-func (windowsInstallHost) purge(context.Context) error {
-	m, err := newServiceManager()
-	if err != nil {
-		return err
-	}
-	return purgeSystemDevices(currentInvoker(false), m, purgeRunLockWait)
-}
-
 func (windowsInstallHost) foreignServicesIn(dir string) ([]string, error) {
 	return service.ForeignServicesIn(dir)
+}
+
+func (windowsInstallHost) entryVersion() (string, error) {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, uninstallKey, registry.QUERY_VALUE)
+	if err == nil {
+		defer k.Close()
+		var v string
+		if v, _, err = k.GetStringValue("DisplayVersion"); err == nil {
+			return v, nil
+		}
+	}
+	if errors.Is(err, registry.ErrNotExist) {
+		return "", nil
+	}
+	return "", fmt.Errorf("read the release in the uninstall entry: %w", err)
 }
 
 // registryValue is one value of a key, kept with its type for an exact restore.
@@ -225,15 +223,16 @@ func (windowsInstallHost) writeUninstallKey(dir, version string, sizeKB uint32) 
 		return fmt.Errorf("create the uninstall entry: %w", err)
 	}
 	defer k.Close()
-	uninstaller := `"` + dir + `\uninstall.exe"`
+	exe := `"` + filepath.Join(dir, productExe) + `"`
+	uninstall := exe + " service uninstall"
 	for name, value := range map[string]string{
 		"DisplayName":          "Localport",
 		"DisplayVersion":       version,
 		"Publisher":            "Localport",
 		"InstallLocation":      dir,
-		"DisplayIcon":          `"` + dir + `\localport.exe"`,
-		"UninstallString":      uninstaller,
-		"QuietUninstallString": uninstaller + " /S",
+		"DisplayIcon":          exe,
+		"UninstallString":      uninstall,
+		"QuietUninstallString": uninstall,
 	} {
 		if err := k.SetStringValue(name, value); err != nil {
 			return fmt.Errorf("write the uninstall entry value %s: %w", name, err)
@@ -311,95 +310,6 @@ func (windowsInstallHost) expand(s string) string {
 		return s
 	}
 	return expanded
-}
-
-// openTransactionDirs reads the open-transaction list; a missing key or
-// value is an empty list.
-func openTransactionDirs() ([]string, error) {
-	k, err := registry.OpenKey(registry.LOCAL_MACHINE, installerKey, registry.QUERY_VALUE)
-	if errors.Is(err, registry.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("open the installer record: %w", err)
-	}
-	defer k.Close()
-	dirs, _, err := k.GetStringsValue(openTransactionsValue)
-	if errors.Is(err, registry.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read the open-transaction record: %w", err)
-	}
-	return dirs, nil
-}
-
-// writeOpenTransactionDirs writes the list; an empty list removes the
-// installer key, which holds nothing else, and then the Localport key when
-// nothing else is in it, so an uninstall leaves no key behind.
-func writeOpenTransactionDirs(dirs []string) error {
-	if len(dirs) == 0 {
-		if err := registry.DeleteKey(registry.LOCAL_MACHINE, installerKey); err != nil && !errors.Is(err, registry.ErrNotExist) {
-			return fmt.Errorf("remove the open-transaction record: %w", err)
-		}
-		return removeEmptyKey(productKey)
-	}
-	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, installerKey, registry.SET_VALUE)
-	if err != nil {
-		return fmt.Errorf("create the installer record: %w", err)
-	}
-	defer k.Close()
-	if err := k.SetStringsValue(openTransactionsValue, dirs); err != nil {
-		return fmt.Errorf("write the open-transaction record: %w", err)
-	}
-	return nil
-}
-
-func removeEmptyKey(path string) error {
-	k, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.QUERY_VALUE|registry.ENUMERATE_SUB_KEYS)
-	if errors.Is(err, registry.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return &fs.PathError{Op: "open", Path: path, Err: err}
-	}
-	info, err := k.Stat()
-	k.Close()
-	if err != nil {
-		return &fs.PathError{Op: "read", Path: path, Err: err}
-	}
-	if info.SubKeyCount > 0 || info.ValueCount > 0 {
-		return nil
-	}
-	if err := registry.DeleteKey(registry.LOCAL_MACHINE, path); err != nil && !errors.Is(err, registry.ErrNotExist) {
-		return &fs.PathError{Op: "remove", Path: path, Err: err}
-	}
-	return nil
-}
-
-func (windowsInstallHost) listOpen() ([]string, error) { return openTransactionDirs() }
-
-func (windowsInstallHost) markOpen(dir string) error {
-	dirs, err := openTransactionDirs()
-	if err != nil {
-		return err
-	}
-	if slices.ContainsFunc(dirs, func(d string) bool { return equalFoldPath(d, dir) }) {
-		return nil
-	}
-	return writeOpenTransactionDirs(append(dirs, dir))
-}
-
-func (windowsInstallHost) markClosed(dir string) error {
-	dirs, err := openTransactionDirs()
-	if err != nil {
-		return err
-	}
-	kept := slices.DeleteFunc(slices.Clone(dirs), func(d string) bool { return equalFoldPath(d, dir) })
-	if len(kept) == len(dirs) {
-		return nil
-	}
-	return writeOpenTransactionDirs(kept)
 }
 
 // deleteAtReboot queues path for deletion at the next start of Windows

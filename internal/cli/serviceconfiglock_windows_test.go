@@ -160,7 +160,7 @@ func TestServiceWritersRefuseWhileTheConfigLockIsHeld(t *testing.T) {
 	holder.expect(t, "held")
 
 	writers := map[string]func() error{
-		"service install":   func() error { return installService(currentInvoker(true)) },
+		"service install":   func() error { return installService(currentInvoker(true), "test") },
 		"service uninstall": func() error { return uninstallService(currentInvoker(true), false) },
 		"up":                func() error { return (&deviceService{}).install() },
 	}

@@ -13,51 +13,36 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/security"
-	"github.com/localport/agent/internal/service"
+	"github.com/localport/agent/internal/selfinstall"
 )
 
-// `localport system <step>` is the Windows installer's hidden command: NSIS
-// runs each step from a copy of the new localport.exe and checks its exit
-// status. It refuses unless elevated and is built on Windows only
-// (system_windows.go); the transaction logic here is platform-neutral so
-// every platform tests it.
-//
-// An install or uninstall is one transaction, after Windows Installer's
-// model: a journal records each change before it is made, a failure undoes
-// every recorded change in reverse, the next installer or uninstaller run
-// undoes an interrupted one, and backups stay until the commit.
+// The Windows install. up and the service commands install, upgrade and remove
+// localport.exe in one directory, each as one transaction after the model of
+// Windows Installer: a journal records every change before it is made, a
+// failure undoes them in reverse, the next command undoes an interrupted
+// transaction, and backups stay until the commit. This file has no Windows
+// calls, so its tests run on every platform; those are in system_windows.go.
 
 var (
-	errInstallerNotElevated = errcode.New(errcode.InstallerNotElevated)
 	errInstallDirUnsafe     = errcode.New(errcode.InstallDirUnsafe)
 	errServicesNotStopped   = errcode.New(errcode.ServicesNotStopped)
 	errInstallNotCommitted  = errcode.New(errcode.InstallNotCommitted)
 	errServicesNotRestored  = errcode.New(errcode.ServicesNotRestored)
 	errForeignServiceInDir  = errcode.New(errcode.ForeignServiceInDir)
 	errMachinePathNotSet    = errcode.New(errcode.MachinePathNotSet)
-	errInstallerStepInvalid = errcode.New(errcode.InstallerStepInvalid)
 	errUninstallNotPrepared = errcode.New(errcode.UninstallNotPrepared)
 	errInstallMixed         = errcode.New(errcode.InstallMixed)
 	errServiceConfigBusy    = errcode.New(errcode.ServiceConfigBusy)
 	errUninstallEntryNotSet = errcode.New(errcode.UninstallEntryNotSet)
-	errPurgeFailed          = errcode.New(errcode.PurgeFailed)
 	errStoreNotPurged       = errcode.New(errcode.StoreNotPurged)
 )
 
-// productFiles are the files the installer puts in the install directory,
-// replaced together so every one comes from one release.
-var productFiles = []string{"localport.exe", uninstallerFile, "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES"}
-
-// uninstallerFile is the NSIS uninstaller, the process that runs
-// `system uninstall`. Under `_?=` it runs from this file and holds it open,
-// so the uninstall transaction leaves it and the install directory to the
-// uninstaller, which deletes both once this step succeeds.
-const uninstallerFile = "uninstall.exe"
+// productExe is the one file of an install.
+const productExe = "localport.exe"
 
 const (
 	// txnRoot holds one directory per transaction inside the install
@@ -79,13 +64,11 @@ const (
 	actServices = "services"
 )
 
-// txnName is the installer's transaction id, the base name of NSIS's
-// $PLUGINSDIR, or the uninstaller's own random id.
-var txnName = regexp.MustCompile(`^(ns[0-9A-Za-z]+\.tmp|u[0-9a-f]{16})$`)
+// txnName matches a transaction id (newTransaction).
+var txnName = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
 // installHost is what the transaction needs from the machine.
 type installHost interface {
-	elevated() bool
 	// prepareInstallDir creates dir admin-only when it is missing, then
 	// refuses it unless it passes the device service binary rule.
 	prepareInstallDir(dir string) error
@@ -95,6 +78,9 @@ type installHost interface {
 	// lockServiceConfig takes the lock every writer of the service
 	// definitions holds; every failure carries AG091.
 	lockServiceConfig(ctx context.Context) (unlock func(), err error)
+	// versionOf is the release exe reports, "" when it reports none or someone
+	// other than an Administrator could have replaced it.
+	versionOf(ctx context.Context, exe string) string
 	// snapshotServices records the owned services' definitions and state:
 	// running lists those running, existed whether any exists.
 	snapshotServices() (snap json.RawMessage, running []string, existed bool, err error)
@@ -112,13 +98,14 @@ type installHost interface {
 	// instead and listed in removed; programAt maps a program path to the
 	// file that will be there, "" when none will be.
 	restoreServices(ctx context.Context, snap json.RawMessage, programAt func(string) string) (removed []string, err error)
-	// installServices registers and starts the owned services for exe.
-	installServices(ctx context.Context, exe string) error
+	// rewriteServices registers the owned services for exe and starts none.
+	rewriteServices(ctx context.Context, exe string) error
 	deleteServices(ctx context.Context) error
-	purge(ctx context.Context) error
 	// foreignServicesIn lists services not created by localport whose
 	// program is inside dir.
 	foreignServicesIn(dir string) ([]string, error)
+	// entryVersion is the release of the Add/Remove Programs entry, if any.
+	entryVersion() (string, error)
 	// readUninstallKey returns the Add/Remove Programs entry, nil when absent.
 	readUninstallKey() (json.RawMessage, error)
 	// restoreUninstallKey writes raw back exactly, or deletes the entry when
@@ -131,255 +118,201 @@ type installHost interface {
 	broadcastEnvironment() error
 	// deleteAtReboot queues path for deletion when Windows next starts.
 	deleteAtReboot(path string) error
-	// markOpen and markClosed add and remove dir in the machine's list of
-	// directories with an open transaction (after Windows Installer's
-	// InProgress key), which up, the service commands and the other
-	// steps check; listOpen reads it.
-	markOpen(dir string) error
-	markClosed(dir string) error
-	listOpen() ([]string, error)
 	warn(msg string)
 }
 
-// runSystemSteps runs one installer step on host. version is the release the
-// running binary belongs to.
-func runSystemSteps(ctx context.Context, host installHost, version string, args []string) error {
-	if len(args) == 0 {
-		return errInstallerStepInvalid.With(nil, "name a step: begin, apply, rollback or uninstall")
-	}
-	if !host.elevated() {
-		return errInstallerNotElevated.With(nil, fmt.Sprintf("system %s", args[0]))
-	}
-	step, rest := args[0], args[1:]
-	purge := step == opUninstall && len(rest) == 2 && rest[1] == "--purge"
-	if purge {
-		rest = rest[:1]
-	}
-	want := 2
-	if step == "rollback" || step == opUninstall {
-		want = 1
-	}
-	if len(rest) != want || !filepath.IsAbs(rest[0]) || (want == 2 && !txnName.MatchString(rest[1])) {
-		return errInstallerStepInvalid.With(nil, fmt.Sprintf("system %s: want an absolute install directory%s", step, map[bool]string{true: " and a transaction id", false: ""}[want == 2]))
-	}
-	dir := filepath.Clean(rest[0])
-	switch step {
-	case "begin":
-		return beginInstall(ctx, host, dir, rest[1])
-	case "apply":
-		return applyInstall(ctx, host, dir, rest[1], version)
-	case "rollback":
-		return withServiceLock(ctx, host, dir, func() error { return nil })
-	case opUninstall:
-		return runUninstall(ctx, host, dir, purge)
-	}
-	return errInstallerStepInvalid.With(nil, fmt.Sprintf("system: unknown step %q", step))
-}
-
-// systemExitError gives err the exit status of its installer code, the
-// code's number (AG083 exits 83), so the installer, install.ps1 and winget
-// can tell failures apart; an error without one exits 1.
-func systemExitError(err error) error {
-	var coded *errcode.Error
-	if err == nil || !errors.As(err, &coded) {
-		return err
-	}
-	n, convErr := strconv.Atoi(strings.TrimPrefix(string(coded.Code), "AG"))
-	if convErr != nil || n <= 0 || n > 255 {
-		return err
-	}
-	return &service.ExitError{Code: n, Err: err}
-}
-
-// withServiceLock runs fn holding the service configuration lock, after
-// recovering every transaction an earlier run left open in dir. A journal is
-// read only from a directory that passes the admin-only rule, since its
-// replay registers and starts services.
-func withServiceLock(ctx context.Context, host installHost, dir string, fn func() error) error {
-	unlock, err := host.lockServiceConfig(ctx)
+// lockAndRecover takes the service configuration lock and resolves every
+// transaction left open in dir. dir must be admin-only, since replaying a
+// journal registers and starts services.
+func lockAndRecover(ctx context.Context, host installHost, dir string) (unlock func(), err error) {
+	unlock, err = host.lockServiceConfig(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer unlock()
 	if exists(dir) {
-		if err := host.checkInstallDir(dir); err != nil {
-			return errInstallDirUnsafe.With(err, dir)
+		if err = host.checkInstallDir(dir); err != nil {
+			err = errInstallDirUnsafe.With(err, dir)
+		} else {
+			err = recoverTransactions(ctx, host, dir)
 		}
-		if err := recoverTransactions(ctx, host, dir); err != nil {
-			return err
+		if err != nil {
+			unlock()
+			return nil, err
 		}
-	} else {
-		// Nothing can be open in a directory that is gone.
-		(&transaction{host: host, dir: dir}).closeMarker()
 	}
-	return fn()
+	return unlock, nil
 }
 
-// beginInstall recovers earlier transactions, readies the install directory
-// and opens transaction txn at phase begun with its staging directory, into
-// which NSIS then extracts the release.
-func beginInstall(ctx context.Context, host installHost, dir, txn string) error {
-	return withServiceLock(ctx, host, dir, func() error {
-		if err := host.prepareInstallDir(dir); err != nil {
-			return errInstallDirUnsafe.With(err, dir)
+// installRelease installs src, the running localport.exe of release version, in
+// dir as one transaction: it stops the services, replaces localport.exe, writes
+// the uninstall entry, adds dir to the machine Path, registers the existing
+// services for the new file and starts the ones that ran. An install matching
+// src is left alone; selfinstall.ShouldReplace refuses the rest. The caller
+// holds the lock of lockAndRecover.
+func installRelease(ctx context.Context, host installHost, dir, version, src string) (replaced bool, err error) {
+	if err := host.prepareInstallDir(dir); err != nil {
+		return false, errInstallDirUnsafe.With(err, dir)
+	}
+	exe := filepath.Join(dir, productExe)
+	next := selfinstall.Build{Version: version}
+	if next.SHA256, err = selfinstall.FileSum(src); err != nil || next.SHA256 == "" {
+		return false, errInstallNotCommitted.With(err, "read "+src)
+	}
+	move, err := replacesInstalled(ctx, host, exe, next)
+	if err != nil {
+		return false, err
+	}
+	entry := strings.TrimPrefix(version, "v")
+	if !move {
+		named, err := host.entryVersion()
+		if err != nil {
+			return false, errInstallNotCommitted.With(err, "")
 		}
-		t := &transaction{host: host, dir: dir, j: journal{Op: opInstall, Txn: txn, Phase: phaseBegun}}
-		// Recovery removed every earlier transaction directory it could; one
-		// left under this id holds files of an earlier transaction.
-		if exists(t.txnDir()) {
-			return errInstallNotCommitted.With(nil, fmt.Sprintf("%s is left from an earlier transaction; restart Windows, then run the installer again", t.txnDir()))
+		if named == entry {
+			return false, nil
 		}
-		for _, d := range []string{t.stagingDir(), t.backupDir()} {
-			if err := os.MkdirAll(d, 0o755); err != nil {
-				return errInstallNotCommitted.With(err, "")
-			}
-		}
-		if err := t.save(); err != nil {
-			return errInstallNotCommitted.With(err, "")
-		}
-		return nil
-	})
-}
+	}
 
-// applyInstall runs transaction txn: it stops the owned services, replaces
-// every product file, writes the uninstall entry, adds dir to the machine
-// Path and re-registers the services that existed, then commits and cleans
-// up. Any failure rolls every change back.
-func applyInstall(ctx context.Context, host installHost, dir, txn, version string) error {
-	unlock, err := host.lockServiceConfig(ctx)
+	t, err := newTransaction(host, dir, opInstall)
 	if err != nil {
-		return err
+		return false, errInstallNotCommitted.With(err, "")
 	}
-	defer unlock()
-	if err := host.checkInstallDir(dir); err != nil {
-		return errInstallDirUnsafe.With(err, dir)
-	}
-	t, err := loadTransaction(host, dir, txn)
-	if err != nil {
-		return errInstallNotCommitted.With(err, "")
-	}
-	if t.j.Op != opInstall || t.j.Phase != phaseBegun {
-		return errInstallerStepInvalid.With(nil, fmt.Sprintf("transaction %s is %s %s, not a begun install", txn, t.j.Op, t.j.Phase))
-	}
-	if err := refuseOtherOpenTransaction(host, dir); err != nil {
-		return err
-	}
-	for _, name := range productFiles {
-		if fi, err := os.Lstat(filepath.Join(t.stagingDir(), name)); err != nil || !fi.Mode().IsRegular() {
-			return t.fail(ctx, errInstallNotCommitted.With(err, fmt.Sprintf("staged %s is missing or not a regular file", name)))
+	staged := filepath.Join(t.stagingDir(), productExe)
+	if move {
+		if err := copyRelease(src, staged, next.SHA256); err != nil {
+			return false, t.fail(ctx, errInstallNotCommitted.With(err, ""))
 		}
 	}
 	running, existed, err := t.snapshot()
 	if err != nil {
-		return t.fail(ctx, errInstallNotCommitted.With(err, ""))
+		return false, t.fail(ctx, errInstallNotCommitted.With(err, ""))
 	}
 	// Whenever a service exists, running or not: a stopped one may have a
 	// recovery restart queued.
 	if existed {
 		if err := t.do(ctx, txnAction{Kind: actStop, Names: running}, errServicesNotStopped); err != nil {
-			return err
+			return false, err
 		}
 	}
-	for _, name := range productFiles {
-		current := filepath.Join(dir, name)
-		if _, err := os.Lstat(current); err == nil {
-			if err := t.do(ctx, txnAction{Kind: actMove, From: current, To: filepath.Join(t.backupDir(), name)}, errInstallNotCommitted); err != nil {
-				return err
+	if move {
+		if exists(exe) {
+			if err := t.do(ctx, txnAction{Kind: actMove, From: exe, To: filepath.Join(t.backupDir(), productExe)}, errInstallNotCommitted); err != nil {
+				return false, err
 			}
 		}
-		if err := t.do(ctx, txnAction{Kind: actMove, From: filepath.Join(t.stagingDir(), name), To: current}, errInstallNotCommitted); err != nil {
+		if err := t.do(ctx, txnAction{Kind: actMove, From: staged, To: exe}, errInstallNotCommitted); err != nil {
+			return false, err
+		}
+	}
+	if err := t.do(ctx, txnAction{Kind: actKey, Version: entry}, errUninstallEntryNotSet); err != nil {
+		return false, err
+	}
+	if err := t.editPath(ctx, "add", errMachinePathNotSet); err != nil {
+		return false, err
+	}
+	if existed {
+		if err := t.do(ctx, txnAction{Kind: actServices, To: exe}, errServicesNotRestored); err != nil {
+			return false, err
+		}
+	}
+	if err := t.commit(); err != nil {
+		return false, t.fail(ctx, err)
+	}
+	return true, nil
+}
+
+// replacesInstalled applies selfinstall.ShouldReplace to the file at exe.
+func replacesInstalled(ctx context.Context, host installHost, exe string, next selfinstall.Build) (bool, error) {
+	sum, err := selfinstall.FileSum(exe)
+	if err != nil {
+		return false, errInstallNotCommitted.With(err, "")
+	}
+	if sum == "" {
+		return true, nil
+	}
+	installed := selfinstall.Build{SHA256: sum}
+	if sum != next.SHA256 {
+		installed.Version = host.versionOf(ctx, exe)
+	}
+	return selfinstall.ShouldReplace(next, installed)
+}
+
+// copyRelease copies src to dst and reads it back against the SHA-256 sum.
+func copyRelease(src, dst, sum string) error {
+	in, err := security.OpenNoFollow(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755) //nolint:forbidigo // creates the staged file, read by no one else
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if err == nil {
+		err = out.Sync()
+	}
+	if err := errors.Join(err, out.Close()); err != nil {
+		return err
+	}
+	got, err := selfinstall.FileSum(dst)
+	if err != nil {
+		return err
+	}
+	if got != sum {
+		return fmt.Errorf("%s does not hold what was written to it", dst)
+	}
+	return nil
+}
+
+// uninstallRelease removes the owned services, the Path entry, the uninstall
+// entry and localport.exe as one transaction, then dir once it is empty. The
+// running localport.exe is moved aside and deleted at the next restart. The
+// caller holds lockAndRecover's lock.
+func uninstallRelease(ctx context.Context, host installHost, dir string) error {
+	foreign, err := host.foreignServicesIn(dir)
+	if err != nil {
+		return errUninstallNotPrepared.With(err, "")
+	}
+	if len(foreign) > 0 {
+		return errForeignServiceInDir.With(nil, strings.Join(foreign, ", "))
+	}
+	t, err := newTransaction(host, dir, opUninstall)
+	if err != nil {
+		return errUninstallNotPrepared.With(err, "")
+	}
+	running, existed, err := t.snapshot()
+	if err != nil {
+		return t.fail(ctx, errUninstallNotPrepared.With(err, ""))
+	}
+	if existed {
+		if err := t.do(ctx, txnAction{Kind: actStop, Names: running}, errUninstallNotPrepared); err != nil {
+			return err
+		}
+		if err := t.do(ctx, txnAction{Kind: actServices}, errUninstallNotPrepared); err != nil {
 			return err
 		}
 	}
-	if err := t.do(ctx, txnAction{Kind: actKey, Version: strings.TrimPrefix(version, "v")}, errUninstallEntryNotSet); err != nil {
+	if err := t.editPath(ctx, "remove", errUninstallNotPrepared); err != nil {
 		return err
 	}
-	if err := t.editPath(ctx, "add", errMachinePathNotSet); err != nil {
-		return err
+	if t.j.Key != nil {
+		if err := t.do(ctx, txnAction{Kind: actKey}, errUninstallNotPrepared); err != nil {
+			return err
+		}
 	}
-	if existed {
-		if err := t.do(ctx, txnAction{Kind: actServices, To: filepath.Join(dir, "localport.exe")}, errServicesNotRestored); err != nil {
+	if exe := filepath.Join(dir, productExe); exists(exe) {
+		if err := t.do(ctx, txnAction{Kind: actMove, From: exe, To: filepath.Join(t.backupDir(), productExe)}, errUninstallNotPrepared); err != nil {
 			return err
 		}
 	}
 	if err := t.commit(); err != nil {
 		return t.fail(ctx, err)
 	}
+	// Each only when empty: anything else in dir is not ours to remove.
+	removeEmptyOrQueue(host, filepath.Join(dir, txnRoot))
+	removeEmptyOrQueue(host, dir)
 	return nil
-}
-
-// runUninstall removes the owned services, the Path entry, the uninstall
-// entry and every product file but the running uninstaller as one
-// transaction, then, past its commit point, purges the device state when
-// asked. The uninstaller deletes itself and dir after this step, also when
-// only the purge failed (AG093).
-func runUninstall(ctx context.Context, host installHost, dir string, purge bool) error {
-	return withServiceLock(ctx, host, dir, func() error {
-		if err := refuseOtherOpenTransaction(host, dir); err != nil {
-			return err
-		}
-		foreign, err := host.foreignServicesIn(dir)
-		if err != nil {
-			return errUninstallNotPrepared.With(err, "")
-		}
-		if len(foreign) > 0 {
-			return errForeignServiceInDir.With(nil, strings.Join(foreign, ", "))
-		}
-		id := make([]byte, 8)
-		if _, err := rand.Read(id); err != nil {
-			return errUninstallNotPrepared.With(err, "")
-		}
-		t := &transaction{host: host, dir: dir, j: journal{Op: opUninstall, Txn: "u" + hex.EncodeToString(id), Phase: phaseBegun}}
-		if err := os.MkdirAll(t.backupDir(), 0o755); err != nil {
-			return errUninstallNotPrepared.With(err, "")
-		}
-		running, existed, err := t.snapshot()
-		if err != nil {
-			return t.fail(ctx, errUninstallNotPrepared.With(err, ""))
-		}
-		if existed {
-			if err := t.do(ctx, txnAction{Kind: actStop, Names: running}, errUninstallNotPrepared); err != nil {
-				return err
-			}
-		}
-		if existed {
-			if err := t.do(ctx, txnAction{Kind: actServices}, errUninstallNotPrepared); err != nil {
-				return err
-			}
-		}
-		if err := t.editPath(ctx, "remove", errUninstallNotPrepared); err != nil {
-			return err
-		}
-		if t.j.Key != nil {
-			if err := t.do(ctx, txnAction{Kind: actKey}, errUninstallNotPrepared); err != nil {
-				return err
-			}
-		}
-		for _, name := range productFiles {
-			current := filepath.Join(dir, name)
-			if name == uninstallerFile {
-				continue
-			}
-			if _, err := os.Lstat(current); err == nil {
-				if err := t.do(ctx, txnAction{Kind: actMove, From: current, To: filepath.Join(t.backupDir(), name)}, errUninstallNotPrepared); err != nil {
-					return err
-				}
-			}
-		}
-		if err := t.commit(); err != nil {
-			return t.fail(ctx, err)
-		}
-		// Only when empty: anything else in it is not ours to remove. dir
-		// itself goes with the uninstaller (uninstallerFile).
-		removeEmptyOrQueue(host, filepath.Join(dir, txnRoot))
-		if purge {
-			// Irreversible, so after the commit point; the uninstall stands.
-			if err := host.purge(ctx); err != nil {
-				return errPurgeFailed.With(err, "")
-			}
-		}
-		return nil
-	})
 }
 
 // journal is a transaction's write-ahead record (journal.json).
@@ -426,6 +359,26 @@ func (t *transaction) txnDir() string     { return filepath.Join(t.dir, txnRoot,
 func (t *transaction) stagingDir() string { return filepath.Join(t.txnDir(), "staging") }
 func (t *transaction) backupDir() string  { return filepath.Join(t.txnDir(), "backup") }
 
+// newTransaction opens a transaction in dir at phase begun, with its
+// directories and journal.
+func newTransaction(host installHost, dir, op string) (*transaction, error) {
+	id := make([]byte, 8)
+	if _, err := rand.Read(id); err != nil {
+		return nil, err
+	}
+	t := &transaction{host: host, dir: dir, j: journal{Op: op, Txn: hex.EncodeToString(id), Phase: phaseBegun}}
+	for _, d := range []string{t.stagingDir(), t.backupDir()} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return nil, err
+		}
+	}
+	if err := t.save(); err != nil {
+		removeOrQueue(host, t.txnDir())
+		return nil, err
+	}
+	return t, nil
+}
+
 func loadTransaction(host installHost, dir, txn string) (*transaction, error) {
 	t := &transaction{host: host, dir: dir, j: journal{Txn: txn}}
 	raw, err := readJournal(filepath.Join(t.txnDir(), journalFile))
@@ -458,7 +411,7 @@ func (t *transaction) checkPaths() error {
 				return fmt.Errorf("a move names %s and %s, not paths inside %s", a.From, a.To, t.dir)
 			}
 		case actServices:
-			if a.To != "" && a.To != filepath.Join(t.dir, "localport.exe") {
+			if a.To != "" && a.To != filepath.Join(t.dir, productExe) {
 				return fmt.Errorf("a services action names %s", a.To)
 			}
 		}
@@ -507,10 +460,6 @@ func readJournal(path string) ([]byte, error) {
 // snapshot records the services and the uninstall entry, then moves the
 // transaction to phase applying.
 func (t *transaction) snapshot() (running []string, existed bool, err error) {
-	// Before the first change, so no change exists that the list misses.
-	if err := t.host.markOpen(t.dir); err != nil {
-		return nil, false, fmt.Errorf("record the open transaction: %w", err)
-	}
 	snap, running, existed, err := t.host.snapshotServices()
 	if err != nil {
 		return nil, false, err
@@ -566,7 +515,10 @@ func (t *transaction) apply(ctx context.Context, a *txnAction) error {
 		if t.j.Op == opUninstall {
 			return t.host.deleteServices(ctx)
 		}
-		return t.host.installServices(ctx, a.To)
+		if err := t.host.rewriteServices(ctx, a.To); err != nil {
+			return err
+		}
+		return t.host.startServices(ctx, t.j.Services, t.j.Running)
 	}
 	return fmt.Errorf("unknown action %q", a.Kind)
 }
@@ -574,11 +526,6 @@ func (t *transaction) apply(ctx context.Context, a *txnAction) error {
 // editPath records and makes the machine Path change edit (add or remove
 // t.dir), when the value changes.
 func (t *transaction) editPath(ctx context.Context, edit string, code *errcode.Error) error {
-	if edit == "add" {
-		if fi, err := os.Stat(t.dir); err != nil || !fi.IsDir() {
-			return t.fail(ctx, code.With(nil, t.dir+" is not an existing directory"))
-		}
-	}
 	prior, expandable, err := t.host.readPath()
 	if err != nil {
 		return t.fail(ctx, code.With(err, ""))
@@ -597,8 +544,7 @@ func (t *transaction) editPath(ctx context.Context, edit string, code *errcode.E
 // rollback's own failure under errInstallMixed when undoing failed too.
 func (t *transaction) fail(ctx context.Context, cause error) error {
 	if err := t.rollback(ctx); err != nil {
-		// The rollback's AG090 first: its code is the step's exit status,
-		// since the machine is not back as it was.
+		// The rollback's AG090 first: the machine is not back as it was.
 		return errors.Join(err, cause)
 	}
 	return cause
@@ -620,7 +566,6 @@ func (t *transaction) rollback(ctx context.Context) error {
 		return errInstallMixed.With(err, fmt.Sprintf("transaction %s", t.j.Txn))
 	}
 	removeOrQueue(t.host, t.txnDir())
-	t.closeMarker()
 	if len(t.removed) > 0 {
 		return errInstallMixed.With(nil, fmt.Sprintf("transaction %s was undone, but services %s were removed instead of restored because the program they ran fails the device service binary rule; run `localport service install` as an Administrator", t.j.Txn, strings.Join(t.removed, ", ")))
 	}
@@ -692,7 +637,6 @@ func (t *transaction) commit() error {
 // transaction, so failures only warn.
 func (t *transaction) finish() {
 	removeOrQueue(t.host, t.txnDir())
-	t.closeMarker()
 	for _, a := range t.j.Actions {
 		if a.Kind == actPath && a.Done {
 			if err := t.host.broadcastEnvironment(); err != nil {
@@ -710,7 +654,6 @@ func (t *transaction) finish() {
 func recoverTransactions(ctx context.Context, host installHost, dir string) error {
 	entries, err := os.ReadDir(filepath.Join(dir, txnRoot))
 	if errors.Is(err, fs.ErrNotExist) {
-		(&transaction{host: host, dir: dir}).closeMarker()
 		return nil
 	}
 	if err != nil {
@@ -732,7 +675,7 @@ func recoverTransactions(ctx context.Context, host installHost, dir string) erro
 			removeOrQueue(host, filepath.Join(dir, txnRoot, e.Name()))
 			continue
 		case err != nil:
-			return errInstallMixed.With(err, "fix or remove "+filepath.Join(dir, txnRoot, e.Name())+", then run the installer again")
+			return errInstallMixed.With(err, "fix or remove "+filepath.Join(dir, txnRoot, e.Name())+", then run the command again")
 		}
 		switch t.j.Phase {
 		case phaseCommitted:
@@ -746,9 +689,6 @@ func recoverTransactions(ctx context.Context, host installHost, dir string) erro
 			removeOrQueue(host, t.txnDir())
 		}
 	}
-	// A run killed after recording the directory but before phase applying
-	// leaves an entry no rollback or finish removes.
-	(&transaction{host: host, dir: dir}).closeMarker()
 	return nil
 }
 
@@ -788,76 +728,11 @@ func (t *transaction) programAfterRollback(program string) string {
 	return at[key(program)]
 }
 
-func equalFoldPath(a, b string) bool {
-	return pathEntryMatches(a, b, func(s string) string { return s })
-}
-
-// refuseOtherOpenTransaction refuses while another admin-only directory in
-// the open-transaction record holds a transaction at phase applying: its
-// rollback restores the service definitions and would undo this step. As in
-// Windows Installer, no new transaction starts until that one is resolved.
-func refuseOtherOpenTransaction(host installHost, dir string) error {
-	dirs, err := host.listOpen()
-	if err != nil {
-		return errServiceConfigBusy.With(err, "")
-	}
-	return refuseOpenTransactionIn(dirs, dir, host.checkInstallDir)
-}
-
-// refuseOpenTransactionIn refuses with AG091 when a directory in dirs,
-// other than except and passing check (the admin-only rule), holds a
-// transaction at phase applying. Only the installer or uninstaller for that
-// directory undoes it, so the message names the directory.
-func refuseOpenTransactionIn(dirs []string, except string, check func(string) error) error {
-	for _, d := range dirs {
-		if (except != "" && equalFoldPath(d, except)) || !filepath.IsAbs(d) || check(d) != nil {
-			continue
-		}
-		if txn := openInstallTransaction(d); txn != "" {
-			return errServiceConfigBusy.With(nil, fmt.Sprintf("an interrupted install or uninstall (transaction %s) is open in %s; run the Localport installer, or the uninstaller, for that directory, which undoes it first", txn, d))
-		}
-	}
-	return nil
-}
-
-// closeMarker removes t.dir from the open-transaction list once no
-// transaction in it is still open. A failure only warns: the list then
-// names a directory the readers find nothing open in.
-func (t *transaction) closeMarker() {
-	if openInstallTransaction(t.dir) != "" {
-		return
-	}
-	if err := t.host.markClosed(t.dir); err != nil {
-		t.host.warn(fmt.Sprintf("the open-transaction record for %s was not removed: %s", t.dir, userText(err)))
-	}
-}
-
-// openInstallTransaction names a transaction an interrupted installer or
-// uninstaller left applying in dir, or returns "". The caller holds the
-// service configuration lock and has checked dir is admin-only.
-func openInstallTransaction(dir string) string {
-	entries, err := os.ReadDir(filepath.Join(dir, txnRoot))
-	if err != nil {
-		return ""
-	}
-	for _, e := range entries {
-		if !e.IsDir() || !txnName.MatchString(e.Name()) {
-			continue
-		}
-		raw, err := readJournal(filepath.Join(dir, txnRoot, e.Name(), journalFile))
-		var j journal
-		if err == nil && json.Unmarshal(raw, &j) == nil && j.Phase == phaseApplying {
-			return e.Name()
-		}
-	}
-	return ""
-}
-
 // removeOrQueue removes the transaction directory path and everything under
 // it. A file Windows will not delete (a running image) is renamed to a
 // leftover name in .localport-txn, which a running image allows, and queued
-// for deletion at reboot, so the transaction id is free again. What can be
-// neither deleted nor moved is queued in place. Failures only warn.
+// for deletion at reboot. What can be neither deleted nor moved is queued in
+// place. Failures only warn.
 func removeOrQueue(host installHost, path string) {
 	var paths []string
 	_ = filepath.WalkDir(path, func(p string, _ fs.DirEntry, err error) error {
@@ -925,16 +800,13 @@ func mergeNames(a, b []string) []string {
 	return out
 }
 
-// installedSizeKB is the size of the product files in dir, for the
-// uninstall entry's EstimatedSize.
+// installedSizeKB is the EstimatedSize of the uninstall entry.
 func installedSizeKB(dir string) uint32 {
-	var total int64
-	for _, name := range productFiles {
-		if fi, err := os.Stat(filepath.Join(dir, name)); err == nil {
-			total += fi.Size()
-		}
+	fi, err := os.Stat(filepath.Join(dir, productExe))
+	if err != nil {
+		return 0
 	}
-	return uint32((total + 1023) / 1024)
+	return uint32((fi.Size() + 1023) / 1024)
 }
 
 func pathEntryMatches(entry, dir string, expand func(string) string) bool {

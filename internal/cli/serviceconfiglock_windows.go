@@ -10,14 +10,13 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"github.com/localport/agent/internal/security"
+	"github.com/localport/agent/internal/service"
 )
 
 // The service configuration mutex serializes every writer of the device
-// service definitions: up, service install and uninstall, and the install
-// transaction's steps (localport system). It lives in a private namespace whose
-// boundary requires the Administrators SID and whose DACL admits only SYSTEM
-// and Administrators, so no other account can take the name first.
+// service definitions and the installed localport.exe: up and the service
+// commands. Only SYSTEM and Administrators can open its private namespace, so
+// no other account can take the name first.
 const (
 	serviceConfigNamespace = "LocalportServiceConfig"
 	serviceConfigMutex     = serviceConfigNamespace + `\ServiceConfig`
@@ -32,7 +31,7 @@ var serviceConfigLockWait = 2 * time.Minute
 
 // errServiceConfigHeld is the wait for another writer running out, as
 // distinct from failing to open the lock at all.
-var errServiceConfigHeld = errors.New("another install step, up or service command holds the service configuration mutex")
+var errServiceConfigHeld = errors.New("another up or service command holds the service configuration mutex")
 
 // serviceConfigWaiting, when set by a test, runs once a writer holds its
 // namespace and mutex handles and starts waiting.
@@ -48,9 +47,8 @@ var (
 	procClosePrivateNamespace      = kernel32.NewProc("ClosePrivateNamespace")
 )
 
-// lockServiceConfig takes the service configuration mutex. An abandoned mutex
-// is taken like a released one: journal replays recover under the lock, and
-// lockServiceDefinitions refuses while a transaction is open. The mutex
+// lockServiceConfig takes the service configuration mutex. It takes an abandoned
+// one too: lockServiceDefinitions resolves what its holder left open. The mutex
 // belongs to the OS thread, so the caller stays on its thread until unlock.
 // Every failure carries AG091.
 func lockServiceConfig(ctx context.Context) (func(), error) {
@@ -66,25 +64,15 @@ func lockServiceConfig(ctx context.Context) (func(), error) {
 	}, nil
 }
 
-// lockServiceDefinitions is lockServiceConfig for up and the service
-// commands. It refuses while an interrupted install transaction is open in
-// any directory the open-transaction record lists, since its rollback would
-// undo this command's change.
+// lockServiceDefinitions is lockServiceConfig for up and the service commands.
+// It resolves an interrupted install first, whose rollback would otherwise undo
+// this command's change. A process cannot take it twice at once.
 func lockServiceDefinitions(ctx context.Context) (func(), error) {
-	unlock, err := lockServiceConfig(ctx)
+	dir, err := installDir()
 	if err != nil {
 		return nil, err
 	}
-	dirs, err := openTransactionDirs()
-	if err != nil {
-		unlock()
-		return nil, errServiceConfigBusy.With(err, "")
-	}
-	if err := refuseOpenTransactionIn(dirs, "", security.CheckServiceDir); err != nil {
-		unlock()
-		return nil, err
-	}
-	return unlock, nil
+	return lockAndRecover(ctx, windowsInstallHost{}, dir)
 }
 
 // takeServiceConfigMutex opens the private namespace and waits for the
@@ -180,4 +168,9 @@ func openServiceConfigNamespace() (uintptr, error) {
 		}
 	}
 	return 0, errors.New("the service configuration namespace kept closing between create and open")
+}
+
+// lockInstalledService is lockServiceDefinitions: the mutex needs no directory.
+func lockInstalledService(ctx context.Context, _ service.Manager) (func(), error) {
+	return lockServiceDefinitions(ctx)
 }
