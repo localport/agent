@@ -43,10 +43,12 @@ func (hangupManagerProcess) run(ctx context.Context) error {
 }
 
 func (m *hangupManagerProcess) Install(ctx context.Context, _ string) error { return m.run(ctx) }
-func (m *hangupManagerProcess) Upgrade(ctx context.Context, _ string) error { return m.run(ctx) }
-func (m *hangupManagerProcess) Restart(ctx context.Context) error           { return m.run(ctx) }
-func (m *hangupManagerProcess) Reload(ctx context.Context) error            { return m.run(ctx) }
-func (m *hangupManagerProcess) Uninstall(ctx context.Context) error         { return m.run(ctx) }
+func (m *hangupManagerProcess) Upgrade(ctx context.Context, _ string, _ []string) error {
+	return m.run(ctx)
+}
+func (m *hangupManagerProcess) Restart(ctx context.Context) error   { return m.run(ctx) }
+func (m *hangupManagerProcess) Reload(ctx context.Context) error    { return m.run(ctx) }
+func (m *hangupManagerProcess) Uninstall(ctx context.Context) error { return m.run(ctx) }
 
 // TestHangupSafeHelper is the re-executed test binary. As the command it runs
 // set, service install, service uninstall or up as root against
@@ -70,7 +72,7 @@ func TestHangupSafeHelper(t *testing.T) {
 		case "set":
 			err = runSet(args[1:])
 		case "service":
-			err = runService(args[1:])
+			err = runService("test", args[1:])
 		case "up":
 			fakeEnrol(t, deviceRef("factory.gw-01"))
 			err = runUp("test", append(args[1:], upArgs[1:]...))

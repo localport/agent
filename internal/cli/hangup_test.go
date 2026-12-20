@@ -31,11 +31,11 @@ func TestHangupSafeCommandsLogOnlyAsRoot(t *testing.T) {
 		run  func() error
 		want []string
 	}{
-		{name: "non-root service install", run: func() error { return runService([]string{"install"}) }},
-		{name: "non-root service uninstall", run: func() error { return runService([]string{"uninstall"}) }},
+		{name: "non-root service install", run: func() error { return runService("test", []string{"install"}) }},
+		{name: "non-root service uninstall", run: func() error { return runService("test", []string{"uninstall"}) }},
 		{name: "set flag error", root: true, run: func() error { return runSet([]string{"factory.gw-01", "--bogus"}) }},
-		{name: "service flag error", root: true, run: func() error { return runService([]string{"uninstall", "--bogus"}) }},
-		{name: "root service install", root: true, run: func() error { return runService([]string{"install"}) }, want: []string{"localport service install: failed: "}},
+		{name: "service flag error", root: true, run: func() error { return runService("test", []string{"uninstall", "--bogus"}) }},
+		{name: "root service install", root: true, run: func() error { return runService("test", []string{"install"}) }, want: []string{"localport service install: failed: "}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			asRoot(t, &fakeManager{})

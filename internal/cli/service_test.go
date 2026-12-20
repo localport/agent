@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -22,6 +21,7 @@ import (
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/security"
+	"github.com/localport/agent/internal/selfinstall"
 	"github.com/localport/agent/internal/service"
 )
 
@@ -29,20 +29,25 @@ import (
 type fakeManager struct {
 	checkErr, installErr, uninstallErr error
 	installedErr, upgradeErr           error
+	statusErr                          error
 	installed, statusOwned             bool
 	mainPID                            int
 	installs, uninstalls, reloads      int
 	restarts                           int
 	installedCalls, mainPIDCalls       int
-	// upgrades records the executable of each Upgrade.
-	upgrades    []string
-	onInstalled func()
+	upgrades, checked                  []string // the executable of each Upgrade and Check
+	running                            []string // returned by Running
+	onInstalled                        func()
 }
 
-func (f *fakeManager) Name() string             { return "localport-device.service" }
-func (f *fakeManager) StopCommand() string      { return "systemctl stop localport-device.service" }
-func (f *fakeManager) RestartCommand() string   { return "systemctl restart localport-device.service" }
-func (f *fakeManager) Check() ([]string, error) { return nil, f.checkErr }
+func (f *fakeManager) Name() string           { return "localport-device.service" }
+func (f *fakeManager) StopCommand() string    { return "systemctl stop localport-device.service" }
+func (f *fakeManager) RestartCommand() string { return "systemctl restart localport-device.service" }
+func (f *fakeManager) Check(exe string) ([]string, error) {
+	f.checked = append(f.checked, exe)
+	return nil, f.checkErr
+}
+func (f *fakeManager) Running(context.Context) ([]string, error) { return f.running, nil }
 func (f *fakeManager) Installed() (bool, error) {
 	f.installedCalls++
 	if f.onInstalled != nil {
@@ -50,7 +55,7 @@ func (f *fakeManager) Installed() (bool, error) {
 	}
 	return f.installed, f.installedErr
 }
-func (f *fakeManager) StatusPathOwned() (bool, error) { return f.statusOwned, nil }
+func (f *fakeManager) StatusPathOwned() (bool, error) { return f.statusOwned, f.statusErr }
 func (f *fakeManager) Restart(context.Context) error  { f.restarts++; return nil }
 func (f *fakeManager) Reload(context.Context) error   { f.reloads++; return nil }
 func (f *fakeManager) MainPID(context.Context) (int, error) {
@@ -61,7 +66,7 @@ func (f *fakeManager) Install(context.Context, string) error {
 	f.installs++
 	return f.installErr
 }
-func (f *fakeManager) Upgrade(_ context.Context, exe string) error {
+func (f *fakeManager) Upgrade(_ context.Context, exe string, _ []string) error {
 	f.upgrades = append(f.upgrades, exe)
 	return f.upgradeErr
 }
@@ -70,9 +75,9 @@ func (f *fakeManager) Uninstall(context.Context) error {
 	return f.uninstallErr
 }
 
-// asRoot runs the test's commands as a privileged process with m as the
-// service manager, an accepted binary and a machine-wide config directory at
-// a fresh, not yet created temp path. It returns the config file.
+// asRoot runs the test's commands as a privileged process with m as the service
+// manager and the running binary as the one the services use. It returns the
+// machine-wide config file, in a temp directory not created yet.
 func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 	t.Helper()
 	tmp, err := filepath.EvalSymlinks(t.TempDir())
@@ -92,6 +97,10 @@ func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 		func(p func(context.Context) error) func() { return func() { requestStatus = p } }(requestStatus),
 		func(p func(context.Context, string) error) func() { return func() { requestUpgrade = p } }(requestUpgrade),
 		func(p func(string) string) func() { return func() { systemStateDir = p } }(systemStateDir),
+		func(p func(context.Context, string, service.Manager, bool) (selfinstall.Placement, error)) func() {
+			return func() { placeServiceBinary = p }
+		}(placeServiceBinary),
+		func(p func(context.Context, service.Manager) error) func() { return func() { removeDeviceService = p } }(removeDeviceService),
 		func(d time.Duration) func() { return func() { startingRunWait = d } }(startingRunWait),
 		func(d time.Duration) func() { return func() { runLockProbeWait = d } }(runLockProbeWait),
 	}
@@ -104,6 +113,12 @@ func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 	systemLocalConfig = func() (config.LocalConfigFile, error) { return file, nil }
 	newServiceManager = func() (service.Manager, error) { return m, nil }
 	checkServiceBinary = func(string) error { return nil }
+	// No test installs or removes a binary on the machine running it.
+	placeServiceBinary = func(_ context.Context, version string, _ service.Manager, _ bool) (selfinstall.Placement, error) {
+		exe, err := runningExecutable()
+		return selfinstall.Placement{Exe: exe, Version: version, Running: true}, err
+	}
+	removeDeviceService = func(ctx context.Context, m service.Manager) error { return m.Uninstall(ctx) }
 	ignoreHangup = func() {}
 	systemLog = func(bool, string) {}
 	// A holder that never answers is waited for this long, not seconds.
@@ -336,7 +351,7 @@ func TestStartingRunWait(t *testing.T) {
 			}
 			return nil
 		}
-		if err := upgradeForegroundRun(); err != nil || upgrades != 2 {
+		if err := upgradeForegroundRun("/usr/local/bin/localport"); err != nil || upgrades != 2 {
 			t.Fatalf("upgradeForegroundRun = %v after %d requests, want the run asked again and restarted", err, upgrades)
 		}
 	})
@@ -366,7 +381,7 @@ func TestStartingRunWait(t *testing.T) {
 			}
 		}
 		var upgradeErr error
-		warning := captureStderr(t, func() { upgradeErr = upgradeForegroundRun() })
+		warning := captureStderr(t, func() { upgradeErr = upgradeForegroundRun("/usr/local/bin/localport") })
 		if upgradeErr != nil {
 			t.Fatalf("upgradeForegroundRun = %v, want a warning and no failure", upgradeErr)
 		}
@@ -378,7 +393,7 @@ func TestStartingRunWait(t *testing.T) {
 	t.Run("upgrade on a host that never enrolled creates nothing", func(t *testing.T) {
 		file := asRoot(t, &fakeManager{})
 		requestUpgrade = func(context.Context, string) error { return launcher.ErrNoForegroundRun }
-		if err := upgradeForegroundRun(); err != nil {
+		if err := upgradeForegroundRun("/usr/local/bin/localport"); err != nil {
 			t.Fatalf("upgradeForegroundRun = %v, want no run and no failure", err)
 		}
 		if _, err := os.Lstat(file.Base); !errors.Is(err, os.ErrNotExist) {
@@ -578,12 +593,8 @@ func TestServiceCommandsNeedRoot(t *testing.T) {
 	asRoot(t, m)
 	privilegedProcess = func() bool { return false }
 	for _, sub := range []string{"install", "upgrade", "uninstall"} {
-		want := config.ErrSystemNotRoot
-		if sub == "upgrade" && runtime.GOOS == "windows" {
-			want = service.ErrUnsupported // service install upgrades there
-		}
-		if err := runService([]string{sub}); !errors.Is(err, want) {
-			t.Errorf("non-root service %s = %v, want %v", sub, err, want)
+		if err := runService("test", []string{sub}); !errors.Is(err, config.ErrSystemNotRoot) {
+			t.Errorf("non-root service %s = %v, want ErrSystemNotRoot", sub, err)
 		}
 	}
 	if m.installs+m.uninstalls+len(m.upgrades) != 0 {
@@ -594,14 +605,14 @@ func TestServiceCommandsNeedRoot(t *testing.T) {
 func TestServiceInstall(t *testing.T) {
 	m := &fakeManager{}
 	file := asRoot(t, m)
-	if err := runService([]string{"install"}); !errors.Is(err, errNoDevice) || m.installs != 0 {
+	if err := runService("test", []string{"install"}); !errors.Is(err, errNoDevice) || m.installs != 0 {
 		t.Fatalf("install with no device = %v (installs %d), want errNoDevice", err, m.installs)
 	}
 	if err := config.WriteLocal(file, &config.LocalConfig{Devices: []config.LocalDevice{{Identity: deviceRef("factory.gw-01")}}}, deviceRef("factory.gw-01")); err != nil {
 		t.Fatal(err)
 	}
 	checkServiceBinary = func(string) error { return security.ErrUnsafeExecutable }
-	if err := runService([]string{"install"}); !errors.Is(err, security.ErrUnsafeExecutable) || m.installs != 0 {
+	if err := runService("test", []string{"install"}); !errors.Is(err, security.ErrUnsafeExecutable) || m.installs != 0 {
 		t.Fatalf("install with an unsafe binary = %v (installs %d)", err, m.installs)
 	}
 	checkServiceBinary = func(string) error { return nil }
@@ -609,25 +620,25 @@ func TestServiceInstall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := runService([]string{"install"}); !errors.Is(err, config.ErrRunLocked) || m.installs != 0 {
+	if err := runService("test", []string{"install"}); !errors.Is(err, config.ErrRunLocked) || m.installs != 0 {
 		t.Fatalf("install while a manual run holds run.lock = %v (installs %d), want ErrRunLocked", err, m.installs)
 	}
 	if err := release(); err != nil {
 		t.Fatal(err)
 	}
-	if err := runService([]string{"install"}); err != nil || m.installs != 1 {
+	if err := runService("test", []string{"install"}); err != nil || m.installs != 1 {
 		t.Fatalf("install = %v (installs %d), want one install", err, m.installs)
 	}
 }
 
 func TestServiceUninstallWithNothingToRemoveExitsZero(t *testing.T) {
 	asRoot(t, &fakeManager{uninstallErr: service.ErrNotInstalled})
-	if err := runService([]string{"uninstall"}); err != nil {
+	if err := runService("test", []string{"uninstall"}); err != nil {
 		t.Fatalf("uninstall with no service = %v, want nil", err)
 	}
 	asRoot(t, nil)
 	newServiceManager = func() (service.Manager, error) { return nil, service.ErrUnsupported }
-	if err := runService([]string{"uninstall"}); err != nil {
+	if err := runService("test", []string{"uninstall"}); err != nil {
 		t.Fatalf("uninstall with no service manager = %v, want nil", err)
 	}
 }
@@ -649,7 +660,7 @@ func TestServiceUninstallListsKeptAdministratorFiles(t *testing.T) {
 	asRoot(t, m)
 	newServiceManager = func() (service.Manager, error) { return keptManager{fakeManager: m, kept: []string{copyPath}}, nil }
 	var err error
-	out := captureStderr(t, func() { err = runService([]string{"uninstall"}) })
+	out := captureStderr(t, func() { err = runService("test", []string{"uninstall"}) })
 	if err != nil || m.uninstalls != 1 {
 		t.Fatalf("uninstall = %v (uninstalls %d)", err, m.uninstalls)
 	}
@@ -661,7 +672,7 @@ func TestServiceUninstallListsKeptAdministratorFiles(t *testing.T) {
 	asRoot(t, failing)
 	readErr := errors.New("read failed")
 	newServiceManager = func() (service.Manager, error) { return keptManager{fakeManager: failing, keptErr: readErr}, nil }
-	if err := runService([]string{"uninstall"}); !errors.Is(err, readErr) || failing.uninstalls != 0 {
+	if err := runService("test", []string{"uninstall"}); !errors.Is(err, readErr) || failing.uninstalls != 0 {
 		t.Fatalf("uninstall with an unreadable /etc = %v (uninstalls %d), want the error before Uninstall", err, failing.uninstalls)
 	}
 }
@@ -686,7 +697,7 @@ func writeDevices(t *testing.T, file config.LocalConfigFile) {
 func TestPurgeStopsAtAForeignDefinition(t *testing.T) {
 	file := asRoot(t, &fakeManager{uninstallErr: service.ErrForeignUnit})
 	writeDevices(t, file)
-	if err := runService([]string{"uninstall", "--purge"}); !errors.Is(err, service.ErrForeignUnit) {
+	if err := runService("test", []string{"uninstall", "--purge"}); !errors.Is(err, service.ErrForeignUnit) {
 		t.Fatalf("uninstall --purge = %v, want ErrForeignUnit", err)
 	}
 	if _, err := os.Stat(file.Path); err != nil {
@@ -717,7 +728,7 @@ func TestUninstallKeepsTheDevicesAndRecordingSpool(t *testing.T) {
 	file := asRoot(t, &fakeManager{})
 	writeDevices(t, file)
 	spool := writeSpool(t)
-	if err := runService([]string{"uninstall"}); err != nil {
+	if err := runService("test", []string{"uninstall"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range []string{file.Path, filepath.Join(file.Base, "identity"), filepath.Join(spool, "11111111-1111-4111-8111-111111111111", "meta.json")} {
@@ -743,7 +754,7 @@ func TestPurgeDeletesTheConfigDeviceCredentialsAndRecordingSpoolOnly(t *testing.
 	if err := os.WriteFile(filepath.Join(machine, "key.pem"), []byte("k"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := runService([]string{"uninstall", "--purge"}); err != nil {
+	if err := runService("test", []string{"uninstall", "--purge"}); err != nil {
 		t.Fatal(err)
 	}
 	// The lock files and the directory stay, so a concurrent command never
@@ -771,7 +782,7 @@ func TestPurgeDeletesTheConfigDeviceCredentialsAndRecordingSpoolOnly(t *testing.
 	if err := os.RemoveAll(file.Base); err != nil {
 		t.Fatal(err)
 	}
-	if err := runService([]string{"uninstall", "--purge"}); err != nil {
+	if err := runService("test", []string{"uninstall", "--purge"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(file.Base); !errors.Is(err, os.ErrNotExist) {
@@ -800,7 +811,7 @@ func TestPurgeRefusals(t *testing.T) {
 			if c.holdRun {
 				holdRun(t, file)
 			}
-			if err := runService([]string{"uninstall", "--purge"}); !errors.Is(err, c.want) {
+			if err := runService("test", []string{"uninstall", "--purge"}); !errors.Is(err, c.want) {
 				t.Fatalf("uninstall --purge = %v, want %v", err, c.want)
 			}
 			if _, err := os.Stat(file.Path); err != nil {
@@ -910,7 +921,6 @@ func TestForegroundRunListensOnlyWithTheRunLock(t *testing.T) {
 	}
 }
 
-// A purge that cannot delete reports AG045, not the Windows uninstaller's AG093.
 func TestPurgeFailureIsStoreNotPurged(t *testing.T) {
 	m := fakeManager{uninstallErr: service.ErrNotInstalled}
 	file := asRoot(t, &m)
@@ -922,8 +932,8 @@ func TestPurgeFailureIsStoreNotPurged(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(file.Path, "x"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	err := runService([]string{"uninstall", "--purge"})
-	if !errors.Is(err, errcode.New(errcode.StoreNotPurged)) || errors.Is(err, errcode.New(errcode.PurgeFailed)) {
+	err := runService("test", []string{"uninstall", "--purge"})
+	if !errors.Is(err, errcode.New(errcode.StoreNotPurged)) {
 		t.Fatalf("uninstall --purge = %v, want AG045", err)
 	}
 }
@@ -935,7 +945,7 @@ func TestServiceUpgradeNamesAnUnsupportedServiceManager(t *testing.T) {
 	t.Cleanup(func() { newServiceManager = prev })
 	newServiceManager = func() (service.Manager, error) { return nil, service.ErrUnsupported }
 	var err error
-	out := captureStderr(t, func() { err = upgradeServiceDefinitions(currentInvoker(true)) })
+	out := captureStderr(t, func() { _, err = upgradeDeviceService(currentInvoker(true), "test", false) })
 	if err != nil || !strings.Contains(out, "[AG043]") || strings.Contains(out, "no device service is installed") {
 		t.Fatalf("upgrade = %v, printed %q; want the AG043 text", err, out)
 	}

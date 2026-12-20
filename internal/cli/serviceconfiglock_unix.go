@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/localport/agent/internal/security"
+	"github.com/localport/agent/internal/service"
 )
 
 // serviceLockName is the service-definition lock file in the machine-wide
@@ -34,13 +35,17 @@ var (
 		}
 		return filepath.Dir(file.Path), nil
 	}
-	openServiceLock = func(path string) (*os.File, error) { return security.OpenSystemLock(path, 0, 0o600) }
+	// ensureServiceLockDir makes a root-only directory; prepareSystemLayout gives
+	// it to the agent's group.
+	ensureServiceLockDir = func(dir string) error { return security.EnsureSystemDir(dir, 0) }
+	openServiceLock      = func(path string) (*os.File, error) { return security.OpenSystemLock(path, 0, 0o600) }
 )
 
 // lockServiceDefinitions serializes every writer of the device service
 // definitions (up, service install, uninstall and upgrade, and the package
 // hooks that run them). It waits at most serviceConfigLockWait, then refuses
-// with AG091. Without a device directory nothing is installed to lock.
+// with AG091. Without a device directory there is no lock file and the lock is not taken:
+// up and lockInstalledService create it first.
 func lockServiceDefinitions(ctx context.Context) (func(), error) {
 	dir, err := serviceLockDir()
 	if err != nil {
@@ -78,4 +83,27 @@ func lockServiceDefinitions(ctx context.Context) (func(), error) {
 		case <-time.After(serviceLockPoll):
 		}
 	}
+}
+
+// lockInstalledService is lockServiceDefinitions for a command on the service
+// of m, nil without a supported manager. While m has a service, or a part of
+// one, it creates a deleted device directory, which holds the lock file.
+func lockInstalledService(ctx context.Context, m service.Manager) (func(), error) {
+	dir, err := serviceLockDir()
+	if err != nil {
+		return nil, errServiceConfigBusy.With(err, "")
+	}
+	if _, err := os.Lstat(dir); m != nil && errors.Is(err, fs.ErrNotExist) {
+		found, err := m.Installed()
+		if err == nil && !found {
+			found, err = m.StatusPathOwned()
+		}
+		// Any other error is the command's to report.
+		if err == nil && found || errors.Is(err, service.ErrOtherInstall) {
+			if err := ensureServiceLockDir(dir); err != nil {
+				return nil, errServiceConfigBusy.With(err, "")
+			}
+		}
+	}
+	return lockServiceDefinitions(ctx)
 }

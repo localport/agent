@@ -83,7 +83,7 @@ func TestPurgeHoldsTheServiceDefinitionLock(t *testing.T) {
 			t.Errorf("setup step during the purge = %v, want AG091", err)
 		}
 	}
-	if err := runService([]string{"uninstall", "--purge"}); err != nil {
+	if err := runService("test", []string{"uninstall", "--purge"}); err != nil {
 		t.Fatal(err)
 	}
 	if purgeChecks == 0 {
