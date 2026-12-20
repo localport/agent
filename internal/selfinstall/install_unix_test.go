@@ -462,3 +462,258 @@ func TestPlaceChecksTheHostFirst(t *testing.T) {
 		t.Fatalf("files written: %v", entries)
 	}
 }
+
+// An upgrade whose services do not come back is undone: the previous binary
+// returns and restarts its jobs. If the restart fails, the journal stays and the
+// next command retries.
+func TestPlaceUndoesAFailedUpgrade(t *testing.T) {
+	h := newHost(t)
+	exe := h.install(oldRelease)
+	h.running = bothJobs
+	h.upgradeErr = errors.New("exited at once")
+	h.download(newRelease)
+	p, err := h.place(newRelease)
+	if !errors.Is(err, h.upgradeErr) || !errors.Is(err, errCopyFailed) || p.Replaced {
+		t.Fatalf("place = %+v, %v", p, err)
+	}
+	if want := []string{"upgrade agent,launcher on " + newRelease, "restore agent,launcher on " + oldRelease}; !slices.Equal(h.serviceCalls(), want) {
+		t.Fatalf("service calls = %q, want %q", h.serviceCalls(), want)
+	}
+	h.settled(exe, oldRelease)
+
+	h.restoreErr = errors.New("busy")
+	if _, err := h.place(newRelease); !errors.Is(err, h.restoreErr) || !errors.Is(err, h.upgradeErr) {
+		t.Fatalf("place with a failed restore = %v", err)
+	}
+	if j, err := h.i.readJournal(); err != nil || j == nil || !slices.Equal(j.Running, bothJobs) {
+		t.Fatalf("journal after a failed restore = %+v, %v", j, err)
+	}
+	h.upgradeErr, h.restoreErr = nil, nil
+	if _, err := h.place(newRelease); err != nil || !slices.Equal(h.running, bothJobs) {
+		t.Fatalf("retry = %v, running %q", err, h.running)
+	}
+	h.settled(exe, newRelease)
+}
+
+// killed stops Place at a step, as a power loss would.
+type killed struct{}
+
+func (h *host) kill(step, version string) {
+	h.t.Helper()
+	h.i.at = func(s string) {
+		if s == step {
+			panic(killed{})
+		}
+	}
+	defer func() {
+		h.i.at = func(string) {}
+		if r := recover(); r != (killed{}) {
+			h.t.Fatalf("Place did not reach %q: %v", step, r)
+		}
+	}()
+	_, _ = h.place(version)
+}
+
+// An upgrade killed at any step is resolved by the next command, whichever
+// release runs it, and the jobs it stopped run again.
+func TestPlaceResolvesAnInterruptedUpgrade(t *testing.T) {
+	for _, first := range []bool{false, true} {
+		for _, step := range []string{"staged", "linked", "journaled", "renamed", "restarted", "committed"} {
+			for _, next := range []string{oldRelease, newRelease} {
+				name := step + " then " + next
+				if first {
+					name = "first copy " + name
+				}
+				t.Run(name, func(t *testing.T) {
+					h := newHost(t)
+					exe := filepath.Join(h.i.dirs[0], "localport")
+					if !first {
+						h.install(oldRelease)
+					}
+					h.running = bothJobs
+					h.download(newRelease)
+					h.kill(step, newRelease)
+					if step != "staged" && step != "linked" {
+						h.running = nil // the kill came after the services stopped
+					}
+
+					h.download(next)
+					_, err := h.place(next)
+					// A copy that was recorded, or had nothing before it, stands;
+					// an older release is refused over it.
+					stands := step == "committed" || first && (step == "renamed" || step == "restarted")
+					want := next
+					if stands {
+						want = newRelease
+					}
+					if refused := stands && next == oldRelease; refused != errors.Is(err, errInstalledNewer) || !refused && err != nil {
+						t.Fatalf("next command = %v, want refused %v", err, refused)
+					}
+					h.settled(exe, want)
+					if step != "committed" && !slices.Equal(h.running, bothJobs) {
+						t.Fatalf("running = %q, want %q", h.running, bothJobs)
+					}
+				})
+			}
+		}
+	}
+}
+
+// Without the previous binary, or with another file under its name, an
+// interrupted upgrade is refused and left as it is, naming both files.
+func TestPlaceRefusesWithoutThePreviousBinary(t *testing.T) {
+	for name, spoil := range map[string]func(h *host, link string){
+		"missing": func(h *host, link string) {
+			if err := os.Remove(link); err != nil {
+				h.t.Fatal(err)
+			}
+		},
+		"another file": func(h *host, link string) { h.write(link, "v0.1.0 other") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHost(t)
+			exe := h.install(oldRelease)
+			h.download(newRelease)
+			h.kill("renamed", newRelease)
+			link := filepath.Join(h.i.dirs[0], previousName)
+			spoil(h, link)
+			_, err := h.place(newRelease)
+			if !errors.Is(err, errCopyFailed) || !strings.Contains(err.Error(), exe) || !strings.Contains(err.Error(), link) {
+				t.Fatalf("place = %v, want both paths named", err)
+			}
+			if j, err := h.i.readJournal(); err != nil || j == nil || strings.Fields(h.read(exe))[0] != newRelease {
+				t.Fatalf("journal %+v, %v, binary %q", j, err, h.read(exe))
+			}
+		})
+	}
+}
+
+// A release put at the recorded path by hand is recorded and the services
+// restart on it.
+func TestPlaceAdoptsAReplacedCopy(t *testing.T) {
+	h := newHost(t)
+	exe := h.install(oldRelease)
+	h.running = bothJobs
+	h.self = exe
+	h.download(newRelease)
+	if p, err := h.place(newRelease); err != nil || !p.Replaced {
+		t.Fatalf("place = %+v, %v", p, err)
+	}
+	if want := []string{"upgrade agent,launcher on " + newRelease}; !slices.Equal(h.serviceCalls(), want) {
+		t.Fatalf("service calls = %q, want %q", h.serviceCalls(), want)
+	}
+	h.settled(exe, newRelease)
+}
+
+// Remove deletes the recorded copy and the record. It keeps and names a file
+// other than the recorded copy.
+func TestRemove(t *testing.T) {
+	h := newHost(t)
+	if removed, kept, err := h.i.Remove(); err != nil || removed+kept != "" {
+		t.Fatalf("Remove with nothing installed = %q, %q, %v", removed, kept, err)
+	}
+	exe := h.install(newRelease)
+	if removed, kept, err := h.i.Remove(); err != nil || removed != exe || kept != "" {
+		t.Fatalf("Remove = %q, %q, %v", removed, kept, err)
+	}
+	for _, path := range []string{exe, h.i.recordDir} {
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s left: %v", path, err)
+		}
+	}
+	if _, err := os.Lstat(h.i.dirs[0]); err != nil {
+		t.Errorf("a system directory was removed: %v", err)
+	}
+
+	h.install(newRelease)
+	h.write(exe, "someone else's")
+	if removed, kept, err := h.i.Remove(); err != nil || removed != "" || kept != exe || h.read(exe) != "someone else's" {
+		t.Fatalf("Remove of a changed file = %q, %q, %v", removed, kept, err)
+	}
+	if h.i.Installed() != "" {
+		t.Error("the record stays")
+	}
+
+	// So are a link in the copy's place and a copy outside the install directories.
+	if err := os.Remove(exe); err != nil {
+		t.Fatal(err)
+	}
+	h.install(newRelease)
+	if err := os.Remove(exe); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(h.self, exe); err != nil {
+		t.Fatal(err)
+	}
+	if removed, kept, err := h.i.Remove(); err != nil || removed != "" || kept != exe || h.i.Installed() != "" {
+		t.Fatalf("Remove of a link = %q, %q, %v", removed, kept, err)
+	}
+	if err := os.Remove(exe); err != nil {
+		t.Fatal(err)
+	}
+	h.install(newRelease)
+	h.i.dirs = h.i.dirs[1:]
+	if removed, kept, err := h.i.Remove(); err != nil || removed != "" || kept != exe {
+		t.Fatalf("Remove outside the install directories = %q, %q, %v", removed, kept, err)
+	}
+}
+
+// An undeletable leftover stops no command. A user can plant one in a directory
+// they own.
+func TestPlaceIgnoresALeftoverItCannotDelete(t *testing.T) {
+	h := newHost(t)
+	if err := os.MkdirAll(filepath.Join(h.i.dirs[0], previousName, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.unsafe[h.i.dirs[0]] = true
+	h.install(newRelease)
+	if _, _, err := h.i.Remove(); err != nil {
+		t.Fatalf("Remove = %v", err)
+	}
+}
+
+// After a killed upgrade, Remove deletes the binary that Recover put back and the
+// files the upgrade left.
+func TestRemoveAfterAnInterruptedUpgrade(t *testing.T) {
+	h := newHost(t)
+	exe := h.install(oldRelease)
+	h.download(newRelease)
+	h.kill("renamed", newRelease)
+	if err := h.i.Recover(); err != nil || strings.Fields(h.read(exe))[0] != oldRelease {
+		t.Fatalf("Recover = %v, binary %q", err, h.read(exe))
+	}
+	if removed, _, err := h.i.Remove(); err != nil || removed != exe {
+		t.Fatalf("Remove = %q, %v", removed, err)
+	}
+	h.noUpgradeLeft()
+}
+
+// Every reader refuses a record that someone other than root could have
+// written: root acts on the path in it.
+func TestRecordTrust(t *testing.T) {
+	for name, spoil := range map[string]func(path string) error{
+		"group-writable": func(path string) error { return os.Chmod(path, 0o664) },
+		"world-writable": func(path string) error { return os.Chmod(path, 0o646) },
+		"a link": func(path string) error {
+			if err := os.Rename(path, path+".real"); err != nil {
+				return err
+			}
+			return os.Symlink(path+".real", path)
+		},
+		"another owner": func(string) error { security.OverrideSystemOwner(os.Getuid() + 1); return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHost(t)
+			h.install(oldRelease)
+			if err := spoil(h.i.recordPath()); err != nil {
+				t.Fatal(err)
+			}
+			if got := h.i.Installed(); got != "" {
+				t.Errorf("Installed = %q from an untrusted record", got)
+			}
+			if _, err := h.i.readRecord(); !errors.Is(err, security.ErrUntrustedPath) {
+				t.Errorf("readRecord = %v, want ErrUntrustedPath", err)
+			}
+		})
+	}
+}
