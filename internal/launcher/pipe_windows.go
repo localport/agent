@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"regexp"
 	"runtime"
 	"sync"
 	"time"
@@ -84,6 +85,8 @@ type PipeListener struct {
 	// when that creation fails. A process that takes a lapsed name can only
 	// deny service, since the agent refuses a pipe SYSTEM does not own.
 	next windows.Handle
+	// instances caps the pipe's instances; 0 is unlimited.
+	instances uint32
 }
 
 // ListenPipe creates the launcher pipe owned by SYSTEM, granting SYSTEM full
@@ -187,7 +190,11 @@ func (l *PipeListener) prepare() error {
 	if l.next != 0 {
 		return nil
 	}
-	h, err := createPipeInstance(l.name, l.sddl, l.first, windows.PIPE_UNLIMITED_INSTANCES)
+	instances := uint32(windows.PIPE_UNLIMITED_INSTANCES)
+	if l.instances != 0 {
+		instances = l.instances
+	}
+	h, err := createPipeInstance(l.name, l.sddl, l.first, instances)
 	if err != nil {
 		return err
 	}
@@ -471,6 +478,52 @@ func NewSessionChannel() (ours *os.File, pipe string, err error) {
 		return nil, "", err
 	}
 	return os.NewFile(uintptr(h), name), name, nil
+}
+
+// ElevationPipePrefix starts the name of a pipe between an unelevated
+// localport and its elevated copy.
+const ElevationPipePrefix = `\\.\pipe\localport-elevate-`
+
+var elevationPipePattern = regexp.MustCompile(`^` + regexp.QuoteMeta(ElevationPipePrefix) + `[0-9a-f]{32}$`)
+
+// ListenElevationPipe creates a pipe with a random name for the elevated copy
+// of this process. This process's user owns it, only that user and
+// Administrators can open it, and it takes one client.
+func ListenElevationPipe() (*PipeListener, string, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, "", fmt.Errorf("read process token: %w", err)
+	}
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return nil, "", err
+	}
+	name := ElevationPipePrefix + hex.EncodeToString(b[:])
+	me := user.User.Sid.String()
+	stop, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	l := &PipeListener{
+		name:      name,
+		sddl:      fmt.Sprintf("O:%sD:P(A;;GA;;;%s)(A;;%s;;;BA)", me, me, pipeClientAccess),
+		first:     true,
+		stop:      stop,
+		instances: 1,
+	}
+	if err := l.prepare(); err != nil {
+		_ = windows.CloseHandle(stop)
+		return nil, "", err
+	}
+	return l, name, nil
+}
+
+// OpenElevationPipe opens the elevation pipe of owner, the unelevated user.
+func OpenElevationPipe(ctx context.Context, pipe string, owner *windows.SID) (*os.File, error) {
+	if !elevationPipePattern.MatchString(pipe) {
+		return nil, errors.New("launcher: bad elevation pipe name")
+	}
+	return dialPipe(ctx, pipe, owner)
 }
 
 // OpenSessionChannel opens the session channel pipe as the helper and
