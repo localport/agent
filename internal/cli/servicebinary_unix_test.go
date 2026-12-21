@@ -71,8 +71,8 @@ func TestServiceUpgradeByPlacement(t *testing.T) {
 	}
 }
 
-// With no service installed upgrade copies nothing, and the package hook never
-// does.
+// service upgrade copies nothing without a service or a recorded install. The
+// package hook never copies.
 func TestServiceUpgradeCopiesOnlyForAService(t *testing.T) {
 	m := &fakeManager{}
 	asRoot(t, m)

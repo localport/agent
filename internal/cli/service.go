@@ -76,8 +76,10 @@ func runService(version string, args []string) (err error) {
 // root foreground run of that file to restart on it. With inPlace (the package
 // hooks) the running binary is the installed one and is not copied. With no
 // service installed it succeeds, so a package upgrade works before any device
-// is enrolled. It skips the install check on run.lock, which a restarting
-// service would fail.
+// is enrolled, except that an install whose service up or service install
+// asked for gets it back (convergeRecordedInstall). Upgrading a service skips
+// the install check on run.lock, which a restarting service would fail;
+// bringing one back runs it.
 func upgradeService(who invoker, version string, inPlace bool) error {
 	exe, err := upgradeDeviceService(who, version, inPlace)
 	if err != nil || exe == "" {
@@ -148,8 +150,17 @@ func upgradeDeviceService(who invoker, version string, inPlace bool) (exe string
 		return "", err
 	}
 	if !installed {
-		fmt.Fprintf(os.Stderr, "  no device service is installed; nothing to upgrade\n")
-		return self, nil
+		// A package hook never creates a service; an install whose service up
+		// or service install asked for is ours to bring back.
+		if inPlace || !serviceIntended() {
+			fmt.Fprintf(os.Stderr, "  no device service is installed; nothing to upgrade\n")
+			return self, nil
+		}
+		file, err := who.localConfigFile()
+		if err != nil {
+			return "", err
+		}
+		return convergeRecordedInstall(ctx, file, version, m)
 	}
 	file, err := who.localConfigFile()
 	if err != nil {
@@ -236,9 +247,9 @@ func (a *App) warnNewerCopy(args []string) {
 	if err != nil {
 		return
 	}
-	command := "sudo " + shellWord(exe) + " service upgrade"
+	command := shellWord(exe) + " service upgrade"
 	if runtime.GOOS == "windows" {
-		command = fmt.Sprintf("& \"%s\" service upgrade (from an elevated prompt)", exe)
+		command = fmt.Sprintf("& \"%s\" service upgrade", exe)
 	}
 	fmt.Fprintf(a.stderr, "  this localport is %s and the device service runs %s; to upgrade the service: %s\n", a.version, installed, command)
 }
@@ -284,22 +295,58 @@ func installService(who invoker, version string) error {
 	if len(local.Devices) == 0 {
 		return errNoDevice.With(nil, fmt.Sprintf("%s lists no device; enrol one %s", file.Path, elevatedCommand("up <join-token>")))
 	}
+	_, err = installServiceLocked(file, version)
+	return err
+}
+
+// installServiceLocked places the binary and installs and starts the device
+// service for the devices in file. The caller holds the service-definition
+// lock and passes a file with devices.
+func installServiceLocked(file config.LocalConfigFile, version string) (*deviceService, error) {
 	if needsSystemLayout(file) {
 		// prepareService's run.lock check needs the agent group (on Windows
 		// the system DACL).
 		if err := prepareSystemLayout(context.Background(), file, true); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	svc, err := prepareService(file, version)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := svc.installLocked(); err != nil {
-		return err
+		return nil, err
 	}
 	fmt.Fprintf(os.Stderr, "  installed and started %s for the devices in %s\n", svc.manager.Name(), file.Path)
-	return nil
+	return svc, nil
+}
+
+// convergeRecordedInstall upgrades an install whose service was asked for
+// (serviceIntended) but is missing, as after a failed service install. With
+// devices in file it installs and starts the service; without any it installs
+// only the binary. It returns the binary's path. The caller holds the
+// service-definition lock.
+func convergeRecordedInstall(ctx context.Context, file config.LocalConfigFile, version string, m service.Manager) (string, error) {
+	local, err := loadLocalOrEmpty(file)
+	if err != nil {
+		return "", err
+	}
+	if len(local.Devices) > 0 {
+		svc, err := installServiceLocked(file, version)
+		if err != nil {
+			return "", err
+		}
+		return svc.exe, nil
+	}
+	p, err := placeServiceBinary(ctx, version, m, false)
+	if err != nil {
+		return "", upgradeFailed(err)
+	}
+	if p.Replaced {
+		fmt.Fprintf(os.Stderr, "  installed  %s, release %s\n", p.Exe, p.Version)
+	}
+	fmt.Fprintf(os.Stderr, "  %s lists no device; %s installs the device service\n", file.Path, elevatedCommand("up <join-token>"))
+	return p.Exe, nil
 }
 
 // errNoDevice refuses to install a service with nothing to run.
@@ -486,10 +533,12 @@ const serviceUsage = `Usage: localport service install
   build has no Localport.app signed by Localport.
 
   upgrade, run from a newer localport, replaces the installed copy and
-  restarts only the services that were running. When they do not stay up it
-  puts the previous release back. With no service installed it says so and
-  exits 0. It refuses what install refuses, except a manual run serving the
-  devices. A package's binary is upgraded with the package manager.
+  restarts the services that were running. When they do not stay up it puts
+  the previous release back. With no service installed it exits 0. If up or
+  install set one up here before, it upgrades the copy and, when the machine
+  has enrolled devices, installs the service again. It refuses what install
+  refuses, except a manual run beside an installed service. Upgrade a
+  package's binary with the package manager.
 
   uninstall stops and removes the device service and the copy up or install
   made, and refuses a service definition localport did not write. A package's

@@ -80,6 +80,8 @@ func (a *App) dispatch(args []string) error {
 		return runAgentChild(a, args[1:])
 	case packageHookCommand:
 		return runPackageHook(a.version, args[1:])
+	case installCommand:
+		return runInstall(a.version, args[1:])
 	}
 	if rootRunsAsAgent(args[0]) {
 		return runRunAsAgent(args, os.Stdin, os.Stdout)

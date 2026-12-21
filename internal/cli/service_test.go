@@ -101,6 +101,9 @@ func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 			return func() { placeServiceBinary = p }
 		}(placeServiceBinary),
 		func(p func(context.Context, service.Manager) error) func() { return func() { removeDeviceService = p } }(removeDeviceService),
+		func(p func() string) func() { return func() { installedVersion = p } }(installedVersion),
+		func(p func() bool) func() { return func() { serviceIntended = p } }(serviceIntended),
+		func(p func() error) func() { return func() { recordServiceIntent = p } }(recordServiceIntent),
 		func(d time.Duration) func() { return func() { startingRunWait = d } }(startingRunWait),
 		func(d time.Duration) func() { return func() { runLockProbeWait = d } }(runLockProbeWait),
 	}
@@ -119,6 +122,9 @@ func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 		return selfinstall.Placement{Exe: exe, Version: version, Running: true}, err
 	}
 	removeDeviceService = func(ctx context.Context, m service.Manager) error { return m.Uninstall(ctx) }
+	installedVersion = func() string { return "" }
+	serviceIntended = func() bool { return false }
+	recordServiceIntent = func() error { return nil }
 	ignoreHangup = func() {}
 	systemLog = func(bool, string) {}
 	// A holder that never answers is waited for this long, not seconds.
@@ -616,6 +622,38 @@ func TestServiceCommandsElevate(t *testing.T) {
 	setElevation(t, &fakeElevated{})
 	if err := runService("test", []string{"install"}); !errors.Is(err, config.ErrSystemNotRoot) {
 		t.Fatalf("service install in a non-root elevated child = %v, want ErrSystemNotRoot", err)
+	}
+}
+
+// service upgrade brings back a missing service that up or service install asked
+// for. Without a device it places the copy alone. It does nothing when no
+// service was asked for, and the package hook never does.
+func TestServiceUpgradeConvergesARecordedInstall(t *testing.T) {
+	m := &fakeManager{}
+	file := asRoot(t, m)
+	placed := 0
+	placeServiceBinary = func(_ context.Context, version string, _ service.Manager, _ bool) (selfinstall.Placement, error) {
+		placed++
+		exe, err := runningExecutable()
+		return selfinstall.Placement{Exe: exe, Version: version, Replaced: true}, err
+	}
+	if err := runService("test", []string{"upgrade"}); err != nil || placed != 0 || m.installs != 0 {
+		t.Fatalf("no service asked for: %v, %d placements, %d installs; want nothing done", err, placed, m.installs)
+	}
+	serviceIntended = func() bool { return true }
+	if err := runService("test", []string{"upgrade"}); err != nil || placed != 1 || m.installs != 0 {
+		t.Fatalf("service asked for, no device: %v, %d placements, %d installs; want the copy placed and no service", err, placed, m.installs)
+	}
+	if err := config.WriteLocal(file, &config.LocalConfig{Devices: []config.LocalDevice{{Identity: deviceRef("factory.gw-01")}}}, deviceRef("factory.gw-01")); err != nil {
+		t.Fatal(err)
+	}
+	placed = 0
+	if err := runService("test", []string{"upgrade"}); err != nil || placed != 1 || m.installs != 1 {
+		t.Fatalf("service asked for and a device: %v, %d placements, %d installs; want one of each", err, placed, m.installs)
+	}
+	placed, m.installs = 0, 0
+	if err := upgradeService(currentInvoker(true), "test", true); err != nil || placed != 0 || m.installs != 0 {
+		t.Fatalf("package hook: %v, %d placements, %d installs; want nothing done", err, placed, m.installs)
 	}
 }
 

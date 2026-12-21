@@ -87,7 +87,8 @@ func lockServiceDefinitions(ctx context.Context) (func(), error) {
 
 // lockInstalledService is lockServiceDefinitions for a command on the service
 // of m, nil without a supported manager. While m has a service, or a part of
-// one, it creates a deleted device directory, which holds the lock file.
+// one, or an install asked for one, it creates a deleted device directory,
+// which holds the lock file.
 func lockInstalledService(ctx context.Context, m service.Manager) (func(), error) {
 	dir, err := serviceLockDir()
 	if err != nil {
@@ -97,6 +98,9 @@ func lockInstalledService(ctx context.Context, m service.Manager) (func(), error
 		found, err := m.Installed()
 		if err == nil && !found {
 			found, err = m.StatusPathOwned()
+		}
+		if err == nil && !found {
+			found = serviceIntended()
 		}
 		// Any other error is the command's to report.
 		if err == nil && found || errors.Is(err, service.ErrOtherInstall) {

@@ -173,3 +173,12 @@ var removeDeviceService = func(ctx context.Context, m service.Manager) error {
 // installedVersion is the release of the installed copy, "" when there is none
 // or its record is not trusted. Tests replace it.
 var installedVersion = func() string { return selfinstall.Default().Installed() }
+
+// recordServiceIntent has nothing to add: install.json, which only up and the
+// service commands write and service uninstall removes, is the record. Tests
+// replace it.
+var recordServiceIntent = func() error { return nil }
+
+// serviceIntended reports whether up or service install asked for the device
+// service of the recorded install. Tests replace it.
+var serviceIntended = func() bool { return installedVersion() != "" }

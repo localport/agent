@@ -85,3 +85,14 @@ var installedVersion = func() string {
 	}
 	return v
 }
+
+// recordServiceIntent marks the install as one whose device service up or
+// service install asked for; __install alone never does. Tests replace it.
+var recordServiceIntent = func() error { return windowsInstallHost{}.writeServiceIntent() }
+
+// serviceIntended reports whether the install records that its device service
+// was asked for, false when that cannot be read. Tests replace it.
+var serviceIntended = func() bool {
+	wanted, err := windowsInstallHost{}.serviceIntent()
+	return err == nil && wanted
+}

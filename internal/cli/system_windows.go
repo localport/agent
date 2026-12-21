@@ -246,6 +246,42 @@ func (windowsInstallHost) writeUninstallKey(dir, version string, sizeKB uint32) 
 	return nil
 }
 
+// serviceIntentValue, a DWORD under the uninstall entry, records that up or
+// service install asked for the device service. writeUninstallKey keeps it and
+// service uninstall deletes it with the entry.
+const serviceIntentValue = "LocalportDeviceService"
+
+func (windowsInstallHost) writeServiceIntent() error {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, uninstallKey, registry.SET_VALUE)
+	if err != nil {
+		return fmt.Errorf("open the uninstall entry: %w", err)
+	}
+	defer k.Close()
+	if err := k.SetDWordValue(serviceIntentValue, 1); err != nil {
+		return fmt.Errorf("write the uninstall entry value %s: %w", serviceIntentValue, err)
+	}
+	return nil
+}
+
+func (windowsInstallHost) serviceIntent() (bool, error) {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, uninstallKey, registry.QUERY_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("open the uninstall entry: %w", err)
+	}
+	defer k.Close()
+	v, _, err := k.GetIntegerValue(serviceIntentValue)
+	if errors.Is(err, registry.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read the uninstall entry value %s: %w", serviceIntentValue, err)
+	}
+	return v == 1, nil
+}
+
 func (windowsInstallHost) readPath() (string, bool, error) {
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, machineEnvironmentKey, registry.QUERY_VALUE)
 	if err != nil {

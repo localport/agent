@@ -40,7 +40,7 @@ func run(args []string) int {
 }
 
 // hiddenPrefix starts the modes that only localport itself, service managers
-// and package scripts run. Help and completion omit them.
+// and the package and install scripts run. Help and completion omit them.
 const hiddenPrefix = "__"
 
 // runHidden runs mode and returns its exit status, 2 when it is unknown.
