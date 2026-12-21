@@ -474,7 +474,7 @@ func TestUnprivilegedUpRestartsAsRunWithoutTheToken(t *testing.T) {
 		}
 		return nil
 	}
-	err := runUp("test", append(slices.Clone(upArgs), "--noui"))
+	err := runUp("test", append(slices.Clone(userUpArgs), "--noui"))
 	var restart *upgradeRestart
 	if !errors.As(err, &restart) {
 		t.Fatalf("up after its executable was replaced = %v, want a restart", err)

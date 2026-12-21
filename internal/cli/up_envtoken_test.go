@@ -39,7 +39,7 @@ func TestEnvJoinTokenIsSpentOnlyWithoutADevice(t *testing.T) {
 	calls := fakeEnrol(t, ref)
 	served := serveCapture(t)
 	t.Setenv(joinTokenEnv, "lpj_x")
-	args := []string{"--api", "https://127.0.0.1:1", "--wait", "0"}
+	args := []string{"--api", "https://127.0.0.1:1", "--wait", "0", "--foreground"}
 
 	if err := runUp("test", args); err != nil {
 		t.Fatal(err)
@@ -70,7 +70,7 @@ func TestUnprivilegedUpServesEveryDevice(t *testing.T) {
 	newRef := deviceRef("factory.gw-02")
 	fakeEnrol(t, newRef)
 	served := serveCapture(t)
-	if err := runUp("test", upArgs); err != nil {
+	if err := runUp("test", userUpArgs); err != nil {
 		t.Fatal(err)
 	}
 	if len(*served) != 2 || (*served)[0].Identity != stored.Identity || (*served)[1].Identity != newRef {
@@ -86,7 +86,7 @@ func TestArgumentJoinTokenIsSpentBesideAHeldDevice(t *testing.T) {
 	calls := fakeEnrol(t, stored.Identity)
 	serveCapture(t)
 	t.Setenv(joinTokenEnv, "lpj_unused")
-	if err := runUp("test", upArgs); err != nil {
+	if err := runUp("test", userUpArgs); err != nil {
 		t.Fatal(err)
 	}
 	if *calls != 1 {
@@ -117,7 +117,7 @@ func TestEnvJoinTokenSources(t *testing.T) {
 			spent = token
 			return prev(c, ctx, token, wait, notice)
 		}
-		if err := runUp("test", []string{"--api", "https://127.0.0.1:1", "--wait", "0"}); err != nil {
+		if err := runUp("test", []string{"--api", "https://127.0.0.1:1", "--wait", "0", "--foreground"}); err != nil {
 			t.Fatal(err)
 		}
 		if spent != tc.want {

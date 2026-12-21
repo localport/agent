@@ -150,6 +150,9 @@ func fakeEnrol(t *testing.T, ref identity.Ref) *int {
 
 var upArgs = []string{"lpj_x", "--api", "https://127.0.0.1:1", "--wait", "0"}
 
+// userUpArgs is upArgs for a non-root up, which elevates without --foreground.
+var userUpArgs = append(slices.Clone(upArgs), "--foreground")
+
 // holdRun holds file's run.lock until the test ends, as another localport run would.
 func holdRun(t *testing.T, file config.LocalConfigFile) (release func()) {
 	t.Helper()
@@ -588,17 +591,31 @@ func TestInstallFailureAfterTheSpendNamesServiceInstall(t *testing.T) {
 	}
 }
 
-func TestServiceCommandsNeedRoot(t *testing.T) {
+func TestServiceCommandsElevate(t *testing.T) {
 	m := &fakeManager{}
 	asRoot(t, m)
 	privilegedProcess = func() bool { return false }
-	for _, sub := range []string{"install", "upgrade", "uninstall"} {
-		if err := runService("test", []string{sub}); !errors.Is(err, config.ErrSystemNotRoot) {
-			t.Errorf("non-root service %s = %v, want ErrSystemNotRoot", sub, err)
+	reqs := stubElevation(t, nil)
+	for _, args := range [][]string{{"install"}, {"upgrade"}, {"uninstall", "--purge"}} {
+		*reqs = nil
+		if err := runService("test", args); err != nil {
+			t.Fatalf("non-root service %v = %v", args, err)
+		}
+		want := "service " + strings.Join(args, " ")
+		if len(*reqs) != 1 || strings.Join((*reqs)[0].Command, " ") != want || (*reqs)[0].Token != "" {
+			t.Fatalf("non-root service %v elevated %+v; want %q", args, *reqs, want)
 		}
 	}
 	if m.installs+m.uninstalls+len(m.upgrades) != 0 {
 		t.Fatal("a non-root service command reached the service manager")
+	}
+	*reqs = nil
+	if err := runService("test", []string{"install", "--bogus"}); err == nil || len(*reqs) != 0 {
+		t.Fatalf("service install --bogus = %v, elevated %d times; want a usage error first", err, len(*reqs))
+	}
+	setElevation(t, &fakeElevated{})
+	if err := runService("test", []string{"install"}); !errors.Is(err, config.ErrSystemNotRoot) {
+		t.Fatalf("service install in a non-root elevated child = %v, want ErrSystemNotRoot", err)
 	}
 }
 

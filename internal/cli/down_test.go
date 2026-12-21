@@ -131,21 +131,31 @@ func configLockHeld(f config.LocalConfigFile) (bool, error) {
 	return err == nil && !free, err
 }
 
-// up and down change the machine-wide config: anyone but root is refused
-// before anything is read or written.
-func TestPauseNeedsRoot(t *testing.T) {
+// A non-root up or down of a device elevates the same command without a token
+// and leaves the config alone.
+func TestPauseElevates(t *testing.T) {
 	file, m := pauseFixture(t)
 	asUnprivileged(t)
+	reqs := stubElevation(t, nil)
 	for command, run := range map[string]func() error{
 		"down": func() error { return runDown([]string{"gw-01"}) },
 		"up":   func() error { return runUp("test", []string{"gw-01"}) },
 	} {
-		if err := run(); !errors.Is(err, config.ErrSystemNotRoot) || !strings.Contains(errcode.Verbose(err), elevatedCommand(command)) {
-			t.Fatalf("unprivileged %s = %v, want %s naming %q", command, err, errcode.SystemNeedsRoot, elevatedCommand(command))
+		*reqs = nil
+		if err := run(); err != nil {
+			t.Fatalf("unprivileged %s = %v", command, err)
+		}
+		if len(*reqs) != 1 || strings.Join((*reqs)[0].Command, " ") != command+" gw-01" || (*reqs)[0].Token != "" {
+			t.Fatalf("unprivileged %s elevated %+v; want %q with no token", command, *reqs, command+" gw-01")
 		}
 	}
 	if got := pausedOf(t, file); got[gw01] || m.reloads != 0 {
-		t.Fatalf("a refused command changed the config (%v) or reloaded (%d)", got, m.reloads)
+		t.Fatalf("the unprivileged parent changed the config (%v) or reloaded (%d)", got, m.reloads)
+	}
+	// An elevated child that is not root refuses and does not elevate again.
+	setElevation(t, &fakeElevated{})
+	if err := runDown([]string{"gw-01"}); !errors.Is(err, config.ErrSystemNotRoot) || !strings.Contains(errcode.Verbose(err), elevatedCommand("down")) {
+		t.Fatalf("down in a non-root elevated child = %v, want %s naming %q", err, errcode.SystemNeedsRoot, elevatedCommand("down"))
 	}
 }
 
@@ -373,7 +383,7 @@ func TestUpRefusesAFullConfigBeforeTheSpend(t *testing.T) {
 	if err := config.WriteLocal(file, local, identity.Ref{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := runUp("test", upArgs); !errors.Is(err, errcode.New(errcode.DeviceLimit)) {
+	if err := runUp("test", userUpArgs); !errors.Is(err, errcode.New(errcode.DeviceLimit)) {
 		t.Fatalf("up on a full config = %v, want %s", err, errcode.DeviceLimit)
 	}
 	if *calls != 0 {
