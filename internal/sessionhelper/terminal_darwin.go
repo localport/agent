@@ -52,9 +52,8 @@ func (l *sessionLeader) signal(sig unix.Signal) error {
 func (l *sessionLeader) release() { _ = unix.Close(l.fd) }
 
 // hangupSession sends the SIGHUP of a terminal hangup to the foreground group
-// and the session leader. The revoke runs before the master's real close
-// (deferred while the reader blocks on the master) and detaches the slave
-// from its session, so the kernel's hangup reaches nobody.
+// and the session leader. Closing a macOS master signals only the session
+// leader (xnu ttymodem), never the foreground group.
 func hangupSession(foreground int, leader *sessionLeader) {
 	if foreground > 0 {
 		_ = unix.Kill(-foreground, unix.SIGHUP)

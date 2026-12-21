@@ -33,7 +33,3 @@ func (w *ExitWatch) Wait() error {
 
 // Close does nothing on Linux.
 func (w *ExitWatch) Close() error { return nil }
-
-// RevokeTTY does nothing on Linux: a PTY master is pollable, so its Close
-// interrupts a blocked Read or Write.
-func RevokeTTY(string) error { return nil }
