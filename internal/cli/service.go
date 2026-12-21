@@ -71,15 +71,13 @@ func runService(version string, args []string) (err error) {
 	return uninstallService(who, *purge)
 }
 
-// upgradeService installs the running binary, of release version, as the one the
-// device service runs, restarts the services that were running, then asks a
-// root foreground run of that file to restart on it. With inPlace (the package
-// hooks) the running binary is the installed one and is not copied. With no
-// service installed it succeeds, so a package upgrade works before any device
-// is enrolled, except that an install whose service up or service install
-// asked for gets it back (convergeRecordedInstall). Upgrading a service skips
-// the install check on run.lock, which a restarting service would fail;
-// bringing one back runs it.
+// upgradeService makes the device service run this binary, whose release is
+// version, and asks a root foreground run of the installed file to restart on
+// it. inPlace is set by the package hooks: the package has already replaced the
+// installed binary. Without a service it succeeds, so a package upgrade works
+// before any device is enrolled; it then upgrades an installed copy and brings
+// back a missing service that up or install asked for. It skips the run.lock
+// check of an install, which a restarting service would fail.
 func upgradeService(who invoker, version string, inPlace bool) error {
 	exe, err := upgradeDeviceService(who, version, inPlace)
 	if err != nil || exe == "" {
@@ -116,9 +114,9 @@ func upgradeForegroundRun(exe string) error {
 }
 
 // upgradeDeviceService is upgradeService for the device service. It returns the
-// binary a foreground run should restart on: the one the services run, or the
-// running one when no service runs it; "" when a package's binary, which this
-// command did not change, serves.
+// binary a foreground run should restart on: the one the services run, the
+// recorded copy it replaced with no service, or else the running one; "" when
+// a package's binary, which this command did not change, serves.
 func upgradeDeviceService(who invoker, version string, inPlace bool) (exe string, err error) {
 	ctx := context.Background()
 	self, err := runningExecutable()
@@ -133,7 +131,7 @@ func upgradeDeviceService(who invoker, version string, inPlace bool) (exe string
 	if err != nil {
 		return "", err
 	}
-	unlock, err := lockInstalledService(ctx, m)
+	unlock, err := lockServiceDefinitions(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -152,7 +150,23 @@ func upgradeDeviceService(who invoker, version string, inPlace bool) (exe string
 	if !installed {
 		// A package hook never creates a service; an install whose service up
 		// or service install asked for is ours to bring back.
-		if inPlace || !serviceIntended() {
+		intended := false
+		if !inPlace {
+			// Read under the lock: an uninstall may have run before it was taken.
+			if intended, err = serviceIntended(); err != nil {
+				return "", err
+			}
+		}
+		if !intended && !inPlace && installedVersion() != "" {
+			// A copy up placed before a refusal: upgrade it and its record
+			// alone, with no service and no intent.
+			p, err := placeCopyAlone(ctx, version, m)
+			if err != nil {
+				return "", failedWithRemedy(err, "service upgrade")
+			}
+			return p.Exe, nil
+		}
+		if !intended {
 			fmt.Fprintf(os.Stderr, "  no device service is installed; nothing to upgrade\n")
 			return self, nil
 		}
@@ -160,7 +174,8 @@ func upgradeDeviceService(who invoker, version string, inPlace bool) (exe string
 		if err != nil {
 			return "", err
 		}
-		return convergeRecordedInstall(ctx, file, version, m)
+		p, err := convergeRecordedInstall(ctx, file, version, m)
+		return p.Exe, err
 	}
 	file, err := who.localConfigFile()
 	if err != nil {
@@ -266,8 +281,12 @@ func shellWord(s string) string {
 
 // upgradeFailed adds the service install remedy and keeps the exit status of
 // the failed service manager command, when there is one.
-func upgradeFailed(err error) error {
-	err = errcode.WithRemedy(err, "fix the cause, then run "+elevatedCommand("service install"))
+func upgradeFailed(err error) error { return failedWithRemedy(err, "service install") }
+
+// failedWithRemedy is err with the remedy to run command once its cause is
+// fixed, exiting with the service manager's status when it has one.
+func failedWithRemedy(err error, command string) error {
+	err = errcode.WithRemedy(err, "fix the cause, then run "+elevatedCommand(command))
 	var cmdErr *service.CommandError
 	if errors.As(err, &cmdErr) && cmdErr.ExitCode > 0 {
 		return &service.ExitError{Code: cmdErr.ExitCode, Err: err}
@@ -324,29 +343,26 @@ func installServiceLocked(file config.LocalConfigFile, version string) (*deviceS
 // convergeRecordedInstall upgrades an install whose service was asked for
 // (serviceIntended) but is missing, as after a failed service install. With
 // devices in file it installs and starts the service; without any it installs
-// only the binary. It returns the binary's path. The caller holds the
-// service-definition lock.
-func convergeRecordedInstall(ctx context.Context, file config.LocalConfigFile, version string, m service.Manager) (string, error) {
+// only the binary. The caller holds the service-definition lock.
+func convergeRecordedInstall(ctx context.Context, file config.LocalConfigFile, version string, m service.Manager) (selfinstall.Placement, error) {
 	local, err := loadLocalOrEmpty(file)
 	if err != nil {
-		return "", err
+		return selfinstall.Placement{}, err
 	}
 	if len(local.Devices) > 0 {
 		svc, err := installServiceLocked(file, version)
 		if err != nil {
-			return "", err
+			return selfinstall.Placement{}, err
 		}
-		return svc.exe, nil
+		return svc.placed, nil
 	}
-	p, err := placeServiceBinary(ctx, version, m, false)
+	p, err := placeCopyAlone(ctx, version, m)
 	if err != nil {
-		return "", upgradeFailed(err)
-	}
-	if p.Replaced {
-		fmt.Fprintf(os.Stderr, "  installed  %s, release %s\n", p.Exe, p.Version)
+		// Without a device, service install refuses: the copy is what failed.
+		return p, failedWithRemedy(err, "service upgrade")
 	}
 	fmt.Fprintf(os.Stderr, "  %s lists no device; %s installs the device service\n", file.Path, elevatedCommand("up <join-token>"))
-	return p.Exe, nil
+	return p, nil
 }
 
 // errNoDevice refuses to install a service with nothing to run.
@@ -374,7 +390,7 @@ func uninstallService(who invoker, purge bool) error {
 	}
 	// Setup steps write their records under this lock, so --purge removes
 	// them in the same critical section as the definitions.
-	unlock, lockErr := lockInstalledService(context.Background(), m)
+	unlock, lockErr := lockServiceDefinitions(context.Background())
 	if lockErr != nil {
 		return lockErr
 	}
@@ -480,10 +496,11 @@ func purgeSystemDevices(who invoker, m service.Manager, runLockWait time.Duratio
 		return err
 	}
 	defer unlock()
-	if err := os.Remove(file.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := os.Remove(file.Path); err == nil {
+		fmt.Fprintf(os.Stderr, "  deleted %s\n", file.Path)
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return errStoreNotPurged.With(err, "remove "+file.Path)
 	}
-	fmt.Fprintf(os.Stderr, "  deleted %s\n", file.Path)
 	if err := purgeStore(home); err != nil {
 		return errStoreNotPurged.With(err, "")
 	}

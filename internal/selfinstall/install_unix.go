@@ -76,8 +76,8 @@ func Default() Installer {
 
 // Services are the caller's steps in an install.
 type Services struct {
-	// Check refuses, before anything is written, a host whose services cannot
-	// run exe.
+	// Check refuses a host whose services cannot run exe. It runs before the
+	// policy or the binary changes.
 	Check func(exe string) error
 	// Policy installs this release's SELinux policy, which defines the label
 	// the copy is created with.
@@ -382,11 +382,10 @@ func (i Installer) Recover() error {
 	return err
 }
 
-// Remove deletes the copy Place made, its record and what an interrupted
-// upgrade left, and returns the paths it removed and kept. What is at the
-// recorded path is kept when it is not the recorded file or the path is in no
-// install directory; a package's binary and one used in place have no record.
-// Call it after Recover, once the services are gone.
+// Remove deletes the copy Place made and every file beside it. It returns the
+// path removed, or the path kept when the file there is not the one Place
+// wrote or is outside the install directories. A binary used in place has no
+// record and stays. Call Remove after Recover, once the services are gone.
 func (i Installer) Remove() (removed, kept string, err error) {
 	rec, err := i.readRecord()
 	if err != nil && !errors.Is(err, security.ErrUntrustedPath) {
@@ -406,7 +405,7 @@ func (i Installer) Remove() (removed, kept string, err error) {
 			kept = rec.Path
 		}
 	}
-	for _, path := range []string{i.journalPath(), i.recordPath()} {
+	for _, path := range []string{i.journalPath(), i.recordPath(), i.intentPath()} {
 		if err := removeFile(path); err != nil {
 			return removed, kept, errCopyFailed.With(err, "")
 		}
@@ -438,18 +437,26 @@ func (i Installer) holdsCopy(rec record) (ours, found bool, err error) {
 	return err == nil && sum == rec.SHA256, true, err
 }
 
-// Installed is the version of the recorded copy, "" without a trusted record
-// and beside a package's binary, which the package manager upgrades.
-// Any user may call it.
+// Dirs returns the install directories in order of preference.
+func (i Installer) Dirs() []string { return slices.Clone(i.dirs) }
+
+// Installed returns the version of InstalledBuild, or "".
 func (i Installer) Installed() string {
+	b, _ := i.InstalledBuild()
+	return b.Version
+}
+
+// InstalledBuild returns the recorded copy. It is false without a trusted
+// record, and beside a package's binary, which the package manager upgrades.
+func (i Installer) InstalledBuild() (Build, bool) {
 	if i.packagePath != "" && i.checkBinary(i.packagePath) == nil {
-		return ""
+		return Build{}, false
 	}
 	rec, err := i.readRecord()
 	if err != nil || rec == nil {
-		return ""
+		return Build{}, false
 	}
-	return rec.Version
+	return rec.Build, true
 }
 
 // target returns the path to copy to: the recorded one, else a root-only

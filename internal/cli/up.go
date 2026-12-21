@@ -18,6 +18,7 @@ import (
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/security"
+	"github.com/localport/agent/internal/selfinstall"
 	"github.com/localport/agent/internal/service"
 	"github.com/localport/agent/internal/ui"
 )
@@ -406,6 +407,8 @@ func storeEnrolledKeys(store *identity.Store, ref identity.Ref, set *identity.De
 type deviceService struct {
 	manager service.Manager
 	exe     string
+	// placed is what prepareService put in place for the service to run.
+	placed selfinstall.Placement
 }
 
 // Seams that tests replace, each the function it is set to.
@@ -438,21 +441,12 @@ func prepareService(file config.LocalConfigFile, version string) (*deviceService
 	if err != nil {
 		return nil, err
 	}
-	// Before the service install, which may fail: a later upgrade then
-	// brings the service back.
-	if err := recordServiceIntent(); err != nil {
-		return nil, err
-	}
-	switch {
-	case p.Replaced:
-		fmt.Fprintf(os.Stderr, "  installed  %s, release %s\n", p.Exe, p.Version)
-	case p.Package:
-		printPackageNewer(p, version)
-	}
+	printPlacement(p, version)
 	svc, err := checkService(m, p.Exe, false)
 	if err != nil {
 		return nil, err
 	}
+	svc.placed = p
 	if err := refuseManualRun(file, m); err != nil {
 		return nil, err
 	}
@@ -753,16 +747,13 @@ func holdServiceRunLock(ctx context.Context, file config.LocalConfigFile) (lock 
 	return lock, release, err
 }
 
-// unsafeBinaryRemedy follows a security.ErrUnsafeExecutable refusal.
-const unsafeBinaryRemedy = `give the path the message names to root (Administrators on Windows) and let nobody else write it; sudo localport service install (elevated on Windows) puts a safe copy in /usr/local/bin, /opt/bin or %ProgramFiles%\Localport and runs the devices from it`
-
 // runningExecutable is service.Executable; tests replace it.
 var runningExecutable = service.Executable
 
 // checkServiceExecutable refuses an exe an unprivileged user can replace.
 func checkServiceExecutable(exe string) error {
 	if err := checkServiceBinary(exe); err != nil {
-		return errcode.WithRemedy(err, unsafeBinaryRemedy)
+		return errcode.WithRemedy(err, unsafeBinaryRemedy())
 	}
 	return nil
 }

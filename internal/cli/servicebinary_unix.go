@@ -10,9 +10,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/localport/agent/internal/errcode"
+	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/selfinstall"
 	"github.com/localport/agent/internal/service"
 )
@@ -35,8 +38,13 @@ var placeServiceBinary = func(ctx context.Context, version string, m service.Man
 	return p, nil
 }
 
-// binaryServices is what selfinstall asks of m, whose device service is set up
-// when installed is true.
+// unsafeBinaryRemedy follows a security.ErrUnsafeExecutable refusal.
+func unsafeBinaryRemedy() string {
+	return "give the path the message names to root and let nobody else write it; localport service install puts a safe copy in " +
+		strings.Join(selfinstall.Default().Dirs(), " or ") + " and runs the devices from it"
+}
+
+// binaryServices adapts m, whose service is installed or not, to selfinstall.
 func binaryServices(m service.Manager, installed, allowMasked bool) selfinstall.Services {
 	return selfinstall.Services{
 		Check: func(exe string) error {
@@ -174,11 +182,30 @@ var removeDeviceService = func(ctx context.Context, m service.Manager) error {
 // or its record is not trusted. Tests replace it.
 var installedVersion = func() string { return selfinstall.Default().Installed() }
 
-// recordServiceIntent has nothing to add: install.json, which only up and the
-// service commands write and service uninstall removes, is the record. Tests
-// replace it.
-var recordServiceIntent = func() error { return nil }
+// installedBuild is the release and SHA-256 of the recorded copy
+// (selfinstall.Installer.InstalledBuild). Tests replace it.
+var installedBuild = func() (selfinstall.Build, bool) { return selfinstall.Default().InstalledBuild() }
+
+// recordServiceIntent records that up or service install asked for the device
+// service (selfinstall.Installer.RecordIntent). Tests replace it.
+var recordServiceIntent = func() error { return selfinstall.Default().RecordIntent() }
 
 // serviceIntended reports whether up or service install asked for the device
-// service of the recorded install. Tests replace it.
-var serviceIntended = func() bool { return installedVersion() != "" }
+// service (selfinstall.Installer.Intended). Tests replace it.
+var serviceIntended = func() (bool, error) { return trustedIntent(selfinstall.Default().Intended()) }
+
+// untrustedIntentWarned keeps the warning to one per command: the intent is
+// read before and under the service lock.
+var untrustedIntentWarned atomic.Bool
+
+// trustedIntent warns about an intent that anyone but root could have written
+// and counts it as none.
+func trustedIntent(intended bool, err error) (bool, error) {
+	if errors.Is(err, security.ErrUntrustedPath) {
+		if !untrustedIntentWarned.Swap(true) {
+			fmt.Fprintf(os.Stderr, "  warning: service intent ignored: %s\n", userText(err))
+		}
+		return false, nil
+	}
+	return intended, err
+}

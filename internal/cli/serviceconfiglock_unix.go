@@ -4,19 +4,21 @@ package cli
 
 import (
 	"context"
-	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/localport/agent/internal/security"
-	"github.com/localport/agent/internal/service"
 )
 
-// serviceLockName is the service-definition lock file in the machine-wide
-// device directory, root:root 0600, created on first use and kept.
-const serviceLockName = "service.lock"
+// The service-definition lock file, root-owned 0600. It is never unlinked, so
+// two writers never lock different files. macOS uses /var/db, since group
+// daemon can write to its /var/run.
+const (
+	linuxServiceLockPath  = "/run/localport-service.lock"
+	darwinServiceLockPath = "/var/db/localport/service.lock"
+)
 
 // serviceConfigLockWait bounds the wait for another writer.
 var serviceConfigLockWait = 2 * time.Minute
@@ -25,38 +27,36 @@ var serviceConfigLockWait = 2 * time.Minute
 // has no timed wait.
 const serviceLockPoll = 200 * time.Millisecond
 
-// serviceLockDir and openServiceLock are the device directory and
-// security.OpenSystemLock as root:root 0600; tests replace them.
+// Tests replace these.
 var (
-	serviceLockDir = func() (string, error) {
-		file, err := systemLocalConfig()
-		if err != nil {
-			return "", err
+	serviceLockPath = func() string {
+		if runtime.GOOS == "darwin" {
+			return darwinServiceLockPath
 		}
-		return filepath.Dir(file.Path), nil
+		return linuxServiceLockPath
 	}
-	// ensureServiceLockDir makes a root-only directory; prepareSystemLayout gives
-	// it to the agent's group.
-	ensureServiceLockDir = func(dir string) error { return security.EnsureSystemDir(dir, 0) }
-	openServiceLock      = func(path string) (*os.File, error) { return security.OpenSystemLock(path, 0, 0o600) }
+	ensureServiceLockDir = func(path string) error {
+		if runtime.GOOS != "darwin" {
+			return nil
+		}
+		return security.EnsureSystemLockDir(filepath.Dir(path), 0)
+	}
+	openServiceLock = func(path string) (*os.File, error) { return security.OpenSystemLock(path, 0, 0o600) }
 )
 
 // lockServiceDefinitions serializes every writer of the device service
 // definitions (up, service install, uninstall and upgrade, and the package
 // hooks that run them). It waits at most serviceConfigLockWait, then refuses
-// with AG091. Without a device directory there is no lock file and the lock is not taken:
-// up and lockInstalledService create it first.
+// with AG091. Only root writes a service definition, so an unprivileged caller
+// takes no lock.
 func lockServiceDefinitions(ctx context.Context) (func(), error) {
-	dir, err := serviceLockDir()
-	if err != nil {
-		return nil, errServiceConfigBusy.With(err, "")
-	}
-	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+	if !privilegedProcess() {
 		return func() {}, nil
-	} else if err != nil {
+	}
+	path := serviceLockPath()
+	if err := ensureServiceLockDir(path); err != nil {
 		return nil, errServiceConfigBusy.With(err, "")
 	}
-	path := filepath.Join(dir, serviceLockName)
 	f, err := openServiceLock(path)
 	if err != nil {
 		return nil, errServiceConfigBusy.With(err, "")
@@ -83,31 +83,4 @@ func lockServiceDefinitions(ctx context.Context) (func(), error) {
 		case <-time.After(serviceLockPoll):
 		}
 	}
-}
-
-// lockInstalledService is lockServiceDefinitions for a command on the service
-// of m, nil without a supported manager. While m has a service, or a part of
-// one, or an install asked for one, it creates a deleted device directory,
-// which holds the lock file.
-func lockInstalledService(ctx context.Context, m service.Manager) (func(), error) {
-	dir, err := serviceLockDir()
-	if err != nil {
-		return nil, errServiceConfigBusy.With(err, "")
-	}
-	if _, err := os.Lstat(dir); m != nil && errors.Is(err, fs.ErrNotExist) {
-		found, err := m.Installed()
-		if err == nil && !found {
-			found, err = m.StatusPathOwned()
-		}
-		if err == nil && !found {
-			found = serviceIntended()
-		}
-		// Any other error is the command's to report.
-		if err == nil && found || errors.Is(err, service.ErrOtherInstall) {
-			if err := ensureServiceLockDir(dir); err != nil {
-				return nil, errServiceConfigBusy.With(err, "")
-			}
-		}
-	}
-	return lockServiceDefinitions(ctx)
 }

@@ -23,6 +23,11 @@ func installDir() (string, error) {
 	return filepath.Join(programs, "Localport"), nil
 }
 
+// unsafeBinaryRemedy follows a security.ErrUnsafeExecutable refusal.
+func unsafeBinaryRemedy() string {
+	return `give the path the message names to Administrators and let nobody else write it; localport service install puts a safe copy in %ProgramFiles%\Localport and runs the devices from it`
+}
+
 // placeServiceBinary installs or upgrades localport.exe in installDir from the
 // running one (installRelease). The caller holds the service-definition lock.
 // Tests replace it.
@@ -86,13 +91,13 @@ var installedVersion = func() string {
 	return v
 }
 
+// installedBuild is unused on Windows: the entry records no SHA-256.
+var installedBuild = func() (selfinstall.Build, bool) { return selfinstall.Build{}, false }
+
 // recordServiceIntent marks the install as one whose device service up or
 // service install asked for; __install alone never does. Tests replace it.
 var recordServiceIntent = func() error { return windowsInstallHost{}.writeServiceIntent() }
 
 // serviceIntended reports whether the install records that its device service
-// was asked for, false when that cannot be read. Tests replace it.
-var serviceIntended = func() bool {
-	wanted, err := windowsInstallHost{}.serviceIntent()
-	return err == nil && wanted
-}
+// was asked for. Tests replace it.
+var serviceIntended = func() (bool, error) { return windowsInstallHost{}.serviceIntent() }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -164,8 +165,34 @@ func TestInstallChecksTheBinaryAgain(t *testing.T) {
 	}
 }
 
-// The checks before a copy judge the binary the services will run; masked
-// units pass for upgrade only.
+// up and service install refuse a masked unit before the copy, so no file is
+// placed and no running unit restarts.
+func TestServiceInstallsRefuseAMaskedUnitBeforeTheCopy(t *testing.T) {
+	for name, run := range map[string]func() error{
+		"up":              func() error { return runUp("test", upArgs) },
+		"service install": func() error { return runService("test", []string{"install"}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := &fakeManager{installed: true, checkErr: service.ErrForeignUnit.With(service.ErrMaskedUnit, "masked")}
+			enrolled(t, asRoot(t, m))
+			fakeEnrol(t, gw01)
+			placed := 0
+			placeServiceBinary = func(_ context.Context, version string, _ service.Manager, allowMasked bool) (selfinstall.Placement, error) {
+				if !allowMasked {
+					return selfinstall.Placement{}, service.ErrForeignUnit.With(service.ErrMaskedUnit, "masked")
+				}
+				placed++
+				return selfinstall.Placement{Exe: "/usr/local/bin/localport", Version: version, Replaced: true}, nil
+			}
+			if err := run(); !errors.Is(err, service.ErrMaskedUnit) || placed != 0 || m.installs != 0 {
+				t.Fatalf("%s = %v, %d placements, %d installs; want the masked unit refused before the copy", name, err, placed, m.installs)
+			}
+		})
+	}
+}
+
+// The check before a copy is made for the path the services will run. A masked
+// unit passes for an upgrade only.
 func TestBinaryServicesCheck(t *testing.T) {
 	m := &fakeManager{checkErr: service.ErrForeignUnit.With(service.ErrMaskedUnit, "masked")}
 	if err := binaryServices(m, true, true).Check("/opt/bin/localport"); err != nil || !slices.Equal(m.checked, []string{"/opt/bin/localport"}) {
@@ -302,64 +329,8 @@ func TestUninstallBesideThePackageDependsOnTheBinary(t *testing.T) {
 	}
 }
 
-// A deleted device directory is created again, with no account, before the
-// service-definition lock is taken, so two commands never change the installed
-// copy at once; without any service nothing is created.
-func TestInstalledServiceIsLockedWithoutItsDirectory(t *testing.T) {
-	prevDir, prevEnsure, prevWait := serviceLockDir, ensureServiceLockDir, serviceConfigLockWait
-	t.Cleanup(func() { serviceLockDir, ensureServiceLockDir, serviceConfigLockWait = prevDir, prevEnsure, prevWait })
-	ensureServiceLockDir = func(dir string) error { return os.Mkdir(dir, 0o750) }
-	serviceConfigLockWait = 0
-	for _, c := range []struct {
-		name string
-		m    *fakeManager
-		want bool
-	}{
-		{"installed", &fakeManager{installed: true}, true},
-		{"only the launcher left", &fakeManager{statusOwned: true}, true},
-		{"another install's", &fakeManager{installedErr: service.ErrOtherInstall}, true},
-		{"nothing installed", &fakeManager{}, false},
-		{"a foreign launcher script", &fakeManager{statusOwned: true, statusErr: service.ErrForeignUnit}, false},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			dir := filepath.Join(t.TempDir(), "device")
-			serviceLockDir = func() (string, error) { return dir, nil }
-			unlock, err := lockInstalledService(context.Background(), c.m)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer unlock()
-			second, err := lockServiceDefinitions(context.Background())
-			if err == nil {
-				second()
-			}
-			if _, statErr := os.Lstat(dir); errors.Is(err, errServiceConfigBusy) != c.want || (statErr == nil) != c.want {
-				t.Fatalf("second lock = %v, directory %v; want locked %v", err, statErr, c.want)
-			}
-		})
-	}
-}
-
-// service upgrade and service uninstall take the lock.
-func TestServiceCommandsRecreateTheLockDirectory(t *testing.T) {
-	prevDir, prevEnsure := serviceLockDir, ensureServiceLockDir
-	t.Cleanup(func() { serviceLockDir, ensureServiceLockDir = prevDir, prevEnsure })
-	ensureServiceLockDir = func(dir string) error { return os.Mkdir(dir, 0o750) }
-	for _, sub := range []string{"upgrade", "uninstall"} {
-		asRoot(t, &fakeManager{installed: true})
-		dir := filepath.Join(t.TempDir(), "device")
-		serviceLockDir = func() (string, error) { return dir, nil }
-		if err := runService("test", []string{sub}); err != nil {
-			t.Fatalf("service %s = %v", sub, err)
-		}
-		if _, err := os.Lstat(filepath.Join(dir, serviceLockName)); err != nil {
-			t.Errorf("service %s took no lock: %v", sub, err)
-		}
-	}
-}
-
 // Beside a binary install's service, the package's upgrade hook succeeds and
-// changes nothing, while service upgrade and uninstall --purge refuse: the
+// changes no service, while service upgrade and uninstall --purge refuse: the
 // service runs the devices a purge would delete.
 func TestPackageHookLeavesABinaryInstallsService(t *testing.T) {
 	m := &fakeManager{installed: true, checkErr: service.ErrOtherInstall}
@@ -444,5 +415,130 @@ func TestNewerCopyLine(t *testing.T) {
 		if got := strings.Contains(out.String(), "service upgrade"); got != c.want {
 			t.Errorf("installed %q, root %v, %q: printed %q, want the line %v", c.installed, c.root, c.args, out.String(), c.want)
 		}
+	}
+}
+
+func TestUnsafeBinaryRemedyNamesThisSystemsDirectories(t *testing.T) {
+	want, other := "/opt/bin", "/Library/Application Support/Localport/bin"
+	if runtime.GOOS == "darwin" {
+		want, other = other, want
+	}
+	got := unsafeBinaryRemedy()
+	if !strings.Contains(got, "/usr/local/bin") || !strings.Contains(got, want) || strings.Contains(got, other) || strings.Contains(got, "ProgramFiles") {
+		t.Errorf("remedy %q: want /usr/local/bin and %s only", got, want)
+	}
+}
+
+// An intent someone other than root could have written counts as none, with one
+// warning. Any other read error fails the command.
+func TestUntrustedIntentIsNone(t *testing.T) {
+	untrustedIntentWarned.Store(false)
+	t.Cleanup(func() { untrustedIntentWarned.Store(false) })
+	untrusted := security.ErrUntrustedPath.With(nil, "/var/lib/localport-install/intent.json can be changed by someone other than root")
+	var got, again bool
+	var err, errAgain error
+	out := captureStderr(t, func() {
+		got, err = trustedIntent(true, untrusted)
+		again, errAgain = trustedIntent(true, untrusted)
+	})
+	if got || err != nil || again || errAgain != nil || strings.Count(out, "warning: service intent ignored") != 1 || !strings.Contains(out, "intent.json") {
+		t.Errorf("untrusted intent twice = %v, %v and %v, %v, printed %q; want false, nil and one warning naming the file", got, err, again, errAgain, out)
+	}
+	readErr := errors.New("read failed")
+	if got, err := trustedIntent(false, readErr); got || !errors.Is(err, readErr) {
+		t.Errorf("unreadable intent = %v, %v; want the error", got, err)
+	}
+	if got, err := trustedIntent(true, nil); !got || err != nil {
+		t.Errorf("intent = %v, %v; want true", got, err)
+	}
+}
+
+// service upgrade reads the intent under the service lock, so it cannot undo an
+// uninstall that finished while it waited.
+func TestServiceUpgradeReadsTheIntentUnderTheLock(t *testing.T) {
+	useTestServiceLock(t)
+	serviceConfigLockWait = 0
+	asRoot(t, &fakeManager{})
+	reads, heldAtRead := 0, true
+	serviceIntended = func() (bool, error) {
+		reads++
+		if unlock, err := lockServiceDefinitions(context.Background()); err == nil {
+			heldAtRead = false
+			unlock()
+		}
+		return false, nil
+	}
+	if err := runService("test", []string{"upgrade"}); err != nil || reads != 1 || !heldAtRead {
+		t.Fatalf("service upgrade = %v, %d reads, lock held at the read %v; want one read under the lock", err, reads, heldAtRead)
+	}
+}
+
+// A copy up placed before a refusal, with no service and no intent: service
+// upgrade replaces the copy and its record, and installs nothing.
+func TestServiceUpgradeReplacesARecordedCopyAlone(t *testing.T) {
+	m := &fakeManager{}
+	asRoot(t, m)
+	serviceIntended = func() (bool, error) { return false, nil }
+	prevVersion := installedVersion
+	t.Cleanup(func() { installedVersion = prevVersion })
+	installedVersion = func() string { return "v1.0.0" }
+	recorded := 0
+	recordServiceIntent = func() error { recorded++; return nil }
+	placed := placeAs(selfinstall.Placement{Exe: "/usr/local/bin/localport", Version: "v1.2.0", Replaced: true}, nil)
+	if err := runService("test", []string{"upgrade"}); err != nil || *placed != 1 || m.installs != 0 || recorded != 0 {
+		t.Fatalf("service upgrade = %v, %d placements, %d installs, intent recorded %d times; want the copy alone", err, *placed, m.installs, recorded)
+	}
+	installedVersion = func() string { return "" }
+	if err := runService("test", []string{"upgrade"}); err != nil || *placed != 1 {
+		t.Fatalf("service upgrade with nothing recorded = %v, %d placements; want none", err, *placed)
+	}
+}
+
+// The copy-only step tolerates a masked unit and reports a current copy; an
+// intent converges instead, and the package hook never places a copy.
+func TestRecordedCopySiblings(t *testing.T) {
+	m := &fakeManager{}
+	file := asRoot(t, m)
+	installedVersion = func() string { return "v1.2.0" }
+	var masked []bool
+	placeServiceBinary = func(_ context.Context, version string, _ service.Manager, allowMasked bool) (selfinstall.Placement, error) {
+		masked = append(masked, allowMasked)
+		return selfinstall.Placement{Exe: "/usr/local/bin/localport", Version: version}, nil
+	}
+	var err error
+	out := captureStderr(t, func() { err = runService("v1.2.0", []string{"upgrade"}) })
+	if err != nil || !slices.Equal(masked, []bool{true}) || !strings.Contains(out, "v1.2.0 at /usr/local/bin/localport is current") {
+		t.Fatalf("copy alone = %v, allowMasked %v, printed %q; want masked units allowed and the current line", err, masked, out)
+	}
+	masked = nil
+	serviceIntended = func() (bool, error) { return true, nil }
+	enrolled(t, file)
+	out = captureStderr(t, func() { err = runService("v1.2.0", []string{"upgrade"}) })
+	if err != nil || m.installs != 1 || strings.Count(out, "v1.2.0 at /usr/local/bin/localport is current") != 1 {
+		t.Fatalf("intent beside a recorded copy = %v, %d installs, printed %q; want the service converged and one current line", err, m.installs, out)
+	}
+	masked = nil
+	serviceIntended = func() (bool, error) { return false, nil }
+	if err := upgradeService(currentInvoker(true), "v1.2.0", true); err != nil || len(masked) != 0 {
+		t.Fatalf("package hook = %v, %d placements; want none", err, len(masked))
+	}
+}
+
+// Without a device only the copy is placed, which a masked unit does not stop.
+func TestIntendedCopyWithoutDevicesBesideAMaskedUnit(t *testing.T) {
+	asRoot(t, &fakeManager{})
+	serviceIntended = func() (bool, error) { return true, nil }
+	placements := 0
+	placeServiceBinary = func(_ context.Context, version string, _ service.Manager, allowMasked bool) (selfinstall.Placement, error) {
+		if !allowMasked {
+			return selfinstall.Placement{}, service.ErrMaskedUnit
+		}
+		placements++
+		return selfinstall.Placement{Exe: "/usr/local/bin/localport", Version: version, Replaced: true}, nil
+	}
+	var err error
+	out := captureStderr(t, func() { err = runService("v1.2.0", []string{"upgrade"}) })
+	if err != nil || placements != 1 || !strings.Contains(out, "installed v1.2.0 at /usr/local/bin/localport") {
+		t.Fatalf("service upgrade = %v, %d placements, printed %q; want the copy placed", err, placements, out)
 	}
 }

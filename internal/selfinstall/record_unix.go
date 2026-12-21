@@ -32,11 +32,31 @@ type journal struct {
 	Running []string `json:"running"`
 }
 
-// maxRecord bounds what a reader takes from either file.
+// intent is intent.json: up or service install asked for the device service,
+// even if its install then failed. service uninstall removes it.
+type intent struct {
+	DeviceService bool `json:"device_service"`
+}
+
+// maxRecord bounds the read of each file.
 const maxRecord = 64 << 10
 
 func (i Installer) recordPath() string  { return filepath.Join(i.recordDir, "install.json") }
 func (i Installer) journalPath() string { return filepath.Join(i.recordDir, "upgrade.json") }
+func (i Installer) intentPath() string  { return filepath.Join(i.recordDir, "intent.json") }
+
+// RecordIntent records that the device service is wanted.
+func (i Installer) RecordIntent() error {
+	return i.writeState(i.intentPath(), intent{DeviceService: true})
+}
+
+// Intended reports whether intent.json says the device service is wanted.
+// install.json does not count: a copy is placed before up's refusals. Any
+// user may call it; a file root does not own is security.ErrUntrustedPath.
+func (i Installer) Intended() (bool, error) {
+	v, err := readState[intent](i.intentPath())
+	return v != nil && v.DeviceService, err
+}
 
 func (i Installer) readRecord() (*record, error) { return readState[record](i.recordPath()) }
 

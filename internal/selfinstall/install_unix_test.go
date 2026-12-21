@@ -688,8 +688,47 @@ func TestRemoveAfterAnInterruptedUpgrade(t *testing.T) {
 	h.noUpgradeLeft()
 }
 
-// Every reader refuses a record that someone other than root could have
-// written: root acts on the path in it.
+// The intent needs no recorded copy, and Remove deletes it. A copy alone is no
+// intent, since up can still be refused after placing one.
+func TestServiceIntent(t *testing.T) {
+	h := newHost(t)
+	if got, err := h.i.Intended(); got || err != nil {
+		t.Fatalf("Intended with nothing recorded = %v, %v", got, err)
+	}
+	if err := h.i.RecordIntent(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := h.i.Intended(); !got || err != nil {
+		t.Fatalf("Intended after RecordIntent = %v, %v", got, err)
+	}
+	if removed, kept, err := h.i.Remove(); err != nil || removed+kept != "" {
+		t.Fatalf("Remove = %q, %q, %v", removed, kept, err)
+	}
+	if got, err := h.i.Intended(); got || err != nil {
+		t.Errorf("Intended after Remove = %v, %v", got, err)
+	}
+	h.install(newRelease)
+	if got, err := h.i.Intended(); got || err != nil {
+		t.Errorf("Intended with a placed copy alone = %v, %v; want false", got, err)
+	}
+}
+
+// An intent someone other than root could have written is an error, never a
+// reason to install a service.
+func TestServiceIntentTrust(t *testing.T) {
+	h := newHost(t)
+	if err := h.i.RecordIntent(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(h.i.intentPath(), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := h.i.Intended(); got || !errors.Is(err, security.ErrUntrustedPath) {
+		t.Errorf("Intended = %v, %v; want false, ErrUntrustedPath", got, err)
+	}
+}
+
+// Root acts on the recorded path, so a record writable by others is refused.
 func TestRecordTrust(t *testing.T) {
 	for name, spoil := range map[string]func(path string) error{
 		"group-writable": func(path string) error { return os.Chmod(path, 0o664) },

@@ -7,6 +7,7 @@ import (
 	"runtime"
 
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/selfinstall"
 	"github.com/localport/agent/internal/service"
 )
 
@@ -48,22 +49,43 @@ func runInstall(version string, args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	if !installed && serviceIntended() {
-		file, err := systemLocalConfig()
-		if err != nil {
+	intended := false
+	if !installed {
+		if intended, err = serviceIntended(); err != nil {
 			return err
 		}
-		_, err = convergeRecordedInstall(context.Background(), file, version, m)
+	}
+	if !intended {
+		_, err := placeCopyAlone(context.Background(), version, m)
 		return err
 	}
-	p, err := placeServiceBinary(context.Background(), version, m, true)
+	file, err := systemLocalConfig()
 	if err != nil {
 		return err
 	}
-	if p.Replaced {
+	_, err = convergeRecordedInstall(context.Background(), file, version, m)
+	return err
+}
+
+// placeCopyAlone installs or upgrades the service's binary without the service;
+// prepareService handles both. Masked units pass and stay stopped. The caller
+// holds the service-definition lock.
+func placeCopyAlone(ctx context.Context, version string, m service.Manager) (selfinstall.Placement, error) {
+	p, err := placeServiceBinary(ctx, version, m, true)
+	if err != nil {
+		return p, err
+	}
+	printPlacement(p, version)
+	return p, nil
+}
+
+// printPlacement reports what an install step of release version did.
+func printPlacement(p selfinstall.Placement, version string) {
+	switch {
+	case p.Replaced:
 		fmt.Fprintf(os.Stderr, "  installed %s at %s\n", p.Version, p.Exe)
-	} else {
+	case p.Package && printPackageNewer(p, version):
+	default:
 		fmt.Fprintf(os.Stderr, "  %s at %s is current\n", p.Version, p.Exe)
 	}
-	return nil
 }

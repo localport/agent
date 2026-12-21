@@ -9,8 +9,6 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
-
-	"github.com/localport/agent/internal/service"
 )
 
 // The service configuration mutex serializes every writer of the device
@@ -168,9 +166,4 @@ func openServiceConfigNamespace() (uintptr, error) {
 		}
 	}
 	return 0, errors.New("the service configuration namespace kept closing between create and open")
-}
-
-// lockInstalledService is lockServiceDefinitions: the mutex needs no directory.
-func lockInstalledService(ctx context.Context, _ service.Manager) (func(), error) {
-	return lockServiceDefinitions(ctx)
 }

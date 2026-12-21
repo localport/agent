@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/localport/agent/internal/config"
@@ -87,7 +88,7 @@ func TestInstallCommandConvergesARecordedInstall(t *testing.T) {
 	if err := runInstall("v1.2.0", nil); err != nil || m.installs != 0 {
 		t.Fatalf("no service asked for: %v, %d installs; want the binary alone", err, m.installs)
 	}
-	serviceIntended = func() bool { return true }
+	serviceIntended = func() (bool, error) { return true, nil }
 	if err := runInstall("v1.2.0", nil); err != nil || m.installs != 1 {
 		t.Fatalf("service asked for and missing: %v, %d installs; want the service installed", err, m.installs)
 	}
@@ -117,6 +118,53 @@ func TestServiceIntentIsRecordedBeforeTheInstall(t *testing.T) {
 	recorded = 0
 	if err := runInstall("v1.2.0", nil); err != nil || recorded != 0 {
 		t.Fatalf("__install = %v, intent recorded %d times; want none", err, recorded)
+	}
+}
+
+// With an intent and no device, __install places the copy and reports it once. A
+// failed copy names service upgrade: service install refuses without a device.
+func TestConvergeWithoutDevices(t *testing.T) {
+	m := &fakeManager{}
+	asRoot(t, m)
+	serveInstall(t, true)
+	serviceIntended = func() (bool, error) { return true, nil }
+	placed := selfinstall.Placement{Exe: `C:\Program Files\Localport\localport.exe`, Version: "v1.2.0"}
+	var placeErr error
+	placeServiceBinary = func(context.Context, string, service.Manager, bool) (selfinstall.Placement, error) {
+		return placed, placeErr
+	}
+	for _, c := range []struct {
+		replaced bool
+		want     string
+	}{
+		{true, `installed v1.2.0 at C:\Program Files\Localport\localport.exe`},
+		{false, `v1.2.0 at C:\Program Files\Localport\localport.exe is current`},
+	} {
+		placed.Replaced = c.replaced
+		var err error
+		out := captureStderr(t, func() { err = runInstall("v1.2.0", nil) })
+		if err != nil || !strings.Contains(out, c.want) || strings.Count(out, "v1.2.0 at") != 1 || m.installs != 0 {
+			t.Errorf("replaced %v: %v, %d installs, printed %q; want one line %q", c.replaced, err, m.installs, out, c.want)
+		}
+	}
+	placeErr = errors.New("copy failed")
+	err := runInstall("v1.2.0", nil)
+	if text := userText(err); err == nil || !strings.Contains(text, "service upgrade") || strings.Contains(text, "service install") {
+		t.Errorf("failed copy = %q; want the service upgrade remedy alone", text)
+	}
+}
+
+// A refused service install records no intent, or every upgrade would retry it.
+func TestRefusedServiceInstallRecordsNoIntent(t *testing.T) {
+	m := &fakeManager{checkErr: service.ErrOtherInstall}
+	file := asRoot(t, m)
+	recorded := 0
+	recordServiceIntent = func() error { recorded++; return nil }
+	if err := config.WriteLocal(file, &config.LocalConfig{Devices: []config.LocalDevice{{Identity: deviceRef("factory.gw-01")}}}, deviceRef("factory.gw-01")); err != nil {
+		t.Fatal(err)
+	}
+	if err := runService("test", []string{"install"}); !errors.Is(err, service.ErrOtherInstall) || recorded != 0 || m.installs != 0 {
+		t.Fatalf("refused service install = %v, intent recorded %d times, %d installs; want the refusal alone", err, recorded, m.installs)
 	}
 }
 

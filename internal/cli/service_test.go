@@ -102,7 +102,7 @@ func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 		}(placeServiceBinary),
 		func(p func(context.Context, service.Manager) error) func() { return func() { removeDeviceService = p } }(removeDeviceService),
 		func(p func() string) func() { return func() { installedVersion = p } }(installedVersion),
-		func(p func() bool) func() { return func() { serviceIntended = p } }(serviceIntended),
+		func(p func() (bool, error)) func() { return func() { serviceIntended = p } }(serviceIntended),
 		func(p func() error) func() { return func() { recordServiceIntent = p } }(recordServiceIntent),
 		func(d time.Duration) func() { return func() { startingRunWait = d } }(startingRunWait),
 		func(d time.Duration) func() { return func() { runLockProbeWait = d } }(runLockProbeWait),
@@ -123,7 +123,7 @@ func asRoot(t *testing.T, m *fakeManager) config.LocalConfigFile {
 	}
 	removeDeviceService = func(ctx context.Context, m service.Manager) error { return m.Uninstall(ctx) }
 	installedVersion = func() string { return "" }
-	serviceIntended = func() bool { return false }
+	serviceIntended = func() (bool, error) { return false, nil }
 	recordServiceIntent = func() error { return nil }
 	ignoreHangup = func() {}
 	systemLog = func(bool, string) {}
@@ -640,7 +640,7 @@ func TestServiceUpgradeConvergesARecordedInstall(t *testing.T) {
 	if err := runService("test", []string{"upgrade"}); err != nil || placed != 0 || m.installs != 0 {
 		t.Fatalf("no service asked for: %v, %d placements, %d installs; want nothing done", err, placed, m.installs)
 	}
-	serviceIntended = func() bool { return true }
+	serviceIntended = func() (bool, error) { return true, nil }
 	if err := runService("test", []string{"upgrade"}); err != nil || placed != 1 || m.installs != 0 {
 		t.Fatalf("service asked for, no device: %v, %d placements, %d installs; want the copy placed and no service", err, placed, m.installs)
 	}
