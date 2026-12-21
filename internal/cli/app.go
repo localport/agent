@@ -89,6 +89,8 @@ func (a *App) dispatch(args []string) error {
 		return runPackageHook(a.version, args[1:])
 	case installCommand:
 		return runInstall(a.version, args[1:])
+	case upgradeCheckCommand:
+		return runUpgradeCheck(args[1:])
 	}
 	if rootRunsAsAgent(args[0]) {
 		return runRunAsAgent(args, os.Stdin, os.Stdout)

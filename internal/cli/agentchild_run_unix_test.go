@@ -375,6 +375,40 @@ func TestForegroundUpAsRootNeedsItsLauncherBeforeTheSpend(t *testing.T) {
 	}
 }
 
+// In the agent-host image, root's up --foreground skips a join token from the
+// environment once the machine holds a device, and serves the device. A token
+// given as the argument is spent.
+func TestRootRelayedForegroundEnvJoinTokenIsSpentOnlyWithoutADevice(t *testing.T) {
+	if os.Getuid() != 0 {
+		testroot.Require(t, "needs root: the system config is secured for the agent group")
+	}
+	file := asRoot(t, &fakeManager{})
+	file.System = true
+	t.Cleanup(security.OverrideSystemOwner(os.Getuid()))
+	prevRoot := agentChildRoot
+	t.Cleanup(func() { agentChildRoot = prevRoot })
+	systemLocalConfig = func() (config.LocalConfigFile, error) { return file, nil }
+	agentChildRoot = func() bool { return true }
+	served := 0
+	relayedRunSeams(t, file, func([]*os.File) error { served++; return nil })
+	calls := fakeEnrol(t, deviceRef("factory.gw-02"))
+	args := []string{"--api", "https://127.0.0.1:1", "--wait", "0", "--foreground"}
+
+	t.Setenv(joinTokenEnv, "lpj_x")
+	if err := runUp("test", args); err != nil {
+		t.Fatal(err)
+	}
+	if *calls != 0 || served != 1 {
+		t.Fatalf("env token beside a held device: %d enrolments, child served %d times; want none and the held device", *calls, served)
+	}
+	if err := runUp("test", append([]string{"lpj_y"}, args...)); err != nil {
+		t.Fatal(err)
+	}
+	if *calls != 1 || served != 2 {
+		t.Fatalf("argument token: %d enrolments, child served %d times; want one enrolment, then the child", *calls, served)
+	}
+}
+
 // A root foreground `run` from the command line runs the setup step, which
 // takes the service-definition lock itself, before run.lock and before the
 // child starts. `run --service` (its install prepared the layout) and a run

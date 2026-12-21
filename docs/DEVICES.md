@@ -70,7 +70,7 @@ The service manager runs `localport` as root for the launcher and as the agent a
 
 A root-only `localport` you put in one of those Linux or macOS directories is used where it is when you run it, and upgraded there when you run a newer copy; in a read-only directory it has to be upgraded by hand. With no safe directory `up` refuses (`AG203`).
 
-The copy's path, release and SHA-256 are recorded in `install.json` in `/var/lib/localport-install` (`/etc/localport-install` on OpenWrt, `/Library/Application Support/Localport` on macOS), which every user can read and only root can write.
+The copy's path, release and SHA-256 are recorded in `install.json` in `/var/lib/localport-install` (`/etc/localport-install` on OpenWrt, `/Library/Application Support/Localport` on macOS), which every user can read and only root can write. `intent.json` in the same directory records that `up` or `service install` asked for the device service, so `service upgrade` brings the service back after a failed install, also for a binary used in place. `service uninstall` removes both.
 
 Every privileged `run` repeats this check at start, so a service whose binary changed owner keeps restarting with the reason in its log.
 

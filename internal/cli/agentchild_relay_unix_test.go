@@ -87,13 +87,14 @@ func TestMain(m *testing.M) {
 	// dispatch set agentChildRoot themselves.
 	agentChildRoot = func() bool { return false }
 	// The service-definition lock lives in a private directory, so no test
-	// opens the machine's device directory or needs root to create the lock.
+	// opens the machine's lock or needs root to create it.
 	lockDir, err := os.MkdirTemp("", "localport-service-lock-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "create the test lock directory:", err)
 		os.Exit(1)
 	}
-	serviceLockDir = func() (string, error) { return lockDir, nil }
+	serviceLockPath = func() string { return filepath.Join(lockDir, "localport-service.lock") }
+	ensureServiceLockDir = func(string) error { return nil }
 	openServiceLock = func(path string) (*os.File, error) { return os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600) }
 	code := m.Run()
 	os.RemoveAll(lockDir)
@@ -111,7 +112,7 @@ type testTerminal struct {
 
 func newTestTerminal(t *testing.T) *testTerminal {
 	t.Helper()
-	master, slave, err := pty.Open()
+	master, slave, err := childproc.OpenPTY()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -628,11 +629,7 @@ func TestRunRelayedTerminalLoss(t *testing.T) {
 			result := filepath.Join(t.TempDir(), "result")
 			done := runRelayedAsync(stageCmd(t, "hold", "LOCALPORT_RELAY_RESULT="+result), tt.slave, tt.slave, tt.slave, tc.hangupIgnored)
 			tt.waitFor(t, regexp.MustCompile(`READY`))
-			// A hangup of root's terminal: revoke (macOS, where closing the
-			// master does not end its blocked Read), then close the master.
-			if err := childproc.RevokeTTY(tt.slave.Name()); err != nil {
-				t.Fatal(err)
-			}
+			// A hangup of root's terminal.
 			_ = tt.master.Close()
 			<-tt.readerDone
 			waitRelay(t, done)

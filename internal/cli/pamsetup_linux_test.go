@@ -44,6 +44,8 @@ func pamHost(t *testing.T) config.LocalConfigFile {
 // wait; once released it writes the file and its record. A caller already
 // holding the lock writes without taking it again.
 func TestSetupStepPAMWriteHoldsTheServiceLock(t *testing.T) {
+	useTestServiceLock(t)
+	privilegedProcess = func() bool { return true }
 	file := pamHost(t)
 	path := filepath.Join(pamRoot, pamservice.ServiceFile)
 	record := filepath.Join(filepath.Dir(file.Path), pamservice.RecordName)

@@ -427,11 +427,10 @@ var (
 // devices without a join token.
 var serviceInstallCommand = elevatedLocalport() + " service install" + elevatedNote()
 
-// prepareService puts the binary of release version where the services run it,
-// then refuses, before the token is spent, what would fail the install: no
-// supported service manager (before the copy), a checkService refusal, or a
-// manual run holding run.lock, which would block the service. The caller holds
-// the service-definition lock.
+// prepareService installs or upgrades the service's binary and refuses, before
+// a join token is spent, what would fail the service install: no supported
+// service manager, a masked unit, a checkService refusal, or a manual run
+// holding run.lock. The caller holds the service-definition lock.
 func prepareService(file config.LocalConfigFile, version string) (*deviceService, error) {
 	m, err := newServiceManager()
 	if err != nil {
@@ -450,14 +449,18 @@ func prepareService(file config.LocalConfigFile, version string) (*deviceService
 	if err := refuseManualRun(file, m); err != nil {
 		return nil, err
 	}
+	// Recorded before the service install: if it fails, a later upgrade
+	// brings the service back.
+	if err := recordServiceIntent(); err != nil {
+		return nil, err
+	}
 	return svc, nil
 }
 
-// checkService refuses a foreign service definition under the service's name,
-// an exe someone other than root could replace, and on macOS a missing or
-// unsigned Localport.app in this CLI. It prints the service's systemd drop-ins.
-// With allowMasked (upgrade), masked foreign systemd units pass and stay
-// stopped.
+// checkService refuses a foreign definition under the service's name, an exe
+// that anyone but root can replace and, on macOS, a missing or unsigned
+// Localport.app in this binary. It prints the service's systemd drop-ins. With
+// allowMasked (upgrade), masked systemd units pass and stay stopped.
 func checkService(m service.Manager, exe string, allowMasked bool) (*deviceService, error) {
 	dropIns, err := m.Check(exe)
 	if allowMasked && errors.Is(err, service.ErrMaskedUnit) {
