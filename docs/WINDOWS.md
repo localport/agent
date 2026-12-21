@@ -8,7 +8,9 @@ Windows 10 or later, 64-bit. Devices run as Windows services; [DEVICES.md](DEVIC
 
 To run devices as a Windows service, run `localport up <join-token>` from wherever `localport.exe` is. Without an elevated prompt it asks through UAC, runs the elevated copy in a hidden window and shows its output in your terminal ([DEVICES.md](DEVICES.md#elevation)); `up`, `down` and `service` all do. It installs a copy in `%ProgramFiles%\Localport`, writable only by SYSTEM and Administrators, adds the directory to the machine `Path` and the program to the list of installed apps, and runs the services from the copy. If a step fails, all of them are undone; the next `up` or `service` command undoes an interrupted install.
 
-To upgrade, run `localport service upgrade` from the new `localport.exe`. It replaces the installed copy and restarts the services that were running. An older release is refused (`AG201`). winget's portable install and Scoop use the zip and upgrade only their own copy: run `localport service upgrade` after them.
+The [install script](https://localport.io/docs/installation) run from an elevated prompt installs the same copy, `Path` entry and app entry without a device or a service. `localport up` later adds the service.
+
+To upgrade, run `localport service upgrade` from the new `localport.exe`. It replaces the installed copy and restarts the running services. If the device service set up by `up` or `service install` is missing, it is installed again when the machine has enrolled devices, except after `service uninstall`. An older release is refused (`AG201`). winget's portable install and Scoop use the zip and upgrade only their own copy: run `localport service upgrade` after them.
 
 ## Uninstall
 

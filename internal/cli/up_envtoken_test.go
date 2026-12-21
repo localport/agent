@@ -30,9 +30,9 @@ func serveCapture(t *testing.T) *[]config.LocalDevice {
 	return &served
 }
 
-// A join token from the environment enrols a machine that holds no device;
-// a restarted container's up then spends nothing and serves the held device.
-func TestEnvJoinTokenIsSpentOnlyWithoutADevice(t *testing.T) {
+// up --foreground spends a join token from the environment only while the machine
+// holds no device, so a restarted container serves the device it has.
+func TestForegroundEnvJoinTokenIsSpentOnlyWithoutADevice(t *testing.T) {
 	asUnprivileged(t)
 	t.Setenv(identity.HomeEnv, t.TempDir())
 	ref := deviceRef("factory.gw-01")
@@ -219,39 +219,26 @@ func TestHostModeUpRunsThePreflightFirst(t *testing.T) {
 	}
 }
 
-// An elevated up whose environment token is unused because the machine
-// holds a device makes the service serve that device: it installs a missing
-// service (an install that failed on the first start, or a service
-// uninstall), starts a stopped one and leaves a running one alone.
-func TestUnusedEnvJoinTokenMakesTheServiceServe(t *testing.T) {
-	for _, c := range []struct {
-		name                       string
-		installed                  bool
-		mainPID                    int
-		wantInstalls, wantRestarts int
-	}{
-		{name: "service missing", wantInstalls: 1},
-		{name: "service stopped", installed: true, wantRestarts: 1},
-		{name: "service running", installed: true, mainPID: os.Getpid() + 1},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			m := &fakeManager{installErr: errors.New("start-limit-hit")}
-			asRoot(t, m)
-			calls := fakeEnrol(t, deviceRef("factory.gw-01"))
-			t.Setenv(joinTokenEnv, "lpj_x")
-			args := []string{"--api", "https://127.0.0.1:1", "--wait", "0"}
-			if err := runUp("test", args); !errors.Is(err, errcode.New(errcode.EnrolledNotInstalled)) {
-				t.Fatalf("first start = %v, want the failed install", err)
-			}
-			m.installErr, m.installs = nil, 0
-			m.installed, m.mainPID = c.installed, c.mainPID
-			t.Setenv(joinTokenEnv, "lpj_x")
-			if err := runUp("test", args); err != nil {
-				t.Fatal(err)
-			}
-			if *calls != 1 || m.installs != c.wantInstalls || m.restarts != c.wantRestarts {
-				t.Fatalf("enrolments %d, installs %d, restarts %d; want 1, %d, %d", *calls, m.installs, m.restarts, c.wantInstalls, c.wantRestarts)
-			}
-		})
+// Without --foreground, root's up spends a token from the environment even when
+// the machine holds a device.
+func TestRootEnvJoinTokenIsSpentBesideAHeldDevice(t *testing.T) {
+	m := &fakeManager{}
+	asRoot(t, m)
+	prev := serveHeld
+	t.Cleanup(func() { serveHeld = prev })
+	serveHeld = func(context.Context, string, invoker, config.LocalConfigFile, bool, bool, bool, reloadSource) error {
+		t.Error("served the held device instead of enrolling")
+		return nil
+	}
+	args := []string{"--api", "https://127.0.0.1:1", "--wait", "0"}
+	for i, ref := range []identity.Ref{deviceRef("factory.gw-01"), deviceRef("factory.gw-02")} {
+		calls := fakeEnrol(t, ref)
+		t.Setenv(joinTokenEnv, "lpj_x")
+		if err := runUp("test", args); err != nil {
+			t.Fatal(err)
+		}
+		if *calls != 1 || m.installs != i+1 {
+			t.Fatalf("device %d: %d enrolments, %d installs; want 1, %d", i+1, *calls, m.installs, i+1)
+		}
 	}
 }

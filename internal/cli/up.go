@@ -115,8 +115,6 @@ func runUp(version string, args []string) (retErr error) {
 		if err := refuseGiven(fs, "applies only to a device run in this terminal: add --foreground", "no-mux"); err != nil {
 			return err
 		}
-		// The env token is sent as an explicit one: the elevated up spends it
-		// even on a machine that holds a device, as `up <token>` does.
 		return elevateCommand(elevatedUpArgs(args, fromEnv, *apiURL), joinToken, "enrolling this machine installs the device service, which",
 			"run it "+elevatedCommand("up <join-token>")+", or serve the device in this terminal with localport up --foreground <join-token>")
 	}
@@ -270,18 +268,14 @@ func runUp(version string, args []string) (retErr error) {
 		unlockConfig()
 		return err
 	}
-	if fromEnv {
-		// A device being removed is not held: the token may enrol it again.
+	if fromEnv && *foreground {
+		// A restarted container starts with its token again and serves the
+		// device it enrolled. A device being removed is not held: the token
+		// may enrol it again.
 		if serving := held.Serving(); len(serving) > 0 {
 			unlockConfig()
 			fmt.Fprintf(os.Stderr, "  join token not used: this machine already holds device %s\n", serving[0].Identity)
 			fmt.Fprintf(os.Stderr, "  settings   kept as enrolled; change them with localport set\n\n")
-			if svc != nil {
-				return svc.ensureServing()
-			}
-			if intoRun {
-				return nil // the foreground run serves them
-			}
 			return serveAfterUp(serving)
 		}
 	}
@@ -442,6 +436,11 @@ func prepareService(file config.LocalConfigFile, version string) (*deviceService
 	}
 	p, err := placeServiceBinary(context.Background(), version, m, false)
 	if err != nil {
+		return nil, err
+	}
+	// Before the service install, which may fail: a later upgrade then
+	// brings the service back.
+	if err := recordServiceIntent(); err != nil {
 		return nil, err
 	}
 	switch {
@@ -804,38 +803,6 @@ func (s *deviceService) install() error {
 	return s.installLocked()
 }
 
-// ensureServing makes the device service serve the devices the machine
-// already holds, with no enrolment: it installs the service when its
-// definition is missing (a failed install on an earlier start, or a service
-// uninstall), starts it when stopped and leaves a running one alone.
-func (s *deviceService) ensureServing() error {
-	installed, err := s.manager.Installed()
-	if err != nil {
-		return err
-	}
-	if !installed {
-		if err := s.install(); err != nil {
-			return errcode.WithRemedy(errcode.New(errcode.EnrolledNotInstalled).With(err, "service "+s.manager.Name()),
-				"fix the cause, then install the service without a new join token: "+serviceInstallCommand)
-		}
-		fmt.Fprintf(os.Stderr, "  service    %s, installed and running\n\n", s.manager.Name())
-		return nil
-	}
-	pid, err := s.manager.MainPID(context.Background())
-	if err != nil {
-		return err
-	}
-	if pid == 0 {
-		if err := s.manager.Restart(context.Background()); err != nil {
-			return notApplied(err)
-		}
-		fmt.Fprintf(os.Stderr, "  service    %s, started\n\n", s.manager.Name())
-		return nil
-	}
-	fmt.Fprintf(os.Stderr, "  service    %s, running\n\n", s.manager.Name())
-	return nil
-}
-
 // installLocked is install for a caller holding the lock. It checks the binary
 // again: up releases the lock while it enrols, and a service uninstall in
 // between removes the copy.
@@ -1006,9 +973,6 @@ var errNotJoinToken = errcode.New(errcode.NotJoinToken)
 // joinTokenEnv, and whether it came from the environment. It refuses a missing
 // or malformed token before any request.
 func checkedJoinToken(fs *flag.FlagSet, joinToken string, envToken security.EnvToken) (string, bool, error) {
-	// A token from the environment, as a container passes a secret, is spent
-	// only on a machine that holds no device yet (checked under the config
-	// lock), so a restarted container serves the device it enrolled.
 	fromEnv := false
 	if joinToken == "" {
 		t, err := envToken.Resolve()
@@ -1163,12 +1127,10 @@ func usageUp(fs *flag.FlagSet) {
   retries one the agent stopped after a refusal, then reloads the device
   service, or starts it when it is installed and stopped.
 
-  In a container, pass the join token as LOCALPORT_JOIN_TOKEN, or as a file
-  named by LOCALPORT_JOIN_TOKEN_FILE, such as a Docker secret. up spends such
-  a token only while the machine holds no device; once it holds one, up
-  leaves the token unused and runs the enrolled devices, so a restarted
-  container keeps its device. An up that asks for root spends it as it does
-  a token argument.
+  A join token in LOCALPORT_JOIN_TOKEN, or in the file LOCALPORT_JOIN_TOKEN_FILE
+  names, such as a Docker secret, works as the argument does and stays out of
+  the process list. Only up --foreground leaves it unused while the machine
+  holds a device, so a restarted container keeps its device.
 
   The service runs a copy of localport only root (Administrators) can change.
   up makes it from this binary, wherever that is, and upgrades an older copy;

@@ -33,7 +33,7 @@ func tokenOverChannel() bool { return elevation != nil && elevation.ExpectsToken
 var runElevated = elevate.Run
 
 // elevatedCommands are the commands an unprivileged localport elevates.
-var elevatedCommands = []string{"up", "down", "service"}
+var elevatedCommands = []string{"up", "down", "service", installCommand}
 
 // JoinElevation connects an elevated child to its parent and returns the
 // command to run. Call end after the command's error is reported: on Windows
