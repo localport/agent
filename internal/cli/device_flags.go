@@ -55,6 +55,7 @@ func currentInvoker(system bool) invoker {
 	} else if u, err := user.Current(); err == nil {
 		who.current = u.Username
 	}
+	who.applyElevation()
 	return who
 }
 
@@ -136,9 +137,10 @@ func (who invoker) agentState() (*identity.AgentState, error) {
 // and the invoking account gives no usable default.
 var errNoDefaultLogin = errcode.New(errcode.NoDefaultLogin)
 
-// defaultLogin is the login of a device that enables terminal or files and
-// names none: $SUDO_USER when privileged on Linux or macOS and set to someone
-// other than root, otherwise the invoking user. root is never a default.
+// defaultLogin is the login of a device with terminal or files enabled and no
+// logins given: the account that ran an elevated up (applyElevation), else
+// $SUDO_USER when privileged on Linux or macOS, else the invoking user. It is
+// never root.
 func (who invoker) defaultLogin() (string, error) {
 	name := who.current
 	if who.goos != "windows" && who.privileged && who.sudoUser != "" && who.sudoUser != "root" {

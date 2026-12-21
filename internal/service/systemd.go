@@ -286,12 +286,8 @@ func (s systemd) checkNoBinaryInstall() error {
 		return err
 	}
 	if path != "" {
-		uninstaller := binary
-		if binaryGone(binary) {
-			uninstaller = PackageExecutable
-		}
 		return errcode.WithRemedy(ErrOtherInstall.With(nil, fmt.Sprintf("the deb or rpm package is installed, and %s runs %s", path, binary)),
-			fmt.Sprintf("remove one install: run sudo %s service uninstall, or remove the localport package", uninstaller))
+			fmt.Sprintf("remove one install: run %s, or remove the localport package", uninstallCommand(binary)))
 	}
 	return nil
 }
@@ -883,21 +879,19 @@ func (s systemd) KeptOverrides() ([]string, error) {
 	return kept, nil
 }
 
-// Uninstall stops and disables the agent and the launcher, removes the
-// enablement links a mask leaves, and in tarball mode removes the units; the
-// package's units stay for the package manager, and administrator overrides
-// stay (KeptOverrides). Running sessions end with the agent. In package mode,
-// while a binary install's service exists, it changes nothing, since systemctl
-// would stop that service by name, and returns ErrNotInstalled caused by
-// ErrOtherInstall; a service whose binary is gone is removed.
+// Uninstall stops and disables the agent and the launcher, which ends running
+// sessions, and removes the enablement links a mask leaves. It removes the units
+// in tarball mode only: a package's units and administrator overrides stay
+// (KeptOverrides).
+//
+// In package mode systemctl would stop a binary install's service by name, so
+// beside one it changes nothing and returns ErrNotInstalled caused by
+// ErrOtherInstall.
 func (s systemd) Uninstall(ctx context.Context) error {
 	if s.pkg {
 		path, binary, err := s.tarballService()
 		if err != nil {
 			return err
-		}
-		if path != "" && binaryGone(binary) {
-			return s.UninstallBinary(ctx)
 		}
 		if path != "" {
 			return leftToBinary(path, binary)

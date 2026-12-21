@@ -397,27 +397,28 @@ func scriptProgram(path, prefix string) (string, error) {
 // can change it; tests replace it.
 var packageInstalled = func() bool { return security.CheckServiceBinary(PackageExecutable) == nil }
 
-// binaryGone reports whether program, from a service definition, was deleted;
-// tests replace it.
-var binaryGone = func(program string) bool {
-	_, err := os.Lstat(program)
-	return filepath.IsAbs(program) && errors.Is(err, fs.ErrNotExist)
+// uninstallCommand returns the command to remove the binary install at program.
+// When program was deleted, a downloaded localport can.
+func uninstallCommand(program string) string {
+	if _, err := os.Lstat(program); errors.Is(err, fs.ErrNotExist) {
+		return "sudo ./localport service uninstall from a downloaded localport (" + program + " is missing)"
+	}
+	return "sudo " + program + " service uninstall"
 }
 
-// checkPackageOwns refuses, with ErrOtherInstall, init scripts that run program,
-// another binary than an installed package's, unless it is gone. Both installs
-// share the script names, so the one that set the service up keeps it until it
-// is uninstalled.
+// checkPackageOwns returns ErrOtherInstall when a package is installed but the
+// init scripts run program, a binary install's. Both installs use the same
+// script names, so the first to write them keeps the service.
 func checkPackageOwns(program string) error {
-	if program == "" || program == PackageExecutable || binaryGone(program) || !packageInstalled() {
+	if program == "" || program == PackageExecutable || !packageInstalled() {
 		return nil
 	}
 	return errcode.WithRemedy(ErrOtherInstall.With(nil, fmt.Sprintf("the localport package is installed, and the device service runs %s", program)),
-		fmt.Sprintf("to use the package, run sudo %s service uninstall, then sudo %s service install; to keep that binary, remove the localport package", program, PackageExecutable))
+		fmt.Sprintf("to use the package, run %s, then sudo %s service install; to keep that binary, remove the localport package", uninstallCommand(program), PackageExecutable))
 }
 
 // leftToBinary is Uninstall's error when it leaves the service at path to the
 // binary install that owns it.
 func leftToBinary(path, binary string) error {
-	return ErrNotInstalled.With(ErrOtherInstall, fmt.Sprintf("the device service at %s runs %s and was left as it is; remove it with sudo %s service uninstall", path, binary, binary))
+	return ErrNotInstalled.With(ErrOtherInstall, fmt.Sprintf("the device service at %s runs %s and was left as it is; to remove it, run %s", path, binary, uninstallCommand(binary)))
 }

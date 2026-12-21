@@ -12,6 +12,7 @@ import (
 
 	"github.com/localport/agent/internal/agent"
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/elevate"
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/identity"
@@ -29,16 +30,17 @@ const joinTokenPrefix = identity.JoinTokenPrefix
 // _FILE suffix it names a file holding the token, such as a Docker secret.
 const joinTokenEnv = "LOCALPORT_JOIN_TOKEN"
 
-// runUp enrols this machine as a fleet device with a single-use join token and
-// records it in the local config. As root or an elevated Administrator it then
-// installs and starts the device service, unless --foreground; otherwise it
-// serves the device in this terminal. With --config it runs the tunnels of a
-// config file; without a join token or --config it resumes paused devices.
+// runUp enrols this machine as a fleet device with a single-use join token,
+// records it in the local config and installs the device service, elevating
+// itself when it has to. With --foreground it serves the device in this
+// terminal instead. With --config it runs the tunnels of a config file; without
+// a join token or --config it resumes paused devices.
 func runUp(version string, args []string) (retErr error) {
 	// Taken before anything else runs, so no child (the upgrade re-exec, a
 	// service manager call) inherits the token variables.
 	envToken := security.TakeEnvToken(joinTokenEnv)
-	if resumesDevices(args, envToken.Given()) {
+	// A missing token in an elevated child's argv does not mean a resume.
+	if !tokenOverChannel() && resumesDevices(args, envToken.Given()) {
 		return runPause("up", args, false)
 	}
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
@@ -92,41 +94,35 @@ func runUp(version string, args []string) (retErr error) {
 		}
 		return runConfigFile(version, *configPath, *noUI, *noMux, *noInspect, *logRequests)
 	}
-	// A token from the environment, as a container passes a secret, is spent
-	// only on a machine that holds no device yet (checked below under the
-	// config lock), so a restarted container serves the device it enrolled.
 	fromEnv := false
-	if joinToken == "" {
-		t, err := envToken.Resolve()
-		if err != nil {
+	if tokenOverChannel() {
+		// The parent sends the token when elevation.Token asks for it.
+		if joinToken != "" {
+			return errcode.New(errcode.ElevationChannel).With(nil, "the elevated localport takes the join token only over its channel")
+		}
+	} else {
+		var err error
+		if joinToken, fromEnv, err = checkedJoinToken(fs, joinToken, envToken); err != nil {
 			return err
 		}
-		joinToken, fromEnv = t, t != ""
-	}
-	if joinToken == "" {
-		fs.Usage()
-		return errcode.New(errcode.JoinTokenRequired)
-	}
-	if !strings.HasPrefix(joinToken, joinTokenPrefix) {
-		// A value from the environment may be any mounted secret: name its
-		// variable, never echo it.
-		if fromEnv {
-			return errcode.WithRemedy(errNotJoinToken.With(nil, "the value of "+envToken.Source()),
-				"set "+envToken.Source()+" to a join token from the dashboard")
-		}
-		// A device name beside an enrolment flag lands here; it is no token,
-		// so it must not reach the control plane.
-		return errcode.WithRemedy(errNotJoinToken.With(nil, fmt.Sprintf("%q", security.SanitizeDisplay(joinToken))),
-			"enrolment flags apply only with a join token; resume a device "+elevatedCommand("up <device>"))
 	}
 	if err := refuseGiven(fs, "apply only with --config", "no-inspect", "log-requests"); err != nil {
 		return err
 	}
 
 	who := currentInvoker(false)
+	if !who.privileged && !*foreground {
+		if err := refuseGiven(fs, "applies only to a device run in this terminal: add --foreground", "no-mux"); err != nil {
+			return err
+		}
+		// The env token is sent as an explicit one: the elevated up spends it
+		// even on a machine that holds a device, as `up <token>` does.
+		return elevateCommand(elevatedUpArgs(args, fromEnv, *apiURL), joinToken, "enrolling this machine installs the device service, which",
+			"run it "+elevatedCommand("up <join-token>")+", or serve the device in this terminal with localport up --foreground <join-token>")
+	}
 	if who.privileged && !*foreground {
 		// The device service runs `run --service`, which keeps the mux.
-		if err := refuseGiven(fs, "applies only to a device run in this terminal: add --foreground on Windows, or run without root on Linux and macOS", "no-mux"); err != nil {
+		if err := refuseGiven(fs, "applies only to a device run in this terminal: add --foreground on Windows; on Linux and macOS run localport up --foreground without root", "no-mux"); err != nil {
 			return err
 		}
 		// The service install or restart may end the terminal session this
@@ -292,6 +288,17 @@ func runUp(version string, args []string) (retErr error) {
 	if err := refuseFullConfig(held); err != nil {
 		unlockConfig()
 		return err
+	}
+	if tokenOverChannel() {
+		token, err := elevation.Token()
+		if err == nil && !strings.HasPrefix(token, joinTokenPrefix) {
+			err = errNotJoinToken.With(nil, "the token the unelevated localport sent")
+		}
+		if err != nil {
+			unlockConfig()
+			return err
+		}
+		req.JoinToken = token
 	}
 	res, err := enrolInStore(home, req)
 	if err != nil {
@@ -995,6 +1002,62 @@ var errExtraArgument = errcode.New(errcode.ExtraArgument)
 // errNotJoinToken refuses a first argument that is not a join token.
 var errNotJoinToken = errcode.New(errcode.NotJoinToken)
 
+// checkedJoinToken returns the join token, from the argument or else from
+// joinTokenEnv, and whether it came from the environment. It refuses a missing
+// or malformed token before any request.
+func checkedJoinToken(fs *flag.FlagSet, joinToken string, envToken security.EnvToken) (string, bool, error) {
+	// A token from the environment, as a container passes a secret, is spent
+	// only on a machine that holds no device yet (checked under the config
+	// lock), so a restarted container serves the device it enrolled.
+	fromEnv := false
+	if joinToken == "" {
+		t, err := envToken.Resolve()
+		if err != nil {
+			return "", false, err
+		}
+		joinToken, fromEnv = t, t != ""
+	}
+	if joinToken == "" {
+		fs.Usage()
+		return "", false, errcode.New(errcode.JoinTokenRequired)
+	}
+	if !strings.HasPrefix(joinToken, joinTokenPrefix) {
+		// A value from the environment may be any mounted secret: name its
+		// variable, never echo it.
+		if fromEnv {
+			return "", false, errcode.WithRemedy(errNotJoinToken.With(nil, "the value of "+envToken.Source()),
+				"set "+envToken.Source()+" to a join token from the dashboard")
+		}
+		// A device name beside an enrolment flag lands here; it is no token,
+		// so it must not reach the control plane.
+		return "", false, errcode.WithRemedy(errNotJoinToken.With(nil, fmt.Sprintf("%q", security.SanitizeDisplay(joinToken))),
+			"enrolment flags apply only with a join token; resume a device "+elevatedCommand("up <device>"))
+	}
+	if len(joinToken) > elevate.MaxToken {
+		return "", false, errNotJoinToken.With(nil, fmt.Sprintf("a value of %d bytes", len(joinToken)))
+	}
+	return joinToken, fromEnv, nil
+}
+
+// elevatedUpArgs returns the `up` command to elevate, without the join token:
+// the first argument, else the last, as runUp parses them. It adds the API URL
+// this process resolved, since the elevation tool may drop the environment.
+func elevatedUpArgs(args []string, fromEnv bool, apiFlag string) []string {
+	rest := args
+	switch {
+	case fromEnv:
+	case len(args) > 0 && !strings.HasPrefix(args[0], "-"):
+		rest = args[1:]
+	case len(args) > 0:
+		rest = args[:len(args)-1]
+	}
+	command := []string{"up"}
+	if strings.TrimSpace(apiFlag) == "" {
+		command = append(command, "--api="+resolveAPIURL(""))
+	}
+	return append(command, rest...)
+}
+
 // prepareDevice builds and validates the device's local settings from the
 // flags alone before any join token is spent: the identity, and so any stored
 // entry, is unknown until enrolment. A refusal a stored entry might have
@@ -1090,6 +1153,12 @@ func usageUp(fs *flag.FlagSet) {
   (localport run, up --foreground) serves the devices, up enrols the device
   into that run and installs no service.
 
+  Without root, up asks for it once through sudo, doas, run0 or su (UAC on
+  Windows) and runs the same command as root. The join token reaches that
+  command over a channel only it can open, never its arguments, and only
+  after its checks passed. Without a terminal or any of those tools, up
+  stops with exit status 77.
+
   Without a join token, up resumes a device paused with localport down and
   retries one the agent stopped after a refusal, then reloads the device
   service, or starts it when it is installed and stopped.
@@ -1098,7 +1167,8 @@ func usageUp(fs *flag.FlagSet) {
   named by LOCALPORT_JOIN_TOKEN_FILE, such as a Docker secret. up spends such
   a token only while the machine holds no device; once it holds one, up
   leaves the token unused and runs the enrolled devices, so a restarted
-  container keeps its device.
+  container keeps its device. An up that asks for root spends it as it does
+  a token argument.
 
   The service runs a copy of localport only root (Administrators) can change.
   up makes it from this binary, wherever that is, and upgrades an older copy;
@@ -1111,11 +1181,13 @@ func usageUp(fs *flag.FlagSet) {
   does, and --no-mux is not available. up, down and set reach that run
   through its control endpoint.
 
-  Without root, the device is recorded in $LOCALPORT_HOME/agent.yaml and runs
-  in the foreground, and --logins may name only the user running the command.
+  Without root, up --foreground records the device in
+  $LOCALPORT_HOME/agent.yaml and runs it in this terminal, and --logins may
+  name only the user running the command.
 
-  --logins defaults to $SUDO_USER when set and not root, otherwise the user
-  running the command; root only when listed. terminal and files act on this
+  --logins defaults to the user who ran up: when up asked for root itself,
+  that account; else $SUDO_USER when set and not root; otherwise the user
+  running the command. root only when listed. terminal and files act on this
   machine and are refused with --host and on Windows. desktop needs --rdp or
   --vnc.
 

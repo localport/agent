@@ -223,8 +223,8 @@ type binaryUninstaller interface {
 // leaves them. Only UninstallBinary removes them.
 func TestScriptsOfABinaryInstallBesideThePackage(t *testing.T) {
 	unixInitOnly(t)
-	prev, prevGone := packageInstalled, binaryGone
-	t.Cleanup(func() { packageInstalled, binaryGone = prev, prevGone })
+	prev := packageInstalled
+	t.Cleanup(func() { packageInstalled = prev })
 	const byHand = "/usr/local/bin/localport"
 	for name, build := range map[string]func(*recorder) (binaryUninstaller, string){
 		"openrc": func(r *recorder) (binaryUninstaller, string) {
@@ -239,7 +239,6 @@ func TestScriptsOfABinaryInstallBesideThePackage(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := &recorder{}
 			m, dir := build(r)
-			binaryGone = func(string) bool { return false }
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -267,12 +266,23 @@ func TestScriptsOfABinaryInstallBesideThePackage(t *testing.T) {
 			packageInstalled = func() bool { return false }
 			check(nil)
 			packageInstalled = func() bool { return true }
-			binaryGone = func(p string) bool { return p == byHand }
-			check(nil)
-			binaryGone = func(string) bool { return false }
 			if err := m.UninstallBinary(context.Background()); err != nil || len(dirFiles(t, dir)) != 0 {
 				t.Fatalf("UninstallBinary = %v, left %q", err, dirFiles(t, dir))
 			}
 		})
+	}
+}
+
+// The command never names a deleted binary.
+func TestUninstallCommand(t *testing.T) {
+	gone := filepath.Join(t.TempDir(), "localport")
+	if got := uninstallCommand(gone); !strings.Contains(got, "./localport") || !strings.Contains(got, gone+" is missing") {
+		t.Errorf("without the binary: %q", got)
+	}
+	if err := os.WriteFile(gone, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := uninstallCommand(gone); got != "sudo "+gone+" service uninstall" {
+		t.Errorf("with the binary: %q", got)
 	}
 }

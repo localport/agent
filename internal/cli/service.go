@@ -56,7 +56,11 @@ func runService(version string, args []string) (err error) {
 	}
 	who = currentInvoker(false)
 	if !who.privileged {
-		return errcode.WithRemedy(config.ErrSystemNotRoot.With(nil, "service "+sub), "run it "+elevatedCommand("service "+sub))
+		if isElevatedChild() {
+			return errcode.WithRemedy(config.ErrSystemNotRoot.With(nil, "service "+sub), "run it "+elevatedCommand("service "+sub))
+		}
+		return elevateCommand(append([]string{"service"}, args...), "", "managing the device service",
+			"run it "+elevatedCommand("service "+sub))
 	}
 	switch sub {
 	case "install":
@@ -460,7 +464,8 @@ const serviceUsage = `Usage: localport service install
        localport service upgrade
        localport service uninstall [--purge]
 
-  Each needs root: run it with sudo, or from an elevated prompt on Windows.
+  Each needs root (an Administrator on Windows). Run without it, each asks
+  for it once through sudo, doas, run0 or su, or UAC on Windows.
 
   The device service runs a localport that only root (Administrators) can
   change: the package's /usr/bin/localport, or a copy of this binary that up

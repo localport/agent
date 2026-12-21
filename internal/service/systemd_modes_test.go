@@ -678,22 +678,17 @@ func TestSystemdPackageRefusesAnotherInstall(t *testing.T) {
 	r := &recorder{}
 	s := newPackageSystemd(t, r)
 	writeMarkedUnits(t, s.dirs.local, "/usr/local/bin/localport")
-	prevGone := binaryGone
-	t.Cleanup(func() { binaryGone = prevGone })
-	binaryGone = func(string) bool { return false }
 	if err := s.Uninstall(context.Background()); !errors.Is(err, ErrNotInstalled) || !errors.Is(err, ErrOtherInstall) {
 		t.Fatalf("Uninstall beside a binary install = %v, want ErrNotInstalled caused by ErrOtherInstall", err)
 	}
 	if len(r.calls) > 0 {
 		t.Fatalf("Uninstall ran commands against the other install's units: %q", r.calls)
 	}
-	// With its binary deleted nothing else can remove the service.
-	binaryGone = func(string) bool { return true }
-	if err := s.Uninstall(context.Background()); err != nil {
+	if err := s.UninstallBinary(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if left := dirFiles(t, s.dirs.local); len(left) != 0 || len(dirFiles(t, s.dirs.vendor)) != len(systemdUnitNames) {
-		t.Fatalf("Uninstall left %q in %s, and %q in %s", left, s.dirs.local, dirFiles(t, s.dirs.vendor), s.dirs.vendor)
+		t.Fatalf("UninstallBinary left %q in %s, and %q in %s", left, s.dirs.local, dirFiles(t, s.dirs.vendor), s.dirs.vendor)
 	}
 }
 

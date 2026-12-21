@@ -6,13 +6,13 @@ Windows 10 or later, 64-bit. Devices run as Windows services; [DEVICES.md](DEVIC
 
 `localport-windows-amd64.exe` on the [releases page](https://github.com/localport/agent/releases) is the whole program; `localport-windows-amd64.zip` holds it with the license notices.
 
-To run devices as a Windows service, run `localport up <join-token>` from an elevated prompt, from wherever `localport.exe` is. It installs a copy in `%ProgramFiles%\Localport`, which only SYSTEM and Administrators can write, adds that directory to the machine `Path` and the program to the list of installed apps, and runs the services from the copy. If a step fails, all of them are undone; an install that was interrupted is undone by the next `up` or `service` command.
+To run devices as a Windows service, run `localport up <join-token>` from wherever `localport.exe` is. Without an elevated prompt it asks through UAC, runs the elevated copy in a hidden window and shows its output in your terminal ([DEVICES.md](DEVICES.md#elevation)); `up`, `down` and `service` all do. It installs a copy in `%ProgramFiles%\Localport`, writable only by SYSTEM and Administrators, adds the directory to the machine `Path` and the program to the list of installed apps, and runs the services from the copy. If a step fails, all of them are undone; the next `up` or `service` command undoes an interrupted install.
 
-To upgrade, run `localport service upgrade` from the new `localport.exe`, elevated. It replaces the installed copy and restarts the services that were running. An older release is refused (`AG201`). winget's portable install and Scoop use the zip and upgrade only their own copy: run `localport service upgrade` after them.
+To upgrade, run `localport service upgrade` from the new `localport.exe`. It replaces the installed copy and restarts the services that were running. An older release is refused (`AG201`). winget's portable install and Scoop use the zip and upgrade only their own copy: run `localport service upgrade` after them.
 
 ## Uninstall
 
-`localport service uninstall`, run elevated or from the list of installed apps, stops and removes both device services, the installed copy, its `Path` entry and its entry in the list. A `localport.exe` still running is deleted at the next restart. It keeps the devices in `%ProgramData%\localport-device`; `--purge` deletes them too.
+`localport service uninstall`, from a prompt or the list of installed apps, stops and removes both device services, the installed copy, its `Path` entry and its entry in the list. A `localport.exe` still running is deleted at the next restart. It keeps the devices in `%ProgramData%\localport-device`; `--purge` deletes them too.
 
 While a tool holds a deleted service open, install and purge refuse with `AG044` until that tool closes or Windows restarts.
 

@@ -79,28 +79,29 @@ Create a tunnel in the [dashboard](https://dashboard.localport.io) to obtain its
 localport http 3000 -t <token>
 
 # Enrol this machine as a fleet device with the join token the dashboard shows,
-# and install the device service that runs it at boot. Terminal and files sign
-# in as the user who ran sudo unless --logins names the accounts.
-sudo localport up <join-token> --enable terminal,files
+# and install the device service that runs it at boot. It asks for root once
+# (sudo, doas, run0 or su; UAC on Windows). Terminal and files sign in as you
+# unless --logins names the accounts.
+LOCALPORT_JOIN_TOKEN=<join-token> localport up --enable terminal,files
 
 # A device serving another machine, limited to these ports
 # (one machine runs at most 64 devices)
-sudo localport up <join-token> --host 192.168.1.100 --allow-ports 502,8000-8100
+localport up <join-token> --host 192.168.1.100 --allow-ports 502,8000-8100
 
 # Take a device offline until you bring it back; it stays offline across restarts
 # (with several devices, name one or give --all)
-sudo localport down
-sudo localport up
+localport down
+localport up
 
 # Change what a device allows; the device service reloads to apply it
 # (only that device restarts, and its open sessions end)
 sudo localport set plc-01 --enable terminal,files,desktop --vnc
 
 # Install the device service again for the enrolled devices, without a join token
-sudo localport service install
+localport service install
 
 # Stop and remove the device service; --purge also deletes the devices
-sudo localport service uninstall
+localport service uninstall
 
 # Reach that device's ports
 localport access plc-01-factory.ap.localport.dev -L 5020:502 -L 8080:80

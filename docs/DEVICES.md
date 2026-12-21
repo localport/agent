@@ -4,7 +4,7 @@ A device is a machine enrolled in a fleet with a single-use join token. This pag
 
 ## Device service
 
-As root (an elevated Administrator on Windows), `localport up <join-token>` enrols the device, then installs and starts the device service:
+`localport up <join-token>` enrols the device, then installs and starts the device service, as root (an elevated Administrator on Windows). Run without it, `up` asks for it once ([Elevation](#elevation)):
 
 | Platform | Service |
 |---|---|
@@ -15,9 +15,25 @@ As root (an elevated Administrator on Windows), `localport up <join-token>` enro
 
 The service runs `localport run --service`, which serves every device in the machine-wide config. When the install fails after enrolment, `sudo localport service install` installs the service without a new join token.
 
-`--foreground` runs the devices in the terminal instead: every device in the machine-wide config, on Linux and macOS through `run --system` as the agent account (`--no-mux` is not available there). Without root the device always runs in the foreground.
+`--foreground` runs the devices in the terminal instead: as root every device in the machine-wide config, on Linux and macOS through `run --system` as the agent account (`--no-mux` is not available there); without root the devices of your own config, as you.
 
 The service keeps running with no device to serve and waits for a reload or a stop.
+
+### Elevation
+
+Run without root (an elevated Administrator on Windows), `up <join-token>`, `up [<device> | --all]`, `down` and `service install|upgrade|uninstall` check their flags, print one line saying why they need it, and start the same command again as root. `up --foreground`, `up --config`, `run`, `set`, `identity` and `setup` never elevate.
+
+| Platform | Asks through | Join token |
+|---|---|---|
+| Linux | `sudo`, else `doas`, else `run0`, else `su` when stdin and stdout are a terminal | over a socket in a 0700 directory of yours under the temporary directory |
+| macOS | `sudo` | the same |
+| Windows | UAC; the elevated copy runs in a hidden window and its output appears in your terminal | over a named pipe only you and Administrators can open |
+
+The first tool found is used; when it refuses, nothing else is tried. The elevated program is the file you started, by its resolved path. Without a terminal (on Windows, without an interactive desktop) or any of those tools, the command stops before anything runs (`AG198`, exit status 77): run it as root, from an elevated prompt, or with `up --foreground`.
+
+The join token never reaches the elevated command's arguments, environment or disk, or the sudo log. The elevated `up` asks for it over the channel only after every check passed and the binary and service definitions are installed, right before it spends it, and `localport` sends it only to a peer the kernel reports as root (on Windows, the exact process UAC started). The elevated side in turn accepts only a channel owned by the account that started it, with that account as its peer. A token given on the command line is visible to other local users until it is spent; `LOCALPORT_JOIN_TOKEN=<token> localport up` is not. A token in `LOCALPORT_JOIN_TOKEN` read this way is spent even when the machine holds a device, as `up <token>` is.
+
+`Ctrl-C` before the token is sent cancels without spending it (exit status 130); after, the elevated command finishes on its own as a root `up` does. Terminal and files sessions of a device `up` enrols default to the account that started `localport`, as the kernel reports it (on Windows, the login `localport` sends, accepted only for the account that owns the pipe), never root, `$SUDO_USER` or an Administrator who approved the prompt for you. With several devices and none named, `up` and `down` ask which on Linux and macOS; on Windows they list the exact commands (`AG150`).
 
 ### systemd units
 

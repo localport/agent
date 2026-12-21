@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/localport/agent/internal/cli"
+	"github.com/localport/agent/internal/elevate"
 	"github.com/localport/agent/internal/security"
 	"github.com/localport/agent/internal/service"
 	"github.com/localport/agent/internal/sessionmain"
@@ -49,6 +50,8 @@ func runHidden(w io.Writer, mode string, args []string) int {
 		return sessionmain.Run(version, mode, args)
 	case mode == cli.OwnUIDCommand:
 		return cli.RunOwnUID(args)
+	case mode == elevate.Command:
+		return runElevated(args)
 	case cli.IsHiddenCommand(mode):
 		app := cli.New(version, commit, date)
 		if err := app.Run(append([]string{mode}, args...)); err != nil {
@@ -60,12 +63,34 @@ func runHidden(w io.Writer, mode string, args []string) int {
 	return 2
 }
 
+// runElevated runs the command an unprivileged localport elevated.
+func runElevated(args []string) int {
+	command, end, err := cli.JoinElevation(args)
+	// After the join, which on Windows replaces the os.Stderr New keeps.
+	app := cli.New(version, commit, date)
+	if err != nil {
+		return report(os.Stderr, app, err)
+	}
+	defer end()
+	if err := app.Run(command); err != nil {
+		return report(os.Stderr, app, err)
+	}
+	return 0
+}
+
 // report prints err as the user sees it (cli.App.ErrorText), its codes
 // included, and returns the exit status: a positive ExitError Code, else 1.
-// -h has printed the usage already and exits 0.
+// -h has printed the usage already and exits 0. An elevated child has printed
+// its own error, and only its status passes through.
 func report(w io.Writer, app *cli.App, err error) int {
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
+	}
+	if status, ok := errors.AsType[*elevate.ExitStatus](err); ok {
+		if status.Err != nil {
+			fmt.Fprintln(w, "error:", app.ErrorText(status.Err))
+		}
+		return status.Code
 	}
 	fmt.Fprintln(w, "error:", app.ErrorText(err))
 	var exitErr *service.ExitError
