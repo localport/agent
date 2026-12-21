@@ -6,10 +6,10 @@
 // A frame is a type byte, a big-endian uint32 length and up to 64 KiB of
 // payload:
 //
-//	Login    parent to child, first; Windows only
-//	Output   child to parent; Windows only
-//	Ready    child to parent, when it can enrol the device
-//	Token    parent to child, the answer to Ready; sent once
+//	Login           parent to child, first; Windows only
+//	Output, Error   child to parent; Windows only
+//	Ready           child to parent, when it can enrol the device
+//	Token           parent to child, the answer to Ready; sent once
 package elevate
 
 import (
@@ -33,7 +33,8 @@ const Command = "__elevated"
 
 const (
 	frameReady  byte = 'R'
-	frameOutput byte = 'O'
+	frameOutput byte = 'O' // stdout
+	frameError  byte = 'E' // stderr and the log
 	frameToken  byte = 'T'
 	frameLogin  byte = 'L'
 )
@@ -101,8 +102,30 @@ func writeFrame(w io.Writer, typ byte, payload []byte) error {
 	return nil
 }
 
-// readFrame reads one frame. A clean end before a frame is io.EOF; a length
-// over maxFrame or a short frame is AG200.
+// relayPipe sends r to conn as frames of typ and closes the returned channel
+// at the end of r. After a failed send it drains r, so writers never block.
+// Relays may share a conn whose Write is serialized.
+func relayPipe(conn io.Writer, typ byte, r io.Reader) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 && writeFrame(conn, typ, buf[:n]) != nil {
+				_, _ = io.Copy(io.Discard, r)
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return done
+}
+
+// readFrame reads one frame. It returns io.EOF at a clean end and AG200 for an
+// oversized or truncated frame.
 func readFrame(r io.Reader) (byte, []byte, error) {
 	var head [5]byte
 	if _, err := io.ReadFull(r, head[:]); err != nil {
@@ -192,8 +215,8 @@ type launched struct {
 	// beforeFrames runs on the checked connection before any frame is read:
 	// Windows sends the invoking login.
 	beforeFrames func(io.Writer) error
-	// output receives Output frames; nil refuses them (Unix).
-	output io.Writer
+	// output and errOutput take the child's output frames; nil refuses them.
+	output, errOutput io.Writer
 }
 
 // drive runs a launched elevation to its end: it serves the channel, sends the
@@ -303,14 +326,8 @@ func (h *handoff) cancelledBeforeSend() bool {
 	return h.cancelled
 }
 
-// finish waits for the tool after a failed accept and returns err.
-func finish(exited <-chan exitResult, err error) error {
-	<-exited
-	return err
-}
-
-// serveFrames reads the child's frames until it closes the channel: Output is
-// relayed, Ready is answered with the token. It returns nil at a clean end.
+// serveFrames relays the child's output and answers Ready with the token until
+// the child closes the channel.
 func serveFrames(conn io.ReadWriter, l launched, token string, h *handoff) error {
 	if l.beforeFrames != nil {
 		if err := l.beforeFrames(conn); err != nil {
@@ -329,6 +346,10 @@ func serveFrames(conn io.ReadWriter, l launched, token string, h *handoff) error
 		case typ == frameOutput && l.output != nil:
 			if _, err := l.output.Write(payload); err != nil {
 				return errChannel.With(err, "relay output")
+			}
+		case typ == frameError && l.errOutput != nil:
+			if _, err := l.errOutput.Write(payload); err != nil {
+				return errChannel.With(err, "relay error output")
 			}
 		case typ == frameReady && token != "" && len(payload) == 0:
 			if err := h.send(func() error { return writeFrame(conn, frameToken, []byte(token)) }); err != nil {

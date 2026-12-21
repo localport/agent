@@ -264,7 +264,7 @@ func TestDriveRefusesPeer(t *testing.T) {
 }
 
 func TestDriveRefusesUnexpectedFrames(t *testing.T) {
-	for name, frame := range map[string]byte{"unknown": 'X', "output on Unix": frameOutput, "token from the child": frameToken} {
+	for name, frame := range map[string]byte{"unknown": 'X', "output on Unix": frameOutput, "error output on Unix": frameError, "token from the child": frameToken} {
 		t.Run(name, func(t *testing.T) {
 			f := newFake()
 			f.open()
@@ -298,9 +298,9 @@ func TestDriveReadyWithoutTokenRefused(t *testing.T) {
 func TestDriveRelaysOutputThenLogin(t *testing.T) {
 	f := newFake()
 	f.open()
-	var out bytes.Buffer
+	var out, errOut bytes.Buffer
 	l := f.launched()
-	l.output = &out
+	l.output, l.errOutput = &out, &errOut
 	l.beforeFrames = func(w io.Writer) error { return writeFrame(w, frameLogin, []byte("alice")) }
 	done := driveAsync(l, "", make(chan os.Signal))
 	if typ, payload, err := readFrame(f.child); err != nil || typ != frameLogin || string(payload) != "alice" {
@@ -309,13 +309,39 @@ func TestDriveRelaysOutputThenLogin(t *testing.T) {
 	if err := writeFrame(f.child, frameOutput, []byte("enrolled\n")); err != nil {
 		t.Fatal(err)
 	}
+	if err := writeFrame(f.child, frameError, []byte("  installed\n")); err != nil {
+		t.Fatal(err)
+	}
 	_ = f.child.Close()
 	f.exit <- exitResult{status: 2}
 	var status *ExitStatus
-	if err := <-done; !errors.As(err, &status) || status.Code != 2 || out.String() != "enrolled\n" {
-		t.Fatalf("drive = %v, output %q; want status 2 and the relayed output", err, out.String())
+	if err := <-done; !errors.As(err, &status) || status.Code != 2 || out.String() != "enrolled\n" || errOut.String() != "  installed\n" {
+		t.Fatalf("drive = %v, stdout %q, stderr %q; want status 2 and each stream relayed to its own", err, out.String(), errOut.String())
 	}
 }
+
+// Each relayed stream arrives in frames of its own type, and a failed send
+// still drains the stream so the writer never blocks.
+func TestRelayPipe(t *testing.T) {
+	var conn bytes.Buffer
+	<-relayPipe(&conn, frameError, strings.NewReader("warning: x\n"))
+	if typ, payload, err := readFrame(&conn); err != nil || typ != frameError || string(payload) != "warning: x\n" {
+		t.Fatalf("frame = %q %q %v; want the Error frame", typ, payload, err)
+	}
+	r, w := io.Pipe()
+	done := relayPipe(failingWriter{}, frameOutput, r)
+	for range 3 {
+		if _, err := w.Write([]byte("more")); err != nil {
+			t.Fatalf("write after a failed send = %v", err)
+		}
+	}
+	_ = w.Close()
+	<-done
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("gone") }
 
 func TestDriveWithoutChannelIgnoresSignals(t *testing.T) {
 	signals := make(chan os.Signal)

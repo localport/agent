@@ -52,10 +52,7 @@ func JoinElevation(args []string) (command []string, end func(), err error) {
 }
 
 func checkElevatedCommand(command []string) error {
-	name := command
-	for len(name) > 0 && strings.TrimLeft(name[0], "-") == "verbose" {
-		name = name[1:]
-	}
+	name, _ := stripVerbose(command)
 	if len(name) == 0 || !slices.Contains(elevatedCommands, name[0]) {
 		return errcode.New(errcode.ElevationChannel).With(nil, fmt.Sprintf("%q is not a command localport elevates", strings.Join(command, " ")))
 	}

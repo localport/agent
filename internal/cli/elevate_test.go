@@ -266,12 +266,13 @@ func TestElevatedDefaultLogin(t *testing.T) {
 }
 
 func TestCheckElevatedCommand(t *testing.T) {
-	for _, ok := range [][]string{{"up"}, {"down", "--all"}, {"service", "install"}, {"--verbose", "up"}} {
+	for _, ok := range [][]string{{"up"}, {"down", "--all"}, {"service", "install"}, {"--verbose", "up"}, {"-verbose", "up"}} {
 		if err := checkElevatedCommand(ok); err != nil {
 			t.Fatalf("%q = %v", ok, err)
 		}
 	}
-	for _, bad := range [][]string{nil, {"--verbose"}, {"identity", "remove"}, {"run"}, {"set"}, {"__agent"}} {
+	// Only -verbose and --verbose are the flag, here as in dispatch.
+	for _, bad := range [][]string{nil, {"--verbose"}, {"verbose", "up"}, {"---verbose", "up"}, {"identity", "remove"}, {"run"}, {"set"}, {"__agent"}} {
 		if err := checkElevatedCommand(bad); !errors.Is(err, errcode.New(errcode.ElevationChannel)) {
 			t.Fatalf("%q = %v; want AG200", bad, err)
 		}

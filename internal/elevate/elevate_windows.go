@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/launcher"
 )
 
@@ -120,7 +121,8 @@ func Run(req Request) error {
 		beforeFrames: func(w io.Writer) error {
 			return writeFrame(w, frameLogin, []byte(req.Login))
 		},
-		output: os.Stderr,
+		output:    os.Stdout,
+		errOutput: os.Stderr,
 	}
 	return drive(l, req.Token, signals)
 }
@@ -233,7 +235,9 @@ func Join(args []string) (*Child, []string, error) {
 	}
 	conn := &lockedConn{f: f}
 	fail := func(err error) (*Child, []string, error) {
-		_ = writeFrame(conn, frameOutput, []byte("error: "+err.Error()+"\n"))
+		// The window is hidden: only the parent can show the error.
+		text, _ := errcode.Render(err)
+		_ = writeFrame(conn, frameError, []byte("error: "+text+"\n"))
 		_ = f.Close()
 		return nil, nil, err
 	}
@@ -300,34 +304,29 @@ func (c *lockedConn) Close() error { return c.f.Close() }
 
 func (c *lockedConn) SetReadDeadline(t time.Time) error { return c.f.SetReadDeadline(t) }
 
-// relayOutput points this process's stdout, stderr and the log package at a
-// pipe whose content goes to conn as Output frames. The returned func closes
-// the pipe and waits until everything written was sent.
+// relayOutput sends this process's stdout, stderr and log to conn. The returned
+// func ends the relay once everything written was sent.
 func relayOutput(conn io.Writer) (func(), error) {
-	r, w, err := os.Pipe()
+	outR, outW, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
-	os.Stdout, os.Stderr = w, w
-	log.SetOutput(w)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		buf := make([]byte, 32<<10)
-		for {
-			n, err := r.Read(buf)
-			if n > 0 && writeFrame(conn, frameOutput, buf[:n]) != nil {
-				_, _ = io.Copy(io.Discard, r)
-				return
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		return nil, err
+	}
+	os.Stdout, os.Stderr = outW, errW
+	log.SetOutput(errW)
+	outDone := relayPipe(conn, frameOutput, outR)
+	errDone := relayPipe(conn, frameError, errR)
 	return func() {
-		_ = w.Close()
-		<-done
-		_ = r.Close()
+		_ = outW.Close()
+		_ = errW.Close()
+		<-outDone
+		<-errDone
+		_ = outR.Close()
+		_ = errR.Close()
 	}, nil
 }
