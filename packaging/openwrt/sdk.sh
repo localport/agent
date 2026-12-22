@@ -2,26 +2,20 @@
 # Builds the OpenWrt package with the OpenWrt SDK and indexes the feed.
 # Linux hosts only; the release workflow runs it.
 #
-#   packaging/openwrt/sdk.sh build <package arch> <version> <out dir>
-#       builds packaging/openwrt/localport from the checked-out tree with the
-#       SDK of <package arch>; writes <out dir>/localport-openwrt-<arch>.apk
-#   packaging/openwrt/sdk.sh index <feed dir> <private key>
-#       writes <feed dir>/packages.adb over every .apk in <feed dir>, signed
-#       with the ECDSA P-256 key (PEM), using the SDK's apk-tools 3
-#   packaging/openwrt/sdk.sh series
-#       prints the OpenWrt release series of the pinned SDKs, the feed
-#       directory name under openwrt/
+#   sdk.sh build <package arch> <version> <out dir>
+#       builds HEAD as <out dir>/localport-openwrt-<package arch>.apk
+#   sdk.sh index <feed dir> <private key>
+#       indexes every .apk in <feed dir> as packages.adb, signed with the
+#       ECDSA P-256 key (PEM)
+#   sdk.sh series
+#       prints the OpenWrt release series, the feed's directory name
 #
-# <version> is X.Y.Z (the tag without "v"). Each SDK is pinned by the SHA-256
-# in the release's sha256sums. SDK_DIR names a directory for downloads and
-# unpacked SDKs (default: a temporary directory, removed on exit); a kept
-# SDK_DIR keeps the SDK's host Go between builds.
+# <version> is X.Y.Z, without the "v" of the tag.
 #
-# GO_BOOTSTRAP_ROOT names an installed Go toolchain the SDK builds its host Go
-# with (the golang feed's GOLANG_EXTERNAL_BOOTSTRAP_ROOT, with
-# GOLANG_BUILD_BOOTSTRAP off), instead of building the go1.4 to go1.22
-# bootstrap chain. GO_BUILD_CACHE names the Go build cache directory
-# (GOLANG_BUILD_CACHE_DIR). Both are unset by default.
+# SDK_DIR            keeps the SDKs and their host Go between builds
+# GO_BOOTSTRAP_ROOT  an installed Go that builds the SDK's host Go, in place of
+#                    the slow chain from go1.4 to go1.22
+# GO_BUILD_CACHE     the Go build cache directory
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -68,6 +62,25 @@ sdk() {
 	printf '%s' "$dir"
 }
 
+# check_build <sdk dir> <apk> <package arch>: runs packaging/build/check.sh on
+# the packaged binary with the SDK's own tools.
+check_build() {
+	local x readelf objdump go cpu=
+	readelf="$(find "$1/staging_dir" -type f -path '*/toolchain-*/bin/*-readelf' | head -n 1)"
+	objdump="$(find "$1/staging_dir" -type f -path '*/toolchain-*/bin/*-objdump' | head -n 1)"
+	go="$(find "$1/staging_dir" -type f -path '*/bin/go' | head -n 1)"
+	[ -n "$readelf" ] && [ -n "$objdump" ] || die "the SDK toolchain has no readelf or objdump"
+	[ -n "$go" ] || die "the SDK has no host go"
+	case "$3" in arm_arm1176jzf-s*) cpu=v6KZ ;; arm_cortex-a7*) cpu=v7 ;; esac
+	x="$(mktemp -d)"
+	(
+		trap 'rm -rf "$x"' EXIT
+		"$1/staging_dir/host/bin/apk" extract --allow-untrusted --no-chown --destination "$x" "$2" >/dev/null
+		[ -f "$x/usr/bin/localport" ] || die "$2 holds no usr/bin/localport"
+		READELF="$readelf" OBJDUMP="$objdump" GO="$go" "$root/packaging/build/check.sh" "$x/usr/bin/localport" musl "" "$cpu"
+	)
+}
+
 build() {
 	local arch="${1:?usage: sdk.sh build <package arch> <version> <out dir>}"
 	local version="${2:?usage: sdk.sh build <package arch> <version> <out dir>}"
@@ -96,7 +109,7 @@ build() {
 		cp feeds.conf.default feeds.conf
 		echo "src-link localport $feed" >>feeds.conf
 		./scripts/feeds update packages localport
-		./scripts/feeds install -p packages golang1.27
+		./scripts/feeds install -p packages golang1.27 libpam
 		./scripts/feeds install -p localport localport
 		echo "CONFIG_PACKAGE_localport=m" >>.config
 		if [ -n "${GO_BOOTSTRAP_ROOT:-}" ]; then
@@ -112,6 +125,7 @@ build() {
 
 	local apk="$dir/bin/packages/$arch/localport/localport-$version-r1.apk"
 	[ -f "$apk" ] || die "the SDK built no $apk"
+	check_build "$dir" "$apk" "$arch"
 	cp "$apk" "$out/localport-openwrt-$arch.apk"
 	echo "built $out/localport-openwrt-$arch.apk"
 }

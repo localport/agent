@@ -2,7 +2,6 @@
 # context (packaging/host).
 *
 !localport-linux-*
-!localport-session_linux_*
 !LICENSE
 !NOTICE
 !THIRD_PARTY_NOTICES

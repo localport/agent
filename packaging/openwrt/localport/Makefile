@@ -1,14 +1,7 @@
 #
-# OpenWrt package for the Localport agent and the no-PAM localport-session.
-# Built per package architecture with the OpenWrt SDK by
-# packaging/openwrt/sdk.sh, which fills in @VERSION@ and @HASH@ from the
-# source tarball it makes of the checked-out tree. Follows the layout of the
-# golang feed's Go packages in openwrt/packages.
-#
-# No init scripts: `localport up` writes the procd scripts for both
-# services. The package creates the system users and same-name groups
-# localport (the agent) and localport-session (sessions of session_account
-# devices), and the group localport-status (status readers) (USERID).
+# The localport package. packaging/openwrt/sdk.sh builds it with the OpenWrt SDK
+# and fills in @VERSION@ and @HASH@. `localport up` writes the procd scripts, so
+# the package has none.
 #
 
 include $(TOPDIR)/rules.mk
@@ -26,16 +19,26 @@ PKG_LICENSE:=Apache-2.0
 PKG_LICENSE_FILES:=LICENSE
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/agent-$(PKG_VERSION)
-PKG_BUILD_DEPENDS:=golang1.27/host
+# libpam for its headers only: localport loads the library at run time, so it is
+# no run-time dependency.
+PKG_BUILD_DEPENDS:=golang1.27/host libpam
 PKG_BUILD_PARALLEL:=1
 PKG_BUILD_FLAGS:=no-mips16
+# The golang feed skips PIE on mips and mipsle, where Go does not support it.
+PKG_ASLR_PIE_REGULAR:=1
 
 GO_PKG:=github.com/localport/agent
-GO_PKG_BUILD_PKG:=$(GO_PKG)/cmd/localport $(GO_PKG)/cmd/localport-session
+GO_PKG_BUILD_PKG:=$(GO_PKG)/cmd/localport
 GO_PKG_LDFLAGS_X:=main.version=v$(PKG_VERSION)
+# netgo keeps NSS out of the network-facing agent.
+GO_PKG_TAGS:=pam,netgo
 
 include $(INCLUDE_DIR)/package.mk
 include $(TOPDIR)/feeds/packages/lang/golang/golang-package.mk
+
+# The hardening of packaging/build/build.sh that the SDK does not set itself.
+TARGET_CFLAGS += -Wformat=2 -Werror=format-security -fstack-clash-protection -fstrict-flex-arrays=3 -ftrivial-auto-var-init=zero
+TARGET_LDFLAGS += -Wl,-z,noexecstack -Wl,-z,relro -Wl,-z,now -Wl,--as-needed -Wl,--no-copy-dt-needed-entries
 
 define Package/localport
   SECTION:=net
@@ -43,40 +46,33 @@ define Package/localport
   TITLE:=Localport agent: secure tunnels and remote access
   URL:=https://localport.io
   DEPENDS:=$(GO_ARCH_DEPENDS) +ca-bundle
-  # The package's install script creates the accounts with OpenWrt's default
-  # home and shell (/var/run/<name>, /bin/false); the Linux packages use
-  # /nonexistent and nologin (packaging/nfpm/sysusers.conf). An entry with no
-  # user part creates only the group.
+  # The accounts of packaging/nfpm/sysusers.conf, with OpenWrt's default home and
+  # shell. An entry without a user creates only the group.
   USERID:=localport:localport localport-session:localport-session :localport-status
 endef
 
 define Package/localport/description
   Publishes services over secure HTTP, TCP and TLS tunnels, and gives
-  identity-based remote access to devices in a Localport fleet. Ships the
-  agent and localport-session built without PAM.
+  identity-based remote access to devices in a Localport fleet. Sessions
+  use PAM where libpam is installed.
 endef
 
 define Package/localport/install
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_BIN) $(GO_PKG_BUILD_BIN_DIR)/localport $(1)/usr/bin/
-	$(INSTALL_BIN) $(GO_PKG_BUILD_BIN_DIR)/localport-session $(1)/usr/bin/
 endef
 
-# default_postinst runs this after the accounts exist. On an apk upgrade
-# (PKG_UPGRADE=1) on a running system, not in an image build (IPKG_INSTROOT
-# set), it rewrites the device service for the new binaries and restarts only
-# what was running; its failure fails the install.
+# IPKG_INSTROOT is set in an image build, where no service runs. An upgrade
+# restarts the running services.
 define Package/localport/postinst
 #!/bin/sh
 [ -z "$${IPKG_INSTROOT}" ] || exit 0
 [ "$${PKG_UPGRADE}" = 1 ] || exit 0
 [ -x /usr/bin/localport ] || exit 0
-/usr/bin/localport service upgrade
+/usr/bin/localport __package-hook upgrade
 endef
 
-# Before removal on a running system the device service is stopped and
-# removed, so no procd script runs a deleted binary; the device identity
-# stays. An upgrade does nothing here.
+# Removes the device service before its binary is deleted. The identity stays.
 define Package/localport/prerm
 #!/bin/sh
 [ -z "$${IPKG_INSTROOT}" ] || exit 0

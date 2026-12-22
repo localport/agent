@@ -1,10 +1,6 @@
 #!/bin/sh
-# Before the package is removed (deb `prerm remove`, rpm `preun` with `$1` of
-# 0, apk pre-deinstall with the old version as `$1`), stops and removes the
-# device service with `localport service uninstall`, so no unit is left
-# running a deleted binary. The device identity stays (no --purge). An
-# upgrade (deb `upgrade`, rpm `$1` of 1 or more) does nothing here. A missing
-# binary is skipped; the uninstall's failure fails the script.
+# Removes the device service before the package's binary is deleted. The device
+# identity stays. Upgrades do nothing here.
 set -e
 
 localport=/usr/bin/localport

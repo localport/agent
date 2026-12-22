@@ -1,7 +1,6 @@
 #!/bin/sh
-# apk post-upgrade of localport: runs `localport service upgrade`, which
-# rewrites the device service for the new binaries and restarts only what was
-# running. A missing binary is skipped; the step's failure fails the script.
+# apk post-upgrade: moves the package's device service to the new binary and
+# restarts what was running. A binary install's service stays as it is.
 set -e
 
 localport=/usr/bin/localport
@@ -10,4 +9,4 @@ localport=/usr/bin/localport
 rm -f /etc/localport-device/pam-localport.sha256
 
 [ -x "$localport" ] || exit 0
-exec "$localport" service upgrade
+exec "$localport" __package-hook upgrade
