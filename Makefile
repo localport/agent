@@ -50,7 +50,7 @@ endif
 
 DIST = dist
 
-.PHONY: winres check-packaging check-build-context build build-all build-session-linux build-session-armv6 build-session-darwin build-darwin sign-darwin dist release-sign release-dryrun packages repo repo-apk clean test test-root test-root-pam test-host-mode test-package-hooks test-session-check test-upgrade test-upgrade-darwin test-openwrt-upgrade test-openwrt-upgrade-clean test-container-upgrade vet-all smoke lint errwrapcheck fmt vet notices notices-check cargo-deny
+.PHONY: app-icon winres check-packaging check-build-context build build-all build-linux builder-image build-darwin build-darwin-app sign-darwin-app build-darwin-cli sign-darwin-cli dist release-sign release-dryrun packages repo repo-apk clean test test-root test-root-pam test-host-mode test-package-hooks test-build-check test-upgrade test-selinux test-selinux-clean test-upgrade-darwin test-openwrt-upgrade test-openwrt-upgrade-clean test-container-upgrade test-elevate vet-all smoke lint errwrapcheck fmt vet notices notices-check selinux-module selinux-module-check cargo-deny
 
 build:
 	$(GO_BUILD) -o bin/localport ./cmd/localport
@@ -203,6 +203,40 @@ notices-check:
 		echo "THIRD_PARTY_NOTICES is out of date; run 'make notices' and commit."; \
 		exit 1; }
 
+# Run selinux-module after changing localport.te or localport.fc: it compiles them
+# into the CIL the binary embeds. The policy interfaces come from Fedora's build
+# archive, since the repositories drop a build once it is updated. Packages there
+# are unsigned, so their SHA-256 is pinned.
+SELINUX_POLICY = 45.34-1.fc45
+SELINUX_POLICY_URL = https://kojipkgs.fedoraproject.org/packages/selinux-policy/$(subst -,/,$(SELINUX_POLICY))/noarch
+SELINUX_POLICY_SHA256 = 4908349a72a73f3048bb57f3a9e6f39aa6d2d9018047e4ee74e83d84431cb429
+SELINUX_DEVEL_SHA256 = e077f03a6cf00459c528cb6858054470c66046954e7d62609f75ce6d74758294
+SELINUX_DIR = internal/service/selinux
+selinux-module:
+	@out="$$(mktemp -d)" || exit 1; trap 'rm -rf "$$out"' EXIT; \
+	$(call selinux_build,$$out) && cp "$$out/localport.cil" $(SELINUX_DIR)/localport.cil
+
+selinux-module-check:
+	@out="$$(mktemp -d)" || exit 1; trap 'rm -rf "$$out"' EXIT; \
+	$(call selinux_build,$$out) || { echo "the policy module build failed"; exit 1; }; \
+	cmp -s "$$out/localport.cil" $(SELINUX_DIR)/localport.cil || { \
+		echo "$(SELINUX_DIR)/localport.cil is out of date; run 'make selinux-module' and commit."; \
+		exit 1; }
+
+# selinux_build DIR: writes DIR/localport.cil.
+selinux_build = docker run --rm --platform $(DOCKER_HOST_PLATFORM) -v "$(CURDIR)/$(SELINUX_DIR):/src:ro" -v "$(1):/out" \
+	$(FEDORA_IMAGE) sh -euc '\
+		mkdir /rpms && cd /rpms; \
+		curl -fsSL --proto "=https" -O $(SELINUX_POLICY_URL)/selinux-policy-$(SELINUX_POLICY).noarch.rpm \
+			-O $(SELINUX_POLICY_URL)/selinux-policy-devel-$(SELINUX_POLICY).noarch.rpm; \
+		echo "$(SELINUX_POLICY_SHA256)  selinux-policy-$(SELINUX_POLICY).noarch.rpm" | sha256sum -c --quiet; \
+		echo "$(SELINUX_DEVEL_SHA256)  selinux-policy-devel-$(SELINUX_POLICY).noarch.rpm" | sha256sum -c --quiet; \
+		log=$$(dnf -y -q install ./*.rpm policycoreutils 2>&1) || { echo "$$log"; exit 1; }; \
+		mkdir /build && cp /src/localport.te /src/localport.fc /build && cd /build; \
+		make -s -f /usr/share/selinux/devel/Makefile localport.pp >/dev/null; \
+		/usr/libexec/selinux/hll/pp localport.pp /out/localport.cil; \
+		chown $(HOST_IDS) /out/localport.cil'
+
 clean:
 	rm -rf bin/ $(DIST)/
 
@@ -292,6 +326,17 @@ FEDORA_IMAGE = fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e767
 test-upgrade:
 	GO_GLIBC_IMAGE=$(GO_GLIBC_IMAGE) GO_MUSL_IMAGE=$(GO_MUSL_IMAGE) DEBIAN_IMAGE=$(DEBIAN_IMAGE) \
 		FEDORA_IMAGE=$(FEDORA_IMAGE) ALPINE_IMAGE=$(ALPINE_IMAGE) ./scripts/test-upgrade.sh
+
+# The rpm steps of test-upgrade in VMs with SELinux enforcing. Needs Docker; slow
+# without KVM.
+test-selinux:
+	GO_GLIBC_IMAGE=$(GO_GLIBC_IMAGE) GO_MUSL_IMAGE=$(GO_MUSL_IMAGE) DEBIAN_IMAGE=$(DEBIAN_IMAGE) \
+		FEDORA_IMAGE=$(FEDORA_IMAGE) ALPINE_IMAGE=$(ALPINE_IMAGE) UPGRADE_TARGETS="fedora-selinux alma9-selinux" \
+		./scripts/test-upgrade.sh
+
+test-selinux-clean:
+	docker volume rm -f localport-selinux-images
+	for i in $$(docker images -q --filter reference='localport-selinux-qemu' | sort -u); do docker rmi -f "$$i" || exit 1; done
 
 # Interactive: asks for sudo and one Full Disk Access grant.
 test-upgrade-darwin:

@@ -10,9 +10,9 @@ import (
 	"path/filepath"
 )
 
-// selinuxModule is the localport policy module for the targeted policy
-// (Fedora, RHEL 8 and later): the agent and launcher domains and the file
-// contexts of every path below.
+// selinuxModule is the localport module for the targeted policy (Fedora, RHEL 8
+// and later). `make selinux-module` generates it from localport.te and
+// localport.fc.
 //
 //go:embed selinux/localport.cil
 var selinuxModule []byte

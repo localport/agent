@@ -231,6 +231,39 @@ jobs:
           LOCALPORT_TEST_ADMIN_LOGIN: lptestadmin
           LOCALPORT_REQUIRE_ROOT_TESTS: "1"
 
+  # The committed CIL is what localport.te and localport.fc compile to.
+  selinux-source:
+    name: SELinux module source
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make selinux-module-check
+
+  # The module built on Fedora's interfaces loads on the oldest supported release.
+  selinux-load:
+    name: SELinux module load (${{ matrix.name }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: AlmaLinux 8
+            image: almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
+          - name: AlmaLinux 9
+            image: almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: dnf -y -q install selinux-policy-targeted policycoreutils
+      - run: semodule -n -s targeted -X 200 -i internal/service/selinux/localport.cil
+
   selinux:
     name: SELinux module
     runs-on: ubuntu-26.04
@@ -242,8 +275,8 @@ jobs:
         with:
           persist-credentials: false
       - run: dnf -y -q install selinux-policy-targeted policycoreutils setools-console
-      - run: semodule -n -s targeted -X 200 -i packaging/selinux/localport.cil
-      - run: semodule -n -s targeted -l | grep -qx localport
+      - run: semodule -n -s targeted -X 200 -i internal/service/selinux/localport.cil
+      - run: semodule -n -s targeted -l | grep -x localport >/dev/null
       # The built policy (not loaded: the container has no SELinux) holds the
       # labels root's runtime-created files get and the agent's lock access,
       # and the agent cannot write its root-owned config.
@@ -275,6 +308,27 @@ jobs:
           denied="$(grep -vE '^allow [^ ]+ [^ ]+:[a-z_]+ map;' <<<"$rules" || true)"
           if [ -n "$denied" ]; then echo "localport_t can reach the identity directory:"; echo "$denied"; exit 1; fi
           want="allow localport_session_t localport_state_t:file { append create getattr lock map open read rename setattr unlink write };" expect -A -s localport_session_t -t localport_state_t -c file
+          # One file, two domains: systemd starts it as the agent's by default and
+          # as the launcher's through the unit's SELinuxContext=.
+          want="type_transition init_t localport_exec_t:process localport_t;" expect -T -s init_t -t localport_exec_t -c process
+          want="allow localport_session_t localport_exec_t:file { entrypoint execute execute_no_trans getattr map open read };" expect -A -s localport_session_t -t localport_exec_t -c file
+          sesearch -A -s init_t -t localport_session_t -c process -p transition "$policy" | grep transition >/dev/null || { echo "missing: init_t transition to localport_session_t"; exit 1; }
+          for d in localport_t localport_session_t; do
+            want="allow init_t $d:process2 { nnp_transition nosuid_transition };" expect -A -s init_t -t "$d" -c process2
+          done
+          want="type_transition localport_session_t chkpwd_exec_t:process chkpwd_t;" expect -T -s localport_session_t -t chkpwd_exec_t -c process
+          want="allow localport_session_t chkpwd_t:process transition;" expect -A -s localport_session_t -t chkpwd_t -c process
+          # The session account's password check reads /etc/shadow.
+          sesearch -A -s localport_session_t -t shadow_t -c file -p read "$policy" | grep read >/dev/null || { echo "missing: localport_session_t read of shadow_t"; exit 1; }
+          # pam_selinux and pam_systemd's varlink connection to logind.
+          want="allow localport_session_t selinux_login_config_t:file { getattr ioctl lock open read };" expect -A -s localport_session_t -t selinux_login_config_t -c file
+          want="allow localport_session_t systemd_logind_t:unix_stream_socket connectto;" expect -A -s localport_session_t -t systemd_logind_t -c unix_stream_socket
+          want="allow localport_session_t pidfs_t:filesystem getattr;" expect -A -s localport_session_t -t pidfs_t -c filesystem
+          # The launcher signals user domains only, never a system daemon.
+          denied="$(sesearch -A -s localport_session_t -t sshd_t -c process -p sigkill "$policy")"
+          if [ -n "$denied" ]; then echo "localport_session_t can kill system domains:"; echo "$denied"; exit 1; fi
+          want="allow syslog_client_type syslogd_t:unix_dgram_socket sendto;" expect -A -s localport_session_t -t syslogd_t -c unix_dgram_socket
+          want="allow syslog_client_type kernel_t:unix_stream_socket { connectto getattr };" expect -A -s localport_session_t -t kernel_t -c unix_stream_socket
 
   # systemd's exposure score of the packaged device unit (packaging/systemd,
   # pinned by TestPackagedSystemdUnitsMatchTheGenerator) and of the documented

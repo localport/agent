@@ -12,8 +12,7 @@ import (
 // openSelf opens the running binary, even after its file was replaced.
 func openSelf() (*os.File, error) { return os.Open("/proc/self/exe") }
 
-// binaryLabel is the context internal/service/selinux/localport.cil gives the
-// installed binary.
+// binaryLabel matches internal/service/selinux/localport.fc.
 const binaryLabel = "system_u:object_r:localport_exec_t:s0"
 
 // createLabelled runs create with binaryLabel as the SELinux file creation

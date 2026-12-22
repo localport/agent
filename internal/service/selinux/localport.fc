@@ -1,0 +1,11 @@
+# The binary is installed by packages (/usr/bin) or copied as root to
+# /usr/local/bin, or /opt/bin where /usr/local is read-only.
+/usr/bin/localport		--	gen_context(system_u:object_r:localport_exec_t,s0)
+/usr/local/bin/localport	--	gen_context(system_u:object_r:localport_exec_t,s0)
+/opt/bin/localport		--	gen_context(system_u:object_r:localport_exec_t,s0)
+/etc/localport-device(/.*)?		gen_context(system_u:object_r:localport_etc_t,s0)
+/etc/localport-device/identity(/.*)?	gen_context(system_u:object_r:localport_state_t,s0)
+/etc/localport-device/run\.lock	--	gen_context(system_u:object_r:localport_lock_t,s0)
+/var/lib/localport(/.*)?		gen_context(system_u:object_r:localport_var_lib_t,s0)
+/run/localport(/.*)?			gen_context(system_u:object_r:localport_var_run_t,s0)
+/var/run/localport(/.*)?		gen_context(system_u:object_r:localport_var_run_t,s0)
