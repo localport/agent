@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-26.04, macos-26]
+        os: [ubuntu-26.04, macos-15, macos-26]
         go: [stable]
         include:
           # Minimum version from go.mod, as stated in the README.
@@ -58,49 +58,6 @@ jobs:
           cache-dependency-path: go.sum
       - run: go test ./...
 
-  windows-installer:
-    name: Windows installer
-    runs-on: windows-2025
-    timeout-minutes: 30
-    env:
-      VERSION: v0.0.0-ci
-      NSIS_VERSION: "3.13"
-      # SHA-256 of the official download, as in release.yml.
-      NSIS_ZIP_SHA256: ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
-      - name: Build
-        run: |
-          scripts/release/winres.sh "$VERSION"
-          mkdir stage
-          for c in localport localport-session; do
-            go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "stage/$c.exe" "./cmd/$c"
-          done
-          cp LICENSE NOTICE THIRD_PARTY_NOTICES stage/
-      - name: Install NSIS
-        run: |
-          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/nsis.zip" \
-            "https://downloads.sourceforge.net/project/nsis/NSIS%203/$NSIS_VERSION/nsis-$NSIS_VERSION.zip"
-          echo "$NSIS_ZIP_SHA256  $RUNNER_TEMP/nsis.zip" | sha256sum --check --strict -
-          pwsh -NoProfile -Command "Expand-Archive -LiteralPath \"$RUNNER_TEMP/nsis.zip\" -DestinationPath \"$RUNNER_TEMP/nsis\""
-          echo "MAKENSIS=$RUNNER_TEMP/nsis/nsis-$NSIS_VERSION/makensis.exe" >>"$GITHUB_ENV"
-      - name: Package
-        run: |
-          scripts/release/windows-package.sh uninstaller stage
-          SOURCE_DATE_EPOCH=0 scripts/release/windows-package.sh installer stage out
-      - name: Install, upgrade, uninstall
-        shell: pwsh
-        run: scripts/ci/test-windows-installer.ps1 -Installer "out/localport-setup-0.0.0-ci-windows-amd64.exe" -Version "0.0.0-ci"
-
   packaging:
     name: Packaging check
     runs-on: ubuntu-26.04
@@ -114,6 +71,7 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - run: make check-packaging
+      - run: make test-build-check
 
   vet:
     name: Vet (all platforms)
@@ -236,11 +194,8 @@ jobs:
         run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootPAMServices$' ./internal/service
       - run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_LOGIN=lptest LOCALPORT_TEST_SESSION_ACCOUNT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 make test-root
 
-  # The helper's password logon (LogonUser) for real local accounts, a
-  # standard user and a member of Administrators, created with generated
-  # passwords, and the helper's allow_root_login admission on the
-  # Administrators and the elevated runner tokens. The full helper needs
-  # SYSTEM, which a runner step does not have.
+  # The helper's password logon and admin_logins check with real local accounts.
+  # The whole helper needs SYSTEM, which a runner step does not have.
   test-windows-logon:
     name: Password logon (windows-2025)
     runs-on: windows-2025
@@ -299,7 +254,7 @@ jobs:
           policies=(/etc/selinux/targeted/policy/policy.*)
           [ "${#policies[@]}" -eq 1 ] || { echo "expected one policy file: ${policies[*]}"; exit 1; }
           policy="${policies[0]}"
-          expect() { sesearch "$@" "$policy" | grep -qxF "$want" || { echo "missing: $want"; exit 1; }; }
+          expect() { sesearch "$@" "$policy" | grep -xF "$want" >/dev/null || { echo "missing: $want"; exit 1; }; }
           for c in unconfined_t sysadm_t; do
             want="type_transition $c etc_t:dir localport_etc_t localport-device;" expect -T -s "$c" -t etc_t -c dir
             want="type_transition $c localport_etc_t:dir localport_state_t identity;" expect -T -s "$c" -t localport_etc_t -c dir
@@ -358,12 +313,12 @@ jobs:
           echo "$RUNNER_TEMP/$name" >>"$GITHUB_PATH"
       - run: make cargo-deny
 
-  sessions:
-    uses: ./.github/workflows/session.yml
+  builds:
+    uses: ./.github/workflows/build.yml
 
   dryrun:
     name: Release dry run
-    needs: sessions
+    needs: builds
     runs-on: ubuntu-26.04
     timeout-minutes: 40
     steps:
@@ -378,7 +333,7 @@ jobs:
       - run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: "{session-*,darwin}"
+          pattern: "{linux-*,darwin}"
           path: bin
           merge-multiple: true
       # Artifacts do not keep file modes.

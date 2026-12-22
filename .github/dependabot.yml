@@ -27,7 +27,8 @@ updates:
   - package-ecosystem: docker
     directories:
       - /packaging
-      - /packaging/session
+      - /packaging/build
+      - /packaging/host
       - /packaging/windows
     schedule:
       interval: weekly

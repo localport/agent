@@ -1,0 +1,137 @@
+name: Builds
+
+# The Linux and darwin builds, for CI and for a release. Artifacts:
+#   linux-<name>  one per Linux build
+#   darwin        the CLIs, signed ad-hoc (CI)
+#   darwin-app    the unsigned executables of Localport.app (release), which
+#                 release.yml signs and builds the CLIs from
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version stamped into the binaries; empty uses git describe.
+        type: string
+        default: ""
+      cache:
+        description: Use the Go caches.
+        type: boolean
+        default: true
+      macos-release:
+        description: For darwin, build only the executables of Localport.app, pinned to the macOS release certificate.
+        type: boolean
+        default: false
+
+permissions: {}
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  linux:
+    name: localport (${{ matrix.entry }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # LINUX_BUILDS in the Makefile; `make dist` fails when one is missing.
+        entry:
+          - glibc:amd64
+          - glibc:arm64
+          - glibc:arm
+          - musl:amd64
+          - musl:arm64
+          - musl:arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The emulator and builder images build release binaries, so both are
+      # pinned (RELEASING.md "Maintenance").
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=docker.io/moby/buildkit:v0.35.0@sha256:aa632b921ef07411d2cb77292cd34213d4f7b384001d6fceef1e1f25bf9752bb
+
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+
+      # Every builder image the build Dockerfile uses must be signed by the
+      # builder workflow on main.
+      - name: Verify builder images
+        run: |
+          refs=$(grep -oE 'ghcr\.io/localport/builder:[a-z0-9-]+@sha256:[0-9a-f]{64}' packaging/build/Dockerfile | sort -u)
+          [ -n "$refs" ] || { echo "no builder image in packaging/build/Dockerfile"; exit 1; }
+          for ref in $refs; do
+            cosign verify \
+              --certificate-identity "https://github.com/localport/agent/.github/workflows/builder.yml@refs/heads/main" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "$ref" >/dev/null
+            echo "verified $ref"
+          done
+
+      - name: Build
+        env:
+          ENTRY: ${{ matrix.entry }}
+        run: |
+          make build-linux LINUX_BUILDS="$ENTRY" ${VERSION:+VERSION="$VERSION"} \
+            BUILDVCS=true SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          name="localport-linux-${ENTRY#*:}"
+          [ "${ENTRY%%:*}" = musl ] && name="$name-musl"
+          echo "NAME=$name" >>"$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ env.NAME }}
+          path: bin/${{ env.NAME }}
+          if-no-files-found: error
+          retention-days: 7
+
+  darwin:
+    name: darwin
+    runs-on: macos-26
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: ${{ inputs.cache }}
+
+      - name: Build
+        env:
+          MACOS_RELEASE: ${{ inputs.macos-release && '1' || '' }}
+        run: |
+          target=build-darwin
+          [ -n "$MACOS_RELEASE" ] && target=build-darwin-app
+          make "$target" ${VERSION:+VERSION="$VERSION"} ${MACOS_RELEASE:+MACOS_RELEASE=1} \
+            BUILDVCS=true SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !inputs.macos-release }}
+        with:
+          name: darwin
+          path: bin/localport-darwin-*
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.macos-release
+        with:
+          name: darwin-app
+          path: bin/localport-app-darwin-*
+          if-no-files-found: error
+          retention-days: 7
