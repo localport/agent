@@ -6,6 +6,8 @@
   <string>io.localport.session</string>
   <key>CFBundleExecutable</key>
   <string>localport</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleName</key>
   <string>Localport</string>
   <key>CFBundlePackageType</key>
@@ -17,7 +19,7 @@
   <key>CFBundleVersion</key>
   <string>@VERSION@</string>
   <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
+  <string>15.0</string>
   <key>LSUIElement</key>
   <true/>
 </dict>

@@ -40,19 +40,18 @@ var sha1Hex = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 var errAppInvalid = errcode.New(errcode.SessionAppInvalid)
 
-// sessionApp installs the launcher bundle from archive, a gzip tar of the
-// signed bundle (macapp.Archive outside tests; nil in a build without it). path is
-// LaunchdAppPath outside tests; uid and gid own every written file (root
-// outside tests); verify checks a bundle's code signature (codesignVerify
-// outside tests); checkDir holds check's scratch copy.
+// sessionApp installs the launcher bundle. defaultApp has the real values.
 type sessionApp struct {
-	path     string
-	uid, gid int
-	archive  []byte
+	archive  []byte // gzip tar of the signed bundle, nil in a build without it
+	path     string // where the launcher runs from
+	visible  string // the copy a person selects, "" for none
+	checkDir string // parent of check's scratch copy
+	uid, gid int    // of every written file
+	// verify requires this release's signing certificate; identify accepts any.
 	verify   func(ctx context.Context, bundle string) error
-	checkDir string
 	identify func(ctx context.Context, bundle string) error
-	warn     func(string)
+	// warn reports a failure to write or remove the visible copy.
+	warn func(string)
 }
 
 // AppChecker is a Manager whose Install also installs the session app. CheckApp
@@ -79,13 +78,8 @@ func codeRequirement(identifier, certSHA1 string) (string, error) {
 	return req + ` and certificate leaf = H"` + certSHA1 + `"`, nil
 }
 
-// install writes the bundle from a.archive to a staging directory next to
-// a.path, owned by a.uid:a.gid and writable by the owner only, verifies the
-// staged copy's signature, then exchanges it with the installed bundle in one
-// rename (exchange) and removes the old one. Files are never overwritten in
-// place: launchd kills a launcher whose signed file changed under it. Any
-// failure leaves the installed bundle as it was. Runs under the install lock,
-// so removeLeftovers never deletes a live stage.
+// install replaces the bundle at a.path, then the visible copy, whose failure is
+// only a warning. The install lock keeps removeLeftovers off a live stage.
 func (a sessionApp) install(ctx context.Context) error {
 	if a.archive == nil {
 		return errNoApp
@@ -100,6 +94,21 @@ func (a sessionApp) install(ctx context.Context) error {
 	}
 	defer unlock()
 	removeLeftovers(parent)
+	if err := a.replace(ctx, parent); err != nil {
+		return err
+	}
+	if a.visible != "" {
+		if err := a.placeVisible(ctx); err != nil {
+			a.warn(a.placeWarning(err))
+		}
+	}
+	return nil
+}
+
+// replace stages the bundle in parent, verifies it and swaps it in with one
+// rename. Files are never overwritten in place: macOS kills a launcher whose
+// signed file changes under it. On failure the installed bundle is unchanged.
+func (a sessionApp) replace(ctx context.Context, parent string) error {
 	staged, err := os.MkdirTemp(parent, ".staged-")
 	if err != nil {
 		return errDefinition.With(err, "stage "+AppName)
@@ -220,9 +229,9 @@ func (a sessionApp) installed() bool {
 	return err == nil && fi.IsDir()
 }
 
-// uninstall removes the installed bundle and, when empty, its directory,
-// under the install lock.
-func (a sessionApp) uninstall() error {
+// uninstall removes the visible copy, the installed bundle and, when empty, its
+// directory. Failing to remove the visible copy is only a warning.
+func (a sessionApp) uninstall(ctx context.Context) error {
 	parent := filepath.Dir(a.path)
 	if _, err := os.Lstat(parent); errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -236,6 +245,11 @@ func (a sessionApp) uninstall() error {
 	}
 	defer unlock()
 	removeLeftovers(parent)
+	if a.visible != "" {
+		if err := a.removeVisible(ctx); err != nil {
+			a.warn(a.removeWarning(err))
+		}
+	}
 	if err := os.RemoveAll(a.path); err != nil {
 		return errDefinition.With(err, "remove "+a.path)
 	}

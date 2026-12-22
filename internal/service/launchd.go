@@ -145,7 +145,7 @@ func (l launchd) StatusPathOwned() (bool, error) {
 	return owned(l.jobs()[0].plist, plistMarker)
 }
 
-// Install installs the launcher bundle beside exe, writes both plists and
+// Install installs the launcher bundle at LaunchdAppPath, writes both plists and
 // boots each daemon out and in again, the launcher first so the agent's first
 // session finds its socket.
 func (l launchd) Install(ctx context.Context, exe string) error {
@@ -341,7 +341,7 @@ func (l launchd) Uninstall(ctx context.Context) error {
 			return err
 		}
 	}
-	return l.app.uninstall()
+	return l.app.uninstall(ctx)
 }
 
 // removeSockets removes each path that is a socket, as launchd leaves the

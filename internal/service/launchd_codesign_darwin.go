@@ -22,6 +22,16 @@ func codesignVerify(ctx context.Context, bundle string) error {
 	return nil
 }
 
+// codesignIdentify strictly checks that bundle is signed as the session app, by any certificate.
+func codesignIdentify(ctx context.Context, bundle string) error {
+	req, err := codeRequirement(AppBundleID, "")
+	if err != nil {
+		return err
+	}
+	_, err = execRun(ctx, codesignPath, "--verify", "--strict", "-R="+req, bundle)
+	return err
+}
+
 // VerifyCLI checks the signature of the CLI file at path, strictly, against
 // the CLI's codeRequirement. A file still being written fails it.
 func VerifyCLI(ctx context.Context, path string) error {

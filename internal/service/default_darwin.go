@@ -3,6 +3,8 @@
 package service
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
 
 	"github.com/localport/agent/internal/launcher"
@@ -21,9 +23,10 @@ func Default() (Manager, error) {
 // InstallRecordDir is the root-only directory of the binary's install record.
 func InstallRecordDir() string { return filepath.Dir(LaunchdAppPath) }
 
-// defaultApp is the session app this CLI carries, installed at
-// LaunchdAppPath as root; check writes its scratch copy to /private/tmp, a
-// root-owned sticky directory, so no other user can move it.
+// defaultApp checks in /private/tmp: the directory is root-owned and sticky, so
+// no other user can move the scratch copy.
 func defaultApp() sessionApp {
-	return sessionApp{path: LaunchdAppPath, archive: macapp.Archive(), verify: codesignVerify, checkDir: "/private/tmp"}
+	return sessionApp{path: LaunchdAppPath, visible: VisibleAppPath, archive: macapp.Archive(),
+		verify: codesignVerify, identify: codesignIdentify, checkDir: "/private/tmp",
+		warn: func(text string) { fmt.Fprintf(os.Stderr, "  warning: %s\n", text) }}
 }

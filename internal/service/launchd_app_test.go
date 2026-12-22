@@ -129,7 +129,7 @@ func TestSessionAppInstallsAreSerialized(t *testing.T) {
 	if err := second.install(context.Background()); !errors.Is(err, errInstallBusy) {
 		t.Fatalf("concurrent install = %v, want errInstallBusy", err)
 	}
-	if err := second.uninstall(); !errors.Is(err, errInstallBusy) {
+	if err := second.uninstall(context.Background()); !errors.Is(err, errInstallBusy) {
 		t.Fatalf("concurrent uninstall = %v, want errInstallBusy", err)
 	}
 	if _, err := os.Stat(stages[0]); err != nil {
@@ -229,7 +229,7 @@ func TestConcurrentUninstallIsDone(t *testing.T) {
 		return saved(p)
 	}
 	t.Cleanup(func() { openInstallLock = saved })
-	if err := a.uninstall(); err != nil {
+	if err := a.uninstall(context.Background()); err != nil {
 		t.Fatalf("uninstall after a concurrent one = %v, want nil", err)
 	}
 }
