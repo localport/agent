@@ -16,7 +16,7 @@ const WindowsServiceName = "localport-device"
 // DeviceDirName is the name of the machine-wide device config directory on
 // every OS: /etc/localport-device, /Library/Application Support/localport-device
 // and %ProgramData%\localport-device. It differs from the tunnel units'
-// directories (/etc/localport and /Library/Application Support/localport) on
+// directories (/etc/localport and /Library/Application Support/localport-agent) on
 // case-insensitive file systems too.
 const DeviceDirName = "localport-device"
 

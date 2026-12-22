@@ -635,7 +635,7 @@ func deviceSpec(device *identity.HeldDevice, d config.LocalDevice, probe session
 		VNCTarget:      vncTarget,
 		RDPTarget:      rdpTarget,
 		SessionAccount: d.SessionAccount,
-		AllowRootLogin: d.AllowRootLogin,
+		AllowRootLogin: len(d.AdminLogins) > 0,
 	}
 	if d.UsesLogins() {
 		spec.SessionAuth = probe.sessionAuth

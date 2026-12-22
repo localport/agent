@@ -383,7 +383,7 @@ var registry = []Entry{
 	{HostModePAMService, "Host PAM service missing", "the host has a PAM configuration but none of the PAM services localport, sshd or login", "name an existing one with LOCALPORT_HOST_PAM_SERVICE"},
 	{BinaryReplaced, "Binary replaced by an upgrade", "an upgrade replaced the localport binary this process runs", ""},
 	{OtherInstall, "Device service owned by another install", "the device service belongs to another localport install on this machine (a system package or a binary install)", ""},
-	{RootLoginNotAllowed, "Root login without allow_root_login", "logins names root, which sessions may use only with --allow-root-login (allow_root_login: true)", ""},
+	{RootLoginNotAllowed, "Root login not in admin_logins", "logins names root, which sessions may use only when --admin-logins (admin_logins) names it too", ""},
 	{LauncherPendingLimit, "Session launcher connection limit", "the session launcher refused a connection: too many open connections have not sent their request", ""},
 	{RunStatusUnavailable, "Run status not published", "the session launcher cannot publish this run's status, so localport status shows only its config", ""},
 	{PAMServiceMissing, "PAM service missing", "the localport PAM service is not defined, so sessions are refused", "run sudo localport service install, or restart sudo localport run; where /etc is read-only, ship /etc/pam.d/localport in the image (NixOS: security.pam.services.localport)"},

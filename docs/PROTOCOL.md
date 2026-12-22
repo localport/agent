@@ -112,9 +112,9 @@ the control plane shows them and decides nothing on them.
 - `session_account`: `true` when the device config runs its sessions as the
   session account (`session_account` in `agent.yaml`); `logins` then names
   that account only.
-- `allow_root_login`: `true` when the device config allows sessions to log in
-  as root (uid 0) or, on Windows, as a member of BUILTIN\Administrators
-  (`allow_root_login` in `agent.yaml`). The agent enforces it; absent when
+- `allow_root_login`: `true` when the device config allows some login to be
+  root (uid 0) or, on Windows, a member of BUILTIN\Administrators
+  (`admin_logins` in `agent.yaml` is not empty). The agent enforces it; absent when
   false.
 - `full_disk_access`: macOS only. `granted` or `denied` when the session
   launcher holds or lacks Full Disk Access, `unknown` when its check was
@@ -884,7 +884,7 @@ stream:
 
    - `login_not_allowed`;
    - `root_login_not_allowed`: a uid 0 login or, on Windows, a member of
-     Administrators, on a device without `allow_root_login`;
+     Administrators, which the device does not allow (`admin_logins`);
    - `kind_disabled`, `agent_busy`, `kind_unavailable`,
      `launcher_unavailable`;
    - `recording_unavailable`: a Strict channel whose recording did not open;

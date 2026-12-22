@@ -184,8 +184,8 @@ func testRootHostModeSession(t *testing.T, build string) {
 		startAs(t, launcher.HelperRequest{Kind: launcher.KindTerminal, Login: login, Cols: 80, Rows: 24, Term: "xterm"}, u.Uid, false)
 	})
 
-	// Without allow_root_login the host's root account is refused.
-	t.Run("root without allow_root_login", func(t *testing.T) {
+	// Outside admin_logins the host's root account is refused.
+	t.Run("root outside admin_logins", func(t *testing.T) {
 		_, reply := startAs(t, launcher.HelperRequest{Kind: launcher.KindTerminal, Login: "root", Cols: 80, Rows: 24, Term: "xterm"}, agentUID, false)
 		if reply.Refused != launcher.CodeRootLoginNotAllowed {
 			t.Fatalf("refusal %q, want %q", reply.Refused, launcher.CodeRootLoginNotAllowed)

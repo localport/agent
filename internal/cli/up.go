@@ -1,11 +1,14 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -90,7 +93,7 @@ func runUp(version string, args []string) (retErr error) {
 		if joinToken != "" {
 			return errcode.New(errcode.JoinTokenWithConfig)
 		}
-		if err := refuseBesideConfig(fs, *configPath, "enable", "logins", "files-root", "host", "allow-ports", "permit-open", "allow-root-login", "rdp", "vnc", "api", "wait", "foreground"); err != nil {
+		if err := refuseBesideConfig(fs, *configPath, append(deviceFlagNames(), "api", "wait", "foreground")...); err != nil {
 			return err
 		}
 		return runConfigFile(version, *configPath, *noUI, *noMux, *noInspect, *logRequests)
@@ -327,7 +330,9 @@ func runUp(version string, args []string) (retErr error) {
 	fmt.Fprintf(os.Stderr, "  config     %s\n", file.Path)
 	printDeviceSettings(inForce)
 	if svc != nil {
-		fmt.Fprintf(os.Stderr, "  service    %s, running\n\n", svc.manager.Name())
+		fmt.Fprintf(os.Stderr, "  service    %s, running\n", svc.manager.Name())
+		printUpFullDiskAccess(os.Stderr, runtime.GOOS, inForce.Enable)
+		fmt.Fprintln(os.Stderr)
 		return nil
 	}
 	if intoRun {
@@ -942,9 +947,7 @@ func printDeviceSettings(d config.LocalDevice) {
 	if slices.Contains(d.Enable, config.CapabilityForwarding) {
 		fmt.Fprintf(os.Stderr, "  forwards   %s\n", or(d.PermitOpen.String(), "any but link-local and cloud metadata addresses"))
 	}
-	if d.AllowRootLogin {
-		fmt.Fprintf(os.Stderr, "  root login allowed\n")
-	}
+	printAdminLogins(d)
 	if d.RDP != "" {
 		fmt.Fprintf(os.Stderr, "  rdp        %s\n", d.RDP)
 	}
@@ -1026,7 +1029,8 @@ func prepareDevice(fs *flag.FlagSet, flags *deviceFlags, who invoker) (config.Lo
 	if err == nil {
 		err = d.ValidateSettings(who.goos)
 	}
-	if errors.Is(err, config.ErrLoginsWithoutSession) || errors.Is(err, config.ErrDesktopWithoutTarget) || errors.Is(err, errNoDefaultLogin) || errors.Is(err, config.ErrRootLoginNotAllowed) {
+	if errors.Is(err, config.ErrLoginsWithoutSession) || errors.Is(err, config.ErrDesktopWithoutTarget) || errors.Is(err, errNoDefaultLogin) ||
+		errors.Is(err, config.ErrRootLoginNotAllowed) || errors.Is(err, config.ErrNotOneOfLogins) {
 		return d, errcode.WithRemedy(err, "before enrolment these flags are checked without the device's stored settings: re-enrol without them, then change them with localport set")
 	}
 	if err != nil {
@@ -1092,7 +1096,7 @@ func usageUp(fs *flag.FlagSet) {
 	fmt.Fprintf(os.Stderr, `Usage: localport up <join-token> [--enable terminal,files,desktop] [--logins a,b]
                     [--files-root DIR] [--rdp[=HOST:PORT]] [--vnc[=HOST:PORT]]
                     [--host HOST] [--allow-ports LIST] [--permit-open LIST]
-                    [--allow-root-login] [--foreground]
+                    [--admin-logins a] [--foreground]
        localport up --config localport.yaml
        %[1]s up [<device> | --all]%[2]s
 
@@ -1144,8 +1148,12 @@ func usageUp(fs *flag.FlagSet) {
   --logins defaults to the user who ran up: when up asked for root itself,
   that account; else $SUDO_USER when set and not root; otherwise the user
   running the command. root only when listed. terminal and files act on this
-  machine and are refused with --host and on Windows. desktop needs --rdp or
-  --vnc.
+  machine and are refused with --host. desktop needs --rdp or --vnc.
+
+  --admin-logins names the --logins that may be root or, on Windows, a member
+  of Administrators; sessions refuse the others. On Windows, the
+  Administrator running up is added when it is one of the logins; name an
+  Entra ID account yourself. --admin-logins= refuses them all.
 
   --config runs every tunnel in a file, which sets them all, so device flags
   are refused beside it:
@@ -1154,4 +1162,38 @@ func usageUp(fs *flag.FlagSet) {
 Flags:
 `, elevatedLocalport(), elevatedNote())
 	fs.PrintDefaults()
+}
+
+// upFactsWait bounds the wait for the launcher's first check after its start.
+const upFactsWait = 10 * time.Second
+
+// printUpFullDiskAccess prints the Full Disk Access step on a Mac whose device
+// serves terminals or files. It reads the launcher's status reply, as status
+// does: the request socket serves the agent account only. Without facts
+// within upFactsWait it prints nothing.
+func printUpFullDiskAccess(w io.Writer, goos string, enable []config.Capability) {
+	if goos != "darwin" || (!slices.Contains(enable, config.CapabilityTerminal) && !slices.Contains(enable, config.CapabilityFiles)) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), upFactsWait)
+	defer cancel()
+	for {
+		reply, _ := readReply(ctx)
+		if reply.Facts != nil && !reply.Facts.CheckedAt.IsZero() {
+			printFullDiskAccessStep(w, reply.Facts.Probe.FullDiskAccess)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+// printAdminLogins names who may open root or Administrator sessions on d.
+func printAdminLogins(d config.LocalDevice) {
+	if d.AdminLogins != nil {
+		fmt.Fprintf(os.Stderr, "  admins     %s\n", cmp.Or(strings.Join(d.AdminLogins, ","), "none"))
+	}
 }

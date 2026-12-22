@@ -87,10 +87,13 @@ func printStatusDevices(ctx context.Context, w io.Writer) error {
 		for i, c := range d.Enable {
 			enable[i] = string(c)
 		}
-		fmt.Fprintf(w, "device     %s\n  state    %s\n  enable   %s\n  logins   %s\n  session_account %t\n  allow_root_login %t\n",
-			d.Identity, deviceState(doc, d), listOrNone(enable), listOrNone(d.Logins), d.SessionAccount, d.AllowRootLogin)
+		fmt.Fprintf(w, "device     %s\n  state    %s\n  enable   %s\n  logins   %s\n  session_account %t\n",
+			d.Identity, deviceState(doc, d), listOrNone(enable), listOrNone(d.Logins), d.SessionAccount)
 		if slices.Contains(d.Enable, config.CapabilityForwarding) {
 			fmt.Fprintf(w, "  permit_open %s\n", cmp.Or(d.PermitOpen.String(), "default (all but link-local and cloud metadata addresses)"))
+		}
+		if d.AdminLogins != nil {
+			fmt.Fprintf(w, "  admin_logins %s\n", listOrNone(d.AdminLogins))
 		}
 		if len(d.PasswordLogins) > 0 {
 			fmt.Fprintf(w, "  password_logins %s\n", listOrNone(d.PasswordLogins))
@@ -133,10 +136,21 @@ func printLauncherFacts(w io.Writer, facts *launcher.StatusFacts, readErr error,
 	fmt.Fprintf(w, "launcher   session auth %s (%s)\n", auth, age)
 	if p.fullDiskAccess != "" {
 		fmt.Fprintf(w, "launcher   full disk access %s (%s)\n", p.fullDiskAccess, age)
+		printFullDiskAccessStep(w, p.fullDiskAccess)
 	}
 	for _, r := range facts.Probe.Refusals {
 		fmt.Fprintf(w, "launcher   %s refused %s: %s (%s)\n", refusedSessions(r.Scope), security.SanitizeDisplay(r.Code), refusalText(r), age)
 	}
+}
+
+// printFullDiskAccessStep prints how to grant Full Disk Access, which stays
+// optional, when macOS denies it to the launcher.
+func printFullDiskAccessStep(w io.Writer, fullDiskAccess string) {
+	if fullDiskAccess != launcher.FullDiskAccessDenied {
+		return
+	}
+	fmt.Fprint(w, "  sessions cannot open Desktop, Documents, Downloads and other folders macOS protects\n"+
+		"  to allow it: System Settings > Privacy & Security > Full Disk Access, click +, choose Localport in Applications\n")
 }
 
 // refusalCodes maps the launcher's probe refusal codes to the catalog codes
@@ -283,7 +297,7 @@ func deviceState(doc *status.Document, d config.LocalDevice) string {
 		return "being removed, not served; finish the removal " + elevatedCommand("identity remove "+d.Identity.String())
 	}
 	if d.Paused {
-		return describeRow(&status.Device{State: status.StatePaused})
+		return describeRow(&status.Device{Identity: d.Identity.String(), State: status.StatePaused})
 	}
 	return "configured"
 }
@@ -307,7 +321,7 @@ func describeRow(row *status.Device) string {
 	case status.StateConnecting:
 		return "connecting"
 	case status.StatePaused:
-		return "paused; resume it " + elevatedCommand("up")
+		return "paused; resume it " + elevatedCommand(strings.TrimSpace("up "+security.SanitizeDisplay(row.Identity)))
 	case status.StateDraining:
 		return "disconnected by an admin, ending its sessions"
 	case status.StateDisconnected:
@@ -315,7 +329,7 @@ func describeRow(row *status.Device) string {
 	case status.StateWaiting:
 		return "waiting: " + refusal + "; it retries on its own" + retry
 	case status.StateParked:
-		return "stopped: " + refusal + "; fix the cause, then retry " + elevatedCommand("up")
+		return "stopped: " + refusal + "; fix the cause, then retry " + elevatedCommand(strings.TrimSpace("up "+security.SanitizeDisplay(row.Identity)))
 	case status.StateExpired:
 		return "expired: its certificate expired and its renewal was " + refusal + "; enrol it again " + elevatedCommand("up <join-token>")
 	case status.StateRemoving:

@@ -108,8 +108,8 @@ const (
 	// restarts on the new release (the device service's upgrade step, or a
 	// foreground run's re-exec), and a retry then succeeds.
 	CodeBinaryReplaced = "binary_replaced"
-	// CodeRootLoginNotAllowed refuses a root login on a device without
-	// allow_root_login: uid 0, or on Windows a token holding Administrators.
+	// CodeRootLoginNotAllowed refuses a login that is not one of the
+	// device's admin_logins and is uid 0, or on Windows holds Administrators.
 	CodeRootLoginNotAllowed = "root_login_not_allowed"
 	// CodeStatusElsewhere refuses a brokered KindStatus when the run's
 	// launcher serves no status endpoint because a launcher is installed,

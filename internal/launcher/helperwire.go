@@ -88,9 +88,9 @@ type HelperRequest struct {
 	// permit_open in canonical form (ports.PermitOpen.Strings); empty is
 	// the default policy.
 	PermitOpen []string `json:"permit_open,omitempty"`
-	// AllowRootLogin is the device's allow_root_login. Without it the helper
-	// refuses (CodeRootLoginNotAllowed) a login of uid 0 or, on Windows, one
-	// whose token holds BUILTIN\Administrators.
+	// AllowRootLogin is whether Login is one of the device's admin_logins.
+	// Without it the helper refuses (CodeRootLoginNotAllowed) a login of uid 0
+	// or, on Windows, one whose token holds BUILTIN\Administrators.
 	AllowRootLogin bool `json:"allow_root_login,omitempty"`
 	// ClientAddr is the session client's `ip:port` (Request.ClientAddr),
 	// empty when unknown.
@@ -162,7 +162,7 @@ func authorize(load func() (*config.LocalConfig, error), sessionAccount string, 
 		return HelperRequest{}, Refusal(CodeKindNotEnabled)
 	}
 	h := HelperRequest{Kind: req.Kind, Login: req.Login, Cols: req.Cols, Rows: req.Rows, Term: req.Term, Command: req.Command,
-		Env: req.Env, ClientAddr: req.ClientAddr, Pipe: req.Pipe, AllowRootLogin: d.AllowRootLogin}
+		Env: req.Env, ClientAddr: req.ClientAddr, Pipe: req.Pipe, AllowRootLogin: slices.Contains(d.AdminLogins, req.Login)}
 	if req.Kind == KindForward {
 		h.PermitOpen = d.PermitOpen.Strings()
 	}

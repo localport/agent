@@ -46,8 +46,11 @@ var ErrSessionWithoutLogins = errcode.New(errcode.SessionWithoutLogins)
 // ErrSessionAccountLogins refuses logins on a session_account device.
 var ErrSessionAccountLogins = errcode.New(errcode.SessionAccountLogins)
 
+// ErrNotOneOfLogins refuses a password or admin login that logins lacks.
+var ErrNotOneOfLogins = errors.New("is not one of logins")
+
 // ErrRootLoginNotAllowed refuses logins naming root on a device without
-// allow_root_login (Linux and macOS).
+// admin_logins naming it (Linux and macOS).
 var ErrRootLoginNotAllowed = errcode.New(errcode.RootLoginNotAllowed)
 
 // ErrSessionAccountUnsupported refuses session_account on Windows, where
@@ -141,9 +144,10 @@ type LocalDevice struct {
 	// PermitOpen limits the destinations of local forwarding sessions; nil
 	// is the default policy (ports.PermitOpen).
 	PermitOpen ports.PermitOpen
-	// AllowRootLogin lets sessions log on as uid 0 (Unix) or as a member of
-	// BUILTIN\Administrators (Windows); without it the helper refuses them.
-	AllowRootLogin bool
+	// AdminLogins are the Logins allowed to be uid 0 (Unix) or in
+	// Administrators (Windows). An empty, non-nil list refuses all of them, and
+	// `up` and `set` keep it.
+	AdminLogins []string
 	// Paused is set by `localport down`: the device service keeps the entry
 	// and holds no connection for it until `localport up` clears it.
 	Paused bool
@@ -230,9 +234,10 @@ type localDeviceFile struct {
 	VNC            string   `yaml:"vnc,omitempty"`
 	SessionAccount bool     `yaml:"session_account,omitempty"`
 	PermitOpen     []string `yaml:"permit_open,omitempty"`
-	AllowRootLogin bool     `yaml:"allow_root_login,omitempty"`
-	Paused         bool     `yaml:"paused,omitempty"`
-	Removing       bool     `yaml:"removing,omitempty"`
+	// AdminLogins is a pointer so that an empty list is written.
+	AdminLogins *[]string `yaml:"admin_logins,omitempty"`
+	Paused      bool      `yaml:"paused,omitempty"`
+	Removing    bool      `yaml:"removing,omitempty"`
 }
 
 // LoadLocal reads and validates the local config; a missing file wraps
@@ -322,6 +327,10 @@ func decodeLocal(raw []byte, goos string) (*LocalConfig, error) {
 		for j, c := range d.Enable {
 			enable[j] = Capability(c)
 		}
+		var adminLogins []string
+		if d.AdminLogins != nil {
+			adminLogins = append([]string{}, *d.AdminLogins...)
+		}
 		cfg.Devices = append(cfg.Devices, LocalDevice{
 			Identity:       ref,
 			Host:           strings.TrimSpace(d.Host),
@@ -334,7 +343,7 @@ func decodeLocal(raw []byte, goos string) (*LocalConfig, error) {
 			VNC:            d.VNC,
 			SessionAccount: d.SessionAccount,
 			PermitOpen:     permitOpen,
-			AllowRootLogin: d.AllowRootLogin,
+			AdminLogins:    adminLogins,
 			Paused:         d.Paused,
 			Removing:       d.Removing,
 		})
@@ -445,6 +454,10 @@ func (c *LocalConfig) marshal() ([]byte, error) {
 		for j, c := range d.Enable {
 			enable[j] = string(c)
 		}
+		var adminLogins *[]string
+		if d.AdminLogins != nil {
+			adminLogins = &d.AdminLogins
+		}
 		lf.Devices[i] = localDeviceFile{
 			Identity:       d.Identity.String(),
 			Host:           d.Host,
@@ -457,7 +470,7 @@ func (c *LocalConfig) marshal() ([]byte, error) {
 			VNC:            d.VNC,
 			SessionAccount: d.SessionAccount,
 			PermitOpen:     d.PermitOpen.Strings(),
-			AllowRootLogin: d.AllowRootLogin,
+			AdminLogins:    adminLogins,
 			Paused:         d.Paused,
 			Removing:       d.Removing,
 		}
@@ -538,7 +551,7 @@ func (d LocalDevice) validateSettings(name, goos string) error {
 		if goos != "windows" && (l == agentaccount.Name || l == agentaccount.Session) {
 			return errcode.InvalidConfigf("%s: login %q is a localport system account", device, l)
 		}
-		if goos != "windows" && l == "root" && !d.AllowRootLogin {
+		if goos != "windows" && l == "root" && !slices.Contains(d.AdminLogins, l) {
 			return ErrRootLoginNotAllowed.With(nil, device)
 		}
 	}
@@ -559,7 +572,13 @@ func (d LocalDevice) validateSettings(name, goos string) error {
 	if slices.Contains(d.Enable, CapabilityForwarding) && !slices.Contains(d.Enable, CapabilityTerminal) {
 		return ErrForwardingWithoutTerminal.With(nil, device)
 	}
-	if err := validPasswordLogins(d, goos); err != nil {
+	if len(d.PasswordLogins) > 0 && goos != "windows" {
+		return errcode.InvalidConfigf("%s: %w", device, errcode.Unsupportedf("password_logins is available on Windows only"))
+	}
+	if err := listedLogins("password", d.PasswordLogins, d.Logins); err != nil {
+		return errcode.InvalidConfigf("%s: %w", device, err)
+	}
+	if err := listedLogins("admin", d.AdminLogins, d.Logins); err != nil {
 		return errcode.InvalidConfigf("%s: %w", device, err)
 	}
 	if len(d.Logins) > 0 && !d.UsesLogins() {
@@ -601,7 +620,8 @@ func (d LocalDevice) Equal(o LocalDevice) bool {
 	return d.Identity == o.Identity && d.Host == o.Host && d.AllowPorts.String() == o.AllowPorts.String() &&
 		slices.Equal(d.Enable, o.Enable) && slices.Equal(d.Logins, o.Logins) &&
 		slices.Equal(d.PasswordLogins, o.PasswordLogins) && d.FilesRoot == o.FilesRoot && d.RDP == o.RDP && d.VNC == o.VNC && d.SessionAccount == o.SessionAccount &&
-		d.PermitOpen.String() == o.PermitOpen.String() && d.AllowRootLogin == o.AllowRootLogin && d.Paused == o.Paused &&
+		d.PermitOpen.String() == o.PermitOpen.String() && slices.Equal(d.AdminLogins, o.AdminLogins) &&
+		(d.AdminLogins == nil) == (o.AdminLogins == nil) && d.Paused == o.Paused &&
 		d.Removing == o.Removing
 }
 
@@ -629,21 +649,14 @@ func ValidLogin(name string) bool {
 	return true
 }
 
-// validPasswordLogins checks password_logins: Windows only, each one of the
-// device's logins and listed once.
-func validPasswordLogins(d LocalDevice, goos string) error {
-	if len(d.PasswordLogins) == 0 {
-		return nil
-	}
-	if goos != "windows" {
-		return errcode.Unsupportedf("password_logins is available on Windows only")
-	}
-	for i, l := range d.PasswordLogins {
-		if !slices.Contains(d.Logins, l) {
-			return errcode.InvalidConfigf("password login %q is not one of logins", security.SanitizeDisplay(l))
+// listedLogins checks that <kind>_logins names only the device's logins, once each.
+func listedLogins(kind string, listed, logins []string) error {
+	for i, l := range listed {
+		if !slices.Contains(logins, l) {
+			return errcode.InvalidConfigf("%s login %q %w", kind, security.SanitizeDisplay(l), ErrNotOneOfLogins)
 		}
-		if slices.Contains(d.PasswordLogins[:i], l) {
-			return errcode.InvalidConfigf("password login %q is listed twice", security.SanitizeDisplay(l))
+		if slices.Contains(listed[:i], l) {
+			return errcode.InvalidConfigf("%s login %q is listed twice", kind, security.SanitizeDisplay(l))
 		}
 	}
 	return nil

@@ -660,7 +660,7 @@ func TestAuthorizeForwardRequests(t *testing.T) {
 	}
 }
 
-// The helper is told the device's allow_root_login on every request, and
+// The helper is told on every request whether the login may be root, and
 // its permit_open on a forward request only.
 func TestAuthorizeCarriesSessionPolicy(t *testing.T) {
 	permitted, err := ports.ParsePermitOpenFlag("db.internal:5432,*:443")
@@ -669,7 +669,7 @@ func TestAuthorizeCarriesSessionPolicy(t *testing.T) {
 	}
 	s := &Server{LoadConfig: testConfig(t, config.LocalDevice{
 		Enable: []config.Capability{config.CapabilityTerminal, config.CapabilityForwarding}, Logins: []string{"pi"},
-		PermitOpen: permitted, AllowRootLogin: true})}
+		PermitOpen: permitted, AdminLogins: []string{"pi"}})}
 	fwd := Request{V: Version, Kind: KindForward, Device: terminalRequest("pi").Device, Login: "pi", Context: testContextName}
 	h, err := s.authorize(fwd, "")
 	if err != nil || !h.AllowRootLogin || !slices.Equal(h.PermitOpen, []string{"db.internal:5432", "*:443"}) {
@@ -677,11 +677,19 @@ func TestAuthorizeCarriesSessionPolicy(t *testing.T) {
 	}
 	h, err = s.authorize(terminalRequest("pi"), "")
 	if err != nil || !h.AllowRootLogin || h.PermitOpen != nil {
-		t.Fatalf("terminal: authorize = %+v, %v; want allow_root_login and no permit_open", h, err)
+		t.Fatalf("terminal: authorize = %+v, %v; want the root opt-in and no permit_open", h, err)
 	}
 	s = &Server{LoadConfig: testConfig(t, config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal}, Logins: []string{"pi"}})}
 	if h, err := s.authorize(terminalRequest("pi"), ""); err != nil || h.AllowRootLogin {
-		t.Fatalf("default: authorize = %+v, %v; want no allow_root_login", h, err)
+		t.Fatalf("default: authorize = %+v, %v; want no root opt-in", h, err)
+	}
+	// admin_logins allows the logins it names alone.
+	d := config.LocalDevice{Enable: []config.Capability{config.CapabilityTerminal}, Logins: []string{"ana", "bob"}, AdminLogins: []string{"ana"}}
+	s = &Server{LoadConfig: testConfig(t, d)}
+	for login, want := range map[string]bool{"ana": true, "bob": false} {
+		if h, err := s.authorize(terminalRequest(login), ""); err != nil || h.AllowRootLogin != want {
+			t.Fatalf("%s: authorize = %+v, %v; want %v", login, h, err, want)
+		}
 	}
 }
 

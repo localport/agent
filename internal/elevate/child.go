@@ -10,14 +10,12 @@ import (
 // Child is the elevated side of a hand-off. Its methods accept nil, a process
 // no localport elevated.
 type Child struct {
-	conn io.ReadWriteCloser
-	// login is the invoking account's login, set only when the kernel or the
-	// pipe owner confirmed the account.
-	login    string
-	hasLogin bool
-	// token is set when the parent sends a join token after Ready.
-	token bool
-	// closeOutput ends the Windows output relay and waits for it.
+	conn          io.ReadWriteCloser // nil without a channel
+	login         string
+	hasLogin      bool
+	administrator bool
+	token         bool // a join token follows Ready
+	// closeOutput flushes and ends the Windows output relay.
 	closeOutput func()
 }
 
@@ -34,8 +32,11 @@ func (c *Child) Login() (string, bool) {
 	return c.login, c.hasLogin
 }
 
-// HasChannel reports whether the parent opened a channel: on Unix only for a
-// command that spends a join token, on Windows always, for output.
+// Administrator reports whether Login is in Administrators. False on Unix.
+func (c *Child) Administrator() bool { return c != nil && c.hasLogin && c.administrator }
+
+// HasChannel reports whether the parent opened a channel: always on Windows,
+// on Unix only to send a join token.
 func (c *Child) HasChannel() bool { return c != nil && c.conn != nil }
 
 // ExpectsToken reports whether the parent has a join token to send.

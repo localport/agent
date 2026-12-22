@@ -126,7 +126,7 @@ func Run(log func(string, ...any)) int {
 		return refuse(launcher.CodeAccountRefused, err)
 	}
 	if a.UID == 0 && !req.AllowRootLogin {
-		return refuse(launcher.CodeRootLoginNotAllowed, fmt.Errorf("%s has uid 0 and the device does not set allow_root_login", a.Name))
+		return refuse(launcher.CodeRootLoginNotAllowed, fmt.Errorf("%s has uid 0 and is not one of the device's admin_logins", a.Name))
 	}
 	shell, filesHome := a.Shell, a.Home
 	if req.SessionAccount {

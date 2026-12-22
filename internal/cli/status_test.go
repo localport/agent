@@ -42,7 +42,7 @@ func TestStatusPrintsServiceAndDevices(t *testing.T) {
 	if auth == "" {
 		auth = "pam"
 	}
-	for _, want := range []string{"running, pid 42", "config     " + file.Path, "device     " + deviceRef("factory.gw-01").String(), "  state    running", "session_account false", "allow_root_login false", "launcher   session auth " + auth + " (checked 12s ago)"} {
+	for _, want := range []string{"running, pid 42", "config     " + file.Path, "device     " + deviceRef("factory.gw-01").String(), "  state    running", "session_account false", "launcher   session auth " + auth + " (checked 12s ago)"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("status output lacks %q:\n%s", want, out.String())
 		}
@@ -62,7 +62,7 @@ func TestStatusPrintsTheLaunchersFacts(t *testing.T) {
 	checked := &launcher.StatusFacts{Probe: launcher.Probe{PAM: false, FullDiskAccess: launcher.FullDiskAccessDenied, S4U: launcher.S4UDomainUnreachable}, CheckedAt: now.Add(-90 * time.Second)}
 	known := map[string]string{
 		"linux":   "launcher   session auth no_pam (checked 1m30s ago)\n",
-		"darwin":  "launcher   session auth no_pam (checked 1m30s ago)\nlauncher   full disk access denied (checked 1m30s ago)\n",
+		"darwin":  "launcher   session auth no_pam (checked 1m30s ago)\nlauncher   full disk access denied (checked 1m30s ago)\n  sessions cannot open Desktop, Documents, Downloads and other folders macOS protects\n  to allow it: System Settings > Privacy & Security > Full Disk Access, click +, choose Localport in Applications\n",
 		"windows": "launcher   session auth s4u_domain_unreachable (checked 1m30s ago)\n",
 	}[runtime.GOOS]
 	for _, c := range []struct {
@@ -233,5 +233,57 @@ func TestStatusForAReaderWithoutTheConfig(t *testing.T) {
 	got := out.String()
 	if !strings.Contains(got, "readable by "+systemConfigReaders+" only") || !strings.Contains(got, "device     "+deviceRef("factory.gw-01").Identity+"\n  state    running") || strings.Contains(got, "logins") {
 		t.Fatalf("status output:\n%s", got)
+	}
+}
+
+func TestFullDiskAccessStepOnlyWhenDenied(t *testing.T) {
+	for state, want := range map[string]bool{
+		launcher.FullDiskAccessDenied:  true,
+		launcher.FullDiskAccessGranted: false,
+		launcher.FullDiskAccessUnknown: false,
+		"":                             false,
+	} {
+		var out bytes.Buffer
+		printFullDiskAccessStep(&out, state)
+		if got := strings.Contains(out.String(), "choose Localport in Applications"); got != want {
+			t.Errorf("%q printed %q, want the step %v", state, out.String(), want)
+		}
+	}
+}
+
+// up waits for the launcher's first check and prints the step only on a Mac that
+// serves terminals or files and lacks the grant.
+func TestUpFullDiskAccessStep(t *testing.T) {
+	saved := readReply
+	t.Cleanup(func() { readReply = saved })
+	terminal := []config.Capability{config.CapabilityTerminal}
+	for _, tc := range []struct {
+		name, goos, state string
+		enable            []config.Capability
+		want              bool
+	}{
+		{"denied, terminal", "darwin", launcher.FullDiskAccessDenied, terminal, true},
+		{"denied, files", "darwin", launcher.FullDiskAccessDenied, []config.Capability{config.CapabilityFiles}, true},
+		{"denied, forwarding only", "darwin", launcher.FullDiskAccessDenied, []config.Capability{config.CapabilityForwarding}, false},
+		{"granted", "darwin", launcher.FullDiskAccessGranted, terminal, false},
+		{"unknown", "darwin", launcher.FullDiskAccessUnknown, terminal, false},
+		{"linux", "linux", launcher.FullDiskAccessDenied, terminal, false},
+	} {
+		asked := 0
+		readReply = func(context.Context) (status.Reply, error) {
+			asked++
+			switch asked {
+			case 1:
+				return status.Reply{}, launcher.ErrUnavailable
+			case 2:
+				return status.Reply{Facts: &launcher.StatusFacts{}}, nil
+			}
+			return status.Reply{Facts: &launcher.StatusFacts{Probe: launcher.Probe{FullDiskAccess: tc.state}, CheckedAt: time.Now()}}, nil
+		}
+		var out bytes.Buffer
+		printUpFullDiskAccess(&out, tc.goos, tc.enable)
+		if got := out.Len() > 0; got != tc.want {
+			t.Errorf("%s: printed %q, want a step %v", tc.name, out.String(), tc.want)
+		}
 	}
 }

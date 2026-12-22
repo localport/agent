@@ -461,8 +461,8 @@ func TestRootHelperRefusesTheAgentAccount(t *testing.T) {
 	}
 }
 
-// A login of uid 0 is refused for every session kind unless the device sets
-// allow_root_login; with it, the refusal is not this one.
+// A login of uid 0 is refused for every session kind unless the device's
+// admin_logins names it; once named, the refusal is not this one.
 func TestRootHelperRefusesRootWithoutAllowRootLogin(t *testing.T) {
 	rootLogin(t)
 	root, err := user.LookupId("0")
@@ -481,7 +481,7 @@ func TestRootHelperRefusesRootWithoutAllowRootLogin(t *testing.T) {
 	}
 	allowed := launcher.HelperRequest{Kind: launcher.KindExec, Login: root.Username, Command: "true", AllowRootLogin: true}
 	if reply := helperReply(t, allowed); reply.Refused == launcher.CodeRootLoginNotAllowed {
-		t.Fatalf("with allow_root_login: refused %q", reply.Refused)
+		t.Fatalf("as an admin login: refused %q", reply.Refused)
 	}
 }
 
