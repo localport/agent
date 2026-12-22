@@ -1,13 +1,8 @@
 #!/usr/bin/env bash
-# The build context check (make check-build-context): runs
-# `make build-session-linux` with a docker stub first on PATH and an untracked
-# and an ignored marker file in the tree. The stub inspects the source context
-# and the git build context of every `docker buildx build` call while the
-# recipe's staged context still exists, records what it found, and builds
-# nothing. The check fails when no call was made, a marker reached a source
-# context, a tracked file is missing from it, or a git context carries a
-# remote, a URL, an include or a hook or is not at HEAD. Removes the markers
-# and the records on exit.
+# Checks the build contexts of `make build-linux` (tracked-context.sh) with a
+# docker stub, so nothing is built. The source context must hold every tracked
+# file and no untracked or ignored one. The git context must be at HEAD without a
+# remote, URL, include or hook.
 set -euo pipefail
 
 root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
@@ -36,7 +31,7 @@ done
 src=${!#}
 [ -n "$git_ctx" ] || { echo "docker stub: no git build context in: $*" >&2; exit 1; }
 call="$(mktemp -d "$CHECK_BUILD_CONTEXT_CALLS/call.XXXXXX")"
-for f in "$CHECK_BUILD_CONTEXT_MARKER" "$CHECK_BUILD_CONTEXT_IGNORED" go.mod packaging/session/Dockerfile .git; do
+for f in "$CHECK_BUILD_CONTEXT_MARKER" "$CHECK_BUILD_CONTEXT_IGNORED" go.mod packaging/build/Dockerfile .git; do
 	if [ -e "$src/$f" ]; then echo "$f"; fi
 done >"$call/src"
 git config --file "$git_ctx/config" --get-regexp '^(remote|include|includeif|url|credential|core\.hookspath)' >"$call/gitconfig" 2>/dev/null || true
@@ -47,7 +42,7 @@ chmod +x "$work/stub/docker"
 
 PATH="$work/stub:$PATH" CHECK_BUILD_CONTEXT_CALLS="$work/calls" \
 	CHECK_BUILD_CONTEXT_MARKER="$marker" CHECK_BUILD_CONTEXT_IGNORED="$ignored" \
-	make --no-print-directory build-session-linux >/dev/null
+	make --no-print-directory build-linux >/dev/null
 
 fail() { echo "check-build-context: $*" >&2; exit 1; }
 head="$(git rev-parse HEAD)"
@@ -59,11 +54,11 @@ for call in "$work"/calls/call.*; do
 	! has "$marker" || fail "the untracked $marker reached the source context"
 	! has "$ignored" || fail "the ignored $ignored reached the source context"
 	has go.mod || fail "the tracked go.mod is missing from the source context"
-	has packaging/session/Dockerfile || fail "the session Dockerfile is missing from the source context"
+	has packaging/build/Dockerfile || fail "the build Dockerfile is missing from the source context"
 	! has .git || fail "the source context holds a .git"
 	[ ! -s "$call/gitconfig" ] || fail "the git context config carries host settings: $(cat "$call/gitconfig")"
 	[ ! -s "$call/hooks" ] || fail "the git context carries hooks: $(cat "$call/hooks")"
 	[ "$(cat "$call/head")" = "$head" ] || fail "the git context is not at HEAD"
 done
-[ "$calls" -gt 0 ] || fail "make build-session-linux made no docker buildx build call"
+[ "$calls" -gt 0 ] || fail "make build-linux made no docker buildx build call"
 echo "check-build-context: $calls build calls, tracked files only, git context without remote or hooks"

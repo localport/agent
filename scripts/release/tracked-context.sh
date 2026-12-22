@@ -1,17 +1,12 @@
 #!/usr/bin/env bash
-# Stages a Docker build context of the module's tracked files, so no
-# untracked or ignored file (.env, keys, build output) reaches a builder or
-# its cache. <dest>/src holds every file `git ls-files` lists, with its
-# working-tree content; a deleted tracked file is skipped. With --git,
-# <dest>/git is the .git of a depth-1 clone of HEAD made without templates
-# and with its origin remote removed: it stamps the VCS information of a
-# build of <dest>/src (a dirty tree reads as modified) and carries no host
-# config, remote URL, credential setting or hook.
+# Stages a Docker build context in <dest>, an empty directory. No untracked or
+# ignored file (.env, keys, build output) reaches the builder or its cache.
 #
-#   scripts/release/tracked-context.sh [--git] <dest>
+#   tracked-context.sh [--git] <dest>
 #
-# <dest> is an empty directory the caller owns and removes. Used by
-# `make build-session-linux`, check-packaging.sh and check-build-context.sh.
+# <dest>/src  the tracked files as they are in the working tree
+# <dest>/git  with --git, the .git of a fresh clone of HEAD for the VCS stamp,
+#             without the host's git config, hooks or remote URL
 set -euo pipefail
 
 git_context=false
