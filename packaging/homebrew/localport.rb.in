@@ -27,9 +27,7 @@ class Localport < Formula
   end
 
   def install
-    # Homebrew downloads the single binary named after the URL; rename to `localport`.
-    # The formula installs the CLI only: a Homebrew binary cannot run the device
-    # service, so it carries no Localport.app.
+    # The download is a single binary named after its URL.
     bin.install Dir["localport-*"].first => "localport"
   end
 

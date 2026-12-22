@@ -3,8 +3,8 @@
 #
 #   make release-dryrun
 #
-# Needs Docker, nfpm, gpg and openssl, and the localport-session and darwin
-# binaries in bin/ that `make dist` packages (the session builds make them).
+# Needs Docker, nfpm, gpg and openssl, and the Linux and darwin binaries in
+# bin/ that `make dist` packages (build-linux and build-darwin make them).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -59,9 +59,6 @@ docker rmi "$image" >/dev/null
 echo ">>> agent-host image"
 docker buildx build --quiet --load --platform "$platform" -f packaging/host/Dockerfile --build-context host=packaging/host -t "$image" dist >/dev/null
 docker run --rm --platform "$platform" "$image" version
-# The static launcher loads in the image: without arguments it prints its
-# usage and exits 2.
-rc=0
-docker run --rm --platform "$platform" --entrypoint /usr/bin/localport-session "$image" >/dev/null 2>&1 || rc=$?
-[ "$rc" -eq 2 ] || { echo "agent-host image: localport-session exited $rc, want 2 (usage)" >&2; exit 1; }
+# The glibc host build loads in the image too.
+docker run --rm --platform "$platform" --entrypoint /usr/lib/localport/localport-glibc "$image" version >/dev/null
 docker rmi "$image" >/dev/null

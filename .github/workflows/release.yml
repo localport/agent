@@ -39,11 +39,8 @@ jobs:
             exit 1
           fi
 
-  # The cgo localport-session builds and the ad-hoc signed darwin binaries;
-  # the build job ships the Linux ones with the rest of the release set, and
-  # sign-darwin re-signs the darwin ones.
-  sessions:
-    uses: ./.github/workflows/session.yml
+  builds:
+    uses: ./.github/workflows/build.yml
     permissions:
       contents: read
     with:
@@ -51,14 +48,12 @@ jobs:
       cache: false
       macos-release: true
 
-  # Signs the darwin CLI and Localport.app with the macOS release identity
-  # (scripts/release/macos-sign.sh): a self-signed certificate,
-  # release/keys/macos-signing.pem, whose PKCS#12 is a secret of the
-  # macos-signing environment, which needs a maintainer's approval. The key
-  # lives in a temporary keychain this job deletes; no build job sees it.
-  sign-darwin:
-    name: Sign darwin
-    needs: sessions
+  # The macOS signing key (release/keys/macos-signing.pem) is a secret of the
+  # macos-signing environment, which needs a maintainer's approval. Only sign-app
+  # and sign-cli see it; the job between them, which builds the CLI, does not.
+  sign-app:
+    name: Sign Localport.app
+    needs: builds
     runs-on: macos-26
     timeout-minutes: 15
     environment: macos-signing
@@ -71,46 +66,94 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: darwin
+          name: darwin-app
           path: bin
 
       # Artifacts do not keep file modes.
-      - run: chmod 0755 bin/localport-darwin-* bin/localport-session_darwin_*
+      - run: chmod 0755 bin/localport-app-darwin-*
 
       - name: Sign and verify
         env:
           MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
           MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+          VERSION: ${{ github.ref_name }}
+        run: ./scripts/release/macos-sign-release.sh app bin
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: darwin-app-signed
+          path: bin/Localport.app-darwin-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-darwin-cli:
+    name: Build darwin CLI
+    needs: sign-app
+    runs-on: macos-26
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A cache another workflow run wrote could poison a release build.
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: darwin-app-signed
+          path: bin
+
+      - name: Build
         run: |
-          [ -n "$MACOS_SIGNING_P12" ] || { echo "::error::the macos-signing environment has no MACOS_SIGNING_P12"; exit 1; }
-          kc="$RUNNER_TEMP/release-signing.keychain-db"
-          p12="$RUNNER_TEMP/release-signing.p12"
-          pw="$(openssl rand -hex 32)"
-          keychains=()
-          while IFS= read -r k; do keychains+=("$k"); done < <(security list-keychains -d user | xargs -n1)
-          trap 'security list-keychains -d user -s "${keychains[@]}"; security delete-keychain "$kc" 2>/dev/null || true; rm -f "$p12"' EXIT
-          umask 077
-          printf '%s' "$MACOS_SIGNING_P12" | base64 --decode >"$p12"
-          security create-keychain -p "$pw" "$kc"
-          security set-keychain-settings -lut 900 "$kc"
-          security unlock-keychain -p "$pw" "$kc"
-          security import "$p12" -k "$kc" -P "$MACOS_SIGNING_P12_PASSWORD" -T /usr/bin/codesign >/dev/null
-          unset MACOS_SIGNING_P12 MACOS_SIGNING_P12_PASSWORD
-          rm -f "$p12"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$kc" >/dev/null
-          # codesign --keychain finds an identity only in a keychain on the search list.
-          security list-keychains -d user -s "$kc" "${keychains[@]}"
-          security find-identity -p codesigning "$kc"
-          MACOS_SIGN_KEYCHAIN="$kc" VERSION="$TAG" ./scripts/release/macos-sign.sh bin
+          make build-darwin-cli VERSION="$TAG" MACOS_RELEASE=1 \
+            BUILDVCS=true SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: darwin-cli
+          path: bin/localport-darwin-*
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-cli:
+    name: Sign darwin CLI
+    needs: build-darwin-cli
+    runs-on: macos-26
+    timeout-minutes: 15
+    environment: macos-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: darwin-cli
+          path: bin
+
+      - run: chmod 0755 bin/localport-darwin-*
+
+      - name: Sign and verify
+        env:
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+          VERSION: ${{ github.ref_name }}
+        run: ./scripts/release/macos-sign-release.sh cli bin
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: darwin-signed
-          path: |
-            bin/localport-darwin-*
-            bin/localport-session-darwin-*.tar.gz
+          path: bin/localport-darwin-*
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   # OpenWrt packages, built with the OpenWrt SDK of each package arch. The
   # build job ships them in the release set; publish indexes the feed.
@@ -153,11 +196,11 @@ jobs:
           name: openwrt-${{ matrix.arch }}
           path: out/localport-openwrt-*.apk
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   build:
     name: Build draft
-    needs: [tag, sessions, sign-darwin, openwrt]
+    needs: [tag, builds, sign-cli, openwrt]
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions:
@@ -179,7 +222,7 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: "{session-*,darwin-signed}"
+          pattern: "{linux-*,darwin-signed}"
           path: bin
           merge-multiple: true
 
@@ -213,92 +256,26 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
 
-      # The Windows executables leave dist: the packaging job signs them and
-      # returns the signed copies with the installer and the zip.
-      - name: Windows stage
+      # The zip and the raw exe, unsigned; the signed checksums.txt covers them.
+      - name: Windows packages
         run: |
           mkdir windows-stage
           mv dist/localport-windows-amd64.exe windows-stage/localport.exe
-          mv dist/localport-session-windows-amd64.exe windows-stage/localport-session.exe
           cp LICENSE NOTICE THIRD_PARTY_NOTICES windows-stage/
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" scripts/release/windows-package.sh windows-stage dist
           rm -f dist/checksums.txt
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-stage
-          path: windows-stage/
-          if-no-files-found: error
-          retention-days: 1
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
-  # Windows installer and zip, unsigned; the signed checksums.txt covers them.
-  package-windows:
-    name: Windows packages
-    needs: build
-    runs-on: windows-2025
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    env:
-      NSIS_VERSION: "3.13"
-      # SHA-256 of the official download; SourceForge publishes no checksum.
-      NSIS_ZIP_SHA256: ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache: false
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows-stage
-          path: stage
-
-      - name: Install NSIS
-        run: |
-          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/nsis.zip" \
-            "https://downloads.sourceforge.net/project/nsis/NSIS%203/$NSIS_VERSION/nsis-$NSIS_VERSION.zip"
-          echo "$NSIS_ZIP_SHA256  $RUNNER_TEMP/nsis.zip" | sha256sum --check --strict -
-          pwsh -NoProfile -Command "Expand-Archive -LiteralPath \"$RUNNER_TEMP/nsis.zip\" -DestinationPath \"$RUNNER_TEMP/nsis\""
-          echo "MAKENSIS=$RUNNER_TEMP/nsis/nsis-$NSIS_VERSION/makensis.exe" >>"$GITHUB_ENV"
-
-      - name: Uninstaller
-        env:
-          VERSION: ${{ github.ref_name }}
-        run: scripts/release/windows-package.sh uninstaller stage
-
-      - name: Installer and zip
-        env:
-          VERSION: ${{ github.ref_name }}
-        run: |
-          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
-            scripts/release/windows-package.sh installer stage out
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-packaged
-          path: out/
-          if-no-files-found: error
-          retention-days: 1
-
-  # Checksums, provenance and the Sigstore signature cover the final files,
-  # the packaged Windows ones included.
+  # Checksums, provenance and the Sigstore signature cover the final files.
   draft:
     name: Draft release
-    needs: [build, package-windows]
+    needs: build
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:
@@ -313,11 +290,6 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
-          path: dist
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows-packaged
           path: dist
 
       - name: Checksums
@@ -340,6 +312,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PRERELEASE: ${{ needs.build.outputs.prerelease }}
         run: |
+          # A run failing after it made the draft leaves it behind.
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)" = true ]; then
+            gh release delete "$TAG" --yes
+          fi
           flags=(--draft --verify-tag --title "$TAG" --generate-notes)
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
           gh release create "$TAG" "${flags[@]}" dist/*
@@ -372,6 +348,104 @@ jobs:
       # Nothing below runs without the maintainer's signature.
       - name: Verify release signature
         run: scripts/release/verify.sh dist
+
+      # The images go first: a failing image stops the release before the
+      # package repository serves it. QEMU starts the arm images.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=docker.io/moby/buildkit:v0.35.0@sha256:aa632b921ef07411d2cb77292cd34213d4f7b384001d6fceef1e1f25bf9752bb
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Image date
+        id: image
+        run: echo "created=$(date -u -d "@$(git log -1 --format=%ct)" +%Y-%m-%dT%H:%M:%SZ)" >>"$GITHUB_OUTPUT"
+
+      # Pushed by digest only; "Tag images" tags both images at the end.
+      - name: Image
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: dist
+          file: packaging/Dockerfile
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ steps.image.outputs.created }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Start image
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          for platform in linux/amd64 linux/arm64 linux/arm/v7; do
+            docker run --rm --pull always --platform "$platform" "$IMAGE@$DIGEST" version
+          done
+
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+
+      - name: Sign image (Sigstore)
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+
+      - name: Image provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Host image
+        id: push_host
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: dist
+          file: packaging/host/Dockerfile
+          build-contexts: host=packaging/host
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          outputs: type=image,name=${{ env.HOST_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ steps.image.outputs.created }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Start host image
+        env:
+          DIGEST: ${{ steps.push_host.outputs.digest }}
+        run: |
+          for platform in linux/amd64 linux/arm64 linux/arm/v7; do
+            docker run --rm --pull always --platform "$platform" "$HOST_IMAGE@$DIGEST" version
+          done
+
+      - name: Sign host image (Sigstore)
+        env:
+          DIGEST: ${{ steps.push_host.outputs.digest }}
+        run: cosign sign --yes "$HOST_IMAGE@$DIGEST"
+
+      - name: Host image provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.HOST_IMAGE }}
+          subject-digest: ${{ steps.push_host.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         if: env.STABLE == 'true'
@@ -433,7 +507,8 @@ jobs:
             arch="${f#dist/localport-openwrt-}"; arch="${arch%.apk}"
             dir="dist/repo/openwrt/$series/$arch"
             mkdir -p "$dir"
-            cp "$f" "$dir/localport-${TAG#v}-r1.apk"
+            # A published file stays: its URL is cached for a year.
+            [ -e "$dir/localport-${TAG#v}-r1.apk" ] || cp "$f" "$dir/localport-${TAG#v}-r1.apk"
             packaging/openwrt/sdk.sh index "$dir" "$RUNNER_TEMP/keys/openwrt.pem"
           done
           cp release/keys/localport-openwrt.pem dist/repo/openwrt/
@@ -441,6 +516,19 @@ jobs:
       - name: Install test
         if: env.STABLE == 'true'
         run: scripts/release/repo-test.sh dist/repo
+
+      # The images are public under a tag only once every other artifact passed.
+      - name: Tag images
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          HOST_DIGEST: ${{ steps.push_host.outputs.digest }}
+        run: |
+          tags=("${TAG#v}")
+          if [ "$STABLE" = true ]; then tags+=(latest); fi
+          for tag in "${tags[@]}"; do
+            docker buildx imagetools create --tag "$IMAGE:$tag" "$IMAGE@$DIGEST"
+            docker buildx imagetools create --tag "$HOST_IMAGE:$tag" "$HOST_IMAGE@$HOST_DIGEST"
+          done
 
       - name: Publish repository
         if: env.STABLE == 'true'
@@ -454,96 +542,6 @@ jobs:
       - name: Remove signing keys
         if: always()
         run: rm -rf "$RUNNER_TEMP/keys"
-
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          driver-opts: image=docker.io/moby/buildkit:v0.35.0@sha256:aa632b921ef07411d2cb77292cd34213d4f7b384001d6fceef1e1f25bf9752bb
-
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-
-      - name: Image tags
-        id: image
-        run: |
-          {
-            echo "created=$(date -u -d "@$(git log -1 --format=%ct)" +%Y-%m-%dT%H:%M:%SZ)"
-            echo "tags<<EOF"
-            echo "$IMAGE:${TAG#v}"
-            if [ "$STABLE" = true ]; then echo "$IMAGE:latest"; fi
-            echo "EOF"
-            echo "host_tags<<EOF"
-            echo "$HOST_IMAGE:${TAG#v}"
-            if [ "$STABLE" = true ]; then echo "$HOST_IMAGE:latest"; fi
-            echo "EOF"
-          } >>"$GITHUB_OUTPUT"
-
-      - name: Image
-        id: push
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: dist
-          file: packaging/Dockerfile
-          platforms: linux/amd64,linux/arm64,linux/arm/v7
-          push: true
-          tags: ${{ steps.image.outputs.tags }}
-          build-args: |
-            VERSION=${{ github.ref_name }}
-            REVISION=${{ github.sha }}
-            CREATED=${{ steps.image.outputs.created }}
-          provenance: mode=max
-          sbom: true
-
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
-        with:
-          cosign-release: v3.1.4
-
-      - name: Sign image (Sigstore)
-        env:
-          DIGEST: ${{ steps.push.outputs.digest }}
-        run: cosign sign --yes "$IMAGE@$DIGEST"
-
-      - name: Image provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.push.outputs.digest }}
-          push-to-registry: true
-          create-storage-record: false
-
-      # The agent-host image (packaging/host/Dockerfile): the same binaries
-      # plus the session builds, signed and attested as the image above.
-      - name: Host image
-        id: push_host
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: dist
-          file: packaging/host/Dockerfile
-          build-contexts: host=packaging/host
-          platforms: linux/amd64,linux/arm64,linux/arm/v7
-          push: true
-          tags: ${{ steps.image.outputs.host_tags }}
-          build-args: |
-            VERSION=${{ github.ref_name }}
-            REVISION=${{ github.sha }}
-            CREATED=${{ steps.image.outputs.created }}
-          provenance: mode=max
-          sbom: true
-
-      - name: Sign host image (Sigstore)
-        env:
-          DIGEST: ${{ steps.push_host.outputs.digest }}
-        run: cosign sign --yes "$HOST_IMAGE@$DIGEST"
-
-      - name: Host image provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ env.HOST_IMAGE }}
-          subject-digest: ${{ steps.push_host.outputs.digest }}
-          push-to-registry: true
-          create-storage-record: false
 
       - name: Publish release
         env:
@@ -596,10 +594,9 @@ jobs:
           IDENTIFIER: ${{ vars.WINGET_IDENTIFIER }}
         run: |
           base="https://github.com/localport/agent/releases"
-          # The machine installer and the command-line zip, as the first
-          # submission's manifest (packaging/windows/winget) lists them.
+          # The portable zip, as packaging/windows/winget lists it.
           "$RUNNER_TEMP/komac" update "$IDENTIFIER" \
             --version "${TAG#v}" \
-            --urls "$base/download/$TAG/localport-setup-${TAG#v}-windows-amd64.exe" "$base/download/$TAG/localport-windows-amd64.zip" \
+            --urls "$base/download/$TAG/localport-windows-amd64.zip" \
             --release-notes-url "$base/tag/$TAG" \
             --submit
