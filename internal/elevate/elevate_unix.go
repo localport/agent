@@ -85,13 +85,17 @@ func chooseTool() (tool, error) {
 	return tool{}, errUnavailable.With(nil, "found none of sudo, doas, run0 or su")
 }
 
-// argv runs program with args as root. No tool gets a shell string built from
-// a path or argument: su runs a fixed command with them as positional
-// parameters, and `--` ends every tool's options, so a user flag is never
-// read as the tool's.
+// argv returns the command line that runs program as root. su and run0 go
+// through a fixed shell script with program and args as positional parameters,
+// so no shell parses them.
 func (t tool) argv(program string, args []string) []string {
-	if t.name == "su" {
-		return append([]string{t.path, "-c", `exec "$0" "$@"`, "--", "root", program}, args...)
+	const run = `exec "$0" "$@"`
+	switch t.name {
+	case "su":
+		return append([]string{t.path, "-c", run, "--", "root", program}, args...)
+	case "run0":
+		// systemd starts the command, and SELinux denies it files in /home.
+		return append([]string{t.path, "--", "/bin/sh", "-c", run, program}, args...)
 	}
 	return append([]string{t.path, "--", program}, args...)
 }
@@ -365,8 +369,9 @@ func dialChecked(addr string, uid int) (*net.UnixConn, error) {
 	return uc, nil
 }
 
-// checkOwned refuses path unless uid owns it and it is a 0700 directory
-// (dir) or a socket, never a link.
+// checkOwned refuses path unless uid owns it and it is a 0700 directory (dir)
+// or a socket. Links are refused. The setgid bit is allowed: Linux inherits it
+// from the parent directory.
 func checkOwned(path string, uid int, dir bool) error {
 	var st unix.Stat_t
 	if err := unix.Lstat(path, &st); err != nil {
@@ -376,7 +381,7 @@ func checkOwned(path string, uid int, dir bool) error {
 	switch {
 	case int(st.Uid) != uid:
 		return errChannel.With(nil, fmt.Sprintf("%s is owned by uid %d, not %d", path, st.Uid, uid))
-	case dir && (mode != unix.S_IFDIR || st.Mode&0o7777 != 0o700):
+	case dir && (mode != unix.S_IFDIR || st.Mode&0o777 != 0o700):
 		return errChannel.With(nil, fmt.Sprintf("%s is not a directory with mode 0700", path))
 	case !dir && mode != unix.S_IFSOCK:
 		return errChannel.With(nil, path+" is not a socket")

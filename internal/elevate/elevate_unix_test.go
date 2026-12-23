@@ -70,6 +70,10 @@ func TestToolArgv(t *testing.T) {
 		append([]string{"/bin/su", "-c", `exec "$0" "$@"`, "--", "root", prog}, args...)) {
 		t.Fatalf("su argv = %q", got)
 	}
+	if got := (tool{"run0", "/usr/bin/run0"}).argv(prog, args); !slices.Equal(got,
+		append([]string{"/usr/bin/run0", "--", "/bin/sh", "-c", `exec "$0" "$@"`, prog}, args...)) {
+		t.Fatalf("run0 argv = %q", got)
+	}
 }
 
 func TestRunRefusesWithoutTerminal(t *testing.T) {
@@ -330,6 +334,20 @@ func TestDialCheckedRefusesUntrustedChannel(t *testing.T) {
 		t.Cleanup(func() { _ = os.Chmod(ch.dir, 0o700) })
 		if _, err := dialChecked(ch.addr, uid); !errors.Is(err, errChannel) || !strings.Contains(err.Error(), "0700") {
 			t.Fatalf("directory 0750 = %v; want AG200", err)
+		}
+	})
+
+	// Linux gives a directory made under a setgid one the bit.
+	t.Run("setgid directory", func(t *testing.T) {
+		if err := os.Chmod(ch.dir, 0o700|os.ModeSetgid); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(ch.dir, 0o700) })
+		if fi, err := os.Stat(ch.dir); err != nil || fi.Mode()&os.ModeSetgid == 0 {
+			t.Skipf("the directory did not keep setgid: %v", err)
+		}
+		if err := checkOwned(ch.dir, uid, true); err != nil {
+			t.Fatalf("setgid 0700 directory = %v; want it accepted", err)
 		}
 	})
 

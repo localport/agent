@@ -357,6 +357,10 @@ DIND_IMAGE = docker:29.10.1-dind@sha256:fbbc96e0af32cdc190aff92ba97a1281a115351a
 test-container-upgrade:
 	GO_GLIBC_IMAGE=$(GO_GLIBC_IMAGE) GO_MUSL_IMAGE=$(GO_MUSL_IMAGE) DIND_IMAGE=$(DIND_IMAGE) ./scripts/test-container-upgrade.sh
 
+# Elevation through the real sudo and doas. Needs Docker.
+test-elevate:
+	DEBIAN_IMAGE=$(DEBIAN_IMAGE) ALPINE_IMAGE=$(ALPINE_IMAGE) DOCKER_HOST_PLATFORM=$(DOCKER_HOST_PLATFORM) ./scripts/test-elevate.sh
+
 # `go vet` compiles test files for each platform, which a cross build skips.
 vet-all:
 	@for p in $(PLATFORMS); do \
