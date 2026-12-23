@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -267,8 +268,14 @@ func TestElevatedDefaultLogin(t *testing.T) {
 		}
 	}
 
-	// Without a channel, sudo's own variable names the login.
+	// Without a channel, sudo's own variable names the login. Windows ignores it.
 	setElevation(t, &fakeElevated{})
+	if runtime.GOOS == "windows" {
+		if got, _ := currentInvoker(false).defaultLogin(); got == "mallory" {
+			t.Fatal("default login without a channel came from $SUDO_USER on Windows")
+		}
+		return
+	}
 	if got, err := currentInvoker(false).defaultLogin(); err != nil || got != "mallory" {
 		t.Fatalf("default login without a channel = %q, %v; want $SUDO_USER", got, err)
 	}

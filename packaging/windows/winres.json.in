@@ -9,11 +9,11 @@
         "info": {
           "0409": {
             "CompanyName": "Localport",
-            "FileDescription": "@DESCRIPTION@",
+            "FileDescription": "Localport agent",
             "FileVersion": "@VERSION@",
-            "InternalName": "@NAME@",
+            "InternalName": "localport",
             "LegalCopyright": "Copyright Localport. Apache-2.0.",
-            "OriginalFilename": "@NAME@.exe",
+            "OriginalFilename": "localport.exe",
             "ProductName": "Localport",
             "ProductVersion": "@VERSION@"
           }
