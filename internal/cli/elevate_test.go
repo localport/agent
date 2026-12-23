@@ -23,6 +23,7 @@ type fakeElevated struct {
 	outputOnly bool
 	login      string
 	hasLogin   bool
+	admin      bool
 	token      string
 	tokenErr   error
 	asked      int // calls of Token
@@ -31,6 +32,7 @@ type fakeElevated struct {
 func (f *fakeElevated) HasChannel() bool      { return f.channel }
 func (f *fakeElevated) ExpectsToken() bool    { return f.channel && !f.outputOnly }
 func (f *fakeElevated) Login() (string, bool) { return f.login, f.hasLogin }
+func (f *fakeElevated) Administrator() bool   { return f.admin }
 func (f *fakeElevated) Token() (string, error) {
 	f.asked++
 	return f.token, f.tokenErr
@@ -258,7 +260,14 @@ func TestElevatedDefaultLogin(t *testing.T) {
 		}
 	}
 
-	// Without a channel (down, service) nothing changes.
+	for _, admin := range []bool{true, false} {
+		setElevation(t, &fakeElevated{channel: true, login: "alice", hasLogin: true, admin: admin})
+		if got := currentInvoker(false).administrator; got != admin {
+			t.Fatalf("administrator = %v; want the hand-off's %v", got, admin)
+		}
+	}
+
+	// Without a channel, sudo's own variable names the login.
 	setElevation(t, &fakeElevated{})
 	if got, err := currentInvoker(false).defaultLogin(); err != nil || got != "mallory" {
 		t.Fatalf("default login without a channel = %q, %v; want $SUDO_USER", got, err)

@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/localport/agent/internal/security"
+	"github.com/localport/agent/internal/service"
 )
 
 const (
@@ -239,7 +240,11 @@ func TestPlaceUsesThePackage(t *testing.T) {
 	if err != nil || p != (Placement{Exe: h.i.packagePath, Package: true, Version: oldRelease}) {
 		t.Fatalf("place beside a package = %+v, %v", p, err)
 	}
-	if h.read(h.i.packagePath) != oldRelease+" packaged" || h.i.Installed() != "" || len(h.serviceCalls()) != 0 {
+	rec, err := h.i.readRecord()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.read(h.i.packagePath) != oldRelease+" packaged" || rec != nil || len(h.serviceCalls()) != 0 {
 		t.Fatal("the package's binary or a record was written")
 	}
 	if want := []string{"check " + p.Exe, "policy of " + oldRelease}; !slices.Equal(h.calls, want) {
@@ -256,24 +261,37 @@ func TestPlaceUsesThePackage(t *testing.T) {
 	}
 }
 
-// A package installed after a first copy was cut off is used, and the copy's
-// journal closes without running the copy. While the copy's service refuses the
-// package, its jobs come back on the copy.
+// An interrupted copy is resolved before the package is used. Jobs it stopped
+// restart on the copy, even when the package refuses its service. Any other
+// refusal runs nothing and keeps the journal.
 func TestPlaceUsesThePackageAfterAnInterruptedCopy(t *testing.T) {
-	for _, refused := range []bool{false, true} {
-		h := newHost(t)
-		h.download(oldRelease)
-		h.running = bothJobs
-		h.kill("renamed", oldRelease)
-		h.write(h.i.packagePath, newRelease+" packaged")
-		want := []string{}
-		if refused {
-			h.checkErr, want = errors.New("another install's service"), []string{"restore agent,launcher on " + oldRelease}
-		}
-		if _, err := h.place(oldRelease); !errors.Is(err, h.checkErr) || !slices.Equal(h.serviceCalls(), want) {
-			t.Fatalf("refused %v: place = %v, service calls %q, want %q", refused, err, h.serviceCalls(), want)
-		}
-		h.noUpgradeLeft()
+	restored := []string{"restore agent,launcher on " + oldRelease}
+	for name, c := range map[string]struct {
+		jobs     []string
+		checkErr error
+		calls    []string
+		open     bool
+	}{
+		"no job":                   {nil, nil, nil, false},
+		"jobs":                     {bothJobs, nil, restored, false},
+		"jobs, service refused":    {bothJobs, service.ErrOtherInstall, restored, false},
+		"no job, units masked":     {nil, service.ErrForeignUnit, nil, true},
+		"jobs, foreign definition": {bothJobs, service.ErrForeignUnit, nil, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHost(t)
+			h.download(oldRelease)
+			h.running = c.jobs
+			h.kill("renamed", oldRelease)
+			h.write(h.i.packagePath, newRelease+" packaged")
+			h.checkErr = c.checkErr
+			if _, err := h.place(oldRelease); !errors.Is(err, c.checkErr) || !slices.Equal(h.serviceCalls(), c.calls) {
+				t.Fatalf("place = %v, service calls %q, want %q", err, h.serviceCalls(), c.calls)
+			}
+			if j, err := h.i.readJournal(); err != nil || (j != nil) != c.open {
+				t.Fatalf("journal = %+v, %v, want open %v", j, err, c.open)
+			}
+		})
 	}
 }
 
@@ -632,6 +650,18 @@ func TestRemove(t *testing.T) {
 	}
 	if h.i.Installed() != "" {
 		t.Error("the record stays")
+	}
+	h.install(newRelease)
+	h.write(h.i.packagePath, oldRelease+" packaged")
+	if got := h.i.Installed(); got != "" {
+		t.Errorf("Installed = %q beside a package", got)
+	}
+	if err := os.Remove(h.i.packagePath); err != nil {
+		t.Fatal(err)
+	}
+	h.write(exe, "someone else's")
+	if _, _, err := h.i.Remove(); err != nil {
+		t.Fatal(err)
 	}
 
 	// So are a link in the copy's place and a copy outside the install directories.

@@ -248,10 +248,11 @@ func packageManager() string {
 }
 
 // warnNewerCopy tells the user that this copy, of release version, is newer
-// than the installed one the device service runs. A command that installs the
-// running copy itself, and one no user typed, says nothing.
+// than the installed one the device service runs. It stays silent for commands
+// installing the running copy, for those no user typed (ssh runs ssh-proxy
+// and ssh-cert) and in an elevated child, since its parent warned.
 func (a *App) warnNewerCopy(args []string) {
-	if len(args) > 0 && (strings.HasPrefix(args[0], "__") || args[0] == "service" || (args[0] == "up" && privilegedProcess()) || slices.Contains(args, "--service")) {
+	if isElevatedChild() || len(args) > 0 && (strings.HasPrefix(args[0], "__") || args[0] == "service" || args[0] == "ssh-proxy" || args[0] == "ssh-cert" || (args[0] == "up" && privilegedProcess()) || slices.Contains(args, "--service")) {
 		return
 	}
 	installed := installedVersion()

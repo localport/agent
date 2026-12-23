@@ -21,16 +21,6 @@ import (
 	"github.com/localport/agent/internal/service"
 )
 
-// placeAs makes the install step return p, err and counts its calls.
-func placeAs(p selfinstall.Placement, err error) *int {
-	calls := 0
-	placeServiceBinary = func(context.Context, string, service.Manager, bool) (selfinstall.Placement, error) {
-		calls++
-		return p, err
-	}
-	return &calls
-}
-
 // enrolled writes a config with one device, which the service commands need.
 func enrolled(t *testing.T, file config.LocalConfigFile) {
 	t.Helper()
@@ -261,10 +251,17 @@ func TestUpgradeWaitsForASteadyAgent(t *testing.T) {
 	}
 }
 
-// copyRecorder is an installedCopy that counts its removals.
-type copyRecorder struct{ removals int }
+// copyRecorder is a binaryCopy counting its removals.
+type copyRecorder struct {
+	removals  int
+	intent    bool
+	intentErr error
+}
 
-func (*copyRecorder) Recover() error { return nil }
+func (*copyRecorder) Recover() error            { return nil }
+func (c *copyRecorder) Intended() (bool, error) { return c.intent, c.intentErr }
+func (c *copyRecorder) RecordIntent() error     { c.intent = true; return nil }
+func (c *copyRecorder) RemoveIntent() error     { c.intent = false; return nil }
 func (c *copyRecorder) Remove() (removed, kept string, err error) {
 	c.removals++
 	return "", "", nil
@@ -288,14 +285,42 @@ func TestUninstallKeepsTheCopyOfAServiceItLeaves(t *testing.T) {
 			asRoot(t, &fakeManager{uninstallErr: c.err})
 			removeDeviceService = remove
 			rec, policies := &copyRecorder{}, 0
-			installedCopy = func() binaryCopy {
-				return rec
-			}
+			installedCopy = func() binaryCopy { return rec }
 			removeSELinuxPolicy = func(context.Context) error { policies++; return nil }
 			if err := runService("test", []string{"uninstall"}); err != nil || rec.removals != c.want || policies != c.want {
 				t.Fatalf("uninstall = %v, copy removals %d, policy removals %d; want %d each", err, rec.removals, policies, c.want)
 			}
 		})
+	}
+}
+
+// An uninstall failing halfway leaves no intent, so the next upgrade does not
+// undo it. The intent stays when the uninstall leaves another install's service.
+func TestUninstallRemovesTheIntentFirst(t *testing.T) {
+	prevCopy := installedCopy
+	t.Cleanup(func() { installedCopy = prevCopy })
+	for name, c := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"stopped halfway":             {errors.New("the manager failed"), false},
+		"unreadable intent":           {nil, false},
+		"another install's stays":     {service.ErrNotInstalled.With(service.ErrOtherInstall, "left"), true},
+		"no intent before, one stays": {service.ErrNotInstalled.With(service.ErrOtherInstall, "left"), false},
+		"uninstalled":                 {nil, false},
+	} {
+		rec := &copyRecorder{intent: name != "no intent before, one stays"}
+		installedCopy = func() binaryCopy { return rec }
+		if name == "unreadable intent" {
+			rec.intentErr = errors.New("not JSON")
+		}
+		m := &fakeManager{uninstallErr: c.err}
+		if err := removeDeviceService(context.Background(), m); !errors.Is(err, c.err) || m.uninstalls != 1 {
+			t.Errorf("%s: %v, %d uninstalls", name, err, m.uninstalls)
+		}
+		if rec.intent != c.want {
+			t.Errorf("%s: intent %v after the uninstall, want %v", name, rec.intent, c.want)
+		}
 	}
 }
 
@@ -318,9 +343,7 @@ func TestUninstallBesideThePackageDependsOnTheBinary(t *testing.T) {
 	for self, want := range map[string]int{service.PackageExecutable: 0, "/usr/local/bin/localport": 1} {
 		m := &binaryBesidePackage{uninstallErr: service.ErrNotInstalled.With(service.ErrOtherInstall, "left")}
 		rec := &copyRecorder{}
-		installedCopy = func() binaryCopy {
-			return rec
-		}
+		installedCopy = func() binaryCopy { return rec }
 		runningExecutable = func() (string, error) { return self, nil }
 		err := remove(context.Background(), m)
 		if errors.Is(err, service.ErrOtherInstall) != (want == 0) || m.binaryUninstalls != want || rec.removals != want {
@@ -335,8 +358,14 @@ func TestUninstallBesideThePackageDependsOnTheBinary(t *testing.T) {
 func TestPackageHookLeavesABinaryInstallsService(t *testing.T) {
 	m := &fakeManager{installed: true, checkErr: service.ErrOtherInstall}
 	asRoot(t, m)
-	if err := upgradeService(currentInvoker(true), "test", true); err != nil || len(m.upgrades) != 0 {
-		t.Fatalf("the hook = %v, upgrades %q", err, m.upgrades)
+	self, err := runningExecutable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := ""
+	requestUpgrade = func(_ context.Context, exe string) error { asked = exe; return nil }
+	if err := upgradeService(currentInvoker(true), "test", true); err != nil || len(m.upgrades) != 0 || asked != self {
+		t.Fatalf("the hook = %v, upgrades %q, asked a foreground run of %q to restart", err, m.upgrades, asked)
 	}
 	if err := upgradeService(currentInvoker(true), "test", false); !errors.Is(err, service.ErrOtherInstall) {
 		t.Fatalf("service upgrade = %v, want AG181", err)
@@ -404,6 +433,9 @@ func TestNewerCopyLine(t *testing.T) {
 		{"v1.0.0", false, []string{"service", "upgrade"}, false},
 		{"v1.0.0", false, []string{"run", "--service"}, false},
 		{"v1.0.0", false, []string{"__launcher"}, false},
+		{"v1.0.0", false, []string{"ssh", "user@host"}, true},
+		{"v1.0.0", false, []string{"ssh-proxy", "user@host"}, false},
+		{"v1.0.0", false, []string{"ssh-cert", "user@host"}, false},
 		{"v1.1.0", false, []string{"status"}, false},
 		{"v1.2.0", false, []string{"status"}, false},
 		{"", false, []string{"status"}, false},
@@ -411,6 +443,15 @@ func TestNewerCopyLine(t *testing.T) {
 		privilegedProcess = func() bool { return c.root }
 		installedVersion = func() string { return c.installed }
 		var out bytes.Buffer
+		if c.want {
+			// The parent of an elevated child has printed the line already.
+			setElevation(t, &fakeElevated{channel: true})
+			(&App{version: "v1.1.0", stderr: &out}).warnNewerCopy(c.args)
+			if out.Len() != 0 {
+				t.Errorf("%q in an elevated child printed %q", c.args, out.String())
+			}
+			elevation = nil
+		}
 		(&App{version: "v1.1.0", stderr: &out}).warnNewerCopy(c.args)
 		if got := strings.Contains(out.String(), "service upgrade"); got != c.want {
 			t.Errorf("installed %q, root %v, %q: printed %q, want the line %v", c.installed, c.root, c.args, out.String(), c.want)
@@ -473,29 +514,9 @@ func TestServiceUpgradeReadsTheIntentUnderTheLock(t *testing.T) {
 	}
 }
 
-// A copy up placed before a refusal, with no service and no intent: service
-// upgrade replaces the copy and its record, and installs nothing.
-func TestServiceUpgradeReplacesARecordedCopyAlone(t *testing.T) {
-	m := &fakeManager{}
-	asRoot(t, m)
-	serviceIntended = func() (bool, error) { return false, nil }
-	prevVersion := installedVersion
-	t.Cleanup(func() { installedVersion = prevVersion })
-	installedVersion = func() string { return "v1.0.0" }
-	recorded := 0
-	recordServiceIntent = func() error { recorded++; return nil }
-	placed := placeAs(selfinstall.Placement{Exe: "/usr/local/bin/localport", Version: "v1.2.0", Replaced: true}, nil)
-	if err := runService("test", []string{"upgrade"}); err != nil || *placed != 1 || m.installs != 0 || recorded != 0 {
-		t.Fatalf("service upgrade = %v, %d placements, %d installs, intent recorded %d times; want the copy alone", err, *placed, m.installs, recorded)
-	}
-	installedVersion = func() string { return "" }
-	if err := runService("test", []string{"upgrade"}); err != nil || *placed != 1 {
-		t.Fatalf("service upgrade with nothing recorded = %v, %d placements; want none", err, *placed)
-	}
-}
-
-// The copy-only step tolerates a masked unit and reports a current copy; an
-// intent converges instead, and the package hook never places a copy.
+// Beside a recorded copy without a service, service upgrade places the copy
+// alone and allows masked units. With an intent and a device it installs the
+// service. The package hook places nothing.
 func TestRecordedCopySiblings(t *testing.T) {
 	m := &fakeManager{}
 	file := asRoot(t, m)

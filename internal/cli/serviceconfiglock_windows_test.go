@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/localport/agent/internal/identity"
 )
 
 // configHolderEnv makes the test binary a child that holds the service
@@ -162,7 +164,7 @@ func TestServiceWritersRefuseWhileTheConfigLockIsHeld(t *testing.T) {
 	writers := map[string]func() error{
 		"service install":   func() error { return installService(currentInvoker(true), "test") },
 		"service uninstall": func() error { return uninstallService(currentInvoker(true), false) },
-		"up":                func() error { return (&deviceService{}).install() },
+		"up":                func() error { return (&deviceService{}).install(identity.Ref{}) },
 	}
 	for name, write := range writers {
 		if err := write(); !errors.Is(err, errServiceConfigBusy) || !errors.Is(err, errServiceConfigHeld) {

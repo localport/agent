@@ -66,16 +66,17 @@ func isRelease(v string) bool {
 	return m != nil && m[5] == "" && m[6] == ""
 }
 
-// ShouldReplace reports whether running replaces the installed copy: not when
-// the content is the same. An older build is refused, as is another build of
-// the same release.
+// ShouldReplace reports whether running replaces the installed copy; the same
+// content does not. It refuses an older version, also with the same content: an
+// upgrade then replaced the file this process runs from. It refuses another
+// build of the same release.
 func ShouldReplace(running, installed Build) (bool, error) {
-	if running.SHA256 == installed.SHA256 {
-		return false, nil
-	}
+	same := running.SHA256 == installed.SHA256
 	switch order := CompareVersions(running.Version, installed.Version); {
 	case order < 0:
 		return false, errInstalledNewer.With(nil, fmt.Sprintf("installed %s, this binary %s", installed.Version, running.Version))
+	case same:
+		return false, nil
 	case order == 0 && isRelease(running.Version) && isRelease(installed.Version):
 		return false, errSameRelease.With(nil, installed.Version)
 	}

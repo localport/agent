@@ -18,6 +18,7 @@ type elevatedChild interface {
 	HasChannel() bool
 	ExpectsToken() bool
 	Login() (string, bool)
+	Administrator() bool
 	Token() (string, error)
 }
 
@@ -93,6 +94,7 @@ func (who *invoker) applyElevation() {
 	}
 	login, ok := elevation.Login()
 	who.current, who.sudoUser, who.lookupLogin, who.noDefault = login, "", nil, ""
+	who.administrator = elevation.Administrator()
 	if !ok {
 		who.noDefault = "the account that started localport gets no default login; name the accounts terminal and files sessions may use with --logins"
 	}

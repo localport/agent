@@ -30,7 +30,9 @@ func TestShouldReplace(t *testing.T) {
 		want               bool
 		err                error
 	}{
-		{"same content", Build{"v1.0.0", "a"}, Build{"v2.0.0", "a"}, false, nil},
+		{"same content", Build{"v1.0.0", "a"}, Build{"v1.0.0", "a"}, false, nil},
+		{"same content, version unreadable", Build{"v1.0.0", "a"}, Build{"", "a"}, false, nil},
+		{"own file replaced by an upgrade", Build{"v1.0.0", "a"}, Build{"v2.0.0", "a"}, false, errInstalledNewer},
 		{"newer", Build{"v1.1.0", "a"}, Build{"v1.0.0", "b"}, true, nil},
 		{"older", Build{"v1.0.0", "a"}, Build{"v1.1.0", "b"}, false, errInstalledNewer},
 		{"older than a build after the tag", Build{"v1.0.0", "a"}, Build{"v1.0.0-2-gabc1234", "b"}, false, errInstalledNewer},

@@ -276,6 +276,12 @@ func TestDescribeRow(t *testing.T) {
 	if got := describeRow(nil); !strings.Contains(got, "not reported") {
 		t.Errorf("no row = %q, want it not reported", got)
 	}
+	// With several devices a bare `up` is refused (AG150), so the remedy names the device.
+	for _, state := range []string{status.StatePaused, status.StateParked} {
+		if got := describeRow(&status.Device{Identity: "team/device/fleet.one", State: state}); !strings.Contains(got, "localport up team/device/fleet.one") {
+			t.Errorf("%s = %q, want the resume command to name the device", state, got)
+		}
+	}
 }
 
 // The account line says ok, missing or unsafe.

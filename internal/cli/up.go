@@ -314,10 +314,17 @@ func runUp(version string, args []string) (retErr error) {
 	// recordDevice kept the stored settings; the service must then restart
 	// to load the new credential.
 	if svc != nil && inForce.Identity == ref {
-		if installErr := svc.install(); installErr != nil {
+		installErr := svc.install(ref)
+		if errors.Is(installErr, errcode.New(errcode.DeviceNotFound)) {
+			return errors.Join(err, installErr)
+		}
+		if installErr != nil {
+			remedy := "fix the cause, then install the service without a new join token: " + serviceInstallCommand
+			if errors.Is(installErr, errInstallChanged) {
+				remedy = "if this machine should still run the service, install it without a new join token, with a downloaded localport when the installed one is gone: " + serviceInstallCommand
+			}
 			return errors.Join(err, errcode.WithRemedy(
-				errcode.New(errcode.EnrolledNotInstalled).With(installErr, fmt.Sprintf("device %s, service %s", ref, svc.manager.Name())),
-				"fix the cause, then install the service without a new join token: "+serviceInstallCommand))
+				errcode.New(errcode.EnrolledNotInstalled).With(installErr, fmt.Sprintf("device %s, service %s", ref, svc.manager.Name())), remedy))
 		}
 	}
 	if err != nil {
@@ -412,8 +419,9 @@ func storeEnrolledKeys(store *identity.Store, ref identity.Ref, set *identity.De
 type deviceService struct {
 	manager service.Manager
 	exe     string
-	// placed is what prepareService put in place for the service to run.
-	placed selfinstall.Placement
+	placed  selfinstall.Placement
+	exeSum  string // SHA-256 of exe when prepareService returned
+	file    config.LocalConfigFile
 }
 
 // Seams that tests replace, each the function it is set to.
@@ -450,13 +458,16 @@ func prepareService(file config.LocalConfigFile, version string) (*deviceService
 	if err != nil {
 		return nil, err
 	}
-	svc.placed = p
+	svc.placed, svc.file = p, file
 	if err := refuseManualRun(file, m); err != nil {
 		return nil, err
 	}
 	// Recorded before the service install: if it fails, a later upgrade
 	// brings the service back.
 	if err := recordServiceIntent(); err != nil {
+		return nil, err
+	}
+	if svc.exeSum, err = selfinstall.FileSum(svc.exe); err != nil {
 		return nil, err
 	}
 	return svc, nil
@@ -791,20 +802,48 @@ func installedDeviceService() (service.Manager, bool, error) {
 	return m, installed, nil
 }
 
-// install writes, enables and (re)starts the device service under the
-// service configuration lock; each service manager command has its own timeout.
-func (s *deviceService) install() error {
+var errInstallChanged = errors.New("another localport command changed the installed service while this one enrolled the device")
+
+// install writes, enables and (re)starts the device service for ref, the device
+// up enrolled. The service-definition lock was free during the enrolment, so it
+// checks again: a replaced binary or an uninstalled service is
+// errInstallChanged, a removed device DeviceNotFound.
+func (s *deviceService) install(ref identity.Ref) error {
 	unlock, err := lockServiceDefinitions(context.Background())
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	local, err := loadLocalOrEmpty(s.file)
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(local.Serving(), func(d config.LocalDevice) bool { return d.Identity == ref }) {
+		return errcode.New(errcode.DeviceNotFound).With(nil, fmt.Sprintf("%s was removed from the local config while up ran", ref))
+	}
+	sum, err := selfinstall.FileSum(s.exe)
+	if err != nil {
+		return err
+	}
+	intended, err := serviceIntended()
+	if err != nil {
+		return err
+	}
+	if sum != s.exeSum || !intended {
+		return errInstallChanged
+	}
+	// A new manager sees a package installed during the enrolment, which then
+	// owns the service.
+	if s.manager, err = newServiceManager(); err != nil {
+		return err
+	}
+	if _, err := s.manager.Check(s.exe); err != nil {
+		return err
+	}
 	return s.installLocked()
 }
 
-// installLocked is install for a caller holding the lock. It checks the binary
-// again: up releases the lock while it enrols, and a service uninstall in
-// between removes the copy.
+// installLocked is install for a caller that holds the service-definition lock.
 func (s *deviceService) installLocked() error {
 	if err := checkServiceExecutable(s.exe); err != nil {
 		return err

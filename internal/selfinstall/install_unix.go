@@ -110,8 +110,9 @@ func (i Installer) Place(ctx context.Context, version string, s Services) (Place
 	return p, errors.Join(err, i.finish(ctx, open, s))
 }
 
-// place is Place after undoInterrupted returned open. done reports that the
-// jobs of open have been restarted, or are in a newer journal.
+// place is Place with the interrupted upgrade open, nil if none. done reports
+// that open needs nothing more from this command: its jobs run, a newer journal
+// lists them, or the refusal leaves it for the next command.
 func (i Installer) place(ctx context.Context, version string, open *journal, s Services) (p Placement, done bool, err error) {
 	self, err := i.self()
 	if err != nil {
@@ -133,18 +134,23 @@ func (i Installer) place(ctx context.Context, version string, open *journal, s S
 			p.Version = i.version(ctx, p.Exe)
 		}
 		if err := s.Check(p.Exe); err != nil {
-			return p, false, err
+			// ErrOtherInstall: the jobs belong to the binary install, so they
+			// still have to restart.
+			return p, !errors.Is(err, service.ErrOtherInstall), err
 		}
-		if open != nil {
-			// No service runs the copy that an interrupted upgrade was for.
+		if open != nil && len(open.Running) == 0 {
+			// No job to restart on the copy.
 			if err := i.closeJournal(*open); err != nil {
 				return p, true, err
 			}
+			open = nil
 		}
 		if p.Running {
-			return p, true, s.Policy(ctx)
+			err = s.Policy(ctx)
+		} else {
+			err = s.PolicyOf(ctx, p.Exe)
 		}
-		return p, true, s.PolicyOf(ctx, p.Exe)
+		return p, open == nil, err
 	}
 	if rec == nil && i.isCandidate(self) && i.checkBinary(self) == nil {
 		p = Placement{Exe: self, Version: version, Running: true}

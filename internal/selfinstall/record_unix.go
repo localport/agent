@@ -50,9 +50,18 @@ func (i Installer) RecordIntent() error {
 	return i.writeState(i.intentPath(), intent{DeviceService: true})
 }
 
-// Intended reports whether intent.json says the device service is wanted.
-// install.json does not count: a copy is placed before up's refusals. Any
-// user may call it; a file root does not own is security.ErrUntrustedPath.
+// RemoveIntent removes the intent, if any.
+func (i Installer) RemoveIntent() error {
+	if err := removeFile(i.intentPath()); err != nil {
+		return errCopyFailed.With(err, "")
+	}
+	security.SyncDir(i.recordDir)
+	return nil
+}
+
+// Intended reports whether the device service is wanted. An installed copy alone
+// does not say so: up installs it before its last checks. A file that anyone but
+// root can change is security.ErrUntrustedPath.
 func (i Installer) Intended() (bool, error) {
 	v, err := readState[intent](i.intentPath())
 	return v != nil && v.DeviceService, err

@@ -135,6 +135,9 @@ func awaitAgent(ctx context.Context, m service.Manager) error {
 // binaryCopy is the part of selfinstall.Installer an uninstall uses.
 type binaryCopy interface {
 	Recover() error
+	Intended() (bool, error)
+	RecordIntent() error
+	RemoveIntent() error
 	Remove() (removed, kept string, err error)
 }
 
@@ -152,6 +155,13 @@ var removeDeviceService = func(ctx context.Context, m service.Manager) error {
 	if err := i.Recover(); err != nil {
 		return err
 	}
+	// First, since an intent left by an interrupted uninstall would bring the
+	// service back at the next upgrade.
+	intended, err := i.Intended()
+	intended = intended && err == nil
+	if err := i.RemoveIntent(); err != nil {
+		return err
+	}
 	uninstallErr := m.Uninstall(ctx)
 	if b, ok := m.(interface{ UninstallBinary(context.Context) error }); ok && errors.Is(uninstallErr, service.ErrOtherInstall) {
 		self, err := runningExecutable()
@@ -160,6 +170,11 @@ var removeDeviceService = func(ctx context.Context, m service.Manager) error {
 		}
 		if self != service.PackageExecutable {
 			uninstallErr = b.UninstallBinary(ctx)
+		}
+	}
+	if errors.Is(uninstallErr, service.ErrOtherInstall) && intended {
+		if err := i.RecordIntent(); err != nil {
+			return errors.Join(uninstallErr, err)
 		}
 	}
 	if errors.Is(uninstallErr, service.ErrOtherInstall) || uninstallErr != nil && !errors.Is(uninstallErr, service.ErrNotInstalled) {
