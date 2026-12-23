@@ -963,7 +963,7 @@ var systemdSafePath = regexp.MustCompile(`^/[A-Za-z0-9._+@/-]+$`)
 
 // launcherSELinuxContext is the launcher unit's SELinuxContext=: the session
 // domain with the full range the helper needs to enter user domains, as
-// sshd runs (internal/service/selinux/localport.cil).
+// sshd runs (internal/service/selinux/localport.te).
 const launcherSELinuxContext = "-system_u:system_r:localport_session_t:s0-s0:c0.c1023"
 
 // unitDirLine marks a unit file written for dir as ours. An `edit --full`

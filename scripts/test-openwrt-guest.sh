@@ -1,12 +1,7 @@
 #!/bin/sh
-# The in-VM half of `make test-openwrt-upgrade` (scripts/test-openwrt-upgrade.sh),
-# run as root by /etc/rc.local on OpenWrt with procd as PID 1. /root/lp holds
-# the OpenWrt packages localport-0.0.1.apk to localport-0.0.3.apk. Steps:
-#   install v1 and `service install` over a device entry with no credential,
-#   which the service idles with; upgrade to v2 with both procd services
-#   running, both run v2; stop the agent and upgrade to v3, the agent stays
-#   stopped and the launcher runs v3; remove the package, no init script is
-#   left. Prints one line per step, then "--- openwrt: ok" or a FAIL line.
+# The guest half of scripts/test-openwrt-upgrade.sh: installs, upgrades and
+# removes the packages in /root/lp over a device with no credential. /etc/rc.local
+# runs it as root. The host reads its last line, "--- openwrt: ok" or FAIL.
 set -eu
 
 device_dir=/etc/localport-device
@@ -53,20 +48,28 @@ mkdir -p "$device_dir"
 chgrp localport "$device_dir/agent.yaml"
 /usr/bin/localport service install
 runs_release localport-device /usr/bin/localport v0.0.1
-runs_release localport-session /usr/bin/localport-session v0.0.1
+runs_release localport-session /usr/bin/localport v0.0.1
 # OpenWrt has no PAM: the setup step writes no PAM service.
 [ ! -e /etc/pam.d/localport ] || fail "service install wrote /etc/pam.d/localport on a host without PAM"
 
 step "upgrade a running service to 0.0.2"
 install_release 2
 runs_release localport-device /usr/bin/localport v0.0.2
-runs_release localport-session /usr/bin/localport-session v0.0.2
+runs_release localport-session /usr/bin/localport v0.0.2
 
 step "upgrade with the agent stopped to 0.0.3"
 /etc/init.d/localport-device stop
 install_release 3
-runs_release localport-session /usr/bin/localport-session v0.0.3
+runs_release localport-session /usr/bin/localport v0.0.3
 [ -z "$(main_pid localport-device)" ] || fail "the stopped agent was started by the upgrade"
+
+step "service install after the binary was replaced by hand"
+cp /usr/bin/localport /tmp/localport
+printf x >>/tmp/localport
+mv /tmp/localport /usr/bin/localport
+/usr/bin/localport service install
+runs_release localport-session /usr/bin/localport v0.0.3
+runs_release localport-device /usr/bin/localport v0.0.3
 
 step "remove the package"
 apk del localport >/tmp/apk.log 2>&1 || fail "removing the package failed"

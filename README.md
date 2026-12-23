@@ -41,7 +41,7 @@ Accounts and tunnels are managed at [localport.io](https://localport.io).
 - **CI with no secret.** In a pipeline the agent exchanges the platform's workload identity (GitHub Actions out of the box) for a short-lived certificate held in memory. Nothing is stored in the repository, the CI secret store, or on the runner.
 - **Access control.** IP allow lists on every tunnel. HTTP tunnels can also require a password, required request headers, or a verified webhook signature (GitHub, Stripe, Shopify, Slack, or HMAC-SHA256), checked on every request.
 - **Data privacy.** Traffic is never stored, logged or used for training. HTTP tunnels read only what their access checks need: headers, and the body for a webhook signature. Each tunnel is pinned to a chosen region.
-- **Cross-platform.** Releases for macOS 13 or later, Linux with kernel 3.2 or later (including 32-bit ARM), and Windows 10 or later, as binaries, apt/dnf/apk packages, and a container image.
+- **Cross-platform.** Releases for macOS 15 or later, Linux with kernel 3.2 or later (including 32-bit ARM), and Windows 10 or later, as binaries, apt/dnf/apk packages, and a container image.
 
 ## Installation
 
@@ -54,8 +54,8 @@ curl -fsSL https://localport.io/install.sh | sh
 ```
 
 ```powershell
-# Windows (PowerShell). Elevated, it runs the Localport installer; otherwise it
-# installs localport.exe for the current user.
+# Windows (PowerShell). Elevated, it installs localport.exe for every user of
+# the machine; otherwise for the current user.
 irm https://localport.io/install.ps1 | iex
 ```
 

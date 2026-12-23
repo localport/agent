@@ -321,9 +321,8 @@ func (o openrc) runlevelsOf(name string) ([]string, error) {
 	return in, nil
 }
 
-// openrcScripts returns the init scripts for the agent at exe and the launcher
-// at session, by service name. The paths go into the scripts unescaped, so
-// they must match systemdSafePath.
+// openrcScripts returns the init scripts of the agent and the launcher by
+// service name. exe goes into them unescaped, so it must match systemdSafePath.
 func openrcScripts(exe string) (map[string][]byte, error) {
 	if !systemdSafePath.MatchString(exe) {
 		return nil, ErrUnsafeExecutable.With(nil, fmt.Sprintf("%q (OpenRC needs an absolute path of letters, digits and ._+@/-)", exe))

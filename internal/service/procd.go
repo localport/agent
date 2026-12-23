@@ -216,8 +216,8 @@ func (p procd) UninstallBinary(ctx context.Context) error {
 	return nil
 }
 
-// procdScripts returns the init scripts for the agent at exe and the launcher
-// at session, by service name. START orders the launcher first.
+// procdScripts returns the init scripts of the agent and the launcher by service
+// name. START orders the launcher first.
 func procdScripts(exe string) (map[string][]byte, error) {
 	if !systemdSafePath.MatchString(exe) {
 		return nil, ErrUnsafeExecutable.With(nil, fmt.Sprintf("%q (procd needs an absolute path of letters, digits and ._+@/-)", exe))

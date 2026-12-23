@@ -44,4 +44,4 @@ Logins are `user` (a local account), `DOMAIN\user` or `user@domain`. An S4U sess
 
 Logins listed with `--password-logins` are asked for their Windows password at each session instead. Use it for Entra ID accounts, which S4U cannot log on. The agent holds the password for that session only.
 
-A login whose token holds BUILTIN\Administrators, enabled or deny-only, counts as a root login ([SESSIONS.md](SESSIONS.md#root-logins)). Windows serves TCP forwards only, and `session_account` is refused (`AG020`).
+A login whose token holds BUILTIN\Administrators, enabled or deny-only, counts as a root login ([SESSIONS.md](SESSIONS.md#root-logins)). When an Administrator runs `up` or `set`, elevated or through UAC, and its own account is one of the logins, by default or through `--logins`, it is added to `admin_logins`. Its sessions have full administrator rights with no UAC prompt. Name any other Administrator login, and an Entra ID account, in `--admin-logins`. `--admin-logins=` refuses them all until it is changed. Windows serves TCP forwards only, and `session_account` is refused (`AG020`).
