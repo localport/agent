@@ -426,6 +426,12 @@ var errPipeOwner = errors.New("the pipe is not owned by the expected server")
 // every instance is busy until ctx ends, and refuses a pipe not owned by
 // owner. The returned file is pollable.
 func dialPipe(ctx context.Context, name string, owner *windows.SID) (*os.File, error) {
+	return dialPipeMode(ctx, name, owner, windows.FILE_FLAG_OVERLAPPED)
+}
+
+// dialPipeMode is dialPipe with the file's I/O mode: FILE_FLAG_OVERLAPPED for
+// a pollable file, 0 for a synchronous one.
+func dialPipeMode(ctx context.Context, name string, owner *windows.SID, mode uint32) (*os.File, error) {
 	p, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return nil, err
@@ -433,7 +439,7 @@ func dialPipe(ctx context.Context, name string, owner *windows.SID) (*os.File, e
 	var h windows.Handle
 	for {
 		h, err = windows.CreateFile(p, pipeClientRights, 0, nil, windows.OPEN_EXISTING,
-			windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
+			mode|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
 		if err == nil {
 			break
 		}
@@ -524,6 +530,15 @@ func OpenElevationPipe(ctx context.Context, pipe string, owner *windows.SID) (*o
 		return nil, errors.New("launcher: bad elevation pipe name")
 	}
 	return dialPipe(ctx, pipe, owner)
+}
+
+// OpenElevationCrashPipe is OpenElevationPipe with a synchronous file, the only
+// kind the Go runtime can write a crash trace to.
+func OpenElevationCrashPipe(ctx context.Context, pipe string, owner *windows.SID) (*os.File, error) {
+	if !elevationPipePattern.MatchString(pipe) {
+		return nil, errors.New("launcher: bad elevation pipe name")
+	}
+	return dialPipeMode(ctx, pipe, owner, 0)
 }
 
 // OpenSessionChannel opens the session channel pipe as the helper and

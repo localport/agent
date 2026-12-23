@@ -6,7 +6,7 @@
 // A frame is a type byte, a big-endian uint32 length and up to 64 KiB of
 // payload:
 //
-//	Login           parent to child, first; Windows only
+//	Login, Crash    parent to child, first; Windows only
 //	Output, Error   child to parent; Windows only
 //	Ready           child to parent, when it can enrol the device
 //	Token           parent to child, the answer to Ready; sent once
@@ -37,6 +37,7 @@ const (
 	frameError  byte = 'E' // stderr and the log
 	frameToken  byte = 'T'
 	frameLogin  byte = 'L'
+	frameCrash  byte = 'C' // the crash pipe's name
 )
 
 const maxFrame = 64 << 10
@@ -78,10 +79,10 @@ func (e *ExitStatus) Error() string {
 
 func (e *ExitStatus) Unwrap() error { return e.Err }
 
-// errCancelled ends a parent stopped by a signal before it sent the token.
-var errCancelled = errors.New("cancelled; the join token was not used")
-
 var (
+	errCancelled  = errors.New("cancelled; the join token was not used")
+	errNotStarted = errors.New("cancelled; nothing was changed")
+
 	errUnavailable = errcode.New(errcode.ElevationUnavailable)
 	errFailed      = errcode.New(errcode.ElevationFailed)
 	errChannel     = errcode.New(errcode.ElevationChannel)
@@ -212,17 +213,15 @@ type launched struct {
 	// interrupt signals the elevation tool, as at its password prompt. Nil on
 	// Windows.
 	interrupt func(os.Signal)
-	// beforeFrames runs on the checked connection before any frame is read:
-	// Windows sends the invoking login.
+	// beforeFrames, if set, writes the parent's first frames.
 	beforeFrames func(io.Writer) error
 	// output and errOutput take the child's output frames; nil refuses them.
 	output, errOutput io.Writer
 }
 
-// drive runs a launched elevation to its end: it serves the channel, sends the
-// token after Ready and returns the child's status. A signal before the token
-// is sent cancels the hand-off; after it, signals are ignored and the child
-// finishes as a root command does.
+// drive serves the channel and returns the child's status. A signal cancels
+// the run until the token is sent or, without a token, until the child
+// connects. Later signals are ignored.
 func drive(l launched, token string, signals <-chan os.Signal) error {
 	h := &handoff{}
 	exited := make(chan exitResult, 1)
@@ -274,15 +273,25 @@ func drive(l launched, token string, signals <-chan os.Signal) error {
 			}
 			return errFailed.With(nil, fmt.Sprintf("the elevation tool exited with status %d before localport connected", r.status))
 		case sig := <-signals:
-			h.cancel()
+			if token != "" {
+				h.cancel()
+			}
 			l.stopAccept()
-			if a := <-conns; a.err == nil {
+			a := <-conns
+			if a.err == nil && token == "" {
+				conn = a.conn // connected before the signal: too late to cancel
+				continue
+			}
+			if a.err == nil {
 				_ = a.conn.Close()
 			}
 			if l.interrupt != nil {
 				l.interrupt(sig)
 			}
 			<-exited
+			if token == "" {
+				return &ExitStatus{Code: StatusCancelled, Err: errNotStarted}
+			}
 			return &ExitStatus{Code: StatusCancelled, Err: errCancelled}
 		}
 	}
@@ -312,8 +321,7 @@ func drive(l launched, token string, signals <-chan os.Signal) error {
 			}
 			return statusOf(r)
 		case <-signals:
-			// The child reads the closed channel and ends cancelled.
-			if h.cancel() {
+			if token != "" && h.cancel() {
 				_ = conn.Close()
 			}
 		}

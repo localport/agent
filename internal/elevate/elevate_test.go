@@ -205,6 +205,49 @@ func TestDriveCancelledWhileConnectedSendsNothing(t *testing.T) {
 	}
 }
 
+// A connected child of a command without a token finishes whatever the signal:
+// its output and status reach the caller.
+func TestDriveWithoutTokenIgnoresSignals(t *testing.T) {
+	for _, connected := range []bool{true, false} {
+		f := newFake()
+		signals := make(chan os.Signal)
+		l := f.launched()
+		var out bytes.Buffer
+		l.output, l.errOutput = &out, io.Discard
+		framed := make(chan struct{})
+		l.beforeFrames = func(io.Writer) error { close(framed); return nil }
+		if connected {
+			f.open()
+		}
+		done := driveAsync(l, "", signals)
+		if connected {
+			<-framed
+		}
+		// Unconnected, stopAccept releases the waiting client.
+		signals <- os.Interrupt
+		if err := writeFrame(f.child, frameOutput, []byte("removed")); err != nil {
+			t.Fatalf("connected %v: the child's output after the signal: %v", connected, err)
+		}
+		_ = f.child.Close()
+		f.exit <- exitResult{status: 3}
+		var status *ExitStatus
+		if err := <-done; !errors.As(err, &status) || status.Code != 3 || status.Err != nil || out.String() != "removed" {
+			t.Fatalf("connected %v: drive = %v, output %q; want the child's status 3 and output", connected, err, out.String())
+		}
+	}
+
+	f := newFake()
+	f.refuse = errors.New("closed")
+	signals := make(chan os.Signal)
+	done := driveAsync(f.launched(), "", signals)
+	signals <- os.Interrupt
+	f.exit <- exitResult{status: 1}
+	var status *ExitStatus
+	if err := <-done; !errors.As(err, &status) || status.Code != StatusCancelled || !errors.Is(err, errNotStarted) {
+		t.Fatalf("a signal before any client = %v; want exit status %d and errNotStarted", err, StatusCancelled)
+	}
+}
+
 func TestDriveIgnoresSignalAfterToken(t *testing.T) {
 	f := newFake()
 	f.open()

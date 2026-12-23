@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/launcher"
+	"github.com/localport/agent/internal/security"
 )
 
 var (
@@ -77,8 +79,8 @@ func interactiveStation() bool {
 }
 
 // Run runs req.Command elevated through UAC in a hidden window and relays its
-// output over the pipe. It returns nil, an *ExitStatus with the child's
-// status, or AG198, AG199 or AG200.
+// output, a crash trace included. A failed command is an *ExitStatus; a command
+// that never ran is AG198, AG199 or AG200.
 func Run(req Request) error {
 	if !interactiveStation() {
 		return errUnavailable.With(nil, "no interactive desktop to show the administrator prompt on")
@@ -92,6 +94,11 @@ func Run(req Request) error {
 		return errChannel.With(err, "create the pipe")
 	}
 	defer func() { _ = ln.Close() }()
+	crashLn, crashName, err := launcher.ListenElevationPipe()
+	if err != nil {
+		return errChannel.With(err, "create the crash pipe")
+	}
+	defer func() { _ = crashLn.Close() }()
 
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt)
@@ -114,17 +121,75 @@ func Run(req Request) error {
 	if err != nil {
 		return errFailed.With(err, "read the elevated process id")
 	}
+	crashed := relayCrash(crashLn, pid, os.Stderr)
 	l := launched{
 		accept:     func() (io.ReadWriteCloser, error) { return acceptProcess(ln, pid) },
 		stopAccept: func() { _ = ln.Close() },
 		wait:       func() exitResult { return waitProcess(process) },
 		beforeFrames: func(w io.Writer) error {
-			return writeFrame(w, frameLogin, []byte(req.Login))
+			if err := writeFrame(w, frameLogin, []byte(req.Login)); err != nil {
+				return err
+			}
+			return writeFrame(w, frameCrash, []byte(crashName))
 		},
 		output:    os.Stdout,
 		errOutput: os.Stderr,
 	}
-	return drive(l, req.Token, signals)
+	err = drive(l, req.Token, signals)
+	_ = crashLn.Close() // ends relayCrash when the child never connected
+	select {
+	case <-crashed:
+	case <-time.After(crashWait):
+	}
+	return err
+}
+
+// crashWait bounds the read of the crash pipe after the child's exit.
+const crashWait = 5 * time.Second
+
+// relayCrash copies the crash pipe of process pid to w. The returned channel
+// closes when the pipe does.
+func relayCrash(ln *launcher.PipeListener, pid uint32, w io.Writer) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := acceptProcess(ln, pid)
+		if err != nil {
+			return
+		}
+		_, _ = io.Copy(w, conn)
+		_ = conn.Close()
+	}()
+	return done
+}
+
+// sendCrashes makes the Go runtime write crash traces to the parent's pipe
+// name. relayOutput cannot carry them: the runtime stops every goroutine
+// before it prints.
+func sendCrashes(ctx context.Context, name string, owner *windows.SID, parent uint32) error {
+	f, err := launcher.OpenElevationCrashPipe(ctx, name, owner)
+	if err != nil {
+		return errChannel.With(err, "open the crash pipe")
+	}
+	defer func() { _ = f.Close() }() // SetCrashOutput keeps a duplicate
+	if err := checkPipeServer(f, parent); err != nil {
+		return err
+	}
+	if err := debug.SetCrashOutput(f, debug.CrashOptions{}); err != nil {
+		return errChannel.With(err, "use the crash pipe")
+	}
+	return nil
+}
+
+func checkPipeServer(f *os.File, parent uint32) error {
+	server, err := pipePeerPID(f, windows.GetNamedPipeServerProcessId)
+	if err != nil {
+		return errChannel.With(err, "read the pipe server")
+	}
+	if server != parent {
+		return errChannel.With(nil, fmt.Sprintf("the pipe server is process %d, not the parent %d", server, parent))
+	}
+	return nil
 }
 
 // acceptProcess returns the first client, which must be process pid.
@@ -206,10 +271,10 @@ const tokenMark = "/token"
 
 const dialWait = 5 * time.Second
 
-// Join is the elevated child's start: it refuses unless elevated, opens the
-// parent's pipe only when the parent's own user owns it and the pipe's server
-// is the parent process, reads the invoking login, and sends everything this
-// process prints over the pipe. Close ends that relay.
+// Join connects the elevated child to its parent and returns the localport
+// command to run. args are those of Command. It runs only elevated, and only
+// on a pipe the parent process serves and the parent's account owns. From then
+// on everything this process prints goes to the parent.
 func Join(args []string) (*Child, []string, error) {
 	addr, id, command, err := splitArgs(args)
 	if err != nil {
@@ -223,7 +288,7 @@ func Join(args []string) (*Child, []string, error) {
 	if err != nil || parent == 0 {
 		return nil, nil, errChannel.With(nil, fmt.Sprintf("bad parent id %q", id))
 	}
-	owner, err := processUser(uint32(parent))
+	owner, administrator, err := processUser(uint32(parent))
 	if err != nil {
 		return nil, nil, errChannel.With(err, "read the parent's account")
 	}
@@ -241,15 +306,18 @@ func Join(args []string) (*Child, []string, error) {
 		_ = f.Close()
 		return nil, nil, err
 	}
-	server, err := pipePeerPID(f, windows.GetNamedPipeServerProcessId)
-	if err != nil {
-		return fail(errChannel.With(err, "read the pipe server"))
-	}
-	if server != uint32(parent) {
-		return fail(errChannel.With(nil, fmt.Sprintf("the pipe server is process %d, not the parent %d", server, parent)))
+	if err := checkPipeServer(f, uint32(parent)); err != nil {
+		return fail(err)
 	}
 	loginFrame, err := expectFrame(conn, frameLogin)
 	if err != nil {
+		return fail(err)
+	}
+	crashName, err := expectFrame(conn, frameCrash)
+	if err != nil {
+		return fail(err)
+	}
+	if err := sendCrashes(ctx, string(crashName), owner, uint32(parent)); err != nil {
 		return fail(err)
 	}
 	c := &Child{conn: conn, token: token}
@@ -258,7 +326,7 @@ func Join(args []string) (*Child, []string, error) {
 		if err != nil || !sid.Equals(owner) {
 			return fail(errChannel.With(err, fmt.Sprintf("the login %q is not the account that started localport", login)))
 		}
-		c.login, c.hasLogin = login, true
+		c.login, c.hasLogin, c.administrator = login, true, administrator
 	}
 	c.closeOutput, err = relayOutput(conn)
 	if err != nil {
@@ -267,23 +335,29 @@ func Join(args []string) (*Child, []string, error) {
 	return c, command, nil
 }
 
-// processUser returns the user SID of process pid.
-func processUser(pid uint32) (*windows.SID, error) {
+// processUser returns the account of process pid and whether it is in
+// Administrators, elevated or not.
+func processUser(pid uint32) (*windows.SID, bool, error) {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer func() { _ = windows.CloseHandle(h) }()
 	var tok windows.Token
 	if err := windows.OpenProcessToken(h, windows.TOKEN_QUERY, &tok); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer tok.Close()
 	u, err := tok.GetTokenUser()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return u.User.Sid.Copy()
+	administrator, err := security.HoldsAdministrators(tok)
+	if err != nil {
+		return nil, false, err
+	}
+	sid, err := u.User.Sid.Copy()
+	return sid, administrator, err
 }
 
 // lockedConn serializes the writes of the output relays and Token.
