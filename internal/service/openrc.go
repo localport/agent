@@ -65,9 +65,9 @@ func (o openrc) paths() []string {
 	return []string{o.script(OpenRCLauncherService), o.script(OpenRCService)}
 }
 
-// Check refuses scripts localport did not write and, beside the package,
-// those of a binary install (ErrOtherInstall).
-func (o openrc) Check(string) ([]string, error) {
+// Check refuses scripts localport did not write and, beside the package, the
+// scripts of a binary install and an exe not the package's (ErrOtherInstall).
+func (o openrc) Check(exe string) ([]string, error) {
 	if err := checkOwned(scriptMarker, o.paths()...); err != nil {
 		return nil, err
 	}
@@ -75,7 +75,10 @@ func (o openrc) Check(string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return nil, checkPackageOwns(program)
+	if err := checkPackageOwns(program); err != nil {
+		return nil, err
+	}
+	return nil, checkPackageRuns(exe)
 }
 
 func (o openrc) Installed() (bool, error) { return owned(o.script(OpenRCService), scriptMarker) }

@@ -219,8 +219,8 @@ type binaryUninstaller interface {
 	UninstallBinary(context.Context) error
 }
 
-// Beside the package, Check refuses the scripts of a binary install and Uninstall
-// leaves them. Only UninstallBinary removes them.
+// Beside the package, Check refuses another binary and the scripts of a binary
+// install. Uninstall leaves those scripts and only UninstallBinary removes them.
 func TestScriptsOfABinaryInstallBesideThePackage(t *testing.T) {
 	unixInitOnly(t)
 	prev := packageInstalled
@@ -250,6 +250,9 @@ func TestScriptsOfABinaryInstallBesideThePackage(t *testing.T) {
 			}
 			packageInstalled = func() bool { return true }
 			check(nil) // no scripts
+			if _, err := m.Check(byHand); !errors.Is(err, ErrOtherInstall) {
+				t.Fatalf("Check of %s without scripts = %v, want %v", byHand, err, ErrOtherInstall)
+			}
 			for _, program := range []string{PackageExecutable, byHand} {
 				if err := m.Install(context.Background(), program); err != nil {
 					t.Fatal(err)

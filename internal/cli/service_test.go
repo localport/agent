@@ -1061,6 +1061,10 @@ func TestServiceInstallAfterTheEnrolmentChecksAgain(t *testing.T) {
 			newServiceManager = func() (service.Manager, error) { return &fakeManager{checkErr: service.ErrOtherInstall}, nil }
 			return nil
 		}, service.ErrOtherInstall},
+		"service manager gone": {config.LocalDevice{Identity: ref}, func(string) error {
+			newServiceManager = func() (service.Manager, error) { return nil, service.ErrUnsupported }
+			return nil
+		}, service.ErrUnsupported},
 	} {
 		m := &fakeManager{}
 		file := asRoot(t, m)
@@ -1087,6 +1091,9 @@ func TestServiceInstallAfterTheEnrolmentChecksAgain(t *testing.T) {
 		}
 		if err := s.install(ref); !errors.Is(err, c.want) || m.installs != want {
 			t.Errorf("%s: install = %v, %d installs; want %v and %d", name, err, m.installs, c.want, want)
+		}
+		if s.manager == nil {
+			t.Errorf("%s: no manager left for the error text of up", name)
 		}
 	}
 }

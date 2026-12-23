@@ -39,9 +39,9 @@ func (p procd) paths() []string {
 	return []string{p.script(ProcdLauncherService), p.script(ProcdService)}
 }
 
-// Check refuses scripts localport did not write and, beside the package,
-// those of a binary install (ErrOtherInstall).
-func (p procd) Check(string) ([]string, error) {
+// Check refuses scripts localport did not write and, beside the package, the
+// scripts of a binary install and an exe not the package's (ErrOtherInstall).
+func (p procd) Check(exe string) ([]string, error) {
 	if err := checkOwned(scriptMarker, p.paths()...); err != nil {
 		return nil, err
 	}
@@ -49,7 +49,10 @@ func (p procd) Check(string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return nil, checkPackageOwns(program)
+	if err := checkPackageOwns(program); err != nil {
+		return nil, err
+	}
+	return nil, checkPackageRuns(exe)
 }
 
 func (p procd) Installed() (bool, error) { return owned(p.script(ProcdService), scriptMarker) }

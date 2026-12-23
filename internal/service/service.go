@@ -417,6 +417,16 @@ func checkPackageOwns(program string) error {
 		fmt.Sprintf("to use the package, run %s, then sudo %s service install; to keep that binary, remove the localport package", uninstallCommand(program), PackageExecutable))
 }
 
+// checkPackageRuns returns ErrOtherInstall when a package is installed and the
+// init scripts are to run an exe not the package's.
+func checkPackageRuns(exe string) error {
+	if exe == PackageExecutable || !packageInstalled() {
+		return nil
+	}
+	return errcode.WithRemedy(ErrOtherInstall.With(nil, fmt.Sprintf("the localport package is installed, so the device service runs %s, not %s", PackageExecutable, exe)),
+		"use "+PackageExecutable+", or remove the localport package before installing the service from another binary")
+}
+
 // leftToBinary is Uninstall's error when it leaves the service at path to the
 // binary install that owns it.
 func leftToBinary(path, binary string) error {

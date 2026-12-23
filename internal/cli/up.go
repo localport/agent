@@ -321,7 +321,7 @@ func runUp(version string, args []string) (retErr error) {
 		if installErr != nil {
 			remedy := "fix the cause, then install the service without a new join token: " + serviceInstallCommand
 			if errors.Is(installErr, errInstallChanged) {
-				remedy = "if this machine should still run the service, install it without a new join token, with a downloaded localport when the installed one is gone: " + serviceInstallCommand
+				remedy = "another localport command changed the installed service during the enrolment; if this machine should still run the service, install it without a new join token, with a downloaded localport when the installed one is gone: " + serviceInstallCommand
 			}
 			return errors.Join(err, errcode.WithRemedy(
 				errcode.New(errcode.EnrolledNotInstalled).With(installErr, fmt.Sprintf("device %s, service %s", ref, svc.manager.Name())), remedy))
@@ -832,12 +832,14 @@ func (s *deviceService) install(ref identity.Ref) error {
 	if sum != s.exeSum || !intended {
 		return errInstallChanged
 	}
-	// A new manager sees a package installed during the enrolment, which then
-	// owns the service.
-	if s.manager, err = newServiceManager(); err != nil {
+	// A new manager sees a package installed during the enrolment. The package
+	// then owns the service.
+	m, err := newServiceManager()
+	if err != nil {
 		return err
 	}
-	if _, err := s.manager.Check(s.exe); err != nil {
+	s.manager = m
+	if _, err := m.Check(s.exe); err != nil {
 		return err
 	}
 	return s.installLocked()
