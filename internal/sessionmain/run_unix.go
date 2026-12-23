@@ -10,8 +10,8 @@
 //	__shell-exec <path> <argv0> [<arg>...] execs a session's shell (macOS)
 //	__load-check                           proves that the host can load this build (Linux)
 //
-// The service manager starts the daemon, and the CLI the --broker launcher. A
-// launcher starts each helper, which starts the modes that run as the login.
+// The service manager starts the daemon, and the CLI the --broker launcher.
+// Launchers start the helpers, and helpers start the modes run as the login.
 //
 // Protocol: internal/launcher. Session setup: internal/sessionhelper.
 package sessionmain

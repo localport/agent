@@ -191,9 +191,9 @@ func (r *Renewer) RenewPending(ctx context.Context, serial string) (*Material, e
 	return next, nil
 }
 
-// schedule returns the current metadata and the one that governs the next
-// renewal: the pending device renewal once it exists, since renewing before
-// its promotion would only replace it.
+// schedule returns the current metadata and the metadata the next renewal
+// follows: the pending device renewal once it exists, since renewing before its
+// promotion would only replace it.
 func (r *Renewer) schedule() (cur, effective Meta, err error) {
 	if r.Device == nil {
 		m, err := r.Store.Load(r.Ref)

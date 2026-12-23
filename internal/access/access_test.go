@@ -861,8 +861,8 @@ func TestRefusedClientCertificateIsReported(t *testing.T) {
 	}
 }
 
-// A failed request waits for the connection's read error, which can arrive
-// after the write that failed.
+// A failed request waits for the connection's read error, since it can arrive
+// after the write error.
 func TestFirstReadErrorWaitsForTheReader(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()

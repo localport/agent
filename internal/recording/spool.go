@@ -45,8 +45,8 @@ var (
 	// ErrSpoolFull refuses an entry, segment write or hash reservation past
 	// SpoolCap. A recording whose segment it refuses completes with ReasonSpoolFull.
 	ErrSpoolFull = errcode.New(errcode.SpoolFull)
-	// ErrDiskLow refuses a segment write below MinFreeSpace, and wraps one that
-	// found the disk or quota full. The recording completes with ReasonDiskLow.
+	// ErrDiskLow refuses a segment write below MinFreeSpace and wraps the error
+	// of a full disk or quota. The recording completes with ReasonDiskLow.
 	ErrDiskLow = errcode.New(errcode.DiskLow)
 	// ErrNoEntry is returned for an id the spool holds no entry for.
 	ErrNoEntry = errors.New("recording: no spool entry")

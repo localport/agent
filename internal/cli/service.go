@@ -552,11 +552,12 @@ const serviceUsage = `Usage: localport service install
 
   upgrade, run from a newer localport, replaces the installed copy and
   restarts the services that were running. When they do not stay up it puts
-  the previous release back. With no service installed it exits 0. If up or
-  install set one up here before, it upgrades the copy and, when the machine
-  has enrolled devices, installs the service again. It refuses what install
-  refuses, except a manual run beside an installed service. Upgrade a
-  package's binary with the package manager.
+  the previous release back. With no service installed it upgrades the copy, if
+  there is one, and exits 0. A missing service set up by up or install comes
+  back when the config lists devices, but not after uninstall. upgrade
+  refuses what install refuses, except a config without devices and a manual
+  run beside an installed service. Upgrade a package's binary with the package
+  manager.
 
   uninstall stops and removes the device service and the copy up or install
   made, and refuses a service definition localport did not write. A package's

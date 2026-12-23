@@ -19,8 +19,8 @@ var errNoDeadline = errors.New("no deadline")
 func (c *brokenDeadline) SetDeadline(time.Time) error { return errNoDeadline }
 func (c *brokenDeadline) Close() error                { c.closed = true; return nil }
 
-// A deadline that cannot be set closes the connection and returns the error;
-// one that is set leaves it open.
+// When setting a deadline fails, the connection is closed and the error
+// returned; otherwise it stays open.
 func TestSetClosesOnFailure(t *testing.T) {
 	c := &brokenDeadline{}
 	if err := Set(c, c.SetDeadline, time.Now()); !errors.Is(err, errNoDeadline) || !c.closed {

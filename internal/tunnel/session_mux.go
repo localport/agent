@@ -397,8 +397,8 @@ func (m *sessionMux) run() {
 			start := m.now()
 			var accepted bool
 			accepted, err = m.serve(conn)
-			// Only an answered mux that stayed up sessionMuxStableAfter
-			// resets the backoff; one that drops sooner keeps it growing.
+			// The backoff resets only once an answered mux stays up for
+			// sessionMuxStableAfter; an earlier drop keeps it growing.
 			if accepted && m.now().Sub(start) >= sessionMuxStableAfter {
 				attempt = 0
 			}
@@ -735,8 +735,7 @@ func (s *sessionStream) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-// armLocked replaces timer with one that expires the stream at t; the zero
-// time disarms it.
+// armLocked resets timer to expire the stream at t; the zero time disarms it.
 func (s *sessionStream) armLocked(timer *time.Timer, t time.Time) *time.Timer {
 	stopTimer(timer)
 	if t.IsZero() {

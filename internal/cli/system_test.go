@@ -286,8 +286,9 @@ func TestSystemFirstInstall(t *testing.T) {
 	assertNoTransaction(t, dir)
 }
 
-// The same release changes nothing. An older one, or another build of the same
-// release, is refused before a service stops. A localport.exe put in place by
+// The same release changes nothing. An older one, also when an upgrade replaced
+// the file it runs from, or another build of the same release is refused before
+// a service stops. A localport.exe put in place by
 // hand gets its uninstall entry, Path and service definitions.
 func TestSystemInstallVersionRules(t *testing.T) {
 	h, dir := installedHost(t)
@@ -301,6 +302,9 @@ func TestSystemInstallVersionRules(t *testing.T) {
 	writeExe(t, src, "another build")
 	if _, err := installRelease(context.Background(), h, dir, release1, src); !errors.Is(err, errcode.New(errcode.SameReleaseDiffers)) || h.stops != 0 {
 		t.Fatalf("another build of the release = %v, %d stops", err, h.stops)
+	}
+	if _, err := installRelease(context.Background(), h, dir, "v0.9.0", filepath.Join(dir, productExe)); !errors.Is(err, errcode.New(errcode.InstalledNewer)) || h.stops != 0 {
+		t.Fatalf("an older release whose file was upgraded = %v, %d stops", err, h.stops)
 	}
 	assertNoTransaction(t, dir)
 

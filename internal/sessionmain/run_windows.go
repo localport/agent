@@ -5,7 +5,7 @@
 //	__files-server <access> <root> <home> <handle>  one files session, as the login
 //	__forward-server                                one connection's port forwards, as the login
 //
-// The launcher starts each helper, which starts the modes that run as the login.
+// The launcher starts helpers, and helpers start the modes run as the login.
 //
 // Protocol: internal/launcher. Session setup: internal/sessionhelper.
 package sessionmain

@@ -1,6 +1,6 @@
 // Package selfinstall installs, upgrades and removes the root-owned localport
 // that the device services run on Linux and macOS when no system package
-// provides one. Windows (internal/cli) shares only the version order.
+// provides one. Windows (internal/cli) uses its version and content rules.
 package selfinstall
 
 import (

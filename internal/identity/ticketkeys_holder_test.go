@@ -61,7 +61,7 @@ func TestRenewalRefusedWhenTicketKeysAreUnreadable(t *testing.T) {
 }
 
 // A refresh-equivalent Replace while a renewal waits on the control plane
-// completes at once; the renewal's set, written last, is the one that stays.
+// completes at once; the renewal's set, written last, stays.
 func TestReplaceDuringARenewal(t *testing.T) {
 	ca := identity.NewTestCA(t)
 	store, oldKey := identity.SavedDevice(t, ca, time.Now().Add(-time.Hour), time.Now().Add(30*24*time.Hour))

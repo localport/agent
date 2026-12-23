@@ -67,8 +67,8 @@ type testHostContext struct {
 	transcript []byte
 	// admitted is the admission name Admit returned.
 	admitted string
-	// logons are the passwords Logon received; loggedOn is set by the one
-	// that matched owner.password.
+	// logons are the passwords Logon received; loggedOn is set on a match with
+	// owner.password.
 	logons   []string
 	loggedOn bool
 }

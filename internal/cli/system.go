@@ -230,11 +230,7 @@ func replacesInstalled(ctx context.Context, host installHost, exe string, next s
 	if sum == "" {
 		return true, nil
 	}
-	installed := selfinstall.Build{SHA256: sum}
-	if sum != next.SHA256 {
-		installed.Version = host.versionOf(ctx, exe)
-	}
-	return selfinstall.ShouldReplace(next, installed)
+	return selfinstall.ShouldReplace(next, selfinstall.Build{Version: host.versionOf(ctx, exe), SHA256: sum})
 }
 
 // copyRelease copies src to dst and reads it back against the SHA-256 sum.
