@@ -130,8 +130,9 @@ func TestRememberIgnoresIPLiteralHosts(t *testing.T) {
 	}
 }
 
-// onceResolver answers the first A query with ip and SERVFAILs later ones.
-// AAAA queries get an empty answer.
+// onceResolver answers the first A query with ip and the first AAAA query with
+// no records, then SERVFAILs both. Go reports whichever error arrives last, so
+// an empty AAAA answer there could turn the failure into "no such host".
 func onceResolver(t *testing.T, ip string) *net.Resolver {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -139,7 +140,7 @@ func onceResolver(t *testing.T, ip string) *net.Resolver {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { pc.Close() })
-	answered := false
+	answered := map[uint16]bool{}
 	go func() {
 		buf := make([]byte, 512)
 		for {
@@ -162,15 +163,14 @@ func onceResolver(t *testing.T, ip string) *net.Resolver {
 			resp[6], resp[7] = 0, 0
 			resp[8], resp[9], resp[10], resp[11] = 0, 0, 0, 0
 			switch {
-			case qtype != 1:
-			case !answered:
-				answered = true
+			case answered[qtype]:
+				resp[3] = 0x82 // SERVFAIL
+			case qtype == 1:
 				resp[7] = 1
 				resp = append(resp, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4)
 				resp = append(resp, net.ParseIP(ip).To4()...)
-			default:
-				resp[3] = 0x82 // SERVFAIL
 			}
+			answered[qtype] = true
 			_, _ = pc.WriteTo(resp, addr)
 		}
 	}()
