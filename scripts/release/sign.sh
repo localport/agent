@@ -6,8 +6,9 @@
 # 1. Downloads the draft's assets.
 # 2. Checks each one's build provenance against the release workflow and the
 #    tag, and each binary's hash against checksums.txt.
-# 3. Signs checksums.txt with the release key held by ssh-agent.
-# 4. Verifies the new signature and uploads it to the draft.
+# 3. Checks the macOS signatures with Apple's codesign, so it needs a Mac.
+# 4. Signs checksums.txt with the release key held by ssh-agent.
+# 5. Verifies the new signature and uploads it to the draft.
 #
 # The release key (release/signing-key.pub) must be loaded in the ssh-agent at
 # SSH_AUTH_SOCK. See RELEASING.md.
@@ -26,11 +27,12 @@ case "$tag" in
 v[0-9]*) ;;
 *) die "tag must look like vX.Y.Z, got $tag" ;;
 esac
+[ "$(uname -s)" = Darwin ] || die "release-sign needs macOS to check the macOS signatures"
 for tool in gh ssh-keygen; do
 	command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
 done
 [ -s "$pubkey" ] || die "$pubkey is missing; see RELEASING.md"
-ssh-add -L 2>/dev/null | grep -qF "$(cut -d' ' -f2 "$pubkey")" ||
+grep -qF "$(cut -d' ' -f2 "$pubkey")" <<<"$(ssh-add -L 2>/dev/null)" ||
 	die "the release key is not in ssh-agent (SSH_AUTH_SOCK=${SSH_AUTH_SOCK:-unset})"
 
 [ "$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft)" = true ] ||
@@ -63,6 +65,9 @@ gh attestation verify "$work/checksums.txt" \
 echo ">>> verifying checksums"
 (cd "$work" && shasum -a 256 --check --strict --quiet checksums.txt) ||
 	die "a file does not match checksums.txt"
+
+echo ">>> verifying macOS signatures"
+"$root/scripts/release/macos-verify.sh" "$work"
 
 echo ">>> signing checksums.txt (confirm on the key)"
 ssh-keygen -Y sign -f "$pubkey" -n "$namespace" "$work/checksums.txt"

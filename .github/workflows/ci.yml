@@ -162,7 +162,7 @@ jobs:
   test-macos:
     name: Lint and test (macos-26)
     runs-on: macos-26
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -178,6 +178,9 @@ jobs:
           version: v2.15.0
       - run: make test
       - run: make smoke
+      - run: make test-macos-sign
+      - name: the CLIs for the release dry run, signed ad-hoc
+        run: make build-darwin BUILDVCS=true SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
       - name: The test account
         run: sudo sysadminctl -addUser lptest -shell /bin/sh -password "$(openssl rand -base64 24)"
       - name: the localport accounts, as localport up creates them on a fresh host
@@ -185,6 +188,12 @@ jobs:
       - name: the PAM services, as localport service install writes them
         run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootPAMServices$' ./internal/service
       - run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_LOGIN=lptest LOCALPORT_TEST_SESSION_ACCOUNT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 make test-root
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: darwin
+          path: bin/localport-darwin-*
+          if-no-files-found: error
+          retention-days: 7
 
   # The helper's password logon and admin_logins check with real local accounts.
   # The whole helper needs SYSTEM, which a runner step does not have.
@@ -364,7 +373,7 @@ jobs:
 
   dryrun:
     name: Release dry run
-    needs: builds
+    needs: [builds, test-macos]
     runs-on: ubuntu-26.04
     timeout-minutes: 40
     steps:

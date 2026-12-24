@@ -1,10 +1,6 @@
 name: Builds
 
-# The Linux and darwin builds, for CI and for a release. Artifacts:
-#   linux-<name>  one per Linux build
-#   darwin        the CLIs, signed ad-hoc (CI)
-#   darwin-app    the unsigned executables of Localport.app (release), which
-#                 release.yml signs and builds the CLIs from
+# The Linux builds, for CI and for a release, each uploaded as linux-<name>.
 
 on:
   workflow_call:
@@ -13,14 +9,6 @@ on:
         description: Version stamped into the binaries; empty uses git describe.
         type: string
         default: ""
-      cache:
-        description: Use the Go caches.
-        type: boolean
-        default: true
-      macos-release:
-        description: For darwin, build only the executables of Localport.app, pinned to the macOS release certificate.
-        type: boolean
-        default: false
 
 permissions: {}
 
@@ -92,46 +80,5 @@ jobs:
         with:
           name: linux-${{ env.NAME }}
           path: bin/${{ env.NAME }}
-          if-no-files-found: error
-          retention-days: 7
-
-  darwin:
-    name: darwin
-    runs-on: macos-26
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache: ${{ inputs.cache }}
-
-      - name: Build
-        env:
-          MACOS_RELEASE: ${{ inputs.macos-release && '1' || '' }}
-        run: |
-          target=build-darwin
-          [ -n "$MACOS_RELEASE" ] && target=build-darwin-app
-          make "$target" ${VERSION:+VERSION="$VERSION"} ${MACOS_RELEASE:+MACOS_RELEASE=1} \
-            BUILDVCS=true SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !inputs.macos-release }}
-        with:
-          name: darwin
-          path: bin/localport-darwin-*
-          if-no-files-found: error
-          retention-days: 7
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.macos-release
-        with:
-          name: darwin-app
-          path: bin/localport-app-darwin-*
           if-no-files-found: error
           retention-days: 7

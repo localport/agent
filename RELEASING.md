@@ -64,15 +64,17 @@ change requires new install scripts.
 
 2. The tag starts the build jobs:
    - **Check tag** accepts `vX.Y.Z` and `vX.Y.Z-PRERELEASE` only.
-   - **Builds** builds the Linux binaries (glibc and musl per arch) and the
-     executables of `Localport.app`. **OpenWrt** builds one package per package
-     arch with the pinned SDK (stable tags only).
+   - **Builds** builds the Linux binaries (glibc and musl per arch).
+     **OpenWrt** builds one package per package arch with the pinned SDK
+     (stable tags only).
+   - **Build Localport.app** builds the app's executables, on macOS.
    - **Sign Localport.app** waits for approval in the `macos-signing`
      environment, then signs the app with the macOS signing certificate.
    - **Build darwin CLI** builds the darwin `localport` with the signed app
      embedded.
    - **Sign darwin CLI** waits for approval again and signs the CLI with the
-     same certificate.
+     same certificate. Both signing jobs run on Linux with
+     [rcodesign](https://github.com/indygreg/apple-platform-rs).
    - **Build draft** builds the rest of the release set, the Windows zip and
      the SBOM.
    - **Draft release** writes `checksums.txt`, attests provenance, signs
@@ -81,16 +83,18 @@ change requires new install scripts.
    Only **Sign Localport.app** and **Sign darwin CLI** (`MACOS_SIGNING_P12`)
    hold a secret.
 
-3. Sign the draft on the machine that holds the release key:
+3. Sign the draft on the Mac that holds the release key:
 
    ```sh
    make release-sign TAG=vX.Y.Z
    ```
 
    This downloads the draft, checks every file's provenance against this
-   repository's release workflow and the tag, checks every hash, signs
-   `checksums.txt` (confirm on the key), verifies the signature against
-   `release/allowed_signers` and uploads `checksums.txt.sig`.
+   repository's release workflow and the tag, checks every hash, checks the
+   signatures of the darwin CLIs and the `Localport.app` in each with Apple's
+   `codesign`, signs `checksums.txt` (confirm on the key), verifies the
+   signature against `release/allowed_signers` and uploads
+   `checksums.txt.sig`.
 
 4. Approve the **Publish** job in the `release` environment. It verifies
    `checksums.txt.sig` before anything else, then:
@@ -121,8 +125,9 @@ draft it made before, so sign again after it, and an already published package
 version keeps its file. Komac skips a version that already has an open pull
 request.
 
-`make release-dryrun` runs the Linux part of steps 2 and 4 with throwaway
-keys and publishes nothing. `make dist` needs the Linux and darwin binaries
+`make release-dryrun` packages the binaries in `bin/` and runs the Linux part
+of step 4 with throwaway keys; it publishes nothing. `make test-macos-sign`
+tests the macOS signing. `make dist` needs the Linux and darwin binaries
 in `bin/` first; only the cgo builds make them (`make build-linux`, `make
 build-darwin`). A local `make build-linux` sends only tracked files to Docker
 (`scripts/release/tracked-context.sh`), so `git add` a new file before a
@@ -206,11 +211,14 @@ an MDM profile needs its new code requirement; announce it with that release.
   follows the release series), the binfmt and BuildKit images the cgo and
   image builds use (digests in `build.yml`, `builder.yml` and
   `release.yml`), crosstool-NG (version and SHA-256 in
-  `packaging/build/crosstool/install-ctng.sh`), cargo-deny (`CARGO_DENY_VERSION`, `CARGO_DENY_SHA256` in
-  `ci.yml`), and the SELinux policy packages (`SELINUX_POLICY`,
-  `SELINUX_POLICY_SHA256`, `SELINUX_TARGETED_SHA256` and `SELINUX_DEVEL_SHA256`
-  in the `Makefile`; after a bump run `make selinux-module` and commit the CIL),
-  with the AlmaLinux images of the `selinux-load` job in `ci.yml`.
+  `packaging/build/crosstool/install-ctng.sh`), rcodesign (version and the
+  SHA-256 per platform in `scripts/release/rcodesign.sh`; after a bump run
+  `make test-macos-sign`), cargo-deny (`CARGO_DENY_VERSION`,
+  `CARGO_DENY_SHA256` in `ci.yml`), and the SELinux policy packages
+  (`SELINUX_POLICY`, `SELINUX_POLICY_SHA256`, `SELINUX_TARGETED_SHA256` and
+  `SELINUX_DEVEL_SHA256` in the `Makefile`; after a bump run
+  `make selinux-module` and commit the CIL), with the AlmaLinux images of the
+  `selinux-load` job in `ci.yml`.
 
 ### Builder images
 
