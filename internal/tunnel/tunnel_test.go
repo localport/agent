@@ -342,11 +342,12 @@ func TestIgnoreClosedSwallowsOrdinaryDisconnects(t *testing.T) {
 	}
 }
 
-// The copy allocates nothing; the reader is reset outside the measured closure.
+// The copy takes its buffer from the pool. Under -race sync.Pool drops one Put in
+// four, about 0.5 allocations per copy; 1000 runs keep the average below 1.
 func TestCopyWithCountersTakesItsBufferFromThePool(t *testing.T) {
 	payload := bytes.Repeat([]byte("x"), 256*1024)
 	src := bytes.NewReader(nil)
-	n := testing.AllocsPerRun(50, func() {
+	n := testing.AllocsPerRun(1000, func() {
 		src.Reset(payload)
 		if err := copyWithCounters(io.Discard, src); err != nil {
 			t.Fatal(err)

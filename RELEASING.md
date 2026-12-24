@@ -207,10 +207,10 @@ an MDM profile needs its new code requirement; announce it with that release.
   image builds use (digests in `build.yml`, `builder.yml` and
   `release.yml`), crosstool-NG (version and SHA-256 in
   `packaging/build/crosstool/install-ctng.sh`), cargo-deny (`CARGO_DENY_VERSION`, `CARGO_DENY_SHA256` in
-  `ci.yml`), and `selinux-policy-devel` (`SELINUX_POLICY`,
-  `SELINUX_POLICY_SHA256` and `SELINUX_DEVEL_SHA256` in the `Makefile`; after a
-  bump run `make selinux-module` and commit the CIL), with the AlmaLinux images
-  of the `selinux-load` job in `ci.yml`.
+  `ci.yml`), and the SELinux policy packages (`SELINUX_POLICY`,
+  `SELINUX_POLICY_SHA256`, `SELINUX_TARGETED_SHA256` and `SELINUX_DEVEL_SHA256`
+  in the `Makefile`; after a bump run `make selinux-module` and commit the CIL),
+  with the AlmaLinux images of the `selinux-load` job in `ci.yml`.
 
 ### Builder images
 
