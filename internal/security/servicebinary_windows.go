@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"unsafe"
 
@@ -27,24 +26,6 @@ const binaryDataRights windows.ACCESS_MASK = 0x2 | 0x4
 // <exe>.local redirection directory, so they count there. Above it they do
 // not: C:\ grants both to every user, and they replace nothing there.
 const binaryDirAddRights windows.ACCESS_MASK = 0x2 | 0x4
-
-// CheckPackageManagerBinary refuses path, the resolved executable the device
-// service would run, with ErrPackageManagerExecutable when winget (portable
-// package) or Scoop installed it. Scoop's roots are SCOOP, SCOOP_GLOBAL and
-// their defaults %USERPROFILE%\scoop and %ProgramData%\scoop.
-func CheckPackageManagerBinary(path string) error {
-	roots := []string{os.Getenv("SCOOP"), os.Getenv("SCOOP_GLOBAL")}
-	if home := os.Getenv("USERPROFILE"); home != "" {
-		roots = append(roots, filepath.Join(home, "scoop"))
-	}
-	if data := os.Getenv("ProgramData"); data != "" {
-		roots = append(roots, filepath.Join(data, "scoop"))
-	}
-	if manager := packageManagerOf(path, roots); manager != "" {
-		return ErrPackageManagerExecutable.With(nil, fmt.Sprintf("%s installed %s", manager, path))
-	}
-	return nil
-}
 
 // CheckServiceBinary refuses path, the resolved executable the device service
 // runs, unless the file and every directory above it are owned by SYSTEM,

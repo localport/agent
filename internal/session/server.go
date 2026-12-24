@@ -745,7 +745,7 @@ func (s *Server) serveNew(h *handler, stream net.Conn, hello *prelude.Hello, raw
 		refuse("%v", err)
 		return
 	}
-	// Until addConn publishes the connection, which then owns it.
+	// Ended here unless addConn publishes the connection and takes it over.
 	defer func() {
 		if !started {
 			s.endHost(host)
@@ -1695,8 +1695,8 @@ func admissionOf(p *ssh.Permissions) *sessioncert.Admission {
 	_, a.Files.Upload = ext[permFilesUpload]
 	_, a.Clipboard.Copy = ext[permClipboardCopy]
 	_, a.Clipboard.Paste = ext[permClipboardPaste]
-	// permissionsOf wrote a value sessioncert.Verify accepted; one that does not
-	// parse leaves Idle zero, and the first idle check ends the connection.
+	// permissionsOf wrote a value sessioncert.Verify accepted. Should it not
+	// parse, Idle stays zero and the first idle check ends the connection.
 	a.Idle, _ = sessioncert.ParseIdle(ext[permIdle])
 	return a
 }

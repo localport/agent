@@ -27,7 +27,7 @@ func runOwnUIDTestMode(args []string) int {
 	switch {
 	case len(args) == 1 && args[0] == "helper":
 		return RunOwnUID([]string{"localport", ownUIDTestCommand}, logf)
-	case args[0] == FilesServerMode:
+	case args[0] == OwnUIDFilesServerMode:
 		return FilesServerMain(args[1:], logf)
 	}
 	return 2
@@ -91,7 +91,7 @@ func startOwnUIDFrom(t *testing.T, exe string, req launcher.HelperRequest, start
 	return ownUIDSession{reply: reply, channel: agentEnd}
 }
 
-// asRoot is the allow_root_login the own-uid session tests ask for, so they
+// asRoot is the root opt-in the own-uid session tests ask for, so they
 // also run as root (the Linux container); the uid 0 refusal has its own test.
 var asRoot = os.Geteuid() == 0
 
@@ -127,7 +127,7 @@ func TestOwnUIDHelperRefuses(t *testing.T) {
 }
 
 // An own-uid helper running as root refuses its own login, uid 0, unless the
-// device sets allow_root_login.
+// device's admin_logins names root.
 func TestRootOwnUIDHelperRefusesRootWithoutAllowRootLogin(t *testing.T) {
 	rootLogin(t)
 	me := currentLogin(t).Username
@@ -137,7 +137,7 @@ func TestRootOwnUIDHelperRefusesRootWithoutAllowRootLogin(t *testing.T) {
 	}
 	s = startOwnUID(t, launcher.HelperRequest{Kind: launcher.KindExec, Login: me, Command: "true", AllowRootLogin: true})
 	if !s.reply.Started {
-		t.Fatalf("with allow_root_login: reply %+v", s.reply)
+		t.Fatalf("as an admin login: reply %+v", s.reply)
 	}
 }
 

@@ -159,7 +159,7 @@ func TestInstallSetsThePreshutdownTimeout(t *testing.T) {
 			if existing != nil {
 				current, got = existing, existing
 			}
-			if err := installDefinition(context.Background(), d, current, create); err != nil {
+			if err := installDefinition(context.Background(), d, current, true, create); err != nil {
 				t.Fatalf("%s: %v", name, err)
 			}
 			want, wantCalls := time.Duration(0), []string{"privileges", "start"}
@@ -391,5 +391,16 @@ func TestProgramOf(t *testing.T) {
 		if got := programOf(cmd); got != want {
 			t.Errorf("programOf(%q) = %q, want %q", cmd, got, want)
 		}
+	}
+}
+
+// A rewrite without a start keeps the existing start type and starts nothing.
+func TestRewriteKeepsTheStartType(t *testing.T) {
+	existing := &fakeService{owner: ManagedBy, cfg: mgr.Config{StartType: mgr.StartManual}}
+	if err := installDefinition(context.Background(), agentDef(`C:\l.exe`), existing, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if existing.cfg.StartType != mgr.StartManual || slices.Contains(existing.calls, "start") {
+		t.Fatalf("after a rewrite: start type %d, calls %q; want manual and no start", existing.cfg.StartType, existing.calls)
 	}
 }

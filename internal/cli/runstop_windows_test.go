@@ -9,9 +9,9 @@ import (
 	"github.com/localport/agent/internal/launcher"
 )
 
-// A Windows run answers every upgrade request other, also one naming its own
-// executable after it subscribed, and keeps serving: a running localport.exe
-// cannot be replaced, and its installer stops and restarts it.
+// A Windows run answers every upgrade request with UpgradeOtherBinary, even for
+// its own executable, and keeps serving. A running localport.exe cannot be
+// replaced, so the upgrade stops the services instead.
 func TestWindowsRunAnswersEveryUpgradeOther(t *testing.T) {
 	exe := filepath.Join(t.TempDir(), "localport.exe")
 	if err := os.WriteFile(exe, []byte("v1"), 0o755); err != nil {

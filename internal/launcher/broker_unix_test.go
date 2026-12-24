@@ -316,6 +316,29 @@ func TestBrokerStartsUseTheirOwnContexts(t *testing.T) {
 	}
 }
 
+// The broker's own context ending while it waits for the child's receipt is a
+// clean end, for a monitor and a launcher connection alike.
+func TestBrokerContextEndsDuringAReceipt(t *testing.T) {
+	for _, kind := range []string{KindMonitor, KindConnect} {
+		t.Run(kind, func(t *testing.T) {
+			h, _ := newStoreHolder(t)
+			b, _, cancel, wait := brokerServer(t, h, testConfig(t, config.LocalDevice{}))
+			if err := sendMessage(b.conn, Request{V: Version, Kind: kind}, nil); err != nil {
+				t.Fatal(err)
+			}
+			resp, fd, err := recvResponse(b.conn)
+			if err != nil || fd == nil {
+				t.Fatalf("%s answer = %+v, %v, %v; want a descriptor", kind, resp, fd, err)
+			}
+			defer fd.Close()
+			cancel()
+			if err := wait(); err != nil {
+				t.Fatalf("ServeBroker whose context ended before the %s receipt = %v, want nil", kind, err)
+			}
+		})
+	}
+}
+
 // No launcher socket takes a broker's connect request.
 func TestConnectIsRefusedOnTheLauncherSocket(t *testing.T) {
 	c, _ := serve(t, uint32(os.Getuid()), testConfig(t, config.LocalDevice{}))

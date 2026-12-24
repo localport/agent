@@ -80,7 +80,7 @@ type DeviceSpec struct {
 	PasswordLogins []string
 	// SessionAuth, SessionAccount and AllowRootLogin are reported on
 	// Register for display: the launcher's probe, the session_account
-	// opt-in and the allow_root_login opt-in.
+	// opt-in and whether admin_logins names any login.
 	SessionAuth    string
 	SessionAccount bool
 	AllowRootLogin bool

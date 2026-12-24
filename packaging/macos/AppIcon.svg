@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Source of AppIcon.icns (`make app-icon`): the brand mark filling the macOS icon tile, 824 px in a 1024 px canvas. -->
+  <clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+  <g clip-path="url(#tile)">
+    <rect x="100" y="100" width="824" height="824" fill="#5fa365"/>
+    <path fill="#0e0e0c" fill-rule="evenodd" transform="translate(100 100) scale(0.8046875)" d="M128,0L228,0L228,634.93L348,634.93L348,414.93L468,414.93L468,294.93L788,294.93L788,414.93L908,414.93L908,734.93L448,734.93L448,1024L348,1024L348,734.93L128,734.93ZM568,394.93L568,514.93L448,514.93L448,634.93L808,634.93L808,514.93L688,514.93L688,394.93Z"/>
+  </g>
+</svg>

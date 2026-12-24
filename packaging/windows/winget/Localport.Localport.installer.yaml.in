@@ -1,63 +1,15 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
-# The machine installer registers no service by itself; `localport up`
-# run elevated does. The zip is the command-line package for any scope.
+# Portable, since `localport up` installs the device service itself.
 PackageIdentifier: Localport.Localport
 PackageVersion: @VERSION@
 MinimumOSVersion: 10.0.17763.0
 Installers:
-  - Architecture: x64
-    InstallerType: nullsoft
-    Scope: machine
-    ElevationRequirement: elevatesSelf
-    UpgradeBehavior: install
-    InstallerUrl: https://github.com/localport/agent/releases/download/v@VERSION@/localport-setup-@VERSION@-windows-amd64.exe
-    InstallerSha256: @SHA256_WINDOWS_AMD64_SETUP@
-    AppsAndFeaturesEntries:
-      - DisplayName: Localport
-        Publisher: Localport
-        DisplayVersion: @VERSION@
-    # A failed installer step exits with its code's number (AG084 exits 84);
-    # docs/ERRORS.md names the cause and the remedy of each. The installer's
-    # own refusals use the Windows Installer codes, which winget maps only
-    # for MSI installers.
-    ExpectedReturnCodes:
-      - InstallerReturnCode: 1618
-        ReturnResponse: installInProgress
-      - InstallerReturnCode: 1633
-        ReturnResponse: systemNotSupported
-      - InstallerReturnCode: 81
-        ReturnResponse: custom
-        ReturnResponseUrl: https://github.com/localport/agent/blob/main/docs/ERRORS.md
-      - InstallerReturnCode: 82
-        ReturnResponse: custom
-        ReturnResponseUrl: https://github.com/localport/agent/blob/main/docs/ERRORS.md
-      - InstallerReturnCode: 83
-        ReturnResponse: packageInUse
-      - InstallerReturnCode: 84
-        ReturnResponse: fileInUse
-      - InstallerReturnCode: 85
-        ReturnResponse: custom
-        ReturnResponseUrl: https://github.com/localport/agent/blob/main/docs/ERRORS.md
-      - InstallerReturnCode: 87
-        ReturnResponse: custom
-        ReturnResponseUrl: https://github.com/localport/agent/blob/main/docs/ERRORS.md
-      - InstallerReturnCode: 88
-        ReturnResponse: invalidParameter
-      - InstallerReturnCode: 90
-        ReturnResponse: contactSupport
-      - InstallerReturnCode: 91
-        ReturnResponse: installInProgress
-      - InstallerReturnCode: 92
-        ReturnResponse: custom
-        ReturnResponseUrl: https://github.com/localport/agent/blob/main/docs/ERRORS.md
   - Architecture: x64
     InstallerType: zip
     NestedInstallerType: portable
     NestedInstallerFiles:
       - RelativeFilePath: localport.exe
         PortableCommandAlias: localport
-      - RelativeFilePath: localport-session.exe
-        PortableCommandAlias: localport-session
     InstallerUrl: https://github.com/localport/agent/releases/download/v@VERSION@/localport-windows-amd64.zip
     InstallerSha256: @SHA256_WINDOWS_AMD64_ZIP@
 ManifestType: installer

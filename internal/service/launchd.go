@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,7 +40,7 @@ const (
 )
 
 // The Sockets keys the launcher checks in with (launch_activate_socket): the
-// launcher socket and the status endpoint, as cmd/localport-session names them.
+// launcher socket and the status endpoint, as internal/sessionmain names them.
 const (
 	launchdSocketName       = "Listeners"
 	launchdStatusSocketName = "Status"
@@ -117,7 +118,7 @@ func (l launchd) checkOwnedFiles() error {
 
 // Check refuses a plist or PAM service file without the ManagedBy marker, and
 // a loaded job whose plist is not ours.
-func (l launchd) Check() ([]string, error) {
+func (l launchd) Check(string) ([]string, error) {
 	if err := l.checkOwnedFiles(); err != nil {
 		return nil, err
 	}
@@ -144,7 +145,7 @@ func (l launchd) StatusPathOwned() (bool, error) {
 	return owned(l.jobs()[0].plist, plistMarker)
 }
 
-// Install installs the launcher bundle beside exe, writes both plists and
+// Install installs the launcher bundle at LaunchdAppPath, writes both plists and
 // boots each daemon out and in again, the launcher first so the agent's first
 // session finds its socket.
 func (l launchd) Install(ctx context.Context, exe string) error {
@@ -203,14 +204,14 @@ func (l launchd) render(exe string) (launchdDefinitions, error) {
 	return launchdDefinitions{acct: acct, plists: plists}, nil
 }
 
-// write prepares the log directory, installs the launcher bundle beside exe
-// and writes both plists. The PAM services the helper runs are the setup
+// write prepares the log directory, installs the launcher bundle this CLI
+// carries and writes both plists. The PAM services the helper runs are the setup
 // step's (WritePAMServices), which every caller runs first.
 func (l launchd) write(ctx context.Context, exe string, defs launchdDefinitions) error {
 	if err := prepareLogDir(l.logDir, defs.acct); err != nil {
 		return err
 	}
-	if err := l.app.install(ctx, exe); err != nil {
+	if err := l.app.install(ctx); err != nil {
 		return err
 	}
 	for _, j := range l.jobs() {
@@ -221,30 +222,30 @@ func (l launchd) write(ctx context.Context, exe string, defs launchdDefinitions)
 	return nil
 }
 
-// Upgrade boots out the loaded daemons (agent first), installs the bundle and
-// plists for exe, then bootstraps only the daemons that were loaded (launcher
+// Running names the loaded daemons.
+func (l launchd) Running(ctx context.Context) ([]string, error) {
+	return runningOf(func(label string) (bool, error) { return l.loaded(ctx, label) }, LaunchdLauncherLabel, LaunchdLabel)
+}
+
+// Upgrade boots out the daemons in running (agent first), installs the bundle
+// and plists for exe, then bootstraps only those daemons again (launcher
 // first). Nothing runs while the files change, so no launcher starts a helper
 // from a half-replaced bundle. A booted-out agent is bootstrapped again
 // whatever the launcher steps and the file swap returned.
-func (l launchd) Upgrade(ctx context.Context, exe string) error {
+func (l launchd) Upgrade(ctx context.Context, exe string, running []string) error {
 	defs, err := l.render(exe)
 	if err != nil {
 		return err
 	}
-	loaded := map[string]bool{}
-	for _, j := range l.jobs() {
-		if loaded[j.label], err = l.loaded(ctx, j.label); err != nil {
-			return err
-		}
-	}
 	launcher, agent := l.jobs()[0], l.jobs()[1]
-	if loaded[agent.label] {
+	agentRan := slices.Contains(running, agent.label)
+	if agentRan {
 		if _, err := l.bootoutIfLoaded(ctx, agent.label); err != nil {
 			return err
 		}
 	}
-	swapErr := l.swap(ctx, exe, defs, launcher, loaded[launcher.label])
-	if loaded[agent.label] {
+	swapErr := l.swap(ctx, exe, defs, launcher, slices.Contains(running, launcher.label))
+	if agentRan {
 		if _, err := l.run(ctx, launchctlPath, "bootstrap", "system", agent.plist); err != nil {
 			return errors.Join(err, swapErr)
 		}
@@ -253,10 +254,10 @@ func (l launchd) Upgrade(ctx context.Context, exe string) error {
 }
 
 // swap is Upgrade's step between the agent's bootout and its bootstrap:
-// the launcher is booted out when it was loaded, the files for exe are
+// the launcher is booted out when it ran before, the files for exe are
 // written, and the launcher is bootstrapped again.
-func (l launchd) swap(ctx context.Context, exe string, defs launchdDefinitions, launcher job, wasLoaded bool) error {
-	if wasLoaded {
+func (l launchd) swap(ctx context.Context, exe string, defs launchdDefinitions, launcher job, ran bool) error {
+	if ran {
 		if _, err := l.bootoutIfLoaded(ctx, launcher.label); err != nil {
 			return err
 		}
@@ -264,7 +265,7 @@ func (l launchd) swap(ctx context.Context, exe string, defs launchdDefinitions, 
 	if err := l.write(ctx, exe, defs); err != nil {
 		return err
 	}
-	if wasLoaded {
+	if ran {
 		if _, err := l.run(ctx, launchctlPath, "bootstrap", "system", launcher.plist); err != nil {
 			return err
 		}
@@ -340,7 +341,7 @@ func (l launchd) Uninstall(ctx context.Context) error {
 			return err
 		}
 	}
-	return l.app.uninstall()
+	return l.app.uninstall(ctx)
 }
 
 // removeSockets removes each path that is a socket, as launchd leaves the
@@ -554,7 +555,7 @@ func launchdLauncherPlist(session string, agentGID, statusGID int) ([]byte, erro
   <key>ProgramArguments</key>
   <array>
     <string>%s</string>
-    <string>launcher</string>
+    <string>%s</string>
     <string>--log-file</string>
     <string>%s</string>
   </array>
@@ -588,6 +589,6 @@ func launchdLauncherPlist(session string, agentGID, statusGID int) ([]byte, erro
   <true/>
 </dict>
 </plist>
-`, plistMarker, LaunchdLauncherLabel, program, launchdLauncherLog, launchdSocketName, launcher.DarwinSocketPath, agentGID,
+`, plistMarker, LaunchdLauncherLabel, program, launcher.LauncherMode, launchdLauncherLog, launchdSocketName, launcher.DarwinSocketPath, agentGID,
 		launchdStatusSocketName, launcher.DarwinStatusSocketPath, statusGID), nil
 }

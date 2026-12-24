@@ -1,9 +1,10 @@
 // Package service installs, restarts and removes the fleet device service and
-// the session launcher beside it: systemd units, OpenRC or OpenWrt procd init
-// scripts on Linux, launchd daemons on macOS and Windows services. It is the
-// single source of their definitions and of the Windows Event Log source.
-// Device service definitions run `<binary> run --service` and launcher
-// definitions `<session binary> launcher`, by absolute path, never via PATH.
+// its session launcher: systemd units, OpenRC or OpenWrt procd init scripts on
+// Linux, launchd daemons on macOS and Windows services. It is the single
+// source of their definitions and of the Windows Event Log source. Device
+// service definitions run `<binary> run --service` and launcher definitions
+// `<binary> __launcher` (on macOS the Localport.app executable), by absolute
+// path, never via PATH.
 //
 // A definition this package writes records ManagedBy: an exact marker line in
 // a unit file, plist or init script, or the ManagedBy value of the service's
@@ -67,10 +68,10 @@ type Manager interface {
 	RestartCommand() string
 	// Check refuses with ErrForeignUnit a definition under the service's name
 	// (on macOS also a PAM service file the install writes) without the
-	// ManagedBy marker. It changes nothing and returns the drop-ins and
-	// `systemctl edit --full` copies that extend or replace the definition
-	// (systemd only), which install accepts and lists.
-	Check() (dropIns []string, err error)
+	// ManagedBy marker, and what keeps the service from running exe. It changes
+	// nothing. It returns what install accepts and lists: the systemd drop-ins
+	// and `systemctl edit --full` copies that extend or replace the definition.
+	Check(exe string) (dropIns []string, err error)
 	// Installed reports whether the device service is set up: a definition
 	// recording ManagedBy exists, or, for units a package ships (systemd), any
 	// of them is enabled or runs.
@@ -89,16 +90,17 @@ type Manager interface {
 	// Install writes the definition running exe, enables the service and
 	// starts it, or restarts it when it already runs.
 	Install(ctx context.Context, exe string) error
-	// Upgrade writes the definitions running exe and restarts only what ran
-	// before: the agent stops before the launcher restarts and starts again
-	// after it, so no session start is admitted across releases. Enablement
-	// and a stopped service are left as they were; each job's state is read
-	// before anything is written. Once stopped, the agent is started again
-	// whatever the later steps returned (it waits for a ready launcher), and
-	// the error joins every failure. After a failure the definitions for exe
-	// may be written and a launcher job stopped; the old binary is never
-	// restored. Windows returns ErrUnsupported: its installer owns upgrades.
-	Upgrade(ctx context.Context, exe string) error
+	// Running lists the service manager's names of the running or restarting
+	// agent and launcher jobs.
+	Running(ctx context.Context) ([]string, error)
+	// Upgrade writes the definitions for exe and restarts the jobs in running,
+	// which the caller read from Running before it changed anything. The agent
+	// stops before the launcher restarts and starts after it, so no session
+	// start spans two releases. Enablement and other jobs stay as they were.
+	// A stopped agent is started again even when a later step fails; the error
+	// joins every failure. After a failure the new definitions may be in place
+	// and the launcher stopped.
+	Upgrade(ctx context.Context, exe string, running []string) error
 	// Restart restarts the installed service.
 	Restart(ctx context.Context) error
 	// Reload makes the running service re-read its config: SIGHUP on Linux
@@ -131,8 +133,8 @@ var (
 	// stays registered until every handle to it closes.
 	ErrMarkedForDelete = errcode.New(errcode.MarkedForDelete)
 	// ErrUnsafeExecutable refuses an executable path the definition cannot
-	// carry verbatim. It is security.ErrUnsafeExecutable, which also refuses
-	// a binary someone other than root could replace.
+	// carry verbatim. It is security.ErrUnsafeExecutable, the error for a
+	// binary someone other than root could replace.
 	ErrUnsafeExecutable = security.ErrUnsafeExecutable
 
 	// errManager is a service manager command, query or call that failed.
@@ -174,8 +176,8 @@ func (e *CommandError) Error() string {
 func (e *CommandError) Unwrap() error { return e.Err }
 
 // commandTimeout bounds each command, so a hung systemctl, launchctl or
-// useradd never stalls up, set or uninstall.
-const commandTimeout = 60 * time.Second
+// useradd never stalls up, set or uninstall. A variable for tests.
+var commandTimeout = 60 * time.Second
 
 // runner runs one service manager or account tool command, given by absolute
 // path, and returns its standard output; tests replace it.
@@ -184,6 +186,11 @@ type runner func(ctx context.Context, name string, args ...string) (string, erro
 func execRun(ctx context.Context, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
+	return runCommand(ctx, name, args...)
+}
+
+// runCommand is execRun without commandTimeout: ctx alone bounds the command.
+func runCommand(ctx context.Context, name string, args ...string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -211,7 +218,11 @@ func execRun(ctx context.Context, name string, args ...string) (string, error) {
 // managerRun is execRun for the service managers: a failed command is AG135
 // with the command as detail. The account tools use execRun, under AG138.
 func managerRun(ctx context.Context, name string, args ...string) (string, error) {
-	out, err := execRun(ctx, name, args...)
+	return asManagerError(execRun(ctx, name, args...))
+}
+
+// asManagerError makes a failed command AG135 with the command as detail.
+func asManagerError(out string, err error) (string, error) {
 	if cmdErr, ok := errors.AsType[*CommandError](err); ok {
 		return out, errManager.With(err, cmdErr.Command)
 	}
@@ -241,39 +252,6 @@ const AgentAccount = launcher.AgentAccount
 // AgentLogDir is the agent's own log directory under launchd and OpenRC,
 // owned by AgentAccount.
 const AgentLogDir = "/var/log/localport"
-
-// SessionExecutable is the session launcher, localport-session with exe's
-// extension (.exe on Windows), installed beside the agent executable exe.
-func SessionExecutable(exe string) string {
-	return filepath.Join(filepath.Dir(exe), "localport-session"+filepath.Ext(exe))
-}
-
-// checkSessionBinary and sessionExecutable are security.CheckServiceBinary and
-// CheckedSessionExecutable, which gives the launcher path the Linux managers
-// write; tests replace them.
-var (
-	checkSessionBinary = security.CheckServiceBinary
-	sessionExecutable  = CheckedSessionExecutable
-)
-
-// CheckedSessionExecutable returns the real path of the session launcher
-// beside exe, every symlink resolved, once security.CheckServiceBinary
-// accepts it: the launcher runs as root, so only root may be able to replace
-// it. A missing launcher is SessionLauncherMissing.
-func CheckedSessionExecutable(exe string) (string, error) {
-	path := SessionExecutable(exe)
-	real, err := filepath.EvalSymlinks(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", errcode.New(errcode.SessionLauncherMissing).With(nil, path)
-	}
-	if err != nil {
-		return "", errcode.New(errcode.ExecutableUnknown).With(err, path)
-	}
-	if err := checkSessionBinary(real); err != nil {
-		return "", err
-	}
-	return real, nil
-}
 
 // anyOwned reports whether any of paths is a definition recording marker.
 func anyOwned(marker string, paths ...string) (bool, error) {
@@ -392,4 +370,65 @@ func removeOwned(path, marker string) error {
 		return errDefinition.With(err, "remove "+path)
 	}
 	return nil
+}
+
+// scriptProgram is the first word after prefix in the init script at path,
+// without quotes; "" when the script is missing or not ours.
+func scriptProgram(path, prefix string) (string, error) {
+	ours, err := owned(path, scriptMarker)
+	if err != nil || !ours {
+		return "", err
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", errDefinition.With(err, "read "+path)
+	}
+	for line := range strings.Lines(string(content)) {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), prefix); ok {
+			if fields := strings.Fields(rest); len(fields) > 0 {
+				return strings.Trim(fields[0], `"`), nil
+			}
+		}
+	}
+	return "", nil
+}
+
+// packageInstalled reports whether the package's binary is there and only root
+// can change it; tests replace it.
+var packageInstalled = func() bool { return security.CheckServiceBinary(PackageExecutable) == nil }
+
+// uninstallCommand returns the command to remove the binary install at program.
+// When program was deleted, a downloaded localport can.
+func uninstallCommand(program string) string {
+	if _, err := os.Lstat(program); errors.Is(err, fs.ErrNotExist) {
+		return "sudo ./localport service uninstall from a downloaded localport (" + program + " is missing)"
+	}
+	return "sudo " + program + " service uninstall"
+}
+
+// checkPackageOwns returns ErrOtherInstall when a package is installed but the
+// init scripts run program, a binary install's. Both installs use the same
+// script names, so the first to write them keeps the service.
+func checkPackageOwns(program string) error {
+	if program == "" || program == PackageExecutable || !packageInstalled() {
+		return nil
+	}
+	return errcode.WithRemedy(ErrOtherInstall.With(nil, fmt.Sprintf("the localport package is installed, and the device service runs %s", program)),
+		fmt.Sprintf("to use the package, run %s, then sudo %s service install; to keep that binary, remove the localport package", uninstallCommand(program), PackageExecutable))
+}
+
+// checkPackageRuns returns ErrOtherInstall when a package is installed and the
+// init scripts are to run an exe not the package's.
+func checkPackageRuns(exe string) error {
+	if exe == PackageExecutable || !packageInstalled() {
+		return nil
+	}
+	return errcode.WithRemedy(ErrOtherInstall.With(nil, fmt.Sprintf("the localport package is installed, so the device service runs %s, not %s", PackageExecutable, exe)),
+		"use "+PackageExecutable+", or remove the localport package before installing the service from another binary")
+}
+
+// leftToBinary is Uninstall's error when it leaves the service at path to the
+// binary install that owns it.
+func leftToBinary(path, binary string) error {
+	return ErrNotInstalled.With(ErrOtherInstall, fmt.Sprintf("the device service at %s runs %s and was left as it is; to remove it, run %s", path, binary, uninstallCommand(binary)))
 }

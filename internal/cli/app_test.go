@@ -65,6 +65,8 @@ func TestAppConfigRefusesEndpointFlags(t *testing.T) {
 		{"up", "--config", "x.yaml", "--enable", "terminal"},
 		{"up", "--config", "x.yaml", "--allow-ports", "22"},
 		{"up", "--config", "x.yaml", "--rdp"},
+		{"up", "--config", "x.yaml", "--admin-logins="},
+		{"up", "--config", "x.yaml", "--password-logins", "ana"},
 		{"up", "--config", "x.yaml", "--host", "192.168.1.20"},
 		{"--config", "x.yaml", "--local", "localhost:3000"},
 		{"--config", "x.yaml", "-l", "localhost:3000"},

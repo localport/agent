@@ -1,28 +1,14 @@
 #!/usr/bin/env bash
-# OpenWrt upgrade check (`make test-openwrt-upgrade`). Builds the OpenWrt
-# package of the working tree as releases 0.0.1 to 0.0.3 with the pinned
-# OpenWrt SDK (packaging/openwrt/sdk.sh, x86_64), writes the packages and
-# scripts/test-openwrt-guest.sh into the pinned OpenWrt x86-64 combined image,
-# and boots it under QEMU with procd as PID 1. The guest runs the steps from
-# /etc/rc.local, prints them on the serial console and powers off; this
-# script fails unless the console shows the guest's ok line.
+# Builds the OpenWrt package as 0.0.1 to 0.0.3 with the pinned SDK and runs
+# scripts/test-openwrt-guest.sh on them in an x86-64 OpenWrt VM. Run it with
+# `make test-openwrt-upgrade`, which sets the image. Needs Docker; slow without
+# KVM or on a host that is not amd64.
 #
-# Environment (the Makefile sets the image):
-#   DEBIAN_IMAGE       base of the builder (linux/amd64) and QEMU images
-#   OPENWRT_PACKAGES   a directory for the three packages: when it holds all
-#                      three, the build is skipped and they are booted as
-#                      they are (empty it after changing the code); otherwise
-#                      they are built into it. Default: a temporary directory.
+# OPENWRT_PACKAGES  keeps the three packages there and skips the build when they
+#                   exist, so empty it after a code change
 #
-# Needs Docker. The SDK runs as linux/amd64, emulated on other hosts, and
-# QEMU emulates x86-64 without KVM. Kept between runs, so only the first run
-# builds the SDK's host Go: the Docker volume localport-openwrt-sdk-<release>
-# (the SDK, its downloads, host Go and the Go build cache) and the images
-# localport-openwrt-builder and localport-openwrt-qemu.
-# `make test-openwrt-upgrade-clean` removes them. The SDK builds its host Go
-# with the official Go toolchain in the builder image (sdk.sh
-# GO_BOOTSTRAP_ROOT), not with the golang feed's bootstrap chain. Every other
-# container and file the check created is removed at the end.
+# The SDK volume and the images stay for the next run. `make
+# test-openwrt-upgrade-clean` deletes them.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"

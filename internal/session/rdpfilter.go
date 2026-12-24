@@ -204,9 +204,9 @@ func newRDPFilter(g *rdpGateway) *rdpFilter {
 	return newRDPFilterOver(g.c, g.protocol, g.fromClient, g.ch, g.tls)
 }
 
-// newRDPFilterOver frames a connection whose client bytes arrive on
-// fromClient (bytes read ahead first), whose client writes go to toClient
-// and whose target plaintext is target.
+// newRDPFilterOver frames a connection: client bytes are read from fromClient
+// (bytes read ahead first), client writes go to toClient, and target carries
+// plaintext.
 func newRDPFilterOver(c *conn, protocol uint32, fromClient *bufio.Reader, toClient io.Writer, target io.ReadWriter) *rdpFilter {
 	f := &rdpFilter{c: c, protocol: protocol}
 	f.readers[rdpClient] = fromClient

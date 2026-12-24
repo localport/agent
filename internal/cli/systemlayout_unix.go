@@ -56,7 +56,6 @@ var prepareSystemLayout = func(ctx context.Context, file config.LocalConfigFile,
 	if err := ensureStateDir(stateDir, acct); err != nil {
 		return err
 	}
-	// After EnsureSystemRunLock: the lock lives in the device directory.
 	return readySessionPAMLocked(ctx, file, serviceLockHeld)
 }
 

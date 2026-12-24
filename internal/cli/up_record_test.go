@@ -311,7 +311,7 @@ func TestAMissingStoredFilesRootIsNotAFlagConflict(t *testing.T) {
 // join token: both fail here, never at the unroutable API.
 func TestUpChecksTheStoreAndConfigBeforeTheSpend(t *testing.T) {
 	asUnprivileged(t)
-	args := []string{"lpj_x", "--api", "https://127.0.0.1:1", "--wait", "0"}
+	args := slices.Clone(userUpArgs)
 
 	home := t.TempDir()
 	if err := os.WriteFile(filepath.Join(home, "identity"), nil, 0o600); err != nil {
@@ -365,7 +365,7 @@ func TestUpNoMuxReachesTheDevice(t *testing.T) {
 			got = noMux
 			return nil
 		}
-		args := slices.Clone(upArgs)
+		args := slices.Clone(userUpArgs)
 		if want {
 			args = append(args, "--no-mux")
 		}
@@ -395,7 +395,7 @@ func TestUpForgetsTheCredentialWhenTheConfigWriteFails(t *testing.T) {
 	writeLocal = func(config.LocalConfigFile, *config.LocalConfig, identity.Ref) error { return failing }
 	t.Cleanup(func() { writeLocal = config.WriteLocal })
 
-	if err := runUp("test", upArgs); !isDeviceNotRecorded(err) || !errors.Is(err, failing) {
+	if err := runUp("test", userUpArgs); !isDeviceNotRecorded(err) || !errors.Is(err, failing) {
 		t.Fatalf("runUp = %v, want deviceNotRecorded wrapping the write error", err)
 	}
 	store := &identity.Store{Root: filepath.Join(os.Getenv(identity.HomeEnv), "identity")}
@@ -426,7 +426,7 @@ func TestUpHoldsTheConfigLockAcrossTheEnrolment(t *testing.T) {
 		heldDuringSave = held
 		return ref, err
 	}
-	if err := runUp("test", upArgs); err != nil {
+	if err := runUp("test", userUpArgs); err != nil {
 		t.Fatal(err)
 	}
 	if !heldDuringSave {

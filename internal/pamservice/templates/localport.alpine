@@ -2,8 +2,8 @@
 # PAM service "localport" that names modules directly and includes no file
 # from another package. The Alpine apk installs it as /etc/pam.d/localport;
 # localport writes it there on any distribution without a family template
-# whose included files exist. localport-session runs account, setcred and the
-# session stack. The user is authenticated upstream by a Localport
+# whose included files exist. The session launcher runs account, setcred and
+# the session stack. The user is authenticated upstream by a Localport
 # certificate, so pam_authenticate is never called; the auth rule is present
 # for pam_setcred. Only pam_unix and pam_nologin are required, so a minimal
 # image still opens sessions; the "-" prefix skips an optional module the

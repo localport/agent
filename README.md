@@ -41,7 +41,7 @@ Accounts and tunnels are managed at [localport.io](https://localport.io).
 - **CI with no secret.** In a pipeline the agent exchanges the platform's workload identity (GitHub Actions out of the box) for a short-lived certificate held in memory. Nothing is stored in the repository, the CI secret store, or on the runner.
 - **Access control.** IP allow lists on every tunnel. HTTP tunnels can also require a password, required request headers, or a verified webhook signature (GitHub, Stripe, Shopify, Slack, or HMAC-SHA256), checked on every request.
 - **Data privacy.** Traffic is never stored, logged or used for training. HTTP tunnels read only what their access checks need: headers, and the body for a webhook signature. Each tunnel is pinned to a chosen region.
-- **Cross-platform.** Releases for macOS 13 or later, Linux with kernel 3.2 or later (including 32-bit ARM), and Windows 10 or later, as binaries, apt/dnf/apk packages, and a container image.
+- **Cross-platform.** Releases for macOS 15 or later, Linux with kernel 3.2 or later (including 32-bit ARM), and Windows 10 or later, as binaries, apt/dnf/apk packages, and a container image.
 
 ## Installation
 
@@ -54,8 +54,8 @@ curl -fsSL https://localport.io/install.sh | sh
 ```
 
 ```powershell
-# Windows (PowerShell). Elevated, it runs the Localport installer; otherwise it
-# installs localport.exe for the current user.
+# Windows (PowerShell). Elevated, it installs localport.exe for every user of
+# the machine; otherwise for the current user.
 irm https://localport.io/install.ps1 | iex
 ```
 
@@ -66,7 +66,7 @@ docker run --rm ghcr.io/localport/agent:latest version
 
 On Debian, Ubuntu, RHEL, Rocky Linux, Amazon Linux, Fedora and Alpine, the install script sets up the signed package repository at `pkg.localport.io`, so upgrades come through `apt`, `dnf` or `apk`. Manual repository setup, direct downloads from the [releases page](https://github.com/localport/agent/releases), and platform-specific notes are in the [installation guide](https://localport.io/docs/installation).
 
-Fleet devices run a service with its own accounts and files ([docs/DEVICES.md](docs/DEVICES.md)). Windows has an installer ([docs/WINDOWS.md](docs/WINDOWS.md)), and container-only hosts have their own image ([docs/CONTAINERS.md](docs/CONTAINERS.md)).
+Fleet devices run a service with its own accounts and files ([docs/DEVICES.md](docs/DEVICES.md)). Windows runs one `localport.exe` placed in an admin-only directory ([docs/WINDOWS.md](docs/WINDOWS.md)), and container-only hosts have their own image ([docs/CONTAINERS.md](docs/CONTAINERS.md)).
 
 Every release is signed and carries SLSA build provenance and an SBOM. [SECURITY.md](SECURITY.md) shows how to verify one, and [RELEASING.md](RELEASING.md) describes how releases are built and signed.
 
@@ -79,28 +79,29 @@ Create a tunnel in the [dashboard](https://dashboard.localport.io) to obtain its
 localport http 3000 -t <token>
 
 # Enrol this machine as a fleet device with the join token the dashboard shows,
-# and install the device service that runs it at boot. Terminal and files sign
-# in as the user who ran sudo unless --logins names the accounts.
-sudo localport up <join-token> --enable terminal,files
+# and install the device service that runs it at boot. It asks for root once
+# (sudo, doas, run0 or su; UAC on Windows). Terminal and files sign in as you
+# unless --logins names the accounts.
+LOCALPORT_JOIN_TOKEN=<join-token> localport up --enable terminal,files
 
 # A device serving another machine, limited to these ports
 # (one machine runs at most 64 devices)
-sudo localport up <join-token> --host 192.168.1.100 --allow-ports 502,8000-8100
+localport up <join-token> --host 192.168.1.100 --allow-ports 502,8000-8100
 
 # Take a device offline until you bring it back; it stays offline across restarts
 # (with several devices, name one or give --all)
-sudo localport down
-sudo localport up
+localport down
+localport up
 
 # Change what a device allows; the device service reloads to apply it
 # (only that device restarts, and its open sessions end)
 sudo localport set plc-01 --enable terminal,files,desktop --vnc
 
 # Install the device service again for the enrolled devices, without a join token
-sudo localport service install
+localport service install
 
 # Stop and remove the device service; --purge also deletes the devices
-sudo localport service uninstall
+localport service uninstall
 
 # Reach that device's ports
 localport access plc-01-factory.ap.localport.dev -L 5020:502 -L 8080:80
@@ -133,7 +134,7 @@ Commands show a message and its error code (`[AG###]`); [docs/ERRORS.md](docs/ER
 - [docs/SESSIONS.md](docs/SESSIONS.md): terminal and file sessions, PAM, the session account, root logins
 - [docs/SSH.md](docs/SSH.md): the system `ssh` client and port forwarding
 - [docs/RECORDING.md](docs/RECORDING.md): session recording
-- [docs/WINDOWS.md](docs/WINDOWS.md): the installer, the Windows service and Windows logins
+- [docs/WINDOWS.md](docs/WINDOWS.md): placing localport.exe, the Windows service and Windows logins
 - [docs/CONTAINERS.md](docs/CONTAINERS.md): container images and join token files
 - [docs/ERRORS.md](docs/ERRORS.md): error codes and what to do
 - [docs/PROTOCOL.md](docs/PROTOCOL.md): the wire protocol

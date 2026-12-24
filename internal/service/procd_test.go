@@ -19,7 +19,7 @@ func newProcd(t *testing.T, r *recorder) procd {
 
 func TestProcdScripts(t *testing.T) {
 	unixInitOnly(t)
-	scripts, err := procdScripts(exe, SessionExecutable(exe))
+	scripts, err := procdScripts(exe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,10 +41,10 @@ func TestProcdScripts(t *testing.T) {
 			"#!/bin/sh /etc/rc.common",
 			scriptMarker,
 			"START=95",
-			"\tprocd_set_param command /usr/local/bin/localport-session launcher",
+			"\tprocd_set_param command /usr/local/bin/localport __launcher",
 			// An upgrade changes the binary's checksum, which makes start
 			// restart the launcher.
-			"\tprocd_set_param file /usr/local/bin/localport-session",
+			"\tprocd_set_param file /usr/local/bin/localport",
 		},
 	} {
 		got := lines(scripts[name])
@@ -57,7 +57,7 @@ func TestProcdScripts(t *testing.T) {
 	if slices.Contains(lines(scripts[ProcdLauncherService]), "\tprocd_set_param user localport") {
 		t.Error("launcher script runs as the agent account")
 	}
-	if _, err := procdScripts("/opt/$x/localport", "/usr/bin/localport-session"); !errors.Is(err, ErrUnsafeExecutable) {
+	if _, err := procdScripts("/opt/$x/localport"); !errors.Is(err, ErrUnsafeExecutable) {
 		t.Errorf("unsafe executable = %v, want ErrUnsafeExecutable", err)
 	}
 }

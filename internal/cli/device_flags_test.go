@@ -160,7 +160,11 @@ func TestDesktopNeedsATarget(t *testing.T) {
 	}
 	fs, flags = parseDeviceFlags(t, "--enable", "terminal", "--logins", "root")
 	if _, err := prepareDevice(fs, flags, root); !errors.Is(err, config.ErrRootLoginNotAllowed) || !strings.Contains(errcode.Verbose(err), "re-enrol without them") {
-		t.Fatalf("--logins root without --allow-root-login = %v, want ErrRootLoginNotAllowed with the re-enrol remedy", err)
+		t.Fatalf("--logins root without --admin-logins = %v, want ErrRootLoginNotAllowed with the re-enrol remedy", err)
+	}
+	fs, flags = parseDeviceFlags(t, "--admin-logins", "ana")
+	if _, err := prepareDevice(fs, flags, root); !errors.Is(err, config.ErrNotOneOfLogins) || !strings.Contains(errcode.Verbose(err), "re-enrol without them") {
+		t.Fatalf("--admin-logins without --logins = %v, want ErrNotOneOfLogins with the re-enrol remedy", err)
 	}
 	fs, flags = parseDeviceFlags(t, "--enable", "desktop", "--vnc=10.0.0.5:5901")
 	d, err := prepareDevice(fs, flags, who)
@@ -256,6 +260,53 @@ func TestWindowsDefaultLogin(t *testing.T) {
 		login, noDefault := windowsDefaultLogin(tc.sid, tc.local, tc.sam, tc.upn)
 		if login != tc.want || (tc.want == "") != (noDefault != "") || !strings.Contains(noDefault, tc.hint) {
 			t.Errorf("%s: = %q, %q; want %q with a reason containing %q", tc.label, login, noDefault, tc.want, tc.hint)
+		}
+	}
+}
+
+// An Administrator allowing its own login becomes an admin login. No other
+// account does, and a given --admin-logins or a stored empty list stands.
+func TestWindowsAdministratorAllowsItsOwnLogin(t *testing.T) {
+	admin := invoker{privileged: true, administrator: true, goos: "windows",
+		lookupLogin: func() (string, string) { return "ana", "" },
+		sameAccount: func(a, b string) bool { return strings.EqualFold(strings.TrimPrefix(a, `.\`), b) }}
+	standard, unelevated, unnamed := admin, admin, admin
+	standard.administrator, unelevated.privileged = false, false
+	unnamed.lookupLogin = func() (string, string) { return "", "unreadable" }
+	terminal := []config.Capability{config.CapabilityTerminal}
+	own := config.LocalDevice{Enable: terminal, Logins: []string{"ana"}, AdminLogins: []string{"ana"}}
+	refused := config.LocalDevice{Enable: terminal, Logins: []string{"ana"}, AdminLogins: []string{}}
+	for _, tc := range []struct {
+		name   string
+		who    invoker
+		stored config.LocalDevice
+		args   []string
+		want   []string
+	}{
+		{"default", admin, config.LocalDevice{}, []string{"--enable", "terminal"}, []string{"ana"}},
+		{"own name", admin, config.LocalDevice{}, []string{"--enable", "terminal", "--logins", "Ana"}, []string{"Ana"}},
+		{"own qualified name", admin, config.LocalDevice{}, []string{"--enable", "terminal", "--logins", `.\ana`}, []string{`.\ana`}},
+		{"own and another", admin, config.LocalDevice{}, []string{"--enable", "terminal", "--logins", "ana,bob"}, []string{"ana"}},
+		{"another account", admin, config.LocalDevice{}, []string{"--enable", "terminal", "--logins", "bob"}, nil},
+		{"refused by flag", admin, config.LocalDevice{}, []string{"--enable", "terminal", "--admin-logins="}, []string{}},
+		{"flag names another", admin, config.LocalDevice{}, []string{"--enable", "terminal", "--logins", "ana,bob", "--admin-logins", "bob"}, []string{"bob"}},
+		{"ports only", admin, config.LocalDevice{}, []string{"--allow-ports", "22"}, nil},
+		{"stored, other flag", admin, own, []string{"--allow-ports", "22"}, []string{"ana"}},
+		{"stored, replaced login", admin, own, []string{"--logins", "bob"}, nil},
+		{"stored, another Administrator", admin, config.LocalDevice{Enable: terminal, Logins: []string{"eve"}, AdminLogins: []string{"eve"}},
+			[]string{"--logins", "eve,ana"}, []string{"eve", "ana"}},
+		{"stored refusal, own login", admin, refused, []string{"--logins", "ana"}, []string{}},
+		{"stored refusal, enabled again", admin, config.LocalDevice{AdminLogins: []string{}}, []string{"--enable", "terminal"}, []string{}},
+		{"stored login never added", admin, config.LocalDevice{Enable: terminal, Logins: []string{"ana"}}, []string{"--allow-ports", "22"}, nil},
+		{"terminal dropped", admin, own, []string{"--enable", ""}, nil},
+		{"standard account", standard, config.LocalDevice{}, []string{"--enable", "terminal"}, nil},
+		{"not elevated", unelevated, config.LocalDevice{}, []string{"--enable", "terminal"}, nil},
+		{"unreadable account", unnamed, config.LocalDevice{}, []string{"--enable", "terminal", "--logins", "ana"}, nil},
+	} {
+		fs, flags := parseDeviceFlags(t, tc.args...)
+		d := tc.stored
+		if err := flags.apply(fs, &d, tc.who); err != nil || !slices.Equal(d.AdminLogins, tc.want) || (d.AdminLogins == nil) != (tc.want == nil) {
+			t.Errorf("%s: admin_logins = %#v, %v; want %#v", tc.name, d.AdminLogins, err, tc.want)
 		}
 	}
 }

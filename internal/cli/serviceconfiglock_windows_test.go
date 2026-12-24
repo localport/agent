@@ -12,13 +12,15 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/localport/agent/internal/identity"
 )
 
 // configHolderEnv makes the test binary a child that holds the service
 // configuration lock until its stdin closes, reporting on stdout "waiting"
 // with the namespace and mutex open, "held" once it owns the mutex, or
 // "error: <text>". A private namespace opens once per process, so a second
-// holder must be another process, as the installer and the CLI are.
+// holder must be another process, as two CLI commands are.
 const configHolderEnv = "LOCALPORT_TEST_SERVICE_CONFIG_HOLDER"
 
 func TestMain(m *testing.M) {
@@ -160,9 +162,9 @@ func TestServiceWritersRefuseWhileTheConfigLockIsHeld(t *testing.T) {
 	holder.expect(t, "held")
 
 	writers := map[string]func() error{
-		"service install":   func() error { return installService(currentInvoker(true)) },
+		"service install":   func() error { return installService(currentInvoker(true), "test") },
 		"service uninstall": func() error { return uninstallService(currentInvoker(true), false) },
-		"up":                func() error { return (&deviceService{}).install() },
+		"up":                func() error { return (&deviceService{}).install(identity.Ref{}) },
 	}
 	for name, write := range writers {
 		if err := write(); !errors.Is(err, errServiceConfigBusy) || !errors.Is(err, errServiceConfigHeld) {

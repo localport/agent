@@ -20,40 +20,18 @@ GO_BUILD = CGO_ENABLED=0 go build -trimpath -buildvcs=$(BUILDVCS) -ldflags "$(LD
 # Release platforms. linux/arm targets ARMv6 and also runs on ARMv7.
 PLATFORMS = linux/amd64 linux/arm64 linux/arm darwin/amd64 darwin/arm64 windows/amd64
 
-# localport-session uses cgo (PAM, shadow, utmp), so it is built per platform,
-# in CI only (.github/workflows/session.yml): Linux in Docker
-# (packaging/session/Dockerfile, buildx with QEMU for non-native platforms),
-# 32-bit ARM glibc with the ARMv6 cross toolchain, darwin natively on macOS.
-# The agent stays static.
-# Docker entries: <docker platform>:<toolchain stage>:<build tags>:<name suffix>.
-# glibc builds need glibc 2.28 (amd64, arm64) or 2.36 (ARMv6); musl builds run
-# on Alpine (armhf is ARMv6). A pam build loads libpam at run time, so it
-# serves hosts with and without libpam (packaging/session/check.sh). A suffix
-# ending in _static is linked statically, without PAM (the agent-host image's
-# launcher and namespace entry stub, packaging/host/Dockerfile).
-SESSION_LINUX = \
-	linux/amd64:glibc-el8:pam:linux_amd64 \
-	linux/arm64:glibc-el8:pam:linux_arm64 \
-	linux/amd64:musl:pam:linux_amd64_musl \
-	linux/arm64:musl:pam:linux_arm64_musl \
-	linux/arm/v6:musl:pam:linux_arm_musl \
-	linux/amd64:musl::linux_amd64_musl_static \
-	linux/arm64:musl::linux_arm64_musl_static \
-	linux/arm/v6:musl::linux_arm_musl_static
-SESSION_DARWIN = amd64 arm64
-SESSION_NAMES = $(foreach e,$(SESSION_LINUX),localport-session_$(lastword $(subst :, ,$(e)))) \
-	localport-session_linux_arm
+# The session launcher in localport needs cgo (PAM, shadow, utmp), so Linux
+# release builds run in Docker and darwin ones on macOS. Windows needs no cgo.
+#
+# <libc>:<arch>. glibc builds cross compile on linux/amd64 against glibc 2.17.
+# musl builds run on the arch's own platform, ARMv6 for arm.
+LINUX_BUILDS = glibc:amd64 glibc:arm64 glibc:arm musl:amd64 musl:arm64 musl:arm
+LINUX_NAMES = $(foreach e,$(LINUX_BUILDS),localport-linux-$(lastword $(subst :, ,$(e)))$(if $(filter musl:%,$(e)),-musl))
+DARWIN_ARCHS = amd64 arm64
 
-# ARMv6 hard-float glibc toolchain and libpam sysroot, made by
-# packaging/session/armv6/toolchain.sh.
-ARMV6_TOOLCHAIN ?= $(HOME)/x-tools-localport
-ARMV6_TARGET = armv6-rpi-linux-gnueabihf
-ARMV6_GLIBC_FLOOR = 2.36
-
-# darwin release files: the CLI and the session launcher app, built, signed and
-# packed on macOS (`make build-darwin`, then the release workflow's sign job);
-# `dist` on Linux takes them from bin/. The bare launcher builds are not shipped.
-DARWIN_NAMES = $(foreach a,$(SESSION_DARWIN),localport-darwin-$(a) localport-session-darwin-$(a).tar.gz)
+# The darwin CLI embeds the signed Localport.app, so the order is
+# build-darwin-app, sign-darwin-app, build-darwin-cli, sign-darwin-cli.
+DARWIN_NAMES = $(foreach a,$(DARWIN_ARCHS),localport-darwin-$(a))
 
 # A release build (MACOS_RELEASE=1) embeds the SHA-1 fingerprint of the
 # macOS release signing certificate, so `localport service install` accepts
@@ -72,20 +50,18 @@ endif
 
 DIST = dist
 
-.PHONY: winres check-packaging check-build-context build build-all build-session-linux build-session-armv6 build-session-darwin build-darwin sign-darwin dist release-sign release-dryrun packages repo repo-apk clean test test-root test-root-pam test-host-mode test-package-hooks test-session-check test-upgrade test-upgrade-darwin test-openwrt-upgrade test-openwrt-upgrade-clean test-container-upgrade vet-all smoke lint errwrapcheck fmt vet notices notices-check cargo-deny
+.PHONY: app-icon winres check-packaging check-build-context build build-all build-linux builder-image build-darwin build-darwin-app sign-darwin-app build-darwin-cli sign-darwin-cli dist release-sign release-dryrun packages repo repo-apk clean test test-root test-root-pam test-host-mode test-package-hooks test-build-check test-upgrade test-selinux test-selinux-clean test-upgrade-darwin test-openwrt-upgrade test-openwrt-upgrade-clean test-container-upgrade test-elevate vet-all smoke lint errwrapcheck fmt vet notices notices-check selinux-module selinux-module-check cargo-deny
 
 build:
 	$(GO_BUILD) -o bin/localport ./cmd/localport
 
+# Builds PLATFORMS without cgo. Of these only the Windows build is released.
 build-all: winres
 	@for p in $(PLATFORMS); do \
 		os=$${p%/*}; arch=$${p#*/}; ext=; \
 		[ "$$os" = windows ] && ext=.exe; \
 		echo "build $$os/$$arch"; \
 		GOOS=$$os GOARCH=$$arch GOARM=6 $(GO_BUILD) -o bin/localport-$$os-$$arch$$ext ./cmd/localport || exit 1; \
-		if [ "$$os" = windows ]; then \
-			GOOS=$$os GOARCH=$$arch $(GO_BUILD) -o bin/localport-session-$$os-$$arch$$ext ./cmd/localport-session || exit 1; \
-		fi; \
 	done
 
 winres:
@@ -95,72 +71,85 @@ winres:
 check-packaging:
 	./scripts/release/check-packaging.sh
 
-# The Docker builds in SESSION_LINUX; CI runs one entry per job by setting
-# SESSION_LINUX. scripts/release/tracked-context.sh stages the build context
-# from the tracked files and the "git" build context from the .git of a fresh
-# clone of HEAD. The Dockerfile mounts the git context only while go build
-# stamps the VCS information, so BUILDVCS means the same as for the other
-# builds, and no untracked file or host git config reaches the builder.
-build-session-linux:
+# Needs Docker. LINUX_BUILDS picks the builds; GLIBC_BUILDER and MUSL_BUILDER
+# replace the published builder images. The build sees tracked files and a fresh
+# clone's .git only, so no untracked file or host git config reaches it.
+build-linux:
 	@ctx="$$(mktemp -d)" || exit 1; \
 	trap 'rm -rf "$$ctx"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; \
 	scripts/release/tracked-context.sh --git "$$ctx" || exit 1; \
-	for e in $(SESSION_LINUX); do \
-		IFS=:; set -- $$e; IFS=' '; \
-		case "$$4" in *_static) static=1 ;; *) static= ;; esac; \
-		echo "build localport-session_$$4"; \
-		docker buildx build --quiet --platform "$$1" -f "$$ctx/src/packaging/session/Dockerfile" \
-			--build-context git="$$ctx/git" \
-			--build-arg TOOLCHAIN="$$2" --build-arg TAGS="$$3" --build-arg STATIC="$$static" --build-arg BUILDVCS="$(BUILDVCS)" \
-			--build-arg NAME="localport-session_$$4" --build-arg "LDFLAGS=$(LDFLAGS)" \
+	for e in $(LINUX_BUILDS); do \
+		libc=$${e%%:*}; arch=$${e#*:}; name=localport-linux-$$arch; platform=linux/amd64; \
+		if [ "$$libc" = musl ]; then \
+			name=$$name-musl; platform=linux/$$arch; [ "$$arch" = arm ] && platform=linux/arm/v6; \
+		fi; \
+		echo "build $$name"; \
+		docker buildx build --quiet --platform "$$platform" -f "$$ctx/src/packaging/build/Dockerfile" \
+			--build-context git="$$ctx/git" --target "$$libc" \
+			$(if $(GLIBC_BUILDER),--build-arg GLIBC_BUILDER="$(GLIBC_BUILDER)") \
+			$(if $(MUSL_BUILDER),--build-arg MUSL_BUILDER="$(MUSL_BUILDER)") \
+			--build-arg ARCH="$$arch" --build-arg BUILDVCS="$(BUILDVCS)" \
+			--build-arg NAME="$$name" --build-arg "LDFLAGS=$(LDFLAGS)" \
 			--output type=local,dest=bin "$$ctx/src" || exit 1; \
 	done
+
+# Local builder images, to test a change with build-linux before builder.yml
+# publishes it. Slow: the glibc one builds three cross toolchains.
+builder-image:
+	docker buildx build --load --platform linux/amd64 --target glibc -t localport-builder:glibc -f packaging/build/builder.Dockerfile packaging/build
+	docker buildx build --load --target musl -t localport-builder:musl -f packaging/build/builder.Dockerfile packaging/build
 
 check-build-context:
 	./scripts/release/check-build-context.sh
 
-# 32-bit ARM glibc build for ARMv6 hard float (Raspberry Pi OS on Pi Zero and
-# Pi 1): Debian's armhf compiler emits ARMv7 code, so it has its own toolchain.
-build-session-armv6:
-	@cc=$(ARMV6_TOOLCHAIN)/$(ARMV6_TARGET)/bin/$(ARMV6_TARGET)-gcc; pam=$(ARMV6_TOOLCHAIN)/pam; \
-	[ -x "$$cc" ] || { echo "no ARMv6 toolchain; run packaging/session/armv6/toolchain.sh $(ARMV6_TOOLCHAIN)"; exit 1; }; \
-	echo "build localport-session_linux_arm"; \
-	CC="$$cc" CGO_ENABLED=1 GOOS=linux GOARCH=arm GOARM=6 \
-		CGO_CFLAGS="-O2 -I$$pam/usr/include" \
-		CGO_LDFLAGS="-L$$pam/usr/lib/arm-linux-gnueabihf -Wl,-rpath-link,$$pam/lib/arm-linux-gnueabihf" \
-		go build -trimpath -buildvcs=$(BUILDVCS) -tags pam -ldflags "$(LDFLAGS)" \
-		-o bin/localport-session_linux_arm ./cmd/localport-session && \
-	READELF="$${cc%gcc}readelf" OBJDUMP="$${cc%gcc}objdump" \
-		packaging/session/check.sh bin/localport-session_linux_arm pam $(ARMV6_GLIBC_FLOOR) v6
-
-build-session-darwin:
-	@[ "$$(uname -s)" = Darwin ] || { echo "build-session-darwin needs macOS"; exit 1; }
-	@for arch in $(SESSION_DARWIN); do \
-		echo "build localport-session_darwin_$$arch"; \
-		MACOSX_DEPLOYMENT_TARGET=13.0 CGO_ENABLED=1 GOOS=darwin GOARCH=$$arch \
+# The executable of Localport.app: localport with cgo and PAM.
+build-darwin-app:
+	@[ "$$(uname -s)" = Darwin ] || { echo "build-darwin-app needs macOS"; exit 1; }
+	@for arch in $(DARWIN_ARCHS); do \
+		echo "build localport-app-darwin-$$arch"; \
+		MACOSX_DEPLOYMENT_TARGET=15.0 CGO_ENABLED=1 GOOS=darwin GOARCH=$$arch \
 			go build -trimpath -buildvcs=$(BUILDVCS) -tags pam -ldflags "$(LDFLAGS)" \
-			-o bin/localport-session_darwin_$$arch ./cmd/localport-session || exit 1; \
+			-o bin/localport-app-darwin-$$arch ./cmd/localport || exit 1; \
 	done
 
-build-darwin: build-session-darwin
-	@$(MAKE) --no-print-directory build-all PLATFORMS="$(filter darwin/%,$(PLATFORMS))"
-	@$(MAKE) --no-print-directory sign-darwin
+# Renders packaging/macos/AppIcon.icns from AppIcon.svg; commit both.
+app-icon:
+	@./scripts/app-icon.sh
 
-sign-darwin:
-	@VERSION="$(VERSION)" SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" ./scripts/release/macos-sign.sh bin
+# Signs with the release identity in MACOS_SIGN_KEYCHAIN, else ad-hoc.
+sign-darwin-app:
+	@VERSION="$(VERSION)" SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" ./scripts/release/macos-sign.sh app bin
 
-# Release set: binaries, license notices and checksums.txt. The release
-# workflow builds the localport-session binaries and the signed darwin
-# binaries in other jobs and puts them in bin/ first; dist builds the rest.
+# The CLI without cgo, with the signed app embedded.
+build-darwin-cli:
+	@[ "$$(uname -s)" = Darwin ] || { echo "build-darwin-cli needs macOS"; exit 1; }
+	@trap 'rm -f internal/macapp/Localport.app.tar.gz' EXIT; \
+	for arch in $(DARWIN_ARCHS); do \
+		[ -f bin/Localport.app-darwin-$$arch.tar.gz ] || { echo "bin/Localport.app-darwin-$$arch.tar.gz is missing: run make sign-darwin-app"; exit 1; }; \
+		cp bin/Localport.app-darwin-$$arch.tar.gz internal/macapp/Localport.app.tar.gz || exit 1; \
+		echo "build localport-darwin-$$arch"; \
+		GOOS=darwin GOARCH=$$arch CGO_ENABLED=0 go build -trimpath -buildvcs=$(BUILDVCS) -tags embedapp \
+			-ldflags "$(LDFLAGS)" -o bin/localport-darwin-$$arch ./cmd/localport || exit 1; \
+	done
+
+sign-darwin-cli:
+	@VERSION="$(VERSION)" SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" ./scripts/release/macos-sign.sh cli bin
+
+build-darwin: build-darwin-app
+	@$(MAKE) --no-print-directory sign-darwin-app
+	@$(MAKE) --no-print-directory build-darwin-cli
+	@$(MAKE) --no-print-directory sign-darwin-cli
+
+# The release files and checksums.txt. Builds Windows itself and takes the Linux
+# and signed darwin binaries from bin/.
 dist: notices-check
-	@$(MAKE) --no-print-directory build-all PLATFORMS="$(filter-out darwin/%,$(PLATFORMS))"
-	@for f in $(SESSION_NAMES) $(DARWIN_NAMES); do \
+	@$(MAKE) --no-print-directory build-all PLATFORMS="$(filter-out darwin/% linux/%,$(PLATFORMS))"
+	@for f in $(LINUX_NAMES) $(DARWIN_NAMES); do \
 		[ -f bin/$$f ] || { echo "bin/$$f is missing"; exit 1; }; \
 	done
 	rm -rf $(DIST)
 	mkdir -p $(DIST)
-	cp bin/localport-* LICENSE NOTICE THIRD_PARTY_NOTICES $(DIST)/
-	rm -f $(DIST)/localport-session_darwin_*
+	cp $(addprefix bin/,$(LINUX_NAMES) $(DARWIN_NAMES)) bin/localport-windows-* LICENSE NOTICE THIRD_PARTY_NOTICES $(DIST)/
 	./scripts/release/checksums.sh $(DIST)
 
 # Verifies and signs a draft release. Maintainer only; see RELEASING.md.
@@ -214,6 +203,40 @@ notices-check:
 		echo "THIRD_PARTY_NOTICES is out of date; run 'make notices' and commit."; \
 		exit 1; }
 
+# Run selinux-module after changing localport.te or localport.fc: it compiles them
+# into the CIL the binary embeds. The policy interfaces come from Fedora's build
+# archive, since the repositories drop a build once it is updated. Packages there
+# are unsigned, so their SHA-256 is pinned.
+SELINUX_POLICY = 45.34-1.fc45
+SELINUX_POLICY_URL = https://kojipkgs.fedoraproject.org/packages/selinux-policy/$(subst -,/,$(SELINUX_POLICY))/noarch
+SELINUX_POLICY_SHA256 = 4908349a72a73f3048bb57f3a9e6f39aa6d2d9018047e4ee74e83d84431cb429
+SELINUX_DEVEL_SHA256 = e077f03a6cf00459c528cb6858054470c66046954e7d62609f75ce6d74758294
+SELINUX_DIR = internal/service/selinux
+selinux-module:
+	@out="$$(mktemp -d)" || exit 1; trap 'rm -rf "$$out"' EXIT; \
+	$(call selinux_build,$$out) && cp "$$out/localport.cil" $(SELINUX_DIR)/localport.cil
+
+selinux-module-check:
+	@out="$$(mktemp -d)" || exit 1; trap 'rm -rf "$$out"' EXIT; \
+	$(call selinux_build,$$out) || { echo "the policy module build failed"; exit 1; }; \
+	cmp -s "$$out/localport.cil" $(SELINUX_DIR)/localport.cil || { \
+		echo "$(SELINUX_DIR)/localport.cil is out of date; run 'make selinux-module' and commit."; \
+		exit 1; }
+
+# selinux_build DIR: writes DIR/localport.cil.
+selinux_build = docker run --rm --platform $(DOCKER_HOST_PLATFORM) -v "$(CURDIR)/$(SELINUX_DIR):/src:ro" -v "$(1):/out" \
+	$(FEDORA_IMAGE) sh -euc '\
+		mkdir /rpms && cd /rpms; \
+		curl -fsSL --proto "=https" -O $(SELINUX_POLICY_URL)/selinux-policy-$(SELINUX_POLICY).noarch.rpm \
+			-O $(SELINUX_POLICY_URL)/selinux-policy-devel-$(SELINUX_POLICY).noarch.rpm; \
+		echo "$(SELINUX_POLICY_SHA256)  selinux-policy-$(SELINUX_POLICY).noarch.rpm" | sha256sum -c --quiet; \
+		echo "$(SELINUX_DEVEL_SHA256)  selinux-policy-devel-$(SELINUX_POLICY).noarch.rpm" | sha256sum -c --quiet; \
+		log=$$(dnf -y -q install ./*.rpm policycoreutils 2>&1) || { echo "$$log"; exit 1; }; \
+		mkdir /build && cp /src/localport.te /src/localport.fc /build && cd /build; \
+		make -s -f /usr/share/selinux/devel/Makefile localport.pp >/dev/null; \
+		/usr/libexec/selinux/hll/pp localport.pp /out/localport.cil; \
+		chown $(HOST_IDS) /out/localport.cil'
+
 clean:
 	rm -rf bin/ $(DIST)/
 
@@ -249,20 +272,11 @@ test-host-mode:
 		apk add -q --no-cache build-base linux-pam-dev util-linux-misc; \
 		adduser -D -s /bin/sh lptest; $(HOST_MODE_TEST)'
 
-# The setup step's PAM service on a binary install, glibc and musl, each in a
-# privileged container with libpam and no localport PAM service. The root setup
-# step writes /etc/pam.d/localport (TestRootSystemLayoutWritesThePAMService)
-# and a terminal session through it gets the login's pam_limits nofile limit
-# (TestRootHelperKeepsThePAMFileLimit). The glibc run then deletes the file:
-# the launcher reports pam_service_missing and `localport status` prints it
-# (TestRootLauncherReportsAMissingPAMService); with /etc/pam.d read-only the
-# setup step warns with AG185 and goes on
-# (TestRootSetupStepWarnsOnAReadOnlyPAMDirectory); writable again, a root `run`
-# writes the file back (TestRootRunWritesTheMissingPAMService). A glibc host
-# with an unknown os-release ID gets the direct stack (the alpine template) and
-# its sessions get the nofile limit. The Alpine run deletes pam_limits.so and a
-# PAM session still opens (TestRootHelperRunsAPAMSession): the direct stack
-# skips its optional `-session` line.
+# The PAM service a binary install writes, in privileged containers that have
+# libpam and no localport PAM service:
+#   glibc       written, applied to a session, then missing, read-only and restored
+#   unknown ID  a distribution without a template gets the direct stack
+#   musl        the direct stack opens a session without pam_limits.so
 PAM_TEST_NOFILE = 4099
 PAM_ABSENT_TEST = rm /etc/pam.d/localport; \
 	LOCALPORT_TEST_PAM_MISSING=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=300s -tags pam \
@@ -300,16 +314,29 @@ test-package-hooks:
 	sh scripts/test-package-hooks.sh sh
 	docker run --rm --platform $(DOCKER_HOST_PLATFORM) -v "$(CURDIR):/src:ro" -w /src $(ALPINE_IMAGE) busybox ash scripts/test-package-hooks.sh "busybox ash"
 
-test-session-check:
-	docker run --rm --platform $(DOCKER_HOST_PLATFORM) -v "$(CURDIR):/src:ro" -w /src -e DEBIAN_FRONTEND=noninteractive $(GO_GLIBC_IMAGE) sh -euc '\
-		apt-get update -qq; apt-get install -qq -y --no-install-recommends libpam0g-dev >/dev/null; \
-		sh scripts/test-session-check.sh'
+# GCC 13 or later: the hardening flags include -fstrict-flex-arrays.
+GO_CHECK_IMAGE = golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c
+test-build-check:
+	docker run --rm --platform $(DOCKER_HOST_PLATFORM) -v "$(CURDIR):/src:ro" -w /src -e DEBIAN_FRONTEND=noninteractive $(GO_CHECK_IMAGE) sh -euc '\
+		apt-get update -qq; apt-get install -qq -y --no-install-recommends libpam0g-dev gcc-mipsel-linux-gnu libc6-dev-mipsel-cross >/dev/null; \
+		sh scripts/test-build-check.sh'
 
 # test-upgrade runs privileged containers; UPGRADE_TARGETS picks a subset.
 FEDORA_IMAGE = fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
 test-upgrade:
 	GO_GLIBC_IMAGE=$(GO_GLIBC_IMAGE) GO_MUSL_IMAGE=$(GO_MUSL_IMAGE) DEBIAN_IMAGE=$(DEBIAN_IMAGE) \
 		FEDORA_IMAGE=$(FEDORA_IMAGE) ALPINE_IMAGE=$(ALPINE_IMAGE) ./scripts/test-upgrade.sh
+
+# The rpm steps of test-upgrade in VMs with SELinux enforcing. Needs Docker; slow
+# without KVM.
+test-selinux:
+	GO_GLIBC_IMAGE=$(GO_GLIBC_IMAGE) GO_MUSL_IMAGE=$(GO_MUSL_IMAGE) DEBIAN_IMAGE=$(DEBIAN_IMAGE) \
+		FEDORA_IMAGE=$(FEDORA_IMAGE) ALPINE_IMAGE=$(ALPINE_IMAGE) UPGRADE_TARGETS="fedora-selinux alma9-selinux" \
+		./scripts/test-upgrade.sh
+
+test-selinux-clean:
+	docker volume rm -f localport-selinux-images
+	for i in $$(docker images -q --filter reference='localport-selinux-qemu' | sort -u); do docker rmi -f "$$i" || exit 1; done
 
 # Interactive: asks for sudo and one Full Disk Access grant.
 test-upgrade-darwin:
@@ -329,6 +356,10 @@ test-openwrt-upgrade-clean:
 DIND_IMAGE = docker:29.10.1-dind@sha256:fbbc96e0af32cdc190aff92ba97a1281a115351a723afe21af78879cc55126b0
 test-container-upgrade:
 	GO_GLIBC_IMAGE=$(GO_GLIBC_IMAGE) GO_MUSL_IMAGE=$(GO_MUSL_IMAGE) DIND_IMAGE=$(DIND_IMAGE) ./scripts/test-container-upgrade.sh
+
+# Elevation through the real sudo and doas. Needs Docker.
+test-elevate:
+	DEBIAN_IMAGE=$(DEBIAN_IMAGE) ALPINE_IMAGE=$(ALPINE_IMAGE) DOCKER_HOST_PLATFORM=$(DOCKER_HOST_PLATFORM) ./scripts/test-elevate.sh
 
 # `go vet` compiles test files for each platform, which a cross build skips.
 vet-all:

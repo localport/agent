@@ -1,6 +1,6 @@
 //go:build cgo && (linux || darwin)
 
-// Package sessionhelper is `localport-session helper`: one root process per
+// Package sessionhelper is `localport __helper`: one root process per
 // session, started by the launcher with the session channel on fd 3 and its
 // control socket on fd 4. It resolves the login through NSS, runs the PAM
 // service pamServiceFor picks (account, setcred, open_session; without PAM,
@@ -126,7 +126,7 @@ func Run(log func(string, ...any)) int {
 		return refuse(launcher.CodeAccountRefused, err)
 	}
 	if a.UID == 0 && !req.AllowRootLogin {
-		return refuse(launcher.CodeRootLoginNotAllowed, fmt.Errorf("%s has uid 0 and the device does not set allow_root_login", a.Name))
+		return refuse(launcher.CodeRootLoginNotAllowed, fmt.Errorf("%s has uid 0 and is not one of the device's admin_logins", a.Name))
 	}
 	shell, filesHome := a.Shell, a.Home
 	if req.SessionAccount {
@@ -260,7 +260,7 @@ func Run(log func(string, ...any)) int {
 			defer startLog.Close()
 			relayChildLog(startLog, prefix, log)
 		}()
-		plan.args = append([]string{"localport-session", ShellExecMode, plan.path}, plan.args...)
+		plan.args = append([]string{"localport", ShellExecMode, plan.path}, plan.args...)
 		plan.path = exe
 	case spawnRefuse:
 		pam.close()
@@ -308,7 +308,7 @@ func startForwardServer(channel *os.File, plan spawnPlan, login string, permitOp
 	}
 	cmd = &exec.Cmd{
 		Path:        exe,
-		Args:        []string{"localport-session", ForwardServerMode},
+		Args:        []string{"localport", ForwardServerMode},
 		Env:         forwardServerEnv(plan.env, permitOpen, fullDiskAccess),
 		Dir:         plan.dir,
 		ExtraFiles:  []*os.File{channel},

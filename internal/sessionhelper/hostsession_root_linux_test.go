@@ -138,7 +138,7 @@ func testRootHostModeSession(t *testing.T, build string) {
 		}
 		// The container: a tmpfs over the container directory, holding the
 		// stub and the host build, the build open on descriptor 5.
-		script := `mount -t tmpfs -o mode=0755 lpcontainer "$1" && cp "$2" "$1/stub" && cp "$3" "$1/build" && exec 5<"$1/build" && exec env -i ` + hostmode.HelperEnvVar + `=1 ` + hostmode.HostBuildsEnvVar + `=1 ` + hostmode.AgentUIDEnvVar + `=` + agentUID + ` ` + hostmode.PAMServiceEnvVar + `=` + service + ` "$1/stub" helper`
+		script := `mount -t tmpfs -o mode=0755 lpcontainer "$1" && cp "$2" "$1/stub" && cp "$3" "$1/build" && exec 5<"$1/build" && exec env -i ` + hostmode.HelperEnvVar + `=1 ` + hostmode.HostBuildsEnvVar + `=1 ` + hostmode.AgentUIDEnvVar + `=` + agentUID + ` ` + hostmode.PAMServiceEnvVar + `=` + service + ` "$1/stub" ` + launcher.HelperMode
 		cmd := exec.Command("unshare", "--mount", "--propagation", "private", "sh", "-c", script, "sh", container, exe, build)
 		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
 		cmd.Dir = "/"
@@ -184,8 +184,8 @@ func testRootHostModeSession(t *testing.T, build string) {
 		startAs(t, launcher.HelperRequest{Kind: launcher.KindTerminal, Login: login, Cols: 80, Rows: 24, Term: "xterm"}, u.Uid, false)
 	})
 
-	// Without allow_root_login the host's root account is refused.
-	t.Run("root without allow_root_login", func(t *testing.T) {
+	// Outside admin_logins the host's root account is refused.
+	t.Run("root outside admin_logins", func(t *testing.T) {
 		_, reply := startAs(t, launcher.HelperRequest{Kind: launcher.KindTerminal, Login: "root", Cols: 80, Rows: 24, Term: "xterm"}, agentUID, false)
 		if reply.Refused != launcher.CodeRootLoginNotAllowed {
 			t.Fatalf("refusal %q, want %q", reply.Refused, launcher.CodeRootLoginNotAllowed)

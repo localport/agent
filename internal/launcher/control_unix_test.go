@@ -481,9 +481,9 @@ func TestCheckTrustedDir(t *testing.T) {
 	}
 }
 
-// Socket activation: the socket OpenControl opens takes a connect before the
-// serving process accepts, which then answers it, and the endpoint refuses
-// once every descriptor is closed.
+// Socket activation: the socket from OpenControl takes a connect before the
+// serving process accepts and answers it. The endpoint refuses once every
+// descriptor is closed.
 func TestControlQueuesUntilTheRunAccepts(t *testing.T) {
 	path := controlAt(t)
 	sock, err := OpenControl()

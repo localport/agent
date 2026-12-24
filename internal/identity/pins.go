@@ -58,12 +58,11 @@ type desktopPin struct {
 //
 // A store serves one enrolment (Meta.Enrolment); get it from
 // AgentState.DesktopPins after AgentState.ClaimIdentityDir. Claiming the
-// directory for another enrolment resets it and retires the store, which then
-// refuses Lookup and Pin with ErrStateOfAnotherEnrolment. Lookup and Pin hold
-// the directory's fence as readers, so a reset in this process never runs
-// beside them; against other processes, Pin checks the enrolment stamp under
-// .pins.lock.
-// AgentState.ResetPins gives a store that can only Reset.
+// directory for another enrolment resets it and retires the store. Lookup and
+// Pin then return ErrStateOfAnotherEnrolment. Lookup and Pin hold the
+// directory's fence as readers, so a reset in this process never runs beside
+// them; against other processes, Pin checks the enrolment stamp under
+// .pins.lock. AgentState.ResetPins gives a store that can only Reset.
 type DesktopPins struct {
 	state *AgentState
 	ref   Ref

@@ -45,7 +45,7 @@ func TestLocalDeviceEqualSeesEveryField(t *testing.T) {
 		"VNC":            func(d *LocalDevice) { d.VNC = "localhost:5900" },
 		"SessionAccount": func(d *LocalDevice) { d.SessionAccount = true },
 		"PermitOpen":     func(d *LocalDevice) { d.PermitOpen = permitted },
-		"AllowRootLogin": func(d *LocalDevice) { d.AllowRootLogin = true },
+		"AdminLogins":    func(d *LocalDevice) { d.AdminLogins = []string{} },
 		"Paused":         func(d *LocalDevice) { d.Paused = true },
 		"Removing":       func(d *LocalDevice) { d.Removing = true },
 	}
@@ -466,16 +466,16 @@ func TestLocalConfigPausedRoundTrip(t *testing.T) {
 	}
 }
 
-// permit_open and allow_root_login survive a write and a load in canonical
+// permit_open and an empty admin_logins survive a write and a load in canonical
 // form, and a malformed permit_open entry refuses the config.
-func TestLocalConfigPermitOpenAndRootLoginRoundTrip(t *testing.T) {
+func TestLocalConfigPermitOpenAndAdminLoginsRoundTrip(t *testing.T) {
 	f := userLocalConfig(t)
 	ref, _ := identity.ParseDeviceRef(testIdentity)
 	permitted, err := ports.ParsePermitOpenFlag("DB.internal:5432,10.0.0.0/8:22")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := LocalDevice{Identity: ref, PermitOpen: permitted, AllowRootLogin: true}
+	want := LocalDevice{Identity: ref, PermitOpen: permitted, AdminLogins: []string{}}
 	if err := WriteLocal(f, &LocalConfig{Devices: []LocalDevice{want}}, ref); err != nil {
 		t.Fatal(err)
 	}
@@ -492,9 +492,31 @@ func TestLocalConfigPermitOpenAndRootLoginRoundTrip(t *testing.T) {
 	}
 }
 
-// logins naming root need allow_root_login on Linux and macOS; Windows
+// An empty admin_logins is written and read back, distinct from none, and each
+// entry must be one of logins.
+func TestAdminLogins(t *testing.T) {
+	ref, _ := identity.ParseDeviceRef(testIdentity)
+	d := LocalDevice{Identity: ref, Enable: []Capability{CapabilityTerminal}, Logins: []string{"ana", "bob"}}
+	for _, admins := range [][]string{nil, {}, {"ana"}} {
+		d.AdminLogins = admins
+		raw, err := (&LocalConfig{Devices: []LocalDevice{d}}).marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := parseLocal(raw, "linux")
+		if err != nil || !cfg.Devices[0].Equal(d) {
+			t.Fatalf("round trip of %#v = %+v, %v; want %+v", admins, cfg, err, d)
+		}
+	}
+	d.Logins = []string{"bob"}
+	if err := d.validate("linux"); err == nil || !strings.Contains(err.Error(), `admin login "ana" is not one of logins`) {
+		t.Errorf("an admin login outside logins: %v", err)
+	}
+}
+
+// logins naming root need admin_logins on Linux and macOS; Windows
 // checks Administrators membership on the token at the session instead.
-func TestValidateRootLoginNeedsAllowRootLogin(t *testing.T) {
+func TestValidateRootLoginNeedsAdminLogins(t *testing.T) {
 	ref, _ := identity.ParseDeviceRef(testIdentity)
 	d := LocalDevice{Identity: ref, Enable: []Capability{CapabilityTerminal}, Logins: []string{"pi", "root"}}
 	for _, goos := range []string{"linux", "darwin"} {
@@ -503,9 +525,9 @@ func TestValidateRootLoginNeedsAllowRootLogin(t *testing.T) {
 		}
 	}
 	allowed := d
-	allowed.AllowRootLogin = true
+	allowed.AdminLogins = []string{"root"}
 	if err := allowed.validate("linux"); err != nil {
-		t.Errorf("with allow_root_login: %v", err)
+		t.Errorf("with admin_logins: %v", err)
 	}
 	if err := d.validate("windows"); errors.Is(err, ErrRootLoginNotAllowed) {
 		t.Errorf("windows: validate = %v; the name rule is Unix only", err)

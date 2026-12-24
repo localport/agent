@@ -31,8 +31,8 @@ func (c Client) OpenStatus(ctx context.Context) (io.ReadWriteCloser, error) {
 		return nil, err
 	}
 	if err := sendMessage(conn, Request{V: Version, Kind: KindStatus}, nil); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		defer conn.Close()
+		return nil, failedSend(conn, err)
 	}
 	resp, err := readResponse(conn)
 	if err != nil {

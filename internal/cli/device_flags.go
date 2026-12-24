@@ -9,6 +9,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/localport/agent/internal/config"
@@ -36,6 +37,10 @@ type invoker struct {
 	// apply, the only reader, because a domain account's UPN lookup can wait on
 	// an unreachable domain controller.
 	lookupLogin func() (login, noDefault string)
+	// administrator is whether current's account is a Windows Administrator.
+	administrator bool
+	// sameAccount reports whether two Windows logins name one account.
+	sameAccount func(a, b string) bool
 	// sudoUser is $SUDO_USER, the account that ran sudo.
 	sudoUser string
 	goos     string
@@ -51,10 +56,11 @@ func currentInvoker(system bool) invoker {
 		goos:       runtime.GOOS,
 	}
 	if who.goos == "windows" {
-		who.lookupLogin = processLogin
+		who.lookupLogin, who.administrator, who.sameAccount = processLogin, processAdministrator(), sameAccount
 	} else if u, err := user.Current(); err == nil {
 		who.current = u.Username
 	}
+	who.applyElevation()
 	return who
 }
 
@@ -136,9 +142,10 @@ func (who invoker) agentState() (*identity.AgentState, error) {
 // and the invoking account gives no usable default.
 var errNoDefaultLogin = errcode.New(errcode.NoDefaultLogin)
 
-// defaultLogin is the login of a device that enables terminal or files and
-// names none: $SUDO_USER when privileged on Linux or macOS and set to someone
-// other than root, otherwise the invoking user. root is never a default.
+// defaultLogin is the login of a device with terminal or files enabled and no
+// logins given: the account that ran an elevated up (applyElevation), else
+// $SUDO_USER when privileged on Linux or macOS, else the invoking user. It is
+// never root.
 func (who invoker) defaultLogin() (string, error) {
 	name := who.current
 	if who.goos != "windows" && who.privileged && who.sudoUser != "" && who.sudoUser != "root" {
@@ -157,9 +164,8 @@ func (who invoker) defaultLogin() (string, error) {
 
 // deviceFlags are the capability flags `up` and `set` share.
 type deviceFlags struct {
-	enable, logins, passwordLogins, filesRoot, host, allowPorts, permitOpen *string
-	allowRootLogin                                                          *bool
-	rdp, vnc                                                                string
+	enable, logins, adminLogins, passwordLogins, filesRoot, host, allowPorts, permitOpen *string
+	rdp, vnc                                                                             string
 }
 
 func addDeviceFlags(fs *flag.FlagSet) *deviceFlags {
@@ -173,8 +179,8 @@ func addDeviceFlags(fs *flag.FlagSet) *deviceFlags {
 		allowPorts: fs.String("allow-ports", "", "limit which ports this device serves, e.g. 502,80,8000-8100"),
 		permitOpen: fs.String("permit-open", "",
 			"destinations local forwarding may reach (comma-separated host:port, CIDR:lo-hi, *:port or *:*; default: all but link-local and cloud metadata addresses)"),
-		allowRootLogin: fs.Bool("allow-root-login", false,
-			"let sessions log on as root (uid 0) or, on Windows, as a member of Administrators; --allow-root-login=false removes it"),
+		adminLogins: fs.String("admin-logins", "",
+			"logins whose sessions may be root (uid 0) or, on Windows, a member of Administrators (comma-separated, each one of --logins); --admin-logins= refuses them all"),
 	}
 	fs.Var(desktopFlag{target: &f.rdp, def: config.DefaultRDPTarget}, "rdp",
 		"RDP target for desktop sessions, --rdp or --rdp=HOST:PORT (default "+config.DefaultRDPTarget+"), --rdp=false removes it")
@@ -183,11 +189,22 @@ func addDeviceFlags(fs *flag.FlagSet) *deviceFlags {
 	return f
 }
 
+// deviceFlagNames lists the flags addDeviceFlags defines.
+func deviceFlagNames() []string {
+	fs := flag.NewFlagSet("", flag.ContinueOnError)
+	addDeviceFlags(fs)
+	var names []string
+	fs.VisitAll(func(f *flag.Flag) { names = append(names, f.Name) })
+	return names
+}
+
 // apply writes every flag given on fs into d, which holds the stored entry
 // (empty for a new device), and settles the logins of the merged device:
 // cleared when it enables neither terminal nor files, where an explicit
 // --logins is refused; defaulted when it enables one and names none. An
-// unprivileged invoker may list no login but its own.
+// unprivileged invoker may list no login but its own. A privileged Windows
+// Administrator adding its own account joins AdminLogins, unless --admin-logins
+// is given or the stored list is empty.
 func (f *deviceFlags) apply(fs *flag.FlagSet, d *config.LocalDevice, who invoker) error {
 	given := make(map[string]bool)
 	fs.Visit(func(fl *flag.Flag) { given[fl.Name] = true })
@@ -221,8 +238,8 @@ func (f *deviceFlags) apply(fs *flag.FlagSet, d *config.LocalDevice, who invoker
 		}
 		d.PermitOpen = permitted
 	}
-	if given["allow-root-login"] {
-		d.AllowRootLogin = *f.allowRootLogin
+	if given["admin-logins"] {
+		d.AdminLogins = append([]string{}, splitList(*f.adminLogins)...)
 	}
 	if given["files-root"] {
 		d.FilesRoot = strings.TrimSpace(*f.filesRoot)
@@ -233,7 +250,9 @@ func (f *deviceFlags) apply(fs *flag.FlagSet, d *config.LocalDevice, who invoker
 	if given["vnc"] {
 		d.VNC = f.vnc
 	}
-	if who.lookupLogin != nil && d.UsesLogins() && (len(d.Logins) == 0 || !who.privileged) {
+	refusesAll := d.AdminLogins != nil && len(d.AdminLogins) == 0
+	allowsOwn := who.privileged && who.administrator && !given["admin-logins"] && !refusesAll && (given["logins"] || len(d.Logins) == 0)
+	if who.lookupLogin != nil && d.UsesLogins() && (len(d.Logins) == 0 || !who.privileged || allowsOwn) {
 		who.current, who.noDefault = who.lookupLogin()
 	}
 	if !d.UsesLogins() {
@@ -247,6 +266,15 @@ func (f *deviceFlags) apply(fs *flag.FlagSet, d *config.LocalDevice, who invoker
 			return err
 		}
 		d.Logins = []string{login}
+	}
+	if !given["admin-logins"] && !refusesAll {
+		var admins []string
+		for _, l := range d.Logins {
+			if slices.Contains(d.AdminLogins, l) || allowsOwn && who.current != "" && who.sameAccount(l, who.current) {
+				admins = append(admins, l)
+			}
+		}
+		d.AdminLogins = admins
 	}
 	if !who.privileged {
 		for _, l := range d.Logins {

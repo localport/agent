@@ -31,7 +31,7 @@ func RunOwnUID(args []string) int {
 	switch {
 	case len(args) == 1 && args[0] == ownUIDHelperMode:
 		return sessionhelper.RunOwnUID([]string{"localport", OwnUIDCommand}, logf)
-	case len(args) > 0 && args[0] == sessionhelper.FilesServerMode:
+	case len(args) > 0 && args[0] == sessionhelper.OwnUIDFilesServerMode:
 		return sessionhelper.FilesServerMain(args[1:], logf)
 	}
 	return 2

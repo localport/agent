@@ -56,7 +56,7 @@ func RunOwnUID(self []string, log func(string, ...any)) int {
 		return refuse(launcher.CodeAccountRefused, err)
 	}
 	if a.UID == 0 && !req.AllowRootLogin {
-		return refuse(launcher.CodeRootLoginNotAllowed, fmt.Errorf("%s has uid 0 and the device does not set allow_root_login", a.Name))
+		return refuse(launcher.CodeRootLoginNotAllowed, fmt.Errorf("%s has uid 0 and is not one of the device's admin_logins", a.Name))
 	}
 	shell := a.Shell
 	if shell == "" {
@@ -84,8 +84,8 @@ func RunOwnUID(self []string, log func(string, ...any)) int {
 			}
 			return refuse(launcher.CodeSpawnFailed, err)
 		}
-		// args[0] is localport-session's argv0; self replaces it.
-		plan.args = append(slices.Clone(self), args[1:]...)
+		// Replaces argv[0] and FilesServerMode.
+		plan.args = append(append(slices.Clone(self), OwnUIDFilesServerMode), args[2:]...)
 		plan.env = withEnv(plan.env, env...)
 		plan.events = true
 		reply.Confined, reply.Home, reply.WholeDisk = v.Confined, v.Home, v.WholeDisk

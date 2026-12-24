@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"slices"
@@ -13,11 +15,13 @@ import (
 
 	"github.com/localport/agent/internal/agent"
 	"github.com/localport/agent/internal/config"
+	"github.com/localport/agent/internal/elevate"
 	"github.com/localport/agent/internal/errcode"
 	"github.com/localport/agent/internal/hostmode"
 	"github.com/localport/agent/internal/identity"
 	"github.com/localport/agent/internal/launcher"
 	"github.com/localport/agent/internal/security"
+	"github.com/localport/agent/internal/selfinstall"
 	"github.com/localport/agent/internal/service"
 	"github.com/localport/agent/internal/ui"
 )
@@ -30,16 +34,17 @@ const joinTokenPrefix = identity.JoinTokenPrefix
 // _FILE suffix it names a file holding the token, such as a Docker secret.
 const joinTokenEnv = "LOCALPORT_JOIN_TOKEN"
 
-// runUp enrols this machine as a fleet device with a single-use join token and
-// records it in the local config. As root or an elevated Administrator it then
-// installs and starts the device service, unless --foreground; otherwise it
-// serves the device in this terminal. With --config it runs the tunnels of a
-// config file; without a join token or --config it resumes paused devices.
+// runUp enrols this machine as a fleet device with a single-use join token,
+// records it in the local config and installs the device service, elevating
+// itself when it has to. With --foreground it serves the device in this
+// terminal instead. With --config it runs the tunnels of a config file; without
+// a join token or --config it resumes paused devices.
 func runUp(version string, args []string) (retErr error) {
 	// Taken before anything else runs, so no child (the upgrade re-exec, a
 	// service manager call) inherits the token variables.
 	envToken := security.TakeEnvToken(joinTokenEnv)
-	if resumesDevices(args, envToken.Given()) {
+	// A missing token in an elevated child's argv does not mean a resume.
+	if !tokenOverChannel() && resumesDevices(args, envToken.Given()) {
 		return runPause("up", args, false)
 	}
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
@@ -88,46 +93,38 @@ func runUp(version string, args []string) (retErr error) {
 		if joinToken != "" {
 			return errcode.New(errcode.JoinTokenWithConfig)
 		}
-		if err := refuseBesideConfig(fs, *configPath, "enable", "logins", "files-root", "host", "allow-ports", "permit-open", "allow-root-login", "rdp", "vnc", "api", "wait", "foreground"); err != nil {
+		if err := refuseBesideConfig(fs, *configPath, append(deviceFlagNames(), "api", "wait", "foreground")...); err != nil {
 			return err
 		}
 		return runConfigFile(version, *configPath, *noUI, *noMux, *noInspect, *logRequests)
 	}
-	// A token from the environment, as a container passes a secret, is spent
-	// only on a machine that holds no device yet (checked below under the
-	// config lock), so a restarted container serves the device it enrolled.
 	fromEnv := false
-	if joinToken == "" {
-		t, err := envToken.Resolve()
-		if err != nil {
+	if tokenOverChannel() {
+		// The parent sends the token when elevation.Token asks for it.
+		if joinToken != "" {
+			return errcode.New(errcode.ElevationChannel).With(nil, "the elevated localport takes the join token only over its channel")
+		}
+	} else {
+		var err error
+		if joinToken, fromEnv, err = checkedJoinToken(fs, joinToken, envToken); err != nil {
 			return err
 		}
-		joinToken, fromEnv = t, t != ""
-	}
-	if joinToken == "" {
-		fs.Usage()
-		return errcode.New(errcode.JoinTokenRequired)
-	}
-	if !strings.HasPrefix(joinToken, joinTokenPrefix) {
-		// A value from the environment may be any mounted secret: name its
-		// variable, never echo it.
-		if fromEnv {
-			return errcode.WithRemedy(errNotJoinToken.With(nil, "the value of "+envToken.Source()),
-				"set "+envToken.Source()+" to a join token from the dashboard")
-		}
-		// A device name beside an enrolment flag lands here; it is no token,
-		// so it must not reach the control plane.
-		return errcode.WithRemedy(errNotJoinToken.With(nil, fmt.Sprintf("%q", security.SanitizeDisplay(joinToken))),
-			"enrolment flags apply only with a join token; resume a device "+elevatedCommand("up <device>"))
 	}
 	if err := refuseGiven(fs, "apply only with --config", "no-inspect", "log-requests"); err != nil {
 		return err
 	}
 
 	who := currentInvoker(false)
+	if !who.privileged && !*foreground {
+		if err := refuseGiven(fs, "applies only to a device run in this terminal: add --foreground", "no-mux"); err != nil {
+			return err
+		}
+		return elevateCommand(elevatedUpArgs(args, fromEnv, *apiURL), joinToken, "enrolling this machine installs the device service, which",
+			"run it "+elevatedCommand("up <join-token>")+", or serve the device in this terminal with localport up --foreground <join-token>")
+	}
 	if who.privileged && !*foreground {
 		// The device service runs `run --service`, which keeps the mux.
-		if err := refuseGiven(fs, "applies only to a device run in this terminal: add --foreground on Windows, or run without root on Linux and macOS", "no-mux"); err != nil {
+		if err := refuseGiven(fs, "applies only to a device run in this terminal: add --foreground on Windows; on Linux and macOS run localport up --foreground without root", "no-mux"); err != nil {
 			return err
 		}
 		// The service install or restart may end the terminal session this
@@ -160,13 +157,13 @@ func runUp(version string, args []string) (retErr error) {
 			return err
 		}
 	}
-	// The relayed foreground run's root side is the session launcher beside
-	// this executable (runHeldAsAgent): checked here, before the spend.
-	var launcherPath string
+	// Prepared before the token is spent, since it can fail.
+	var runL service.RunLauncher
 	if relayRun && *foreground {
-		if launcherPath, err = runLauncherExecutable(); err != nil {
+		if runL, err = prepareRunLauncher(); err != nil {
 			return err
 		}
+		defer func() { retErr = errors.Join(retErr, runL.Close()) }()
 	}
 	// A root foreground run that serves the devices takes the new device on a
 	// reload, and no service is installed beside it. Decided before the spend.
@@ -177,7 +174,13 @@ func runUp(version string, args []string) (retErr error) {
 			return err
 		}
 		if !intoRun {
-			if svc, err = prepareService(file, ""); err != nil {
+			unlock, err := lockServiceDefinitions(context.Background())
+			if err != nil {
+				return err
+			}
+			svc, err = prepareService(file, version)
+			unlock()
+			if err != nil {
 				return err
 			}
 		}
@@ -240,7 +243,7 @@ func runUp(version string, args []string) (retErr error) {
 	// held above; an unprivileged run serves its own.
 	serveAfterUp := func(devices []config.LocalDevice) error {
 		if relayRun {
-			return runHeldAsAgent(upRunArgs(true, *noUI, false), os.Stdin, os.Stdout, heldRun, heldControl, launcherPath)
+			return runHeldAsAgent(upRunArgs(true, *noUI, false), os.Stdin, os.Stdout, heldRun, heldControl, runL.Path)
 		}
 		if who.privileged {
 			return run.serve(func(ctx context.Context) error {
@@ -269,24 +272,31 @@ func runUp(version string, args []string) (retErr error) {
 		unlockConfig()
 		return err
 	}
-	if fromEnv {
-		// A device being removed is not held: the token may enrol it again.
+	if fromEnv && *foreground {
+		// A restarted container starts with its token again and serves the
+		// device it enrolled. A device being removed is not held: the token
+		// may enrol it again.
 		if serving := held.Serving(); len(serving) > 0 {
 			unlockConfig()
 			fmt.Fprintf(os.Stderr, "  join token not used: this machine already holds device %s\n", serving[0].Identity)
 			fmt.Fprintf(os.Stderr, "  settings   kept as enrolled; change them with localport set\n\n")
-			if svc != nil {
-				return svc.ensureServing()
-			}
-			if intoRun {
-				return nil // the foreground run serves them
-			}
 			return serveAfterUp(serving)
 		}
 	}
 	if err := refuseFullConfig(held); err != nil {
 		unlockConfig()
 		return err
+	}
+	if tokenOverChannel() {
+		token, err := elevation.Token()
+		if err == nil && !strings.HasPrefix(token, joinTokenPrefix) {
+			err = errNotJoinToken.With(nil, "the token the unelevated localport sent")
+		}
+		if err != nil {
+			unlockConfig()
+			return err
+		}
+		req.JoinToken = token
 	}
 	res, err := enrolInStore(home, req)
 	if err != nil {
@@ -304,10 +314,17 @@ func runUp(version string, args []string) (retErr error) {
 	// recordDevice kept the stored settings; the service must then restart
 	// to load the new credential.
 	if svc != nil && inForce.Identity == ref {
-		if installErr := svc.install(); installErr != nil {
+		installErr := svc.install(ref)
+		if errors.Is(installErr, errcode.New(errcode.DeviceNotFound)) {
+			return errors.Join(err, installErr)
+		}
+		if installErr != nil {
+			remedy := "fix the cause, then install the service without a new join token: " + serviceInstallCommand
+			if errors.Is(installErr, errInstallChanged) {
+				remedy = "another localport command changed the installed service during the enrolment; if this machine should still run the service, install it without a new join token, with a downloaded localport when the installed one is gone: " + serviceInstallCommand
+			}
 			return errors.Join(err, errcode.WithRemedy(
-				errcode.New(errcode.EnrolledNotInstalled).With(installErr, fmt.Sprintf("device %s, service %s", ref, svc.manager.Name())),
-				"fix the cause, then install the service without a new join token: "+serviceInstallCommand))
+				errcode.New(errcode.EnrolledNotInstalled).With(installErr, fmt.Sprintf("device %s, service %s", ref, svc.manager.Name())), remedy))
 		}
 	}
 	if err != nil {
@@ -320,7 +337,9 @@ func runUp(version string, args []string) (retErr error) {
 	fmt.Fprintf(os.Stderr, "  config     %s\n", file.Path)
 	printDeviceSettings(inForce)
 	if svc != nil {
-		fmt.Fprintf(os.Stderr, "  service    %s, running\n\n", svc.manager.Name())
+		fmt.Fprintf(os.Stderr, "  service    %s, running\n", svc.manager.Name())
+		printUpFullDiskAccess(os.Stderr, runtime.GOOS, inForce.Enable)
+		fmt.Fprintln(os.Stderr)
 		return nil
 	}
 	if intoRun {
@@ -400,48 +419,66 @@ func storeEnrolledKeys(store *identity.Store, ref identity.Ref, set *identity.De
 type deviceService struct {
 	manager service.Manager
 	exe     string
+	placed  selfinstall.Placement
+	exeSum  string // SHA-256 of exe when prepareService returned
+	file    config.LocalConfigFile
 }
 
 // Seams that tests replace, each the function it is set to.
 var (
-	newServiceManager      = service.Default
-	checkServiceBinary     = security.CheckServiceBinary
-	checkedSessionLauncher = service.CheckedSessionExecutable
-	enrolDevice            = (*identity.Client).EnrolDevice
-	saveIssued             = (*identity.Store).SaveIssued
-	serveEnrolled          = serveDevices
-	serveHeld              = serveHeldDevices
+	newServiceManager    = service.Default
+	checkServiceBinary   = security.CheckServiceBinary
+	enrolDevice          = (*identity.Client).EnrolDevice
+	installSELinuxPolicy = service.InstallSELinuxPolicy
+	removeSELinuxPolicy  = service.RemoveSELinuxPolicy
+	saveIssued           = (*identity.Store).SaveIssued
+	serveEnrolled        = serveDevices
+	serveHeld            = serveHeldDevices
 )
 
 // serviceInstallCommand installs the device service for the enrolled
 // devices without a join token.
 var serviceInstallCommand = elevatedLocalport() + " service install" + elevatedNote()
 
-// prepareService refuses, before the token is spent, what would fail the
-// install: no supported service manager, a checkService refusal, or a manual
-// run holding run.lock, which would block the service.
-func prepareService(file config.LocalConfigFile, exe string) (*deviceService, error) {
+// prepareService installs or upgrades the service's binary and refuses, before
+// a join token is spent, what would fail the service install: no supported
+// service manager, a masked unit, a checkService refusal, or a manual run
+// holding run.lock. The caller holds the service-definition lock.
+func prepareService(file config.LocalConfigFile, version string) (*deviceService, error) {
 	m, err := newServiceManager()
 	if err != nil {
 		return nil, errcode.WithRemedy(err, "run the device in the foreground with --foreground")
 	}
-	svc, err := checkService(m, exe, false)
+	p, err := placeServiceBinary(context.Background(), version, m, false)
 	if err != nil {
 		return nil, err
 	}
+	printPlacement(p, version)
+	svc, err := checkService(m, p.Exe, false)
+	if err != nil {
+		return nil, err
+	}
+	svc.placed, svc.file = p, file
 	if err := refuseManualRun(file, m); err != nil {
+		return nil, err
+	}
+	// Recorded before the service install: if it fails, a later upgrade
+	// brings the service back.
+	if err := recordServiceIntent(); err != nil {
+		return nil, err
+	}
+	if svc.exeSum, err = selfinstall.FileSum(svc.exe); err != nil {
 		return nil, err
 	}
 	return svc, nil
 }
 
-// checkService refuses a foreign service definition under the service's name,
-// an executable someone other than root could replace (exe, or the running
-// binary when exe is ""), and on macOS a missing or unsigned Localport.app
-// beside it. It prints the service's systemd drop-ins. With allowMasked
-// (upgrade), masked foreign systemd units pass and stay stopped.
+// checkService refuses a foreign definition under the service's name, an exe
+// that anyone but root can replace and, on macOS, a missing or unsigned
+// Localport.app in this binary. It prints the service's systemd drop-ins. With
+// allowMasked (upgrade), masked systemd units pass and stay stopped.
 func checkService(m service.Manager, exe string, allowMasked bool) (*deviceService, error) {
-	dropIns, err := m.Check()
+	dropIns, err := m.Check(exe)
 	if allowMasked && errors.Is(err, service.ErrMaskedUnit) {
 		fmt.Fprintf(os.Stderr, "  masked device service units stay masked and stopped (systemctl list-unit-files 'localport*' lists them)\n")
 		err = nil
@@ -449,16 +486,11 @@ func checkService(m service.Manager, exe string, allowMasked bool) (*deviceServi
 	if err != nil {
 		return nil, err
 	}
-	if exe == "" {
-		exe, err = serviceExecutable()
-	} else {
-		err = checkServiceExecutable(exe)
-	}
-	if err != nil {
+	if err := checkServiceExecutable(exe); err != nil {
 		return nil, err
 	}
 	if c, ok := m.(service.AppChecker); ok {
-		if err := c.CheckApp(context.Background(), exe); err != nil {
+		if err := c.CheckApp(context.Background()); err != nil {
 			return nil, err
 		}
 	}
@@ -734,42 +766,13 @@ func holdServiceRunLock(ctx context.Context, file config.LocalConfigFile) (lock 
 	return lock, release, err
 }
 
-// unsafeBinaryRemedy follows a security.ErrUnsafeExecutable refusal.
-const unsafeBinaryRemedy = `install localport where only root or Administrators can write and run it by its absolute path: on Linux and macOS run the install script with sudo and use sudo /usr/local/bin/localport up ... (or /opt/localport/bin when /usr/local/bin is not root-owned or is read-only); on Windows run the Localport installer and use & "$env:ProgramFiles\Localport\localport.exe" up .... A Homebrew, Scoop, winget portable or user-profile install cannot run the device service`
-
-// packageManagerRemedy follows a security.ErrPackageManagerExecutable refusal.
-const packageManagerRemedy = `install the device with the Localport installer (localport-setup-<version>-windows-amd64.exe, the winget installer package, or install.ps1 run elevated), then use & "$env:ProgramFiles\Localport\localport.exe" up ...`
-
 // runningExecutable is service.Executable; tests replace it.
 var runningExecutable = service.Executable
 
-// serviceExecutable is the running binary after checkServiceExecutable.
-func serviceExecutable() (string, error) {
-	exe, err := runningExecutable()
-	if err != nil {
-		return "", err
-	}
-	return exe, checkServiceExecutable(exe)
-}
-
-// checkServiceExecutable refuses exe as the device service binary when a
-// package manager installed it or someone other than root or Administrators
-// can replace it; on Linux it checks the root session launcher beside it too.
-// Windows checks its launcher at install, macOS the signed Localport.app.
+// checkServiceExecutable refuses an exe an unprivileged user can replace.
 func checkServiceExecutable(exe string) error {
-	if err := security.CheckPackageManagerBinary(exe); err != nil {
-		return errcode.WithRemedy(err, packageManagerRemedy)
-	}
 	if err := checkServiceBinary(exe); err != nil {
-		return errcode.WithRemedy(err, unsafeBinaryRemedy)
-	}
-	if runtime.GOOS != "linux" {
-		return nil
-	}
-	if _, err := checkedSessionLauncher(exe); errors.Is(err, security.ErrUnsafeExecutable) {
-		return errcode.WithRemedy(err, unsafeBinaryRemedy)
-	} else if err != nil {
-		return err
+		return errcode.WithRemedy(err, unsafeBinaryRemedy())
 	}
 	return nil
 }
@@ -799,51 +802,54 @@ func installedDeviceService() (service.Manager, bool, error) {
 	return m, installed, nil
 }
 
-// install writes, enables and (re)starts the device service under the
-// service configuration lock; each service manager command has its own timeout.
-func (s *deviceService) install() error {
+var errInstallChanged = errors.New("another localport command changed the installed service while this one enrolled the device")
+
+// install writes, enables and (re)starts the device service for ref, the device
+// up enrolled. The service-definition lock was free during the enrolment, so it
+// checks again: a replaced binary or an uninstalled service is
+// errInstallChanged, a removed device DeviceNotFound.
+func (s *deviceService) install(ref identity.Ref) error {
 	unlock, err := lockServiceDefinitions(context.Background())
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	local, err := loadLocalOrEmpty(s.file)
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(local.Serving(), func(d config.LocalDevice) bool { return d.Identity == ref }) {
+		return errcode.New(errcode.DeviceNotFound).With(nil, fmt.Sprintf("%s was removed from the local config while up ran", ref))
+	}
+	sum, err := selfinstall.FileSum(s.exe)
+	if err != nil {
+		return err
+	}
+	intended, err := serviceIntended()
+	if err != nil {
+		return err
+	}
+	if sum != s.exeSum || !intended {
+		return errInstallChanged
+	}
+	// A new manager sees a package installed during the enrolment. The package
+	// then owns the service.
+	m, err := newServiceManager()
+	if err != nil {
+		return err
+	}
+	s.manager = m
+	if _, err := m.Check(s.exe); err != nil {
+		return err
+	}
 	return s.installLocked()
 }
 
-// ensureServing makes the device service serve the devices the machine
-// already holds, with no enrolment: it installs the service when its
-// definition is missing (a failed install on an earlier start, or a service
-// uninstall), starts it when stopped and leaves a running one alone.
-func (s *deviceService) ensureServing() error {
-	installed, err := s.manager.Installed()
-	if err != nil {
-		return err
-	}
-	if !installed {
-		if err := s.install(); err != nil {
-			return errcode.WithRemedy(errcode.New(errcode.EnrolledNotInstalled).With(err, "service "+s.manager.Name()),
-				"fix the cause, then install the service without a new join token: "+serviceInstallCommand)
-		}
-		fmt.Fprintf(os.Stderr, "  service    %s, installed and running\n\n", s.manager.Name())
-		return nil
-	}
-	pid, err := s.manager.MainPID(context.Background())
-	if err != nil {
-		return err
-	}
-	if pid == 0 {
-		if err := s.manager.Restart(context.Background()); err != nil {
-			return notApplied(err)
-		}
-		fmt.Fprintf(os.Stderr, "  service    %s, started\n\n", s.manager.Name())
-		return nil
-	}
-	fmt.Fprintf(os.Stderr, "  service    %s, running\n\n", s.manager.Name())
-	return nil
-}
-
-// installLocked is install for a caller holding the lock.
+// installLocked is install for a caller that holds the service-definition lock.
 func (s *deviceService) installLocked() error {
+	if err := checkServiceExecutable(s.exe); err != nil {
+		return err
+	}
 	return s.manager.Install(context.Background(), s.exe)
 }
 
@@ -982,9 +988,7 @@ func printDeviceSettings(d config.LocalDevice) {
 	if slices.Contains(d.Enable, config.CapabilityForwarding) {
 		fmt.Fprintf(os.Stderr, "  forwards   %s\n", or(d.PermitOpen.String(), "any but link-local and cloud metadata addresses"))
 	}
-	if d.AllowRootLogin {
-		fmt.Fprintf(os.Stderr, "  root login allowed\n")
-	}
+	printAdminLogins(d)
 	if d.RDP != "" {
 		fmt.Fprintf(os.Stderr, "  rdp        %s\n", d.RDP)
 	}
@@ -1003,6 +1007,59 @@ var errExtraArgument = errcode.New(errcode.ExtraArgument)
 // errNotJoinToken refuses a first argument that is not a join token.
 var errNotJoinToken = errcode.New(errcode.NotJoinToken)
 
+// checkedJoinToken returns the join token, from the argument or else from
+// joinTokenEnv, and whether it came from the environment. It refuses a missing
+// or malformed token before any request.
+func checkedJoinToken(fs *flag.FlagSet, joinToken string, envToken security.EnvToken) (string, bool, error) {
+	fromEnv := false
+	if joinToken == "" {
+		t, err := envToken.Resolve()
+		if err != nil {
+			return "", false, err
+		}
+		joinToken, fromEnv = t, t != ""
+	}
+	if joinToken == "" {
+		fs.Usage()
+		return "", false, errcode.New(errcode.JoinTokenRequired)
+	}
+	if !strings.HasPrefix(joinToken, joinTokenPrefix) {
+		// A value from the environment may be any mounted secret: name its
+		// variable, never echo it.
+		if fromEnv {
+			return "", false, errcode.WithRemedy(errNotJoinToken.With(nil, "the value of "+envToken.Source()),
+				"set "+envToken.Source()+" to a join token from the dashboard")
+		}
+		// A device name beside an enrolment flag lands here; it is no token,
+		// so it must not reach the control plane.
+		return "", false, errcode.WithRemedy(errNotJoinToken.With(nil, fmt.Sprintf("%q", security.SanitizeDisplay(joinToken))),
+			"enrolment flags apply only with a join token; resume a device "+elevatedCommand("up <device>"))
+	}
+	if len(joinToken) > elevate.MaxToken {
+		return "", false, errNotJoinToken.With(nil, fmt.Sprintf("a value of %d bytes", len(joinToken)))
+	}
+	return joinToken, fromEnv, nil
+}
+
+// elevatedUpArgs returns the `up` command to elevate, without the join token:
+// the first argument, else the last, as runUp parses them. It adds the API URL
+// this process resolved, since the elevation tool may drop the environment.
+func elevatedUpArgs(args []string, fromEnv bool, apiFlag string) []string {
+	rest := args
+	switch {
+	case fromEnv:
+	case len(args) > 0 && !strings.HasPrefix(args[0], "-"):
+		rest = args[1:]
+	case len(args) > 0:
+		rest = args[:len(args)-1]
+	}
+	command := []string{"up"}
+	if strings.TrimSpace(apiFlag) == "" {
+		command = append(command, "--api="+resolveAPIURL(""))
+	}
+	return append(command, rest...)
+}
+
 // prepareDevice builds and validates the device's local settings from the
 // flags alone before any join token is spent: the identity, and so any stored
 // entry, is unknown until enrolment. A refusal a stored entry might have
@@ -1013,7 +1070,8 @@ func prepareDevice(fs *flag.FlagSet, flags *deviceFlags, who invoker) (config.Lo
 	if err == nil {
 		err = d.ValidateSettings(who.goos)
 	}
-	if errors.Is(err, config.ErrLoginsWithoutSession) || errors.Is(err, config.ErrDesktopWithoutTarget) || errors.Is(err, errNoDefaultLogin) || errors.Is(err, config.ErrRootLoginNotAllowed) {
+	if errors.Is(err, config.ErrLoginsWithoutSession) || errors.Is(err, config.ErrDesktopWithoutTarget) || errors.Is(err, errNoDefaultLogin) ||
+		errors.Is(err, config.ErrRootLoginNotAllowed) || errors.Is(err, config.ErrNotOneOfLogins) {
 		return d, errcode.WithRemedy(err, "before enrolment these flags are checked without the device's stored settings: re-enrol without them, then change them with localport set")
 	}
 	if err != nil {
@@ -1079,7 +1137,7 @@ func usageUp(fs *flag.FlagSet) {
 	fmt.Fprintf(os.Stderr, `Usage: localport up <join-token> [--enable terminal,files,desktop] [--logins a,b]
                     [--files-root DIR] [--rdp[=HOST:PORT]] [--vnc[=HOST:PORT]]
                     [--host HOST] [--allow-ports LIST] [--permit-open LIST]
-                    [--allow-root-login] [--foreground]
+                    [--admin-logins a] [--foreground]
        localport up --config localport.yaml
        %[1]s up [<device> | --all]%[2]s
 
@@ -1098,20 +1156,24 @@ func usageUp(fs *flag.FlagSet) {
   (localport run, up --foreground) serves the devices, up enrols the device
   into that run and installs no service.
 
+  Without root, up asks for it once through sudo, doas, run0 or su (UAC on
+  Windows) and runs the same command as root. The join token reaches that
+  command over a channel only it can open, never its arguments, and only
+  after its checks passed. Without a terminal or any of those tools, up
+  stops with exit status 77.
+
   Without a join token, up resumes a device paused with localport down and
   retries one the agent stopped after a refusal, then reloads the device
   service, or starts it when it is installed and stopped.
 
-  In a container, pass the join token as LOCALPORT_JOIN_TOKEN, or as a file
-  named by LOCALPORT_JOIN_TOKEN_FILE, such as a Docker secret. up spends such
-  a token only while the machine holds no device; once it holds one, up
-  leaves the token unused and runs the enrolled devices, so a restarted
-  container keeps its device.
+  A join token in LOCALPORT_JOIN_TOKEN, or in the file LOCALPORT_JOIN_TOKEN_FILE
+  names, such as a Docker secret, works as the argument does and stays out of
+  the process list. Only up --foreground leaves it unused while the machine
+  holds a device, so a restarted container keeps its device.
 
-  The service runs this binary, so only root (Administrators) may be able to
-  replace it. Install it with the install script under sudo or an elevated
-  install.ps1, and call it by that absolute path. A Homebrew, Scoop, winget
-  or user-profile install cannot run the device service.
+  The service runs a copy of localport only root (Administrators) can change.
+  up makes it from this binary, wherever that is, and upgrades an older copy;
+  localport service --help names the directories.
 
   --foreground runs the devices in this terminal instead, and is refused
   while the device service or a manual run serves them. As root or
@@ -1120,13 +1182,19 @@ func usageUp(fs *flag.FlagSet) {
   does, and --no-mux is not available. up, down and set reach that run
   through its control endpoint.
 
-  Without root, the device is recorded in $LOCALPORT_HOME/agent.yaml and runs
-  in the foreground, and --logins may name only the user running the command.
+  Without root, up --foreground records the device in
+  $LOCALPORT_HOME/agent.yaml and runs it in this terminal, and --logins may
+  name only the user running the command.
 
-  --logins defaults to $SUDO_USER when set and not root, otherwise the user
-  running the command; root only when listed. terminal and files act on this
-  machine and are refused with --host and on Windows. desktop needs --rdp or
-  --vnc.
+  --logins defaults to the user who ran up: when up asked for root itself,
+  that account; else $SUDO_USER when set and not root; otherwise the user
+  running the command. root only when listed. terminal and files act on this
+  machine and are refused with --host. desktop needs --rdp or --vnc.
+
+  --admin-logins names the --logins that may be root or, on Windows, a member
+  of Administrators; sessions refuse the others. On Windows, the
+  Administrator running up is added when it is one of the logins; name an
+  Entra ID account yourself. --admin-logins= refuses them all.
 
   --config runs every tunnel in a file, which sets them all, so device flags
   are refused beside it:
@@ -1135,4 +1203,38 @@ func usageUp(fs *flag.FlagSet) {
 Flags:
 `, elevatedLocalport(), elevatedNote())
 	fs.PrintDefaults()
+}
+
+// upFactsWait bounds the wait for the launcher's first check after its start.
+const upFactsWait = 10 * time.Second
+
+// printUpFullDiskAccess prints the Full Disk Access step on a Mac whose device
+// serves terminals or files. It reads the launcher's status reply, as status
+// does: the request socket serves the agent account only. Without facts
+// within upFactsWait it prints nothing.
+func printUpFullDiskAccess(w io.Writer, goos string, enable []config.Capability) {
+	if goos != "darwin" || (!slices.Contains(enable, config.CapabilityTerminal) && !slices.Contains(enable, config.CapabilityFiles)) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), upFactsWait)
+	defer cancel()
+	for {
+		reply, _ := readReply(ctx)
+		if reply.Facts != nil && !reply.Facts.CheckedAt.IsZero() {
+			printFullDiskAccessStep(w, reply.Facts.Probe.FullDiskAccess)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+// printAdminLogins names who may open root or Administrator sessions on d.
+func printAdminLogins(d config.LocalDevice) {
+	if d.AdminLogins != nil {
+		fmt.Fprintf(os.Stderr, "  admins     %s\n", cmp.Or(strings.Join(d.AdminLogins, ","), "none"))
+	}
 }

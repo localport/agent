@@ -77,7 +77,7 @@ func unixInitOnly(t *testing.T) {
 func TestSystemdUnits(t *testing.T) {
 	unixInitOnly(t)
 	const dir = "/usr/local/lib/systemd/system"
-	units, err := systemdUnits(dir, exe, SessionExecutable(exe))
+	units, err := systemdUnits(dir, exe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,8 @@ func TestSystemdUnits(t *testing.T) {
 			"WantedBy=sockets.target",
 		},
 		SystemdLauncherService: {
-			"ExecStart=/usr/local/bin/localport-session launcher",
+			"ExecStart=/usr/local/bin/localport __launcher",
+			"SELinuxContext=" + launcherSELinuxContext,
 			"KillMode=process",
 			"Requires=" + SystemdLauncherSocket + " " + SystemdStatusSocket,
 			"Sockets=" + SystemdLauncherSocket + " " + SystemdStatusSocket,
@@ -172,7 +173,7 @@ var updateGolden = flag.Bool("update", false, "rewrite packaging/systemd from th
 // uninstall or an upgrade's restart leaves no stale socket in /run/localport.
 func TestSystemdSocketsAreRemovedOnStop(t *testing.T) {
 	unixInitOnly(t)
-	units, err := systemdUnits(systemdVendorDir, PackageExecutable, SessionExecutable(PackageExecutable))
+	units, err := systemdUnits(systemdVendorDir, PackageExecutable)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +188,7 @@ func TestSystemdSocketsAreRemovedOnStop(t *testing.T) {
 // four units the deb and rpm ship. CI scores the agent unit with systemd-analyze security.
 func TestPackagedSystemdUnitsMatchTheGenerator(t *testing.T) {
 	unixInitOnly(t)
-	units, err := systemdUnits(systemdVendorDir, PackageExecutable, SessionExecutable(PackageExecutable))
+	units, err := systemdUnits(systemdVendorDir, PackageExecutable)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +230,7 @@ func TestStopBudgetCoversTheAgentStop(t *testing.T) {
 
 func TestSystemdUnitsRefuseUnsafeExecutable(t *testing.T) {
 	for _, bad := range []string{"localport", "/opt/my tools/localport", "/opt/%h/localport", "/opt/$HOME/localport", "/opt/\"x\"/localport", "/opt/x\n/localport"} {
-		if _, err := systemdUnits("/usr/local/lib/systemd/system", bad, "/usr/bin/localport-session"); !errors.Is(err, ErrUnsafeExecutable) {
+		if _, err := systemdUnits("/usr/local/lib/systemd/system", bad); !errors.Is(err, ErrUnsafeExecutable) {
 			t.Errorf("systemdUnits(%q) = %v, want ErrUnsafeExecutable", bad, err)
 		}
 	}
@@ -238,15 +239,13 @@ func TestSystemdUnitsRefuseUnsafeExecutable(t *testing.T) {
 // The refusal shows the path and the characters each manager allows.
 func TestUnsafeExecutableRefusalsNameThePath(t *testing.T) {
 	const bad = "/opt/my tools/localport"
-	systemdAt := func(exe, session string) (map[string][]byte, error) {
-		return systemdUnits("/usr/local/lib/systemd/system", exe, session)
+	systemdAt := func(exe string) (map[string][]byte, error) {
+		return systemdUnits("/usr/local/lib/systemd/system", exe)
 	}
-	for name, generate := range map[string]func(string, string) (map[string][]byte, error){"systemd": systemdAt, "openrc": openrcScripts, "procd": procdScripts} {
-		for _, paths := range [][2]string{{bad, "/usr/bin/localport-session"}, {"/usr/bin/localport", bad}} {
-			_, err := generate(paths[0], paths[1])
-			if text, _ := errcode.Render(err); !errors.Is(err, ErrUnsafeExecutable) || !strings.Contains(text, bad) || !strings.Contains(text, "._+@/-") {
-				t.Errorf("%s %q: Render = %q, want the path and the allowed characters", name, paths, text)
-			}
+	for name, generate := range map[string]func(string) (map[string][]byte, error){"systemd": systemdAt, "openrc": openrcScripts, "procd": procdScripts} {
+		_, err := generate(bad)
+		if text, _ := errcode.Render(err); !errors.Is(err, ErrUnsafeExecutable) || !strings.Contains(text, bad) || !strings.Contains(text, "._+@/-") {
+			t.Errorf("%s: Render = %q, want the path and the allowed characters", name, text)
 		}
 	}
 }
@@ -261,9 +260,9 @@ func testSystemdDirs(t *testing.T) systemdDirs {
 	}
 }
 
-// newSystemd is a tarball-mode manager running exe over empty unit directories.
+// newSystemd is a tarball-mode manager over empty unit directories.
 func newSystemd(t *testing.T, r *recorder) systemd {
-	return systemd{dirs: testSystemdDirs(t), executable: func() (string, error) { return exe, nil }, systemctl: "systemctl", run: r.run, deviceDir: t.TempDir()}
+	return systemd{dirs: testSystemdDirs(t), systemctl: "systemctl", run: r.run, deviceDir: t.TempDir()}
 }
 
 // agentUnit is the agent unit a tarball install writes to dirs.local.
@@ -440,7 +439,7 @@ func TestForeignDefinitionIsRefused(t *testing.T) {
 				const foreign = "[Service]\nExecStart=/usr/bin/someone-else\n"
 				writeFile(t, path, foreign)
 
-				if _, err := m.Check(); !errors.Is(err, ErrForeignUnit) {
+				if _, err := m.Check(exe); !errors.Is(err, ErrForeignUnit) {
 					t.Errorf("Check = %v, want ErrForeignUnit", err)
 				}
 				// Installed judges the agent's definition only.
@@ -560,12 +559,12 @@ func TestLaunchdPlists(t *testing.T) {
 		}
 	}
 
-	session, err := launchdLauncherPlist("/opt/a&b/localport-session", 401, 402)
+	session, err := launchdLauncherPlist("/opt/a&b/localport", 401, 402)
 	if err != nil {
 		t.Fatal(err)
 	}
 	strs = plistStrings(t, session)
-	for _, want := range []string{LaunchdLauncherLabel, "/opt/a&b/localport-session", "launcher", launchdLauncherLog, launchdSocketName, launcher.DarwinSocketPath, launchdStatusSocketName, launcher.DarwinStatusSocketPath, "401", "402", "432"} {
+	for _, want := range []string{LaunchdLauncherLabel, "/opt/a&b/localport", launcher.LauncherMode, launchdLauncherLog, launchdSocketName, launcher.DarwinSocketPath, launchdStatusSocketName, launcher.DarwinStatusSocketPath, "401", "402", "432"} {
 		if !slices.Contains(strs, want) {
 			t.Errorf("launcher plist lacks %q in %q", want, strs)
 		}
@@ -577,7 +576,7 @@ func TestLaunchdPlists(t *testing.T) {
 	if _, err := launchdAgentPlist("bin/localport"); !errors.Is(err, ErrUnsafeExecutable) {
 		t.Errorf("relative executable = %v, want ErrUnsafeExecutable", err)
 	}
-	if _, err := launchdLauncherPlist("bin/localport-session", 401, 402); !errors.Is(err, ErrUnsafeExecutable) {
+	if _, err := launchdLauncherPlist("bin/localport", 401, 402); !errors.Is(err, ErrUnsafeExecutable) {
 		t.Errorf("relative launcher = %v, want ErrUnsafeExecutable", err)
 	}
 }
@@ -906,7 +905,7 @@ func TestSystemdCheckRefusesAForeignFragmentAndListsDropIns(t *testing.T) {
 		r := &recorder{out: map[string]string{show: c.out}}
 		s := installed
 		s.run = r.run
-		dropIns, err := s.Check()
+		dropIns, err := s.Check(exe)
 		if c.foreign != errors.Is(err, ErrForeignUnit) || (!c.foreign && err != nil) || c.masked != errors.Is(err, ErrMaskedUnit) {
 			t.Errorf("%s: Check = %v, want foreign %v, masked %v", c.name, err, c.foreign, c.masked)
 		}
@@ -917,7 +916,7 @@ func TestSystemdCheckRefusesAForeignFragmentAndListsDropIns(t *testing.T) {
 	// The launcher units are checked the same way.
 	r := &recorder{out: map[string]string{"systemctl show -p LoadState,FragmentPath,DropInPaths " + SystemdLauncherSocket: masked(SystemdLauncherSocket)}}
 	installed.run = r.run
-	if _, err := installed.Check(); !errors.Is(err, ErrForeignUnit) || !errors.Is(err, ErrMaskedUnit) {
+	if _, err := installed.Check(exe); !errors.Is(err, ErrForeignUnit) || !errors.Is(err, ErrMaskedUnit) {
 		t.Errorf("masked launcher socket: Check = %v, want ErrForeignUnit caused by ErrMaskedUnit", err)
 	}
 	// A foreign fragment is refused as foreign, not as masked, even after a masked unit.
@@ -926,7 +925,7 @@ func TestSystemdCheckRefusesAForeignFragmentAndListsDropIns(t *testing.T) {
 		"systemctl show -p LoadState,FragmentPath,DropInPaths " + SystemdLauncherSocket: "FragmentPath=/lib/systemd/system/" + SystemdLauncherSocket + "\n",
 	}}
 	installed.run = r.run
-	if _, err := installed.Check(); !errors.Is(err, ErrForeignUnit) || errors.Is(err, ErrMaskedUnit) {
+	if _, err := installed.Check(exe); !errors.Is(err, ErrForeignUnit) || errors.Is(err, ErrMaskedUnit) {
 		t.Errorf("masked agent and foreign socket: Check = %v, want ErrForeignUnit without ErrMaskedUnit", err)
 	}
 }
@@ -934,11 +933,11 @@ func TestSystemdCheckRefusesAForeignFragmentAndListsDropIns(t *testing.T) {
 func TestLaunchdCheckRefusesALoadedLabelWithoutOurPlist(t *testing.T) {
 	r := &recorder{}
 	l := newLaunchd(t, r)
-	if _, err := l.Check(); !errors.Is(err, ErrForeignUnit) {
+	if _, err := l.Check(exe); !errors.Is(err, ErrForeignUnit) {
 		t.Fatalf("Check with the label loaded and no plist = %v, want ErrForeignUnit", err)
 	}
 	r.fail = notLoaded(LaunchdLabel, LaunchdLauncherLabel)
-	if _, err := l.Check(); err != nil {
+	if _, err := l.Check(exe); err != nil {
 		t.Fatalf("Check with nothing loaded = %v", err)
 	}
 }

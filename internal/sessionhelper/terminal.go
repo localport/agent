@@ -141,7 +141,7 @@ func startWatched(cmd *exec.Cmd) (childproc.Watcher, error) {
 }
 
 func openPTY(cols, rows uint16) (master, slave *os.File, err error) {
-	master, slave, err = pty.Open()
+	master, slave, err = childproc.OpenPTY()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -350,7 +350,7 @@ func (k *terminal) writeEnd(reason string) {
 // records the slave's session leader, sends SIGHUP to the shell, hangs up the
 // foreground group and the session leader where the kernel does not (macOS),
 // arms the SIGKILL step at terminalKillDelay while either may be alive,
-// revokes the slave (macOS) and closes the master, hanging up its session.
+// and closes the master, hanging up its session.
 func (k *terminal) finish() {
 	k.endOnce.Do(func() {
 		k.stopped.Store(true)
@@ -371,10 +371,6 @@ func (k *terminal) finish() {
 			k.endKill()
 		}
 		k.procMu.Unlock()
-		// Before the master's close, which frees the slave's name for reuse.
-		if err := childproc.RevokeTTY(k.slave.Name()); err != nil {
-			k.log("sessionhelper: revoke %s: %v", k.slave.Name(), err)
-		}
 		_ = k.master.Close()
 	})
 }

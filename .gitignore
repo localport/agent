@@ -1,9 +1,10 @@
 # Common
 bin/
 dist/
-# `go build ./cmd/localport` and `go build ./cmd/localport-session` output
+# `go build ./cmd/localport` output
 /localport
-/localport-session
+# The signed Localport.app archive the darwin release CLI embeds (make build-darwin)
+internal/macapp/Localport.app.tar.gz
 .DS_Store
 *.env
 

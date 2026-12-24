@@ -15,7 +15,7 @@ The [installation guide](https://localport.io/docs/installation#sessions-on-the-
 
 ## Join token
 
-A container enrols once, while its config volume holds no device, from `LOCALPORT_JOIN_TOKEN_FILE` or `LOCALPORT_JOIN_TOKEN`.
+A container runs `up --foreground`, which enrols once, while its config volume holds no device, from `LOCALPORT_JOIN_TOKEN_FILE` or `LOCALPORT_JOIN_TOKEN`. A restarted container serves the device it holds and leaves the token unused.
 
 On Linux and macOS the token file must pass these checks:
 

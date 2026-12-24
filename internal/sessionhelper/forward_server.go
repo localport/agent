@@ -21,7 +21,7 @@ import (
 
 // ForwardServerMode is the argument that runs the forward server: one SSH
 // connection's networking helper, started by the helper as the login.
-const ForwardServerMode = "forward-server"
+const ForwardServerMode = "__forward-server"
 
 // PermitOpenEnvVar carries a forward server's permit_open entries from the
 // helper, comma-separated in canonical form; empty is the default policy.

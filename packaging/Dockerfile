@@ -7,7 +7,8 @@
 #
 # Credentials are stored in /home/nonroot/.localport.
 
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931
+# The release build needs glibc and no other library (packaging/build/check.sh).
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b
 
 ARG TARGETARCH
 ARG VERSION

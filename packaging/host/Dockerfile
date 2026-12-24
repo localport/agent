@@ -1,8 +1,7 @@
 # syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
-# agent-host image: for a device whose host runs only containers, with
-# sessions as host accounts in the host's namespaces. Built from the verified
-# release binaries, beside packaging/Dockerfile:
+# The agent-host image, for a device whose host runs only containers. Sessions run
+# as host accounts in the host's namespaces. dist/ holds the release binaries:
 #
 #   docker buildx build --platform linux/amd64,linux/arm64,linux/arm/v7 \
 #     -f packaging/host/Dockerfile --build-context host=packaging/host dist/
@@ -13,14 +12,11 @@
 #     -v localport-device:/etc/localport-device -v localport-state:/var/lib/localport \
 #     -e LOCALPORT_JOIN_TOKEN_FILE=/run/secrets/join ghcr.io/localport/agent-host
 #
-# The CLI is the root foreground run: the root launcher, the agent child as
-# the localport account, and each session helper entering the host's mount,
-# UTS and IPC namespaces to run as a host account (internal/hostmode). The
-# accounts below have fixed ids, which the preflight refuses to share with a
-# host account, group or process.
+# The accounts below have fixed ids. localport does not start when a host account,
+# group or process already uses one (internal/hostmode).
 
-# The base packaging/Dockerfile pins; this image runs it as root.
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931
+# Has glibc, the only library the release build needs. Runs as root, see USER.
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b
 
 ARG TARGETARCH
 ARG VERSION
@@ -47,12 +43,10 @@ COPY --from=host --chmod=0644 passwd /etc/passwd
 COPY --from=host --chmod=0644 group /etc/group
 
 COPY --chmod=0755 localport-linux-${TARGETARCH} /usr/bin/localport
-# The launcher and the namespace entry stub: statically linked, no PAM.
-COPY --chmod=0755 localport-session_linux_${TARGETARCH}_musl_static /usr/bin/localport-session
-# The host-install builds a session runs from the host's mount namespace
-# through the host's loader, with the host's PAM (hostmode.HostBuilds).
-COPY --chmod=0755 localport-session_linux_${TARGETARCH} /usr/lib/localport/localport-session-glibc
-COPY --chmod=0755 localport-session_linux_${TARGETARCH}_musl /usr/lib/localport/localport-session-musl
+# The builds a session runs from the host's mount namespace through the
+# host's loader, with the host's libc and PAM (hostmode.HostBuilds).
+COPY --chmod=0755 localport-linux-${TARGETARCH} /usr/lib/localport/localport-glibc
+COPY --chmod=0755 localport-linux-${TARGETARCH}-musl /usr/lib/localport/localport-musl
 COPY LICENSE NOTICE THIRD_PARTY_NOTICES /usr/share/doc/localport/
 
 ENV LOCALPORT_HOST_MODE=1

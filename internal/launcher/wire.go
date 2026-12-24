@@ -1,12 +1,12 @@
 // Package launcher is the privilege boundary between the unprivileged network
-// agent and the root session launcher, `localport-session launcher`.
+// agent and the root session launcher, `localport __launcher`.
 //
 // The agent connects to the launcher's Unix socket, sends one Request (with
 // the session channel's file descriptor attached for a session kind) and
 // reads Responses until the connection ends. The launcher authorizes the
 // connection by the peer's uid, re-reads the root-owned device config,
 // refuses anything that config does not enable, and starts one
-// `localport-session helper` per session. The helper and the agent then talk
+// `localport __helper` per session. The helper and the agent then talk
 // over the channel descriptor with the frames in frame.go; the launcher never
 // sees session bytes.
 //
@@ -108,8 +108,8 @@ const (
 	// restarts on the new release (the device service's upgrade step, or a
 	// foreground run's re-exec), and a retry then succeeds.
 	CodeBinaryReplaced = "binary_replaced"
-	// CodeRootLoginNotAllowed refuses a root login on a device without
-	// allow_root_login: uid 0, or on Windows a token holding Administrators.
+	// CodeRootLoginNotAllowed refuses a login that is not one of the
+	// device's admin_logins and is uid 0, or on Windows holds Administrators.
 	CodeRootLoginNotAllowed = "root_login_not_allowed"
 	// CodeStatusElsewhere refuses a brokered KindStatus when the run's
 	// launcher serves no status endpoint because a launcher is installed,
@@ -571,6 +571,19 @@ func clientRefusal(code string, messages []string, fullDiskAccess string) error 
 		return fmt.Errorf("%w: %w", ErrUnavailable, r)
 	}
 	return r
+}
+
+// failedSend returns the error for a request whose send failed with sendErr. A
+// launcher at its pending cap refuses and closes without reading the request,
+// so conn may already hold the refusal.
+func failedSend(conn io.Reader, sendErr error) error {
+	// With the launcher still connected, a read would block.
+	if peerClosed(sendErr) {
+		if resp, err := readResponse(conn); err == nil && resp.Refused != nil {
+			return clientRefusal(resp.Refused.Code, resp.Messages, resp.FullDiskAccess)
+		}
+	}
+	return fmt.Errorf("%w: %w", ErrUnavailable, sendErr)
 }
 
 // CodeOf returns the refusal code err carries, or CodeInternal.

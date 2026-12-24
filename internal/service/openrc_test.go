@@ -25,7 +25,7 @@ func newOpenRC(t *testing.T, r *recorder) openrc {
 
 func TestOpenRCScripts(t *testing.T) {
 	unixInitOnly(t)
-	scripts, err := openrcScripts(exe, SessionExecutable(exe))
+	scripts, err := openrcScripts(exe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,8 +50,8 @@ func TestOpenRCScripts(t *testing.T) {
 			"#!/sbin/openrc-run",
 			scriptMarker,
 			"supervisor=supervise-daemon",
-			`command="/usr/local/bin/localport-session"`,
-			`command_args="launcher --log-file ` + openrcLauncherLog + `"`,
+			`command="/usr/local/bin/localport"`,
+			`command_args="__launcher --log-file ` + openrcLauncherLog + `"`,
 		},
 	} {
 		got := lines(scripts[name])
@@ -69,7 +69,7 @@ func TestOpenRCScripts(t *testing.T) {
 			}
 		}
 	}
-	if _, err := openrcScripts("/opt/a b/localport", "/usr/bin/localport-session"); !errors.Is(err, ErrUnsafeExecutable) {
+	if _, err := openrcScripts("/opt/a b/localport"); !errors.Is(err, ErrUnsafeExecutable) {
 		t.Errorf("unsafe executable = %v, want ErrUnsafeExecutable", err)
 	}
 }
@@ -211,5 +211,81 @@ func TestOpenRCUninstallFinishesAPartialRemoval(t *testing.T) {
 		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("%s still there: %v", p, err)
 		}
+	}
+}
+
+type binaryUninstaller interface {
+	Manager
+	UninstallBinary(context.Context) error
+}
+
+// Beside the package, Check refuses another binary and the scripts of a binary
+// install. Uninstall leaves those scripts and only UninstallBinary removes them.
+func TestScriptsOfABinaryInstallBesideThePackage(t *testing.T) {
+	unixInitOnly(t)
+	prev := packageInstalled
+	t.Cleanup(func() { packageInstalled = prev })
+	const byHand = "/usr/local/bin/localport"
+	for name, build := range map[string]func(*recorder) (binaryUninstaller, string){
+		"openrc": func(r *recorder) (binaryUninstaller, string) {
+			o := newOpenRC(t, r)
+			return o, o.initDir
+		},
+		"procd": func(r *recorder) (binaryUninstaller, string) {
+			p := newProcd(t, r)
+			return p, p.initDir
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := &recorder{}
+			m, dir := build(r)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			check := func(want error) {
+				t.Helper()
+				if _, err := m.Check(PackageExecutable); !errors.Is(err, want) {
+					t.Fatalf("Check = %v, want %v", err, want)
+				}
+			}
+			packageInstalled = func() bool { return true }
+			check(nil) // no scripts
+			if _, err := m.Check(byHand); !errors.Is(err, ErrOtherInstall) {
+				t.Fatalf("Check of %s without scripts = %v, want %v", byHand, err, ErrOtherInstall)
+			}
+			for _, program := range []string{PackageExecutable, byHand} {
+				if err := m.Install(context.Background(), program); err != nil {
+					t.Fatal(err)
+				}
+				if program == PackageExecutable {
+					check(nil)
+				}
+			}
+			check(ErrOtherInstall)
+			r.calls = nil
+			if err := m.Uninstall(context.Background()); !errors.Is(err, ErrNotInstalled) || !errors.Is(err, ErrOtherInstall) || len(r.calls) != 0 {
+				t.Fatalf("Uninstall = %v, ran %q", err, r.calls)
+			}
+			packageInstalled = func() bool { return false }
+			check(nil)
+			packageInstalled = func() bool { return true }
+			if err := m.UninstallBinary(context.Background()); err != nil || len(dirFiles(t, dir)) != 0 {
+				t.Fatalf("UninstallBinary = %v, left %q", err, dirFiles(t, dir))
+			}
+		})
+	}
+}
+
+// The command never names a deleted binary.
+func TestUninstallCommand(t *testing.T) {
+	gone := filepath.Join(t.TempDir(), "localport")
+	if got := uninstallCommand(gone); !strings.Contains(got, "./localport") || !strings.Contains(got, gone+" is missing") {
+		t.Errorf("without the binary: %q", got)
+	}
+	if err := os.WriteFile(gone, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := uninstallCommand(gone); got != "sudo "+gone+" service uninstall" {
+		t.Errorf("with the binary: %q", got)
 	}
 }

@@ -117,7 +117,11 @@ func runEnrolledDevices(ctx context.Context, version string, who invoker, asServ
 		return err
 	}
 	if who.privileged {
-		if _, err := serviceExecutable(); err != nil {
+		exe, err := runningExecutable()
+		if err != nil {
+			return err
+		}
+		if err := checkServiceExecutable(exe); err != nil {
 			return err
 		}
 	}
@@ -373,8 +377,8 @@ var listenControl = launcher.ListenControl
 var openStatus status.Opener = launcher.DefaultClient().OpenStatus
 
 // statusOpener is how c's run publishes its status: through the run's own
-// launcher when the custody has one that may serve it (publishStatus), else
-// to the installed launcher (openStatus).
+// launcher when it may serve status (publishStatus), else through the installed
+// one (openStatus).
 func (c *deviceCustody) statusOpener() status.Opener {
 	if c.publishStatus != nil {
 		return c.publishStatus
@@ -631,7 +635,7 @@ func deviceSpec(device *identity.HeldDevice, d config.LocalDevice, probe session
 		VNCTarget:      vncTarget,
 		RDPTarget:      rdpTarget,
 		SessionAccount: d.SessionAccount,
-		AllowRootLogin: d.AllowRootLogin,
+		AllowRootLogin: len(d.AdminLogins) > 0,
 	}
 	if d.UsesLogins() {
 		spec.SessionAuth = probe.sessionAuth

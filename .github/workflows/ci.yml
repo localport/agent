@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-26.04, macos-26]
+        os: [ubuntu-26.04, macos-15, macos-26]
         go: [stable]
         include:
           # Minimum version from go.mod, as stated in the README.
@@ -58,49 +58,6 @@ jobs:
           cache-dependency-path: go.sum
       - run: go test ./...
 
-  windows-installer:
-    name: Windows installer
-    runs-on: windows-2025
-    timeout-minutes: 30
-    env:
-      VERSION: v0.0.0-ci
-      NSIS_VERSION: "3.13"
-      # SHA-256 of the official download, as in release.yml.
-      NSIS_ZIP_SHA256: ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
-      - name: Build
-        run: |
-          scripts/release/winres.sh "$VERSION"
-          mkdir stage
-          for c in localport localport-session; do
-            go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "stage/$c.exe" "./cmd/$c"
-          done
-          cp LICENSE NOTICE THIRD_PARTY_NOTICES stage/
-      - name: Install NSIS
-        run: |
-          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/nsis.zip" \
-            "https://downloads.sourceforge.net/project/nsis/NSIS%203/$NSIS_VERSION/nsis-$NSIS_VERSION.zip"
-          echo "$NSIS_ZIP_SHA256  $RUNNER_TEMP/nsis.zip" | sha256sum --check --strict -
-          pwsh -NoProfile -Command "Expand-Archive -LiteralPath \"$RUNNER_TEMP/nsis.zip\" -DestinationPath \"$RUNNER_TEMP/nsis\""
-          echo "MAKENSIS=$RUNNER_TEMP/nsis/nsis-$NSIS_VERSION/makensis.exe" >>"$GITHUB_ENV"
-      - name: Package
-        run: |
-          scripts/release/windows-package.sh uninstaller stage
-          SOURCE_DATE_EPOCH=0 scripts/release/windows-package.sh installer stage out
-      - name: Install, upgrade, uninstall
-        shell: pwsh
-        run: scripts/ci/test-windows-installer.ps1 -Installer "out/localport-setup-0.0.0-ci-windows-amd64.exe" -Version "0.0.0-ci"
-
   packaging:
     name: Packaging check
     runs-on: ubuntu-26.04
@@ -114,6 +71,7 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - run: make check-packaging
+      - run: make test-build-check
 
   vet:
     name: Vet (all platforms)
@@ -236,11 +194,8 @@ jobs:
         run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_SYSTEM_LAYOUT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 go test -count=1 -timeout=60s -run '^TestRootPAMServices$' ./internal/service
       - run: sudo env "PATH=$PATH" GOTOOLCHAIN=local LOCALPORT_TEST_LOGIN=lptest LOCALPORT_TEST_SESSION_ACCOUNT=1 LOCALPORT_REQUIRE_ROOT_TESTS=1 make test-root
 
-  # The helper's password logon (LogonUser) for real local accounts, a
-  # standard user and a member of Administrators, created with generated
-  # passwords, and the helper's allow_root_login admission on the
-  # Administrators and the elevated runner tokens. The full helper needs
-  # SYSTEM, which a runner step does not have.
+  # The helper's password logon and admin_logins check with real local accounts.
+  # The whole helper needs SYSTEM, which a runner step does not have.
   test-windows-logon:
     name: Password logon (windows-2025)
     runs-on: windows-2025
@@ -276,6 +231,39 @@ jobs:
           LOCALPORT_TEST_ADMIN_LOGIN: lptestadmin
           LOCALPORT_REQUIRE_ROOT_TESTS: "1"
 
+  # The committed CIL is what localport.te and localport.fc compile to.
+  selinux-source:
+    name: SELinux module source
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make selinux-module-check
+
+  # The module built on Fedora's interfaces loads on the oldest supported release.
+  selinux-load:
+    name: SELinux module load (${{ matrix.name }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: AlmaLinux 8
+            image: almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
+          - name: AlmaLinux 9
+            image: almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: dnf -y -q install selinux-policy-targeted policycoreutils
+      - run: semodule -n -s targeted -X 200 -i internal/service/selinux/localport.cil
+
   selinux:
     name: SELinux module
     runs-on: ubuntu-26.04
@@ -287,8 +275,8 @@ jobs:
         with:
           persist-credentials: false
       - run: dnf -y -q install selinux-policy-targeted policycoreutils setools-console
-      - run: semodule -n -s targeted -X 200 -i packaging/selinux/localport.cil
-      - run: semodule -n -s targeted -l | grep -qx localport
+      - run: semodule -n -s targeted -X 200 -i internal/service/selinux/localport.cil
+      - run: semodule -n -s targeted -l | grep -x localport >/dev/null
       # The built policy (not loaded: the container has no SELinux) holds the
       # labels root's runtime-created files get and the agent's lock access,
       # and the agent cannot write its root-owned config.
@@ -299,7 +287,7 @@ jobs:
           policies=(/etc/selinux/targeted/policy/policy.*)
           [ "${#policies[@]}" -eq 1 ] || { echo "expected one policy file: ${policies[*]}"; exit 1; }
           policy="${policies[0]}"
-          expect() { sesearch "$@" "$policy" | grep -qxF "$want" || { echo "missing: $want"; exit 1; }; }
+          expect() { sesearch "$@" "$policy" | grep -xF "$want" >/dev/null || { echo "missing: $want"; exit 1; }; }
           for c in unconfined_t sysadm_t; do
             want="type_transition $c etc_t:dir localport_etc_t localport-device;" expect -T -s "$c" -t etc_t -c dir
             want="type_transition $c localport_etc_t:dir localport_state_t identity;" expect -T -s "$c" -t localport_etc_t -c dir
@@ -320,6 +308,27 @@ jobs:
           denied="$(grep -vE '^allow [^ ]+ [^ ]+:[a-z_]+ map;' <<<"$rules" || true)"
           if [ -n "$denied" ]; then echo "localport_t can reach the identity directory:"; echo "$denied"; exit 1; fi
           want="allow localport_session_t localport_state_t:file { append create getattr lock map open read rename setattr unlink write };" expect -A -s localport_session_t -t localport_state_t -c file
+          # One file, two domains: systemd starts it as the agent's by default and
+          # as the launcher's through the unit's SELinuxContext=.
+          want="type_transition init_t localport_exec_t:process localport_t;" expect -T -s init_t -t localport_exec_t -c process
+          want="allow localport_session_t localport_exec_t:file { entrypoint execute execute_no_trans getattr map open read };" expect -A -s localport_session_t -t localport_exec_t -c file
+          sesearch -A -s init_t -t localport_session_t -c process -p transition "$policy" | grep transition >/dev/null || { echo "missing: init_t transition to localport_session_t"; exit 1; }
+          for d in localport_t localport_session_t; do
+            want="allow init_t $d:process2 { nnp_transition nosuid_transition };" expect -A -s init_t -t "$d" -c process2
+          done
+          want="type_transition localport_session_t chkpwd_exec_t:process chkpwd_t;" expect -T -s localport_session_t -t chkpwd_exec_t -c process
+          want="allow localport_session_t chkpwd_t:process transition;" expect -A -s localport_session_t -t chkpwd_t -c process
+          # The session account's password check reads /etc/shadow.
+          sesearch -A -s localport_session_t -t shadow_t -c file -p read "$policy" | grep read >/dev/null || { echo "missing: localport_session_t read of shadow_t"; exit 1; }
+          # pam_selinux and pam_systemd's varlink connection to logind.
+          want="allow localport_session_t selinux_login_config_t:file { getattr ioctl lock open read };" expect -A -s localport_session_t -t selinux_login_config_t -c file
+          want="allow localport_session_t systemd_logind_t:unix_stream_socket connectto;" expect -A -s localport_session_t -t systemd_logind_t -c unix_stream_socket
+          want="allow localport_session_t pidfs_t:filesystem getattr;" expect -A -s localport_session_t -t pidfs_t -c filesystem
+          # The launcher signals user domains only, never a system daemon.
+          denied="$(sesearch -A -s localport_session_t -t sshd_t -c process -p sigkill "$policy")"
+          if [ -n "$denied" ]; then echo "localport_session_t can kill system domains:"; echo "$denied"; exit 1; fi
+          want="allow syslog_client_type syslogd_t:unix_dgram_socket sendto;" expect -A -s localport_session_t -t syslogd_t -c unix_dgram_socket
+          want="allow syslog_client_type kernel_t:unix_stream_socket { connectto getattr };" expect -A -s localport_session_t -t kernel_t -c unix_stream_socket
 
   # systemd's exposure score of the packaged device unit (packaging/systemd,
   # pinned by TestPackagedSystemdUnitsMatchTheGenerator) and of the documented
@@ -358,12 +367,12 @@ jobs:
           echo "$RUNNER_TEMP/$name" >>"$GITHUB_PATH"
       - run: make cargo-deny
 
-  sessions:
-    uses: ./.github/workflows/session.yml
+  builds:
+    uses: ./.github/workflows/build.yml
 
   dryrun:
     name: Release dry run
-    needs: sessions
+    needs: builds
     runs-on: ubuntu-26.04
     timeout-minutes: 40
     steps:
@@ -378,7 +387,7 @@ jobs:
       - run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: "{session-*,darwin}"
+          pattern: "{linux-*,darwin}"
           path: bin
           merge-multiple: true
       # Artifacts do not keep file modes.

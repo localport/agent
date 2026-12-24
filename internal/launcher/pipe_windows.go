@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"regexp"
 	"runtime"
 	"sync"
 	"time"
@@ -84,6 +85,8 @@ type PipeListener struct {
 	// when that creation fails. A process that takes a lapsed name can only
 	// deny service, since the agent refuses a pipe SYSTEM does not own.
 	next windows.Handle
+	// instances caps the pipe's instances; 0 is unlimited.
+	instances uint32
 }
 
 // ListenPipe creates the launcher pipe owned by SYSTEM, granting SYSTEM full
@@ -187,7 +190,11 @@ func (l *PipeListener) prepare() error {
 	if l.next != 0 {
 		return nil
 	}
-	h, err := createPipeInstance(l.name, l.sddl, l.first, windows.PIPE_UNLIMITED_INSTANCES)
+	instances := uint32(windows.PIPE_UNLIMITED_INSTANCES)
+	if l.instances != 0 {
+		instances = l.instances
+	}
+	h, err := createPipeInstance(l.name, l.sddl, l.first, instances)
 	if err != nil {
 		return err
 	}
@@ -217,8 +224,8 @@ func (l *PipeListener) Accept() (*os.File, error) {
 		}
 		if errors.Is(err, errPipeClientGone) {
 			// A client that connected and closed before the connect: the
-			// instance is reset and waits for the next one. One that cannot
-			// be reset is closed; the next Accept creates another.
+			// instance is reset and waits for the next one. If the reset fails,
+			// the instance is closed and the next Accept creates another.
 			if err = windows.DisconnectNamedPipe(h); err == nil {
 				continue
 			}
@@ -419,6 +426,12 @@ var errPipeOwner = errors.New("the pipe is not owned by the expected server")
 // every instance is busy until ctx ends, and refuses a pipe not owned by
 // owner. The returned file is pollable.
 func dialPipe(ctx context.Context, name string, owner *windows.SID) (*os.File, error) {
+	return dialPipeMode(ctx, name, owner, windows.FILE_FLAG_OVERLAPPED)
+}
+
+// dialPipeMode is dialPipe with the file's I/O mode: FILE_FLAG_OVERLAPPED for
+// a pollable file, 0 for a synchronous one.
+func dialPipeMode(ctx context.Context, name string, owner *windows.SID, mode uint32) (*os.File, error) {
 	p, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return nil, err
@@ -426,7 +439,7 @@ func dialPipe(ctx context.Context, name string, owner *windows.SID) (*os.File, e
 	var h windows.Handle
 	for {
 		h, err = windows.CreateFile(p, pipeClientRights, 0, nil, windows.OPEN_EXISTING,
-			windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
+			mode|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
 		if err == nil {
 			break
 		}
@@ -452,9 +465,9 @@ func dialPipe(ctx context.Context, name string, owner *windows.SID) (*os.File, e
 }
 
 // NewSessionChannel creates the agent's end of a session channel: a
-// one-instance pipe under a random SessionPipePrefix name, owned by this
-// process's user, which only that user and SYSTEM (the helper) may open.
-// The helper connects before the launcher reports the session started.
+// one-instance pipe under a random SessionPipePrefix name. This process's user
+// owns it; only that user and SYSTEM (the helper) may open it. The helper
+// connects before the launcher reports the session started.
 func NewSessionChannel() (ours *os.File, pipe string, err error) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -471,6 +484,61 @@ func NewSessionChannel() (ours *os.File, pipe string, err error) {
 		return nil, "", err
 	}
 	return os.NewFile(uintptr(h), name), name, nil
+}
+
+// ElevationPipePrefix starts the name of a pipe between an unelevated
+// localport and its elevated copy.
+const ElevationPipePrefix = `\\.\pipe\localport-elevate-`
+
+var elevationPipePattern = regexp.MustCompile(`^` + regexp.QuoteMeta(ElevationPipePrefix) + `[0-9a-f]{32}$`)
+
+// ListenElevationPipe creates a pipe with a random name for the elevated copy
+// of this process. This process's user owns it, only that user and
+// Administrators can open it, and it takes one client.
+func ListenElevationPipe() (*PipeListener, string, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, "", fmt.Errorf("read process token: %w", err)
+	}
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return nil, "", err
+	}
+	name := ElevationPipePrefix + hex.EncodeToString(b[:])
+	me := user.User.Sid.String()
+	stop, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	l := &PipeListener{
+		name:      name,
+		sddl:      fmt.Sprintf("O:%sD:P(A;;GA;;;%s)(A;;%s;;;BA)", me, me, pipeClientAccess),
+		first:     true,
+		stop:      stop,
+		instances: 1,
+	}
+	if err := l.prepare(); err != nil {
+		_ = windows.CloseHandle(stop)
+		return nil, "", err
+	}
+	return l, name, nil
+}
+
+// OpenElevationPipe opens the elevation pipe of owner, the unelevated user.
+func OpenElevationPipe(ctx context.Context, pipe string, owner *windows.SID) (*os.File, error) {
+	if !elevationPipePattern.MatchString(pipe) {
+		return nil, errors.New("launcher: bad elevation pipe name")
+	}
+	return dialPipe(ctx, pipe, owner)
+}
+
+// OpenElevationCrashPipe is OpenElevationPipe with a synchronous file, the only
+// kind the Go runtime can write a crash trace to.
+func OpenElevationCrashPipe(ctx context.Context, pipe string, owner *windows.SID) (*os.File, error) {
+	if !elevationPipePattern.MatchString(pipe) {
+		return nil, errors.New("launcher: bad elevation pipe name")
+	}
+	return dialPipeMode(ctx, pipe, owner, 0)
 }
 
 // OpenSessionChannel opens the session channel pipe as the helper and

@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,26 +12,23 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/localport/agent/internal/service"
+	"github.com/localport/agent/internal/errcode"
 )
 
-// fakeInstallHost is a machine with two owned services, an uninstall entry
-// and a machine Path, each failure injectable by name.
+// fakeInstallHost is a machine with two services of ours, an uninstall entry and
+// a machine Path. A localport.exe reports its file content as its release.
 type fakeInstallHost struct {
-	notElevated bool
-	dirErr      error
-	lockErr     error
-	locks       int
+	dirErr  error
+	lockErr error
+	locked  bool
 
 	// definition is what the snapshot records and restore writes back.
 	definition string
 	existed    bool
 	stops      int
 	running    []string
-	installed  []string
 	deleted    int
 	restores   int
-	purges     int
 
 	key        json.RawMessage
 	path       string
@@ -39,16 +36,14 @@ type fakeInstallHost struct {
 	broadcasts int
 	queued     []string
 	warnings   []string
-	// marked is the open-transaction record.
-	marked []string
 	// programPath is the service program each restore maps through
 	// programAt, recording the result in programsSeen.
 	programPath  string
 	programsSeen []string
 
-	// fail names the operations that fail: stop, start, restore, install,
-	// delete, key (any entry restore), keydelete, keywrite, path, purge,
-	// foreign, mark, list; unsafeprogram makes restore delete the services.
+	// fail holds the failing operations, by the names the methods check. key
+	// fails every entry restore, keydelete only one that deletes the entry, and
+	// unsafeprogram makes restoreServices delete the services.
 	fail    map[string]bool
 	foreign []string
 	// onKeyWrite runs after a successful uninstall entry write.
@@ -64,19 +59,22 @@ func (f *fakeInstallHost) failing(op string) error {
 	return nil
 }
 
-func (f *fakeInstallHost) elevated() bool                 { return !f.notElevated }
 func (f *fakeInstallHost) prepareInstallDir(string) error { return f.dirErr }
 func (f *fakeInstallHost) checkInstallDir(string) error   { return f.dirErr }
 func (f *fakeInstallHost) lockServiceConfig(context.Context) (func(), error) {
 	if f.lockErr != nil {
 		return nil, f.lockErr
 	}
-	f.locks++
-	return func() {}, nil
+	f.locked = true
+	return func() { f.locked = false }, nil
+}
+func (f *fakeInstallHost) versionOf(_ context.Context, exe string) string {
+	raw, _ := os.ReadFile(exe)
+	return string(raw)
 }
 func (f *fakeInstallHost) snapshotServices() (json.RawMessage, []string, bool, error) {
 	raw, _ := json.Marshal(f.definition)
-	return raw, slices.Clone(f.running), f.existed, nil
+	return raw, slices.Clone(f.running), f.existed, f.failing("snapshot")
 }
 func (f *fakeInstallHost) stopServices(context.Context) ([]string, error) {
 	f.stops++
@@ -114,20 +112,14 @@ func (f *fakeInstallHost) restoreServices(_ context.Context, raw json.RawMessage
 	if f.fail["unsafeprogram"] {
 		// The recorded program fails the binary rule: deleted, not restored.
 		f.definition, f.existed = "", false
-		return []string{"localport-device", "localport-session"}, nil
+		return slices.Clone(bothServices), nil
 	}
 	return nil, json.Unmarshal(raw, &f.definition)
 }
-func (f *fakeInstallHost) installServices(_ context.Context, exe string) error {
-	f.installed = append(f.installed, exe)
-	// A failing install has already rewritten the definitions, as a
-	// failure partway through `service install` would.
+func (f *fakeInstallHost) rewriteServices(_ context.Context, exe string) error {
+	// Changed even on failure, as when the second of the two services fails.
 	f.definition = "new:" + exe
-	if err := f.failing("install"); err != nil {
-		return err
-	}
-	f.running = []string{"localport-session", "localport-device"}
-	return nil
+	return f.failing("rewrite")
 }
 func (f *fakeInstallHost) deleteServices(context.Context) error {
 	if err := f.failing("delete"); err != nil {
@@ -137,9 +129,15 @@ func (f *fakeInstallHost) deleteServices(context.Context) error {
 	f.definition, f.existed, f.running = "", false, nil
 	return nil
 }
-func (f *fakeInstallHost) purge(context.Context) error { f.purges++; return f.failing("purge") }
 func (f *fakeInstallHost) foreignServicesIn(string) ([]string, error) {
 	return f.foreign, f.failing("foreign")
+}
+func (f *fakeInstallHost) entryVersion() (string, error) {
+	var v string
+	if f.key != nil {
+		_ = json.Unmarshal(f.key, &v)
+	}
+	return v, nil
 }
 func (f *fakeInstallHost) readUninstallKey() (json.RawMessage, error) { return f.key, nil }
 func (f *fakeInstallHost) restoreUninstallKey(raw json.RawMessage) error {
@@ -152,11 +150,11 @@ func (f *fakeInstallHost) restoreUninstallKey(raw json.RawMessage) error {
 	f.key = raw
 	return nil
 }
-func (f *fakeInstallHost) writeUninstallKey(dir, version string, _ uint32) error {
+func (f *fakeInstallHost) writeUninstallKey(_, version string, _ uint32) error {
 	if err := f.failing("keywrite"); err != nil {
 		return err
 	}
-	f.key = json.RawMessage(`"` + version + `@` + filepath.ToSlash(dir) + `"`)
+	f.key = json.RawMessage(`"` + version + `"`)
 	if f.onKeyWrite != nil {
 		f.onKeyWrite()
 	}
@@ -176,64 +174,59 @@ func (f *fakeInstallHost) expand(s string) string {
 }
 func (f *fakeInstallHost) deleteAtReboot(p string) error { f.queued = append(f.queued, p); return nil }
 func (f *fakeInstallHost) warn(msg string)               { f.warnings = append(f.warnings, msg) }
-func (f *fakeInstallHost) markOpen(dir string) error {
-	if err := f.failing("mark"); err != nil {
-		return err
-	}
-	f.marked = mergeNames(f.marked, []string{dir})
-	return nil
-}
-func (f *fakeInstallHost) listOpen() ([]string, error) {
-	return slices.Clone(f.marked), f.failing("list")
-}
-func (f *fakeInstallHost) markClosed(dir string) error {
-	f.marked = slices.DeleteFunc(f.marked, func(d string) bool { return d == dir })
-	return nil
-}
 
-// installedHost is a machine running release v1 from dir with both services up.
+var bothServices = []string{"localport-session", "localport-device"}
+
+const (
+	release1 = "v1.0.0"
+	release2 = "v2.0.0"
+)
+
+// installedHost is a machine running release1 from dir with both services up.
 func installedHost(t *testing.T) (*fakeInstallHost, string) {
 	t.Helper()
 	dir := t.TempDir()
-	for _, name := range productFiles {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("v1"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeExe(t, filepath.Join(dir, productExe), release1)
 	return &fakeInstallHost{
-		definition: "v1", existed: true, running: []string{"localport-session", "localport-device"},
+		definition: "v1", existed: true, running: slices.Clone(bothServices),
 		key: json.RawMessage(`"1.0.0"`), path: `C:\Windows;` + dir, expandable: true,
 		fail: map[string]bool{},
 	}, dir
 }
 
-const testTxn = "nsA1b2.tmp"
-
-// stageRelease runs begin and extracts release into its staging directory,
-// as NSIS does.
-func stageRelease(t *testing.T, h *fakeInstallHost, dir, release string) {
+func writeExe(t *testing.T, path, content string) {
 	t.Helper()
-	if err := runSystemSteps(context.Background(), h, "v2.0.0", []string{"begin", dir, testTxn}); err != nil {
-		t.Fatalf("begin = %v", err)
-	}
-	for _, name := range productFiles {
-		if err := os.WriteFile(filepath.Join(dir, txnRoot, testTxn, "staging", name), []byte(release), 0o644); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func readProduct(t *testing.T, dir string) []string {
+// installFrom installs release from a downloaded file, as up does.
+func installFrom(t *testing.T, h *fakeInstallHost, dir, release string) (bool, error) {
 	t.Helper()
-	var out []string
-	for _, name := range productFiles {
-		raw, _ := os.ReadFile(filepath.Join(dir, name))
-		out = append(out, string(raw))
+	src := filepath.Join(t.TempDir(), "download.exe")
+	writeExe(t, src, release)
+	unlock, err := lockAndRecover(context.Background(), h, dir)
+	if err != nil {
+		return false, err
 	}
-	return out
+	defer unlock()
+	return installRelease(context.Background(), h, dir, release, src)
 }
 
-func allOf(n int, v string) []string { return slices.Repeat([]string{v}, n) }
+func uninstallFrom(h *fakeInstallHost, dir string) error {
+	unlock, err := lockAndRecover(context.Background(), h, dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return uninstallRelease(context.Background(), h, dir)
+}
+
+func installedExe(dir string) string {
+	raw, _ := os.ReadFile(filepath.Join(dir, productExe))
+	return string(raw)
+}
 
 func assertNoTransaction(t *testing.T, dir string) {
 	t.Helper()
@@ -242,154 +235,148 @@ func assertNoTransaction(t *testing.T, dir string) {
 	}
 }
 
-// Every step refuses unless elevated, before it does anything.
-func TestSystemStepsRefuseWithoutElevation(t *testing.T) {
-	dir := t.TempDir()
-	for _, args := range [][]string{{"begin", dir, testTxn}, {"apply", dir, testTxn}, {"rollback", dir}, {"uninstall", dir}} {
-		h := &fakeInstallHost{notElevated: true}
-		if err := runSystemSteps(context.Background(), h, "v2", args); !errors.Is(err, errInstallerNotElevated) {
-			t.Errorf("%v = %v, want errInstallerNotElevated", args, err)
-		}
-		if h.locks != 0 {
-			t.Errorf("%v took the lock without elevation", args)
-		}
+// An unsafe directory or a busy lock refuses the install before any change.
+func TestSystemInstallRefuses(t *testing.T) {
+	h, dir := installedHost(t)
+	h.dirErr = errors.New("Users can add files")
+	if _, err := installFrom(t, h, dir, release2); !errors.Is(err, errInstallDirUnsafe) || !errors.Is(err, h.dirErr) || h.locked {
+		t.Fatalf("install = %v (locked %v), want errInstallDirUnsafe", err, h.locked)
 	}
-}
-
-// Bad arguments and unknown steps carry the installer step code.
-func TestSystemStepErrorsCarryACode(t *testing.T) {
-	dir := t.TempDir()
-	for _, args := range [][]string{nil, {"begin", dir}, {"begin", "relative", testTxn}, {"begin", dir, "../x"}, {"apply", dir, "ns.tmp/.."}, {"rollback"}, {"bogus", dir, testTxn}} {
-		if err := runSystemSteps(context.Background(), &fakeInstallHost{}, "v2", args); !errors.Is(err, errInstallerStepInvalid) {
-			t.Errorf("%v = %v, want errInstallerStepInvalid", args, err)
-		}
+	h.dirErr, h.lockErr = nil, errServiceConfigBusy.With(nil, "held")
+	if _, err := installFrom(t, h, dir, release2); !errors.Is(err, errServiceConfigBusy) {
+		t.Fatalf("install with the lock held = %v", err)
 	}
-}
-
-// begin refuses an unsafe directory and a busy service configuration lock.
-func TestSystemBeginRefuses(t *testing.T) {
-	dir := t.TempDir()
-	unsafe := errors.New("Users can add files")
-	if err := runSystemSteps(context.Background(), &fakeInstallHost{dirErr: unsafe}, "v2", []string{"begin", dir, testTxn}); !errors.Is(err, errInstallDirUnsafe) || !errors.Is(err, unsafe) {
-		t.Fatalf("begin = %v, want errInstallDirUnsafe", err)
+	if installedExe(dir) != release1 || h.stops != 0 {
+		t.Fatal("a refused install changed the machine")
 	}
 	assertNoTransaction(t, dir)
-	busy := errors.Join(errServiceConfigBusy, errors.New("held"))
-	if err := runSystemSteps(context.Background(), &fakeInstallHost{lockErr: busy}, "v2", []string{"apply", dir, testTxn}); !errors.Is(err, errServiceConfigBusy) {
-		t.Fatalf("apply with the lock held = %v", err)
-	}
 }
 
-// A successful upgrade replaces every product file, records the entry,
-// leaves Path alone when it already holds the directory, re-registers the
-// services for the installed exe and leaves no transaction behind.
-func TestSystemApplyUpgrades(t *testing.T) {
+// An upgrade replaces localport.exe, updates the uninstall entry and the service
+// definitions, and restarts the running services. Path has the directory
+// already and stays as it is.
+func TestSystemInstallUpgrades(t *testing.T) {
 	h, dir := installedHost(t)
-	stageRelease(t, h, dir, "v2")
-	if err := runSystemSteps(context.Background(), h, "v2.0.0", []string{"apply", dir, testTxn}); err != nil {
-		t.Fatal(err)
+	h.running = []string{"localport-device"}
+	replaced, err := installFrom(t, h, dir, release2)
+	if err != nil || !replaced {
+		t.Fatalf("install = %v, %v", replaced, err)
 	}
-	if got := readProduct(t, dir); !slices.Equal(got, allOf(len(productFiles), "v2")) {
-		t.Fatalf("product files = %v", got)
+	exe := filepath.Join(dir, productExe)
+	if installedExe(dir) != release2 || h.definition != "new:"+exe || !slices.Equal(h.running, []string{"localport-device"}) {
+		t.Fatalf("localport.exe %q, definition %q, running %v", installedExe(dir), h.definition, h.running)
 	}
-	if !slices.Equal(h.installed, []string{filepath.Join(dir, "localport.exe")}) || len(h.running) != 2 {
-		t.Fatalf("services installed %v, running %v", h.installed, h.running)
-	}
-	if !strings.HasPrefix(string(h.key), `"2.0.0@`) || h.path != `C:\Windows;`+dir || h.broadcasts != 0 {
+	if string(h.key) != `"2.0.0"` || h.path != `C:\Windows;`+dir || h.broadcasts != 0 {
 		t.Fatalf("key %s, path %q, broadcasts %d", h.key, h.path, h.broadcasts)
 	}
 	assertNoTransaction(t, dir)
 }
 
-// A first install adds dir to Path (kept REG_SZ when it was) and announces
-// it once; with no services it registers none.
-func TestSystemApplyFirstInstall(t *testing.T) {
+// A first install adds dir to Path, keeps the value's type, broadcasts the
+// change once and registers no service.
+func TestSystemFirstInstall(t *testing.T) {
 	dir := t.TempDir()
 	h := &fakeInstallHost{path: `C:\Tools`, fail: map[string]bool{}}
-	stageRelease(t, h, dir, "v2")
-	if err := runSystemSteps(context.Background(), h, "v2.0.0", []string{"apply", dir, testTxn}); err != nil {
-		t.Fatal(err)
+	if replaced, err := installFrom(t, h, dir, release2); err != nil || !replaced {
+		t.Fatalf("install = %v, %v", replaced, err)
 	}
-	if h.path != `C:\Tools;`+dir || h.expandable || h.broadcasts != 1 || len(h.installed) != 0 {
-		t.Fatalf("path %q (expandable %v), broadcasts %d, installed %v", h.path, h.expandable, h.broadcasts, h.installed)
+	if h.path != `C:\Tools;`+dir || h.expandable || h.broadcasts != 1 || h.definition != "" || h.stops != 0 {
+		t.Fatalf("path %q (expandable %v), broadcasts %d, definition %q", h.path, h.expandable, h.broadcasts, h.definition)
 	}
 	assertNoTransaction(t, dir)
 }
 
-// A failure at any action puts the machine back as it was: every product
-// file from v1, the entry, Path, the service definitions, and the services
-// that were running started again.
-func TestSystemApplyRollsBackEveryAction(t *testing.T) {
-	for _, op := range []string{"stop", "move", "key", "path", "install"} {
+// The same release changes nothing. An older one, also when an upgrade replaced
+// the file it runs from, or another build of the same release is refused before
+// a service stops. A localport.exe put in place by
+// hand gets its uninstall entry, Path and service definitions.
+func TestSystemInstallVersionRules(t *testing.T) {
+	h, dir := installedHost(t)
+	if replaced, err := installFrom(t, h, dir, release1); err != nil || replaced || h.stops != 0 {
+		t.Fatalf("the same release = %v, %v, %d stops", replaced, err, h.stops)
+	}
+	if _, err := installFrom(t, h, dir, "v0.9.0"); !errors.Is(err, errcode.New(errcode.InstalledNewer)) || h.stops != 0 {
+		t.Fatalf("an older release = %v, %d stops", err, h.stops)
+	}
+	src := filepath.Join(t.TempDir(), "other.exe")
+	writeExe(t, src, "another build")
+	if _, err := installRelease(context.Background(), h, dir, release1, src); !errors.Is(err, errcode.New(errcode.SameReleaseDiffers)) || h.stops != 0 {
+		t.Fatalf("another build of the release = %v, %d stops", err, h.stops)
+	}
+	if _, err := installRelease(context.Background(), h, dir, "v0.9.0", filepath.Join(dir, productExe)); !errors.Is(err, errcode.New(errcode.InstalledNewer)) || h.stops != 0 {
+		t.Fatalf("an older release whose file was upgraded = %v, %d stops", err, h.stops)
+	}
+	assertNoTransaction(t, dir)
+
+	writeExe(t, filepath.Join(dir, productExe), release2)
+	replaced, err := installRelease(context.Background(), h, dir, release2, filepath.Join(dir, productExe))
+	if err != nil || !replaced || string(h.key) != `"2.0.0"` || installedExe(dir) != release2 || len(h.running) != 2 {
+		t.Fatalf("a file placed by hand = %v, %v, key %s, running %v", replaced, err, h.key, h.running)
+	}
+}
+
+// A failed action restores localport.exe, the uninstall entry, Path and the
+// service definitions, and restarts the services it stopped.
+func TestSystemInstallRollsBackEveryAction(t *testing.T) {
+	for op, want := range map[string]error{
+		"snapshot": errInstallNotCommitted, "stop": errServicesNotStopped, "keywrite": errUninstallEntryNotSet,
+		"path": errMachinePathNotSet, "rewrite": errServicesNotRestored,
+	} {
 		t.Run(op, func(t *testing.T) {
 			h, dir := installedHost(t)
-			h.path = `C:\Windows` // so the apply adds dir and its undo is exercised
-			stageRelease(t, h, dir, "v2")
-			want := map[string]error{"stop": errServicesNotStopped, "move": errInstallNotCommitted, "key": errUninstallEntryNotSet, "path": errMachinePathNotSet, "install": errServicesNotRestored}[op]
-			if op == "key" {
-				op = "keywrite"
+			h.path = `C:\Windows` // so the install adds dir and its undo is exercised
+			h.fail[op] = true
+			if _, err := installFrom(t, h, dir, release2); !errors.Is(err, want) || errors.Is(err, errInstallMixed) {
+				t.Fatalf("install = %v, want %v", err, want)
 			}
-			if op == "move" {
-				// A directory at its backup path keeps the second file in place.
-				if err := os.MkdirAll(filepath.Join(dir, txnRoot, testTxn, "backup", productFiles[1], "x"), 0o755); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				h.fail[op] = true
+			if installedExe(dir) != release1 || h.definition != "v1" || string(h.key) != `"1.0.0"` || h.path != `C:\Windows` {
+				t.Fatalf("after rollback: localport.exe %q, definition %q, key %s, path %q", installedExe(dir), h.definition, h.key, h.path)
 			}
-			err := runSystemSteps(context.Background(), h, "v2.0.0", []string{"apply", dir, testTxn})
-			if !errors.Is(err, want) || errors.Is(err, errInstallMixed) {
-				t.Fatalf("apply = %v, want %v", err, want)
-			}
-			if got := readProduct(t, dir); !slices.Equal(got, allOf(len(productFiles), "v1")) {
-				t.Fatalf("product files after rollback = %v", got)
-			}
-			if h.definition != "v1" || string(h.key) != `"1.0.0"` || h.path != `C:\Windows` {
-				t.Fatalf("after rollback: definition %q, key %s, path %q", h.definition, h.key, h.path)
-			}
-			if op != "stop" && !slices.Contains(h.running, "localport-device") {
+			if !slices.Contains(h.running, "localport-device") {
 				t.Fatalf("running after rollback = %v, want the services that ran", h.running)
-			}
-			if op == "move" {
-				// The test's own blocker stays; nothing else does.
-				return
 			}
 			assertNoTransaction(t, dir)
 		})
 	}
 }
 
-// A rollback that cannot finish keeps the journal and reports AG090; the
-// next run retries it before anything else.
+// openTxn is the directory of the one transaction in dir.
+func openTxn(t *testing.T, dir string) string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(dir, txnRoot))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("transactions = %v, %v, want one", entries, err)
+	}
+	return filepath.Join(dir, txnRoot, entries[0].Name())
+}
+
+// An unfinished rollback reports AG090 and keeps the journal. The next command
+// retries it first.
 func TestSystemRollbackFailureIsRetried(t *testing.T) {
 	h, dir := installedHost(t)
-	stageRelease(t, h, dir, "v2")
-	h.fail["install"], h.fail["restore"] = true, true
-	err := runSystemSteps(context.Background(), h, "v2.0.0", []string{"apply", dir, testTxn})
-	if !errors.Is(err, errInstallMixed) || !errors.Is(err, errServicesNotRestored) {
-		t.Fatalf("apply = %v, want errInstallMixed and the failed action's errServicesNotRestored", err)
+	h.fail["rewrite"], h.fail["restore"] = true, true
+	if _, err := installFrom(t, h, dir, release2); !errors.Is(err, errInstallMixed) || !errors.Is(err, errServicesNotRestored) {
+		t.Fatalf("install = %v, want errInstallMixed and the failed action's errServicesNotRestored", err)
 	}
-	// The machine is not back as it was, so the exit status is AG090's,
-	// not the failed action's.
-	var exitErr *service.ExitError
-	if !errors.As(systemExitError(err), &exitErr) || exitErr.Code != 90 {
-		t.Fatalf("exit status of a failed rollback = %v, want 90", exitErr)
+	if !exists(filepath.Join(openTxn(t, dir), journalFile)) {
+		t.Fatal("no journal after a failed rollback")
 	}
-	if _, err := os.Stat(filepath.Join(dir, txnRoot, testTxn, journalFile)); err != nil {
-		t.Fatalf("journal after a failed rollback: %v", err)
+	h.fail = map[string]bool{}
+	unlock, err := lockAndRecover(context.Background(), h, dir)
+	if err != nil || !h.locked {
+		t.Fatalf("lockAndRecover = %v (locked %v)", err, h.locked)
 	}
-	h.fail["restore"] = false
-	if err := runSystemSteps(context.Background(), h, "v2.0.0", []string{"rollback", dir}); err != nil {
-		t.Fatal(err)
-	}
-	if got := readProduct(t, dir); !slices.Equal(got, allOf(len(productFiles), "v1")) || h.definition != "v1" {
-		t.Fatalf("after the retried rollback: files %v, definition %q", got, h.definition)
+	unlock()
+	if installedExe(dir) != release1 || h.definition != "v1" || !slices.Contains(h.running, "localport-device") {
+		t.Fatalf("after the retried rollback: localport.exe %q, definition %q, running %v", installedExe(dir), h.definition, h.running)
 	}
 	assertNoTransaction(t, dir)
 }
 
-// writeJournal leaves testTxn as a run killed in phase left it: localport.exe
-// set aside and v2 in its place.
+const testTxn = "00112233445566aa"
+
+// writeJournal leaves dir as a run killed in phase would: localport.exe in the
+// backup of testTxn and release2 in its place.
 func writeJournal(t *testing.T, dir, phase string) {
 	t.Helper()
 	txnDir := filepath.Join(dir, txnRoot, testTxn)
@@ -398,20 +385,18 @@ func writeJournal(t *testing.T, dir, phase string) {
 			t.Fatal(err)
 		}
 	}
-	current := filepath.Join(dir, "localport.exe")
-	backup := filepath.Join(txnDir, "backup", "localport.exe")
+	current := filepath.Join(dir, productExe)
+	backup := filepath.Join(txnDir, "backup", productExe)
 	if err := os.Rename(current, backup); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(current, []byte("v2"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeExe(t, current, release2)
 	snap, _ := json.Marshal("v1")
 	j := journal{Op: opInstall, Txn: testTxn, Phase: phase, Services: snap, Running: []string{"localport-device"}, Key: json.RawMessage(`"1.0.0"`), KeyFound: true,
 		Actions: []txnAction{
 			{Kind: actStop, Names: []string{"localport-device"}, Done: true},
 			{Kind: actMove, From: current, To: backup, Done: true},
-			{Kind: actMove, From: filepath.Join(txnDir, "staging", "localport.exe"), To: current, Done: true},
+			{Kind: actMove, From: filepath.Join(txnDir, "staging", productExe), To: current, Done: true},
 		}}
 	raw, _ := json.Marshal(j)
 	if err := os.WriteFile(filepath.Join(txnDir, journalFile), raw, 0o600); err != nil {
@@ -419,45 +404,31 @@ func writeJournal(t *testing.T, dir, phase string) {
 	}
 }
 
-// An interrupted transaction is resolved by the next run: one applying is
-// rolled back, one committed is finished, one begun is dropped.
-func TestSystemRecoversAnInterruptedTransaction(t *testing.T) {
-	t.Run("applying", func(t *testing.T) {
-		h, dir := installedHost(t)
-		h.running = nil
-		writeJournal(t, dir, phaseApplying)
-		if err := runSystemSteps(context.Background(), h, "v2", []string{"begin", dir, "nsNext.tmp"}); err != nil {
-			t.Fatal(err)
-		}
-		if got := readProduct(t, dir); got[0] != "v1" || !slices.Contains(h.running, "localport-device") {
-			t.Fatalf("after recovery: localport.exe %q, running %v", got[0], h.running)
-		}
-		if _, err := os.Stat(filepath.Join(dir, txnRoot, testTxn)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("interrupted transaction left: %v", err)
-		}
-	})
-	t.Run("committed", func(t *testing.T) {
-		h, dir := installedHost(t)
-		writeJournal(t, dir, phaseCommitted)
-		if err := runSystemSteps(context.Background(), h, "v2", []string{"rollback", dir}); err != nil {
-			t.Fatal(err)
-		}
-		if got := readProduct(t, dir); got[0] != "v2" {
-			t.Fatalf("a committed transaction was undone: localport.exe %q", got[0])
-		}
-		assertNoTransaction(t, dir)
-	})
-	t.Run("begun", func(t *testing.T) {
-		h, dir := installedHost(t)
-		stageRelease(t, h, dir, "v2")
-		if err := runSystemSteps(context.Background(), h, "v2", []string{"rollback", dir}); err != nil {
-			t.Fatal(err)
-		}
-		if got := readProduct(t, dir); !slices.Equal(got, allOf(len(productFiles), "v1")) {
-			t.Fatalf("product files = %v", got)
-		}
-		assertNoTransaction(t, dir)
-	})
+// lockAndRecover resolves an interrupted transaction by its phase:
+//
+//	applying   rolled back
+//	committed  finished
+//	begun      dropped
+func TestSystemLockRecoversAnInterruptedTransaction(t *testing.T) {
+	for phase, want := range map[string]string{phaseApplying: release1, phaseCommitted: release2, phaseBegun: release2} {
+		t.Run(phase, func(t *testing.T) {
+			h, dir := installedHost(t)
+			h.running = nil
+			writeJournal(t, dir, phase)
+			unlock, err := lockAndRecover(context.Background(), h, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unlock()
+			if got := installedExe(dir); got != want {
+				t.Fatalf("localport.exe = %q, want %q", got, want)
+			}
+			if started := slices.Contains(h.running, "localport-device"); started != (phase == phaseApplying) {
+				t.Fatalf("running = %v", h.running)
+			}
+			assertNoTransaction(t, dir)
+		})
+	}
 }
 
 // A backup Windows will not delete (an image still running) is queued for
@@ -467,63 +438,46 @@ func TestSystemQueuesABackupItCannotDelete(t *testing.T) {
 		t.Skip("root deletes from a read-only directory")
 	}
 	h, dir := installedHost(t)
-	stageRelease(t, h, dir, "v2")
-	backup := filepath.Join(dir, txnRoot, testTxn, "backup")
-	// The rename into the backup directory happens before it turns
-	// read-only, so the apply's own moves are unaffected.
-	h.afterMovesHook(t, backup)
-	if err := runSystemSteps(context.Background(), h, "v2.0.0", []string{"apply", dir, testTxn}); err != nil {
-		t.Fatal(err)
-	}
-	if len(h.queued) == 0 || !strings.HasPrefix(h.queued[0], backup) {
-		t.Fatalf("queued for reboot = %v, want the backups", h.queued)
-	}
-	stageNext := &fakeInstallHost{fail: map[string]bool{}, path: h.path}
-	if err := runSystemSteps(context.Background(), stageNext, "v3", []string{"begin", dir, "nsNext.tmp"}); err != nil {
-		t.Fatalf("the next begin with a queued backup = %v", err)
-	}
-}
-
-// afterMovesHook makes the backup directory read-only once the uninstall
-// entry is written, the action after the last move.
-func (f *fakeInstallHost) afterMovesHook(t *testing.T, backup string) {
-	t.Helper()
-	f.onKeyWrite = func() {
+	var backup string
+	// By now the install has moved its files; only the deletion is left.
+	h.onKeyWrite = func() {
+		backup = filepath.Join(openTxn(t, dir), "backup")
 		if err := os.Chmod(backup, 0o500); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Chmod(backup, 0o700) })
 	}
+	if _, err := installFrom(t, h, dir, release2); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.queued) == 0 || !strings.HasPrefix(h.queued[0], backup) {
+		t.Fatalf("queued for reboot = %v, want the backups", h.queued)
+	}
+	h.onKeyWrite = nil
+	if _, err := installFrom(t, h, dir, "v3.0.0"); err != nil || installedExe(dir) != "v3.0.0" {
+		t.Fatalf("the next install with a queued backup = %v", err)
+	}
 }
 
-// Services that exist with none running (a crash with a recovery restart
-// queued) still go through the stop step, whose disable refuses that
-// restart, on success and on every rolled-back path.
+// The stop step runs even when no service does: after a crash Windows may have a
+// restart queued, which only the stop step's disable refuses.
 func TestSystemStopsExistingServicesWithNoneRunning(t *testing.T) {
-	apply := func(dir string) []string { return []string{"apply", dir, testTxn} }
-	for _, c := range []struct {
-		name string
-		fail string
-		args func(dir string) []string
-	}{
-		{"upgrade", "", apply},
-		{"rolled back upgrade", "keywrite", apply},
-		{"rolled back upgrade after a failed install", "install", apply},
-		{"rolled back uninstall", "delete", func(dir string) []string { return []string{"uninstall", dir} }},
-	} {
+	for _, c := range []struct{ name, fail string }{{"upgrade", ""}, {"rolled back upgrade", "keywrite"}, {"rolled back upgrade after a failed rewrite", "rewrite"}, {"rolled back uninstall", "delete"}} {
 		t.Run(c.name, func(t *testing.T) {
 			h, dir := installedHost(t)
 			h.running = nil
-			if c.args(dir)[0] == "apply" {
-				stageRelease(t, h, dir, "v2")
-			}
 			h.fail[c.fail] = c.fail != ""
-			err := runSystemSteps(context.Background(), h, "v2.0.0", c.args(dir))
+			var err error
+			if c.fail == "delete" {
+				err = uninstallFrom(h, dir)
+			} else {
+				_, err = installFrom(t, h, dir, release2)
+			}
 			if (err != nil) != (c.fail != "") {
 				t.Fatalf("step = %v, want a failure %v", err, c.fail != "")
 			}
-			if h.stops != 1 {
-				t.Fatalf("stopServices ran %d times, want once with no service running", h.stops)
+			if h.stops != 1 || len(h.running) != 0 {
+				t.Fatalf("stopServices ran %d times, running %v; want once and none started", h.stops, h.running)
 			}
 		})
 	}
@@ -532,61 +486,48 @@ func TestSystemStopsExistingServicesWithNoneRunning(t *testing.T) {
 func TestSystemUninstall(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		h, dir := installedHost(t)
-		if err := runSystemSteps(context.Background(), h, "v1", []string{"uninstall", dir, "--purge"}); err != nil {
+		if err := uninstallFrom(h, dir); err != nil {
 			t.Fatal(err)
 		}
-		if h.deleted != 1 || h.key != nil || h.path != `C:\Windows` || h.purges != 1 || h.broadcasts != 1 {
-			t.Fatalf("deleted %d, key %s, path %q, purges %d, broadcasts %d", h.deleted, h.key, h.path, h.purges, h.broadcasts)
+		if h.deleted != 1 || h.key != nil || h.path != `C:\Windows` || h.broadcasts != 1 {
+			t.Fatalf("deleted %d, key %s, path %q, broadcasts %d", h.deleted, h.key, h.path, h.broadcasts)
 		}
-		// The running uninstaller is left in place: it deletes itself and the
-		// install directory after this step (localport.nsi Uninstall).
-		left, err := os.ReadDir(dir)
-		if err != nil || len(left) != 1 || left[0].Name() != uninstallerFile {
-			t.Fatalf("install directory after uninstall = %v, %v; want only %s", left, err, uninstallerFile)
+		if exists(dir) {
+			t.Fatal("the empty install directory stays")
 		}
-		if slices.ContainsFunc(h.queued, func(p string) bool { return p == dir }) {
-			t.Fatalf("install directory queued for reboot deletion by the step: %v", h.queued)
+	})
+	t.Run("another file in the directory", func(t *testing.T) {
+		h, dir := installedHost(t)
+		notes := filepath.Join(dir, "notes.txt")
+		writeExe(t, notes, "mine")
+		if err := uninstallFrom(h, dir); err != nil || !exists(notes) || exists(filepath.Join(dir, productExe)) {
+			t.Fatalf("uninstall = %v; want only localport.exe gone", err)
 		}
 	})
 	t.Run("foreign", func(t *testing.T) {
 		h, dir := installedHost(t)
 		h.foreign = []string{"OtherSvc"}
-		if err := runSystemSteps(context.Background(), h, "v1", []string{"uninstall", dir}); !errors.Is(err, errForeignServiceInDir) || h.deleted != 0 {
+		if err := uninstallFrom(h, dir); !errors.Is(err, errForeignServiceInDir) || h.deleted != 0 {
 			t.Fatalf("uninstall = %v, deleted %d", err, h.deleted)
 		}
 	})
-	t.Run("no purge", func(t *testing.T) {
-		h, dir := installedHost(t)
-		if err := runSystemSteps(context.Background(), h, "v1", []string{"uninstall", dir}); err != nil || h.purges != 0 {
-			t.Fatalf("uninstall = %v, purges %d", err, h.purges)
-		}
-	})
-	t.Run("rollback restores Path exactly", func(t *testing.T) {
-		h, dir := installedHost(t)
-		h.path = `C:\Windows;` + dir + `;C:\Tools`
-		h.fail["keydelete"] = true
-		if err := runSystemSteps(context.Background(), h, "v1", []string{"uninstall", dir}); !errors.Is(err, errUninstallNotPrepared) {
-			t.Fatalf("uninstall = %v", err)
-		}
-		if h.path != `C:\Windows;`+dir+`;C:\Tools` || string(h.key) != `"1.0.0"` {
-			t.Fatalf("after rollback: path %q, key %s", h.path, h.key)
-		}
-	})
-	t.Run("rollback", func(t *testing.T) {
-		h, dir := installedHost(t)
-		h.fail["path"] = true
-		err := runSystemSteps(context.Background(), h, "v1", []string{"uninstall", dir, "--purge"})
-		if !errors.Is(err, errUninstallNotPrepared) {
-			t.Fatalf("uninstall = %v", err)
-		}
-		if got := readProduct(t, dir); !slices.Equal(got, allOf(len(productFiles), "v1")) || h.definition != "v1" || h.path != `C:\Windows;`+dir || h.purges != 0 {
-			t.Fatalf("after rollback: files %v, definition %q, path %q, purges %d", got, h.definition, h.path, h.purges)
-		}
-		if !slices.Contains(h.running, "localport-device") {
-			t.Fatalf("running after rollback = %v", h.running)
-		}
-		assertNoTransaction(t, dir)
-	})
+	for _, op := range []string{"delete", "path", "keydelete"} {
+		t.Run("rollback after "+op, func(t *testing.T) {
+			h, dir := installedHost(t)
+			h.path = `C:\Windows;` + dir + `;C:\Tools`
+			h.fail[op] = true
+			if err := uninstallFrom(h, dir); !errors.Is(err, errUninstallNotPrepared) {
+				t.Fatalf("uninstall = %v", err)
+			}
+			if installedExe(dir) != release1 || h.definition != "v1" || h.path != `C:\Windows;`+dir+`;C:\Tools` || string(h.key) != `"1.0.0"` {
+				t.Fatalf("after rollback: localport.exe %q, definition %q, path %q, key %s", installedExe(dir), h.definition, h.path, h.key)
+			}
+			if !slices.Contains(h.running, "localport-device") {
+				t.Fatalf("running after rollback = %v", h.running)
+			}
+			assertNoTransaction(t, dir)
+		})
+	}
 }
 
 // Path edits keep every other entry and the value's type, match case- and
@@ -618,57 +559,26 @@ func TestSystemPathEdits(t *testing.T) {
 	}
 }
 
-// apply refuses a transaction that is not a begun install, and a release
-// missing a staged file, before it changes anything.
-func TestSystemApplyRefusesBeforeAnyChange(t *testing.T) {
-	t.Run("not begun", func(t *testing.T) {
-		h, dir := installedHost(t)
-		writeJournal(t, dir, phaseApplying)
-		if err := runSystemSteps(context.Background(), h, "v2", []string{"apply", dir, testTxn}); !errors.Is(err, errInstallerStepInvalid) {
-			t.Fatalf("apply of an applying transaction = %v", err)
-		}
-		if h.restores != 0 || h.key == nil || string(h.key) != `"1.0.0"` {
-			t.Fatalf("apply changed state: restores %d, key %s", h.restores, h.key)
-		}
-	})
-	t.Run("staged directory", func(t *testing.T) {
-		h, dir := installedHost(t)
-		stageRelease(t, h, dir, "v2")
-		// A directory where a staged file belongs would move into place.
-		notice := filepath.Join(dir, txnRoot, testTxn, "staging", "NOTICE")
-		if err := os.Remove(notice); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Mkdir(notice, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := runSystemSteps(context.Background(), h, "v2", []string{"apply", dir, testTxn}); !errors.Is(err, errInstallNotCommitted) {
-			t.Fatalf("apply = %v", err)
-		}
-		if got := readProduct(t, dir); !slices.Equal(got, allOf(len(productFiles), "v1")) || len(h.running) != 2 || string(h.key) != `"1.0.0"` {
-			t.Fatalf("after a refused apply: files %v, running %v, key %s", got, h.running, h.key)
-		}
-		assertNoTransaction(t, dir)
-	})
+// copyRelease fails when the file it wrote does not have the expected hash.
+func TestCopyReleaseChecksWhatItWrote(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.exe")
+	writeExe(t, src, release2)
+	if err := copyRelease(src, filepath.Join(dir, "dst.exe"), "not the sum"); err == nil || !strings.Contains(err.Error(), "does not hold") {
+		t.Fatalf("copyRelease = %v, want a content refusal", err)
+	}
 }
 
-// A journal is replayed only from a directory that passes the admin-only
-// rule: every step refuses an unsafe directory before reading one.
-func TestSystemStepsTrustNoJournalInAnUnsafeDirectory(t *testing.T) {
-	for _, args := range [][]string{{"begin", "", "nsNext.tmp"}, {"rollback", ""}, {"uninstall", ""}, {"apply", "", testTxn}} {
-		h, dir := installedHost(t)
-		writeJournal(t, dir, phaseApplying)
-		h.dirErr = errors.New("Users can add files")
-		args[1] = dir
-		if err := runSystemSteps(context.Background(), h, "v2", args); !errors.Is(err, errInstallDirUnsafe) {
-			t.Errorf("%s = %v, want errInstallDirUnsafe", args[0], err)
-		}
-		if h.restores != 0 || len(h.running) != 0 && !slices.Equal(h.running, []string{"localport-session", "localport-device"}) {
-			t.Errorf("%s replayed the journal: restores %d, running %v", args[0], h.restores, h.running)
-		}
-		if got := readProduct(t, dir); got[0] != "v2" {
-			t.Errorf("%s moved files back from an untrusted journal", args[0])
-		}
+// The journal in an install directory writable by others is never read.
+func TestSystemTrustsNoJournalInAnUnsafeDirectory(t *testing.T) {
+	h, dir := installedHost(t)
+	writeJournal(t, dir, phaseApplying)
+	h.dirErr = errors.New("Users can add files")
+	if _, err := lockAndRecover(context.Background(), h, dir); !errors.Is(err, errInstallDirUnsafe) || h.locked {
+		t.Fatalf("lockAndRecover = %v (locked %v), want errInstallDirUnsafe", err, h.locked)
+	}
+	if h.restores != 0 || installedExe(dir) != release2 {
+		t.Fatal("an untrusted journal was replayed")
 	}
 }
 
@@ -687,28 +597,8 @@ func TestSystemRefusesAJournalWithAForeignPath(t *testing.T) {
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := runSystemSteps(context.Background(), h, "v2", []string{"rollback", dir}); !errors.Is(err, errInstallMixed) || h.restores != 0 {
-		t.Fatalf("rollback = %v, restores %d; want a refusal before any replay", err, h.restores)
-	}
-}
-
-// begin refuses a transaction id whose directory an earlier transaction
-// left (recovery could not delete it), instead of mixing the two.
-func TestSystemBeginRefusesALeftoverTransactionDirectory(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root deletes from a read-only directory")
-	}
-	h, dir := installedHost(t)
-	stageRelease(t, h, dir, "v2")
-	h.afterMovesHook(t, filepath.Join(dir, txnRoot, testTxn, "backup"))
-	if err := runSystemSteps(context.Background(), h, "v2.0.0", []string{"apply", dir, testTxn}); err != nil {
-		t.Fatal(err)
-	}
-	if err := runSystemSteps(context.Background(), h, "v3", []string{"begin", dir, testTxn}); !errors.Is(err, errInstallNotCommitted) {
-		t.Fatalf("begin with the same id = %v, want errInstallNotCommitted", err)
-	}
-	if got := readProduct(t, dir); !slices.Equal(got, allOf(len(productFiles), "v2")) {
-		t.Fatalf("product files = %v after the refused begin", got)
+	if _, err := lockAndRecover(context.Background(), h, dir); !errors.Is(err, errInstallMixed) || h.restores != 0 || h.locked {
+		t.Fatalf("lockAndRecover = %v, restores %d; want a refusal before any replay", err, h.restores)
 	}
 }
 
@@ -718,13 +608,11 @@ func TestSystemBeginRefusesALeftoverTransactionDirectory(t *testing.T) {
 func TestSystemMovesAnUndeletableFileAside(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, txnRoot)
-	held := filepath.Join(root, testTxn, "backup", "localport.exe")
+	held := filepath.Join(root, testTxn, "backup", productExe)
 	if err := os.MkdirAll(filepath.Dir(held), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(held, []byte("v1"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeExe(t, held, release1)
 	leftover, err := moveAside(root, held)
 	if err != nil || !strings.HasPrefix(filepath.Base(leftover), leftoverPrefix) || filepath.Dir(leftover) != root || exists(held) {
 		t.Fatalf("moveAside = %q, %v", leftover, err)
@@ -737,169 +625,33 @@ func TestSystemMovesAnUndeletableFileAside(t *testing.T) {
 	}
 }
 
-// A purge failing after the uninstall commits reports AG093; the uninstall stands.
-func TestSystemUninstallPurgeFailureCarriesItsCode(t *testing.T) {
-	h, dir := installedHost(t)
-	h.fail["purge"] = true
-	if err := runSystemSteps(context.Background(), h, "v1", []string{"uninstall", dir, "--purge"}); !errors.Is(err, errPurgeFailed) {
-		t.Fatalf("uninstall --purge = %v, want errPurgeFailed", err)
-	}
-	if h.deleted != 1 || exists(filepath.Join(dir, "localport.exe")) {
-		t.Fatalf("the uninstall did not stand: deleted %d", h.deleted)
-	}
-}
-
-// A step's exit status is its code's number; an error without a code exits 1.
-func TestSystemExitStatusIsTheCodeNumber(t *testing.T) {
-	var exitErr *service.ExitError
-	if err := systemExitError(fmt.Errorf("%w: held", errServiceConfigBusy)); !errors.As(err, &exitErr) || exitErr.Code != 91 || !errors.Is(err, errServiceConfigBusy) {
-		t.Fatalf("AG091 = %v", err)
-	}
-	// localport.nsi (EXIT_PURGE_FAILED) reads 93 as a committed uninstall.
-	if err := systemExitError(errPurgeFailed.With(errors.New("held"), "")); !errors.As(err, &exitErr) || exitErr.Code != 93 {
-		t.Fatalf("AG093 = %v, want exit status 93", err)
-	}
-	plain := errors.New("plain")
-	if err := systemExitError(plain); err != plain {
-		t.Fatalf("an uncoded error = %v, want it unchanged", err)
-	}
-	if systemExitError(nil) != nil {
-		t.Fatal("nil became an error")
-	}
-}
-
-// Only a transaction in phase applying counts as open: its rollback would
-// rewrite the service definitions.
-func TestOpenInstallTransaction(t *testing.T) {
-	for phase, want := range map[string]string{phaseApplying: testTxn, phaseBegun: "", phaseCommitted: ""} {
-		_, dir := installedHost(t)
-		writeJournal(t, dir, phase)
-		if got := openInstallTransaction(dir); got != want {
-			t.Errorf("phase %s: open = %q, want %q", phase, got, want)
-		}
-	}
-	if got := openInstallTransaction(t.TempDir()); got != "" {
-		t.Errorf("no transaction directory: open = %q", got)
-	}
-}
-
-// A rollback whose recorded service program fails the binary rule deletes
-// those services instead of restoring them, finishes, starts none of them,
-// and still reports AG090: nothing is left to retry, but the machine is not
-// as it was.
+// When the recorded service program is unsafe, the rollback deletes the services
+// instead of restoring them. It finishes, but reports AG090 since the machine is
+// not as it was.
 func TestSystemRollbackRemovesAServiceWithAnUnsafeProgram(t *testing.T) {
 	h, dir := installedHost(t)
-	stageRelease(t, h, dir, "v2")
-	h.fail["install"], h.fail["unsafeprogram"] = true, true
-	h.programPath = filepath.Join(dir, "localport.exe")
-	err := runSystemSteps(context.Background(), h, "v2.0.0", []string{"apply", dir, testTxn})
-	var exitErr *service.ExitError
-	if !errors.Is(err, errInstallMixed) || !errors.As(systemExitError(err), &exitErr) || exitErr.Code != 90 {
-		t.Fatalf("apply = %v, want AG090 (exit 90)", err)
-	}
-	if !strings.Contains(err.Error(), "localport service install") {
-		t.Fatalf("apply = %v, want the remedy named", err)
+	h.fail["rewrite"], h.fail["unsafeprogram"] = true, true
+	h.programPath = filepath.Join(dir, productExe)
+	_, err := installFrom(t, h, dir, release2)
+	if !errors.Is(err, errInstallMixed) || !strings.Contains(err.Error(), "localport service install") {
+		t.Fatalf("install = %v, want AG090 naming the remedy", err)
 	}
 	if h.existed || len(h.running) != 0 {
 		t.Fatalf("services after rollback: existed %v, running %v; want removed and none started", h.existed, h.running)
 	}
 	// The restore checked the file the rollback puts back, the backup.
-	if want := filepath.Join(dir, txnRoot, testTxn, "backup", "localport.exe"); !slices.Equal(h.programsSeen, []string{want}) {
-		t.Fatalf("restore checked %v, want [%s]", h.programsSeen, want)
+	if len(h.programsSeen) != 1 || filepath.Base(filepath.Dir(h.programsSeen[0])) != "backup" {
+		t.Fatalf("restore checked %v, want the backup", h.programsSeen)
 	}
-	if got := readProduct(t, dir); !slices.Equal(got, allOf(len(productFiles), "v1")) {
-		t.Fatalf("files after rollback = %v", got)
+	if installedExe(dir) != release1 {
+		t.Fatalf("localport.exe after rollback = %q", installedExe(dir))
 	}
 	assertNoTransaction(t, dir)
 }
 
-// The open-transaction record names the directory from before the first
-// change until the transaction commits or is rolled back, and stays while a
-// failed rollback leaves the transaction open.
-func TestSystemOpenTransactionRecord(t *testing.T) {
-	t.Run("commit", func(t *testing.T) {
-		h, dir := installedHost(t)
-		stageRelease(t, h, dir, "v2")
-		var during []string
-		h.onKeyWrite = func() { during = slices.Clone(h.marked) }
-		if err := runSystemSteps(context.Background(), h, "v2.0.0", []string{"apply", dir, testTxn}); err != nil {
-			t.Fatal(err)
-		}
-		if !slices.Equal(during, []string{dir}) || len(h.marked) != 0 {
-			t.Fatalf("record during apply %v, after %v; want [%s] then empty", during, h.marked, dir)
-		}
-	})
-	t.Run("record refused", func(t *testing.T) {
-		h, dir := installedHost(t)
-		stageRelease(t, h, dir, "v2")
-		h.fail["mark"] = true
-		if err := runSystemSteps(context.Background(), h, "v2.0.0", []string{"apply", dir, testTxn}); !errors.Is(err, errInstallNotCommitted) {
-			t.Fatalf("apply = %v, want errInstallNotCommitted", err)
-		}
-		if !slices.Equal(h.running, []string{"localport-session", "localport-device"}) || readProduct(t, dir)[0] != "v1" {
-			t.Fatal("apply changed the machine without a record")
-		}
-	})
-	t.Run("rollback", func(t *testing.T) {
-		h, dir := installedHost(t)
-		stageRelease(t, h, dir, "v2")
-		h.fail["path"] = true
-		h.path = `C:\Windows`
-		if err := runSystemSteps(context.Background(), h, "v2.0.0", []string{"apply", dir, testTxn}); !errors.Is(err, errMachinePathNotSet) {
-			t.Fatalf("apply = %v", err)
-		}
-		if len(h.marked) != 0 {
-			t.Fatalf("record after a rollback = %v", h.marked)
-		}
-	})
-	t.Run("failed rollback keeps it", func(t *testing.T) {
-		h, dir := installedHost(t)
-		stageRelease(t, h, dir, "v2")
-		h.fail["install"], h.fail["restore"] = true, true
-		if err := runSystemSteps(context.Background(), h, "v2.0.0", []string{"apply", dir, testTxn}); !errors.Is(err, errInstallMixed) {
-			t.Fatalf("apply = %v", err)
-		}
-		if !slices.Equal(h.marked, []string{dir}) {
-			t.Fatalf("record with the transaction still open = %v", h.marked)
-		}
-		h.fail["restore"] = false
-		if err := runSystemSteps(context.Background(), h, "v2.0.0", []string{"rollback", dir}); err != nil || len(h.marked) != 0 {
-			t.Fatalf("retried rollback = %v, record %v", err, h.marked)
-		}
-	})
-	t.Run("uninstall", func(t *testing.T) {
-		h, dir := installedHost(t)
-		if err := runSystemSteps(context.Background(), h, "v1", []string{"uninstall", dir}); err != nil || len(h.marked) != 0 {
-			t.Fatalf("uninstall = %v, record %v", err, h.marked)
-		}
-	})
-}
-
-// The record keeps a directory while another transaction in it is still open.
-func TestSystemRecordKeepsADirectoryWithAnotherOpenTransaction(t *testing.T) {
-	h, dir := installedHost(t)
-	writeJournal(t, dir, phaseApplying)
-	h.marked = []string{dir}
-	(&transaction{host: h, dir: dir}).closeMarker()
-	if !slices.Equal(h.marked, []string{dir}) {
-		t.Fatalf("record = %v, want the directory kept", h.marked)
-	}
-}
-
-// Recovery clears the record of a directory whose transaction never
-// reached phase applying.
-func TestSystemRecoveryClearsTheRecordOfABegunTransaction(t *testing.T) {
-	h, dir := installedHost(t)
-	writeJournal(t, dir, phaseBegun)
-	h.marked = []string{dir}
-	if err := runSystemSteps(context.Background(), h, "v2", []string{"rollback", dir}); err != nil || len(h.marked) != 0 {
-		t.Fatalf("rollback = %v, record %v", err, h.marked)
-	}
-}
-
-// The program a restored service will run is checked as the file the
-// rollback puts back: the backup of a replaced file, none for a file the
-// transaction added, the file itself once the moves were already undone.
+// programAfterRollback names the file whose content a path will have after the
+// rollback: the backup of a replaced file, "" for an added one, and the path
+// itself for an untouched file or once the moves are undone.
 func TestSystemProgramAfterRollback(t *testing.T) {
 	_, dir := installedHost(t)
 	writeJournal(t, dir, phaseApplying)
@@ -908,8 +660,9 @@ func TestSystemProgramAfterRollback(t *testing.T) {
 	if err := json.Unmarshal(raw, &tr.j); err != nil {
 		t.Fatal(err)
 	}
-	exe := filepath.Join(dir, "localport.exe")
-	backup := filepath.Join(dir, txnRoot, testTxn, "backup", "localport.exe")
+	exe := filepath.Join(dir, productExe)
+	backup := filepath.Join(dir, txnRoot, testTxn, "backup", productExe)
+	staged := filepath.Join(dir, txnRoot, testTxn, "staging", productExe)
 	if got := tr.programAfterRollback(exe); got != backup {
 		t.Errorf("replaced file: %q, want the backup %q", got, backup)
 	}
@@ -918,75 +671,39 @@ func TestSystemProgramAfterRollback(t *testing.T) {
 			t.Errorf("case-different path: %q, want the backup", got)
 		}
 	}
-	if got := tr.programAfterRollback(filepath.Join(dir, "LICENSE")); got != filepath.Join(dir, "LICENSE") {
+	other := filepath.Join(dir, "notes.txt")
+	writeExe(t, other, "mine")
+	if got := tr.programAfterRollback(other); got != other {
 		t.Errorf("untouched file: %q", got)
 	}
 	// A file the transaction added with nothing before it.
-	tr.j.Actions = tr.j.Actions[2:]
+	moves := tr.j.Actions
+	tr.j.Actions = moves[2:]
 	if got := tr.programAfterRollback(exe); got != "" {
 		t.Errorf("added file: %q, want none", got)
 	}
 	// An earlier rollback already moved both back.
-	tr.j.Actions = nil
-	writeJournalMovesUndone(t, tr, dir)
+	tr.j.Actions = moves
+	if err := errors.Join(os.Rename(exe, staged), os.Rename(backup, exe)); err != nil {
+		t.Fatal(err)
+	}
 	if got := tr.programAfterRollback(exe); got != exe {
 		t.Errorf("moves already undone: %q, want %q", got, exe)
 	}
 }
 
-// writeJournalMovesUndone leaves tr as a rollback that already undid its
-// moves: the old file back in place, the new one back in staging.
-func writeJournalMovesUndone(t *testing.T, tr *transaction, dir string) {
-	t.Helper()
-	exe := filepath.Join(dir, "localport.exe")
-	backup := filepath.Join(dir, txnRoot, testTxn, "backup", "localport.exe")
-	staged := filepath.Join(dir, txnRoot, testTxn, "staging", "localport.exe")
-	if err := os.Rename(exe, staged); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(backup, exe); err != nil {
-		t.Fatal(err)
-	}
-	tr.j.Actions = []txnAction{
-		{Kind: actMove, From: exe, To: backup, Done: true},
-		{Kind: actMove, From: staged, To: exe, Done: true},
-	}
-}
-
-// apply and uninstall refuse while another directory has an interrupted
-// transaction, before any change.
-func TestSystemStepsRefuseWhileAnotherDirectoryIsOpen(t *testing.T) {
-	for _, step := range []string{"apply", "uninstall"} {
-		h, other := installedHost(t)
-		writeJournal(t, other, phaseApplying)
-		_, dir := installedHost(t)
-		stageRelease(t, h, dir, "v2")
-		h.marked = []string{other}
-		args := []string{step, dir}
-		if step == "apply" {
-			args = append(args, testTxn)
-		}
-		if err := runSystemSteps(context.Background(), h, "v2.0.0", args); !errors.Is(err, errServiceConfigBusy) || !strings.Contains(fmt.Sprint(err), other) {
-			t.Fatalf("%s = %v, want AG091 naming %s", step, err, other)
-		}
-		if readProduct(t, dir)[0] != "v1" || h.deleted != 0 || !slices.Equal(h.running, []string{"localport-session", "localport-device"}) {
-			t.Fatalf("%s changed the machine before refusing", step)
-		}
-	}
-}
-
-// Steps clear the record of a directory whose transaction directory, or
-// the whole directory, is gone.
-func TestSystemClearsTheRecordOfAGoneDirectory(t *testing.T) {
+// The next command deletes a directory without a journal, left by a killed run.
+func TestSystemDropsATransactionWithoutAJournal(t *testing.T) {
 	h, dir := installedHost(t)
-	gone := filepath.Join(t.TempDir(), "gone")
-	h.marked = []string{dir, gone}
-	for _, d := range []string{dir, gone} {
-		if err := runSystemSteps(context.Background(), h, "v2", []string{"rollback", d}); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(filepath.Join(dir, txnRoot, testTxn, "staging"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if len(h.marked) != 0 {
-		t.Fatalf("record = %v, want empty", h.marked)
+	unlock, err := lockAndRecover(context.Background(), h, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if _, err := os.Stat(filepath.Join(dir, txnRoot, testTxn)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("transaction directory left: %v", err)
 	}
 }

@@ -12,9 +12,8 @@ import (
 
 // revocationWatch ends a session started with Full Disk Access granted when
 // the grant goes: on the launcher's HelperEnd, or on the helper's own reading
-// every launcher.RevocationInterval, which covers a session whose launcher
-// restarted (the helper outlives it and no new launcher adopts it). C yields
-// the end reason at most once.
+// every launcher.RevocationInterval, since the helper outlives a restarted
+// launcher and no new launcher adopts it. C yields the end reason at most once.
 type revocationWatch struct {
 	c       chan string
 	once    sync.Once

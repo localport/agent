@@ -697,7 +697,7 @@ func TestSecondUserServerIsRefused(t *testing.T) {
 		t.Fatalf("second run = %v, want ErrRunLocked", err)
 	}
 	enrols := fakeEnrol(t, deviceRef("factory.gw-03"))
-	if err := runUp("test", slices.Clone(upArgs)); !errors.Is(err, config.ErrRunLocked) {
+	if err := runUp("test", slices.Clone(userUpArgs)); !errors.Is(err, config.ErrRunLocked) {
 		t.Fatalf("up beside a run = %v, want ErrRunLocked", err)
 	}
 	if *enrols != 0 {

@@ -56,7 +56,11 @@ func runPause(command string, args []string, pause bool) (err error) {
 
 	who := currentInvoker(false)
 	if !who.privileged {
-		return errcode.WithRemedy(config.ErrSystemNotRoot.With(nil, command), "run it "+elevatedCommand(command))
+		if isElevatedChild() {
+			return errcode.WithRemedy(config.ErrSystemNotRoot.With(nil, command), "run it "+elevatedCommand(command))
+		}
+		return elevateCommand(append([]string{command}, args...), "", "changing the machine-wide device config",
+			"run it "+elevatedCommand(command))
 	}
 	// The reload can end the localport session this command runs in.
 	ignoreHangup()
@@ -481,7 +485,8 @@ func usagePause(command string, fs *flag.FlagSet) {
   %[3]s
   With one device enrolled, it acts on that one. With several, name it by
   its identity, <team>/<prefix>, or a unique prefix; with no argument in a
-  terminal, it asks which.
+  terminal, it asks which. Without root (an Administrator on Windows) it
+  asks for it once through sudo, doas, run0 or su, or UAC on Windows.
 
 Flags:
 `, command, verb, detail, elevatedLocalport(), elevatedNote())

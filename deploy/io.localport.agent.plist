@@ -24,10 +24,10 @@
 
   Then the daemon, its state and its log, all owned by that account:
 
-    sudo install -d -m 0700 -o _localport -g _localport /Library/Application\ Support/localport
-    printf '%s' 'tok_...' | sudo tee /Library/Application\ Support/localport/token >/dev/null
-    sudo chown _localport:_localport /Library/Application\ Support/localport/token
-    sudo chmod 0600 /Library/Application\ Support/localport/token
+    sudo install -d -m 0700 -o _localport -g _localport /Library/Application\ Support/localport-agent
+    printf '%s' 'tok_...' | sudo tee /Library/Application\ Support/localport-agent/token >/dev/null
+    sudo chown _localport:_localport /Library/Application\ Support/localport-agent/token
+    sudo chmod 0600 /Library/Application\ Support/localport-agent/token
     sudo touch /var/log/localport.log
     sudo chown _localport:_localport /var/log/localport.log
     sudo cp io.localport.agent.plist /Library/LaunchDaemons/
@@ -66,9 +66,9 @@
   <key>EnvironmentVariables</key>
   <dict>
     <key>LOCALPORT_HOME</key>
-    <string>/Library/Application Support/localport</string>
+    <string>/Library/Application Support/localport-agent</string>
     <key>LOCALPORT_TOKEN_FILE</key>
-    <string>/Library/Application Support/localport/token</string>
+    <string>/Library/Application Support/localport-agent/token</string>
   </dict>
 
   <key>RunAtLoad</key>

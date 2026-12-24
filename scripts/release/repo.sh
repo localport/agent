@@ -77,6 +77,16 @@ prune() {
 deb_meta() { dpkg-deb --showformat='${Package} ${Version}\n' --show "$1"; }
 rpm_meta() { rpm -qp --nosignature --queryformat '%{NAME} %{VERSION}-%{RELEASE}\n' "$1" 2>/dev/null; }
 
+# publish FILE DIR: adds FILE to DIR. A published file stays: its URL is cached
+# for a year, and signing again gives the same version other bytes.
+publish() {
+	if [ -e "$2/$(basename "$1")" ]; then
+		echo "    keep $(basename "$1"), already published"
+	else
+		cp "$1" "$2/"
+	fi
+}
+
 echo ">>> apt"
 mkdir -p "$repo/deb/pool/$component"
 for f in "$pkgs"/deb/*.deb; do
@@ -84,7 +94,7 @@ for f in "$pkgs"/deb/*.deb; do
 	name="$(dpkg-deb --showformat='${Package}' --show "$f")"
 	dest="$repo/deb/pool/$component/${name:0:1}/$name"
 	mkdir -p "$dest"
-	cp "$f" "$dest/"
+	publish "$f" "$dest"
 done
 prune "$repo/deb/pool" deb_meta
 
@@ -123,7 +133,7 @@ sign --detach-sign --output "$dists/Release.gpg" "$dists/Release"
 
 echo ">>> rpm"
 mkdir -p "$repo/rpm/packages"
-cp "$pkgs"/rpm/*.rpm "$repo/rpm/packages/"
+for f in "$pkgs"/rpm/*.rpm; do publish "$f" "$repo/rpm/packages"; done
 prune "$repo/rpm/packages" rpm_meta
 rm -rf "$repo/rpm/repodata"
 # gzip is readable by every dnf and yum version.

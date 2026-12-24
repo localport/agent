@@ -182,8 +182,8 @@ func (s *Session) drop(conn *http.ClientConn) *readErrConn {
 	return s.tlsConn
 }
 
-// readErrorWait bounds how long a failed request waits for the connection's
-// read error. A request can fail on a write, such as a broken pipe, before
+// readErrorWait bounds how long a failed write or request waits for the
+// connection's read error. A write can fail, such as on a broken pipe, before
 // the reader has received the alert that explains it.
 const readErrorWait = time.Second
 
@@ -207,6 +207,17 @@ func (c *readErrConn) Read(p []byte) (int, error) {
 			c.readErr = err
 			close(c.failed)
 		})
+	}
+	return n, err
+}
+
+// Write returns a write error only after the reader has failed or readErrorWait
+// has passed: the HTTP/2 client closes the connection on a write error, which
+// would discard an unread alert.
+func (c *readErrConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		_ = c.firstReadError(readErrorWait)
 	}
 	return n, err
 }

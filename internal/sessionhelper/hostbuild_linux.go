@@ -114,12 +114,12 @@ func loadsOn(root, loader string, build *os.File) (pam bool, err error) {
 
 // LoadCheckMode is the argument that makes a build print its load-check marker
 // and exit before any other work.
-const LoadCheckMode = "load-check"
+const LoadCheckMode = "__load-check"
 
 // Markers a build prints in LoadCheckMode, the PAM one when it loaded libpam.
 const (
-	loadCheckMarker    = "localport-session load-check ok\n"
-	loadCheckPAMMarker = "localport-session load-check ok pam\n"
+	loadCheckMarker    = "localport load-check ok\n"
+	loadCheckPAMMarker = "localport load-check ok pam\n"
 )
 
 // loadCheckStderrMax bounds the loader's error output kept for the log.
@@ -129,8 +129,8 @@ const loadCheckStderrMax = 1024
 // builds fit the launcher's probe bound; tests replace it.
 var loadCheckTimeout = time.Second
 
-// RunLoadCheck runs first in every localport-session process; in LoadCheckMode
-// it prints the marker and exits 0.
+// RunLoadCheck prints the marker and exits 0 in LoadCheckMode. It runs before
+// anything else in a session mode.
 func RunLoadCheck() {
 	if len(os.Args) == 2 && os.Args[1] == LoadCheckMode {
 		marker := loadCheckMarker

@@ -28,7 +28,7 @@ func forwardServerCommand() (app, cmdLine string, err error) {
 	return app, syscall.EscapeArg(app) + " " + ForwardServerMode, nil
 }
 
-// RunForwardServer is `localport-session forward-server`: it serves the
+// RunForwardServer is `localport __forward-server`: it serves the
 // forward messages on standard input and output, which the helper relays to
 // the agent's session pipe, until standard input ends, dialing only what the
 // permit_open entries in PermitOpenEnvVar allow.

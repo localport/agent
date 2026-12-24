@@ -38,7 +38,7 @@ func TestServiceUpgradeWithoutAService(t *testing.T) {
 	m := &fakeManager{}
 	asRoot(t, m)
 	asked := countUpgradeRequests(t, launcher.ErrNoForegroundRun)
-	if err := runService([]string{"upgrade"}); err != nil {
+	if err := runService("test", []string{"upgrade"}); err != nil {
 		t.Fatal(err)
 	}
 	if len(m.upgrades) != 0 || m.installs != 0 || *asked != 1 {
@@ -58,7 +58,7 @@ func TestServiceUpgradeUpgradesThenAsksTheForegroundRun(t *testing.T) {
 	for _, answer := range []error{nil, launcher.ErrNoForegroundRun, launcher.ErrRunStarting, launcher.ErrOtherBinary} {
 		m.upgrades = nil
 		asked := countUpgradeRequests(t, answer)
-		if err := runService([]string{"upgrade"}); err != nil {
+		if err := runService("test", []string{"upgrade"}); err != nil {
 			t.Fatalf("upgrade with foreground answer %v = %v", answer, err)
 		}
 		if len(m.upgrades) != 1 || m.upgrades[0] == "" || *asked != 1 {
@@ -73,7 +73,7 @@ func TestServiceUpgradeUpgradesThenAsksTheForegroundRun(t *testing.T) {
 		{launcher.ErrControlRefused, "stop the foreground run and start it again"},
 	} {
 		countUpgradeRequests(t, tc.answer)
-		err := runService([]string{"upgrade"})
+		err := runService("test", []string{"upgrade"})
 		var remedy *errcode.Remedy
 		if !errors.Is(err, errcode.New(errcode.ControlEndpointFailed)) || !errors.As(err, &remedy) || remedy.Text != tc.remedy {
 			t.Fatalf("upgrade with foreground answer %v = %v, want ControlEndpointFailed with remedy %q", tc.answer, err, tc.remedy)
@@ -91,14 +91,14 @@ func TestServiceUpgradeAcceptsMaskedUnits(t *testing.T) {
 		t.Fatal(err)
 	}
 	countUpgradeRequests(t, launcher.ErrNoForegroundRun)
-	if err := runService([]string{"upgrade"}); err != nil {
+	if err := runService("test", []string{"upgrade"}); err != nil {
 		t.Fatalf("upgrade with masked units = %v", err)
 	}
 	if len(m.upgrades) != 1 {
 		t.Fatalf("upgrade with masked units: upgrades %v, want one", m.upgrades)
 	}
 	m.upgrades, m.checkErr = nil, service.ErrForeignUnit
-	if err := runService([]string{"upgrade"}); !errors.Is(err, service.ErrForeignUnit) || len(m.upgrades) != 0 {
+	if err := runService("test", []string{"upgrade"}); !errors.Is(err, service.ErrForeignUnit) || len(m.upgrades) != 0 {
 		t.Fatalf("upgrade with a foreign unit = %v, upgrades %v; want ErrForeignUnit and none", err, m.upgrades)
 	}
 }
@@ -112,7 +112,7 @@ func TestServiceUpgradeFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	asked := countUpgradeRequests(t, nil)
-	err := runService([]string{"upgrade"})
+	err := runService("test", []string{"upgrade"})
 	var exit *service.ExitError
 	if !errors.As(err, &exit) || exit.Code != 5 || *asked != 0 {
 		t.Fatalf("failed upgrade = %v, foreground asked %d; want exit status 5 and no request", err, *asked)

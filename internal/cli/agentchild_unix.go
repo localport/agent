@@ -101,10 +101,11 @@ func runRunAsAgent(args []string, stdin io.Reader, stdout io.Writer) (retErr err
 	if !runServesInForeground(args[1:]) {
 		return runAgentWith(args, stdin, stdout, nil, nil)
 	}
-	launcherPath, err := runLauncherExecutable()
+	runL, err := prepareRunLauncher()
 	if err != nil {
 		return err
 	}
+	defer func() { retErr = errors.Join(retErr, runL.Close()) }()
 	file, err := systemLocalConfig()
 	if err != nil {
 		return err
@@ -129,20 +130,15 @@ func runRunAsAgent(args []string, stdin io.Reader, stdout io.Writer) (retErr err
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, ctl.Close()) }()
-	return runHeldAsAgent(args, stdin, stdout, lock, ctl, launcherPath)
+	return runHeldAsAgent(args, stdin, stdout, lock, ctl, runL.Path)
 }
 
 // runAgentWith is runAsAgentAccountWith; tests replace it.
 var runAgentWith = runAsAgentAccountWith
 
-// runLauncherExecutable returns the checked session launcher beside this
-// executable; tests replace it.
-var runLauncherExecutable = func() (string, error) {
-	exe, err := service.Executable()
-	if err != nil {
-		return "", err
-	}
-	return service.CheckedRunLauncher(context.Background(), exe)
+// prepareRunLauncher is service.PrepareRunLauncher; tests replace it.
+var prepareRunLauncher = func() (service.RunLauncher, error) {
+	return service.PrepareRunLauncher(context.Background())
 }
 
 // runLauncherGrace bounds the wait for a run's launcher after its agent
@@ -161,7 +157,7 @@ type runLauncher struct {
 // startRunLauncher is execRunLauncher; tests serve the broker in process.
 var startRunLauncher = execRunLauncher
 
-// execRunLauncher starts path as root (`localport-session launcher --broker`)
+// execRunLauncher starts path as root (`localport __launcher --broker`)
 // with sock, the parent end of the broker, as descriptor 3, and closes sock
 // here. It runs in its own session with only hostmode.Environ, so terminal
 // signals reach this process, which ends the launcher through the child.
@@ -169,7 +165,7 @@ func execRunLauncher(path string, sock *os.File) (*runLauncher, error) {
 	defer sock.Close()
 	cmd := &exec.Cmd{
 		Path:        path,
-		Args:        []string{"localport-session", "launcher", "--broker"},
+		Args:        []string{"localport", launcher.LauncherMode, "--broker"},
 		Env:         hostmode.Environ(),
 		Dir:         "/",
 		Stderr:      os.Stderr,

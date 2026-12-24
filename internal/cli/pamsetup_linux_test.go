@@ -44,6 +44,8 @@ func pamHost(t *testing.T) config.LocalConfigFile {
 // wait; once released it writes the file and its record. A caller already
 // holding the lock writes without taking it again.
 func TestSetupStepPAMWriteHoldsTheServiceLock(t *testing.T) {
+	useTestServiceLock(t)
+	privilegedProcess = func() bool { return true }
 	file := pamHost(t)
 	path := filepath.Join(pamRoot, pamservice.ServiceFile)
 	record := filepath.Join(filepath.Dir(file.Path), pamservice.RecordName)
@@ -318,11 +320,10 @@ func requirePAMServiceAbsent(t *testing.T, env string) {
 	}
 }
 
-// With libpam loaded and no localport PAM service, the real session
-// launcher (cmd/localport-session built with the pam tag) reports the
-// pam_service_missing refusal in its status facts, and `localport status`
-// prints it with AG185. The launcher refuses each session start through
-// the same check (cmd/localport-session main.go pamServiceCheck).
+// On a host without a localport PAM service, the launcher of a build with the
+// pam tag reports pam_service_missing in its status facts, and `localport
+// status` prints it with AG185. Session starts are refused by the same check
+// (internal/sessionmain pamServiceCheck).
 func TestRootLauncherReportsAMissingPAMService(t *testing.T) {
 	requirePAMServiceAbsent(t, "LOCALPORT_TEST_PAM_MISSING")
 	if _, err := security.StatusGroupID(); err != nil {

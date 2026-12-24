@@ -43,10 +43,12 @@ func (hangupManagerProcess) run(ctx context.Context) error {
 }
 
 func (m *hangupManagerProcess) Install(ctx context.Context, _ string) error { return m.run(ctx) }
-func (m *hangupManagerProcess) Upgrade(ctx context.Context, _ string) error { return m.run(ctx) }
-func (m *hangupManagerProcess) Restart(ctx context.Context) error           { return m.run(ctx) }
-func (m *hangupManagerProcess) Reload(ctx context.Context) error            { return m.run(ctx) }
-func (m *hangupManagerProcess) Uninstall(ctx context.Context) error         { return m.run(ctx) }
+func (m *hangupManagerProcess) Upgrade(ctx context.Context, _ string, _ []string) error {
+	return m.run(ctx)
+}
+func (m *hangupManagerProcess) Restart(ctx context.Context) error   { return m.run(ctx) }
+func (m *hangupManagerProcess) Reload(ctx context.Context) error    { return m.run(ctx) }
+func (m *hangupManagerProcess) Uninstall(ctx context.Context) error { return m.run(ctx) }
 
 // TestHangupSafeHelper is the re-executed test binary. As the command it runs
 // set, service install, service uninstall or up as root against
@@ -70,7 +72,7 @@ func TestHangupSafeHelper(t *testing.T) {
 		case "set":
 			err = runSet(args[1:])
 		case "service":
-			err = runService(args[1:])
+			err = runService("test", args[1:])
 		case "up":
 			fakeEnrol(t, deviceRef("factory.gw-01"))
 			err = runUp("test", append(args[1:], upArgs[1:]...))
@@ -110,11 +112,11 @@ func hungUpTerminal(t *testing.T) *os.File {
 	return slave
 }
 
-// service install, service uninstall and a privileged up run to the end and
-// log that they completed despite a terminal hangup that reaches them and
-// their service manager command, with their stdout and stderr gone. The up
-// record names no argument. A stdout closed at exec needs no case: the Go runtime
-// opens /dev/null on a closed fd 0, 1 or 2 at startup (runtime.checkfds).
+// service install, service uninstall and a privileged up run to the end and log
+// their completion despite a terminal hangup, which also reaches their service
+// manager command and closes stdout and stderr. The up record names no argument.
+// A stdout closed at exec needs no case: the Go runtime opens /dev/null on a
+// closed fd 0, 1 or 2 at startup (runtime.checkfds).
 func TestHangupSafeCommandsRunToTheEnd(t *testing.T) {
 	for args, want := range map[string]string{
 		"service install":           "localport service install: completed",

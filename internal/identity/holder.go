@@ -75,9 +75,8 @@ type DeviceCustody interface {
 	// SignRenewal signs the renewal proof over csr, the request BeginRenewal
 	// returned, with leaf's key.
 	SignRenewal(leaf *x509.Certificate, csr []byte) ([]byte, error)
-	// AbandonRenewal ends the renewal BeginRenewal began with csr and
-	// releases the credential's renewal lock; one that already ended is left
-	// as it is.
+	// AbandonRenewal ends the renewal BeginRenewal began with csr and releases
+	// the credential's renewal lock. A renewal already over is left as it is.
 	AbandonRenewal(leaf *x509.Certificate, csr []byte) error
 	// StoreRenewal verifies and stores the answer to ref's renewal
 	// (Store.StoreDeviceRenewal) and ends the renewal.

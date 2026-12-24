@@ -1,14 +1,9 @@
 #!/bin/sh
-# Tests the package hook scripts (packaging/nfpm/*.sh and the OpenWrt
-# postinst and prerm in packaging/openwrt/localport/Makefile) for every
-# argument case of deb, rpm, apk and OpenWrt apk, under the shell given as $1
-# (default sh; `make test-package-hooks` also runs BusyBox ash). Each script
-# runs a copy whose fixed paths point at a stub localport that records its
-# arguments and at a temporary device directory; a stub systemd-sysusers on
-# PATH keeps postinstall.sh from creating accounts, and a stub systemctl
-# records its calls as "systemctl ARGS". /run/systemd/system and the unit
-# directories preinstall.sh reads point into the temporary directory. Prints
-# one line per failure and exits 1 if any case failed.
+# Tests the package hooks (packaging/nfpm/*.sh and the OpenWrt postinst and prerm)
+# with the arguments each package manager passes. $1 is the shell, sh by default.
+#
+# The hooks run as copies with their fixed paths moved into a temporary directory,
+# and with stubs of localport, systemctl and systemd-sysusers.
 set -u
 
 shell=${1:-sh}
@@ -87,13 +82,13 @@ openwrt postinst
 openwrt prerm
 
 write_stub 0
-check "deb first install" 0 "" postinstall configure ""
-check "deb upgrade" 0 "service upgrade" postinstall configure 1.0.0
-check "rpm first install" 0 "" postinstall 1
-check "rpm upgrade" 0 "service upgrade" postinstall 2
-check "apk install" 0 "" postinstall 1.2.0-r1
-check "no arguments" 0 "" postinstall
-check "apk post-upgrade" 0 "service upgrade" postupgrade 1.2.0-r1 1.1.0-r1
+check "deb first install" 0 "__package-hook install" postinstall configure ""
+check "deb upgrade" 0 "__package-hook upgrade" postinstall configure 1.0.0
+check "rpm first install" 0 "__package-hook install" postinstall 1
+check "rpm upgrade" 0 "__package-hook upgrade" postinstall 2
+check "apk install" 0 "__package-hook install" postinstall 1.2.0-r1
+check "no arguments" 0 "__package-hook install" postinstall
+check "apk post-upgrade" 0 "__package-hook upgrade" postupgrade 1.2.0-r1 1.1.0-r1
 check "deb remove" 0 "service uninstall" preremove remove
 check "deb upgrade prerm" 0 "" preremove upgrade 1.2.0
 check "deb failed-upgrade prerm" 0 "" preremove failed-upgrade 1.1.0
@@ -106,7 +101,7 @@ check "openwrt apk remove prerm" 0 "service uninstall" openwrt-prerm
 
 # OpenWrt's apk passes its state in the environment.
 export PKG_UPGRADE=1
-check "openwrt apk upgrade postinst (PKG_UPGRADE)" 0 "service upgrade" openwrt-postinst
+check "openwrt apk upgrade postinst (PKG_UPGRADE)" 0 "__package-hook upgrade" openwrt-postinst
 check "openwrt apk upgrade prerm" 0 "" openwrt-prerm
 export IPKG_INSTROOT=/build/root
 check "openwrt apk image build postinst" 0 "" openwrt-postinst
@@ -116,10 +111,11 @@ unset IPKG_INSTROOT
 
 # A failed step fails the script, as a failed restart does.
 write_stub 3
-check "deb upgrade, step fails" nonzero "service upgrade" postinstall configure 1.0.0
-check "apk post-upgrade, step fails" nonzero "service upgrade" postupgrade 1.2.0-r1 1.1.0-r1
+check "deb upgrade, step fails" nonzero "__package-hook upgrade" postinstall configure 1.0.0
+check "apk post-upgrade, step fails" nonzero "__package-hook upgrade" postupgrade 1.2.0-r1 1.1.0-r1
 check "deb remove, uninstall fails" nonzero "service uninstall" preremove remove
-PKG_UPGRADE=1 check "openwrt apk postinst, step fails" nonzero "service upgrade" openwrt-postinst
+check "deb first install, step fails" nonzero "__package-hook install" postinstall configure ""
+PKG_UPGRADE=1 check "openwrt apk postinst, step fails" nonzero "__package-hook upgrade" openwrt-postinst
 
 # A missing binary is skipped.
 rm -f "$stub"
@@ -179,19 +175,19 @@ check "deb purge with an edit --full copy of the package unit" 0 "" postremove p
 	{ echo "FAIL deb purge with a package unit copy left a directory"; failures=$((failures + 1)); }
 rm -rf "${work:?}/etc-units"
 
-# With systemd running, deb configure reloads it before the upgrade step and
+# With systemd running, deb configure reloads it before the package hook and
 # deb remove and purge reload it after the units are gone; a failed reload
 # fails nothing. rpm relies on systemd's file triggers.
 write_stub 0
 mkdir "$work/run-systemd"
-check "deb first install under systemd" 0 "systemctl daemon-reload" postinstall configure ""
-check "deb upgrade under systemd" 0 "systemctl daemon-reload;service upgrade" postinstall configure 1.0.0
-check "rpm upgrade under systemd" 0 "service upgrade" postinstall 2
+check "deb first install under systemd" 0 "systemctl daemon-reload;__package-hook install" postinstall configure ""
+check "deb upgrade under systemd" 0 "systemctl daemon-reload;__package-hook upgrade" postinstall configure 1.0.0
+check "rpm upgrade under systemd" 0 "__package-hook upgrade" postinstall 2
 check "deb remove postrm under systemd" 0 "systemctl daemon-reload" postremove remove
 check "deb purge under systemd" 0 "systemctl daemon-reload" postremove purge
 check "rpm postun under systemd" 0 "" postremove 0
 write_systemctl 1
-check "deb upgrade, reload fails" 0 "systemctl daemon-reload;service upgrade" postinstall configure 1.0.0
+check "deb upgrade, reload fails" 0 "systemctl daemon-reload;__package-hook upgrade" postinstall configure 1.0.0
 check "deb remove postrm, reload fails" 0 "systemctl daemon-reload" postremove remove
 write_systemctl 0
 rmdir "$work/run-systemd"
@@ -216,7 +212,21 @@ check "rpm pre upgrade over a binary install" nonzero "" preinstall 2
 check "deb preinst abort-upgrade" 0 "" preinstall abort-upgrade 1.0.0
 check "apk pre-install" 0 "" preinstall 1.2.0-r1
 rm -rf "$work/local-units"
-unit_file "$work/etc-units" /opt/localport/bin/localport "$marker"
+# The refusal names an existing command: the unit's binary, or a download when the
+# binary was deleted. refusal_names DESC BINARY WANT: the refusal for a unit
+# running BINARY says WANT.
+refusal_names() {
+	unit_file "$work/local-units" "$2" "$marker"
+	said=$(PATH="$work/bin:$PATH" $shell "$work/preinstall" install 2>&1 >/dev/null)
+	case $said in
+	*"$3"*) ;;
+	*) echo "FAIL $1: said '$said'; want '$3'"; failures=$((failures + 1)) ;;
+	esac
+	rm -rf "$work/local-units"
+}
+refusal_names "deb preinst names the unit's binary" "$stub" "sudo $stub service uninstall,"
+refusal_names "deb preinst over a deleted binary" "$work/gone/localport" "sudo ./localport service uninstall from a downloaded localport ($work/gone/localport is missing)"
+unit_file "$work/etc-units" /opt/bin/localport "$marker"
 check "deb preinst over a binary install in /etc" nonzero "" preinstall install
 unit_file "$work/etc-units" "$stub" "$marker" /usr/lib/systemd/system
 check "deb preinst with an edit --full copy of the package unit" 0 "" preinstall install
@@ -224,14 +234,14 @@ unit_file "$work/etc-units" /usr/local/bin/localport "$marker" "$work/local-unit
 check "deb preinst with a copy a binary uninstall left" 0 "" preinstall install
 : >"$work/etc-units/localport-device.service"
 check "deb preinst with the unit masked by an empty file" 0 "" preinstall install
-unit_file "$work/etc-units" /opt/localport/bin/localport "Description=someone else"
+unit_file "$work/etc-units" /opt/bin/localport "Description=someone else"
 check "deb preinst with an unmarked unit" 0 "" preinstall install
 rm -f "$work/etc-units/localport-device.service"
 ln -s /dev/null "$work/etc-units/localport-device.service"
 check "deb preinst with the unit masked" 0 "" preinstall install
 # An /etc fallback install whose agent unit the administrator masked is
 # still a binary install: its launcher service is ours.
-printf '[Unit]\n%s\nX-Localport-Unit-Dir=%s\n\n[Service]\nExecStart=/opt/localport/bin/localport-session launcher\n' "$marker" "$work/etc-units" >"$work/etc-units/localport-session.service"
+printf '[Unit]\n%s\nX-Localport-Unit-Dir=%s\n\n[Service]\nExecStart=/opt/bin/localport __launcher\n' "$marker" "$work/etc-units" >"$work/etc-units/localport-session.service"
 check "deb preinst over a binary install in /etc with its agent masked" nonzero "" preinstall install
 rm -rf "$work/etc-units"
 

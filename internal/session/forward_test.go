@@ -25,8 +25,8 @@ import (
 	"github.com/localport/agent/internal/sessionhelper"
 )
 
-// forwardFixture is an ssh fixture whose device enables forwarding and whose
-// launcher runs the real forward server in-process for a forward request.
+// forwardFixture is an ssh fixture with forwarding enabled. Its launcher runs
+// the real forward server in-process.
 func forwardFixture(t *testing.T, edit func(*ServerConfig)) *sshFixture {
 	t.Helper()
 	f := newSSHFixture(t, func(c *ServerConfig) {

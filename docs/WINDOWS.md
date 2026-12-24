@@ -2,40 +2,21 @@
 
 Windows 10 or later, 64-bit. Devices run as Windows services; [DEVICES.md](DEVICES.md) covers what is common to every platform.
 
-## Installer
+## Install
 
-`localport-setup-<version>-windows-amd64.exe` on the [releases page](https://github.com/localport/agent/releases) installs `localport.exe` and `localport-session.exe` for every user in `%ProgramFiles%\Localport` and adds that directory to the machine `PATH`.
+`localport-windows-amd64.exe` on the [releases page](https://github.com/localport/agent/releases) is the whole program; `localport-windows-amd64.zip` holds it with the license notices.
 
-- `/S` runs it silently.
-- `/D=<dir>` chooses another directory, which must be writable only by SYSTEM and Administrators. Without `/D=`, an upgrade stays in the earlier install's directory.
-- `/LOG=<file>` writes each step's output to a file.
+To run devices as a Windows service, run `localport up <join-token>` from wherever `localport.exe` is. Without an elevated prompt it asks through UAC, runs the elevated copy in a hidden window and shows its output in your terminal ([DEVICES.md](DEVICES.md#elevation)); `up`, `down` and `service` all do. It installs a copy in `%ProgramFiles%\Localport`, writable only by SYSTEM and Administrators, adds the directory to the machine `Path` and the program to the list of installed apps, and runs the services from the copy. If a step fails, all of them are undone; the next `up` or `service` command undoes an interrupted install.
 
-The installer enrols no device. Run `localport up <join-token>` from an elevated prompt afterwards.
+The [install script](https://localport.io/docs/installation) run from an elevated prompt installs the same copy, `Path` entry and app entry without a device or a service. `localport up` later adds the service.
 
-An upgrade stops the device services, replaces every installed file together and starts the services again from the installed path. An old `localport.exe` that is still running (an open tunnel) keeps running; its old file is deleted by the next install or the next restart of Windows.
-
-The install is one transaction. If any step fails, or the installer is interrupted, the machine is put back as it was (on the next run, if interrupted). Exit codes, with 1603 and up taken from Windows Installer:
-
-| Code | Meaning |
-|---|---|
-| 81 to 93 | The step that failed: `AG081` to `AG093` in [ERRORS.md](ERRORS.md) (`AG084` exits 84) |
-| 1603 | A step could not run, or the installer could not take its lock |
-| 1618 | Another Localport installer or uninstaller is running |
-| 1633 | Windows is not 64-bit |
+To upgrade, run `localport service upgrade` from the new `localport.exe`. It replaces the installed copy and restarts the running services. If the device service set up by `up` or `service install` is missing, it is installed again when the machine has enrolled devices, except after `service uninstall`. An older release is refused (`AG201`). winget's portable install and Scoop use the zip and upgrade only their own copy: run `localport service upgrade` after them.
 
 ## Uninstall
 
-Uninstall from Settings, Apps, or with `"%ProgramFiles%\Localport\uninstall.exe" /S`.
-
-The uninstaller removes the device services, the `PATH` entry and the installed files as one transaction, undone if a step fails. It keeps the devices in `%ProgramData%\localport-device`; `/PURGE` deletes them too, as `localport service uninstall --purge` does.
-
-It then deletes itself and the install directory, also when only the purge failed. Run in place with `_?=<dir>`, its file is in use, so Windows deletes both at the next restart. Running it again after an interrupted uninstall finishes this cleanup.
+`localport service uninstall`, from a prompt or the list of installed apps, stops and removes both device services, the installed copy, its `Path` entry and its entry in the list. A `localport.exe` still running is deleted at the next restart. It keeps the devices in `%ProgramData%\localport-device`; `--purge` deletes them too.
 
 While a tool holds a deleted service open, install and purge refuse with `AG044` until that tool closes or Windows restarts.
-
-## Zip package
-
-`localport-windows-amd64.zip` holds both executables and the notices; winget's portable install and Scoop use it. Those copies run tunnels and `localport access`, but the device service refuses to run from them (`AG013`), because the package manager replaces and removes them without stopping the service. Install devices with the installer.
 
 ## Code signing
 
@@ -45,7 +26,7 @@ The Windows files carry no Authenticode signature. They are verified through `ch
 
 The service `localport-device` runs as the virtual account `NT SERVICE\localport-device`, whose token holds only `SeChangeNotifyPrivilege`.
 
-A second service, `localport-session`, runs as LocalSystem with only the privileges a logon needs and starts each terminal session. The agent reaches it over the pipe `\\.\pipe\ProtectedPrefix\Administrators\Localport\session`, which only SYSTEM and Administrators can create and only the agent can open.
+A second service, `localport-session`, runs `localport.exe __launcher` as LocalSystem with only the privileges a logon needs and starts each terminal session. The agent reaches it over the pipe `\\.\pipe\ProtectedPrefix\Administrators\Localport\session`, which only SYSTEM and Administrators can create and only the agent can open.
 
 Files under `%ProgramData%\localport-device`:
 
@@ -63,4 +44,4 @@ Logins are `user` (a local account), `DOMAIN\user` or `user@domain`. An S4U sess
 
 Logins listed with `--password-logins` are asked for their Windows password at each session instead. Use it for Entra ID accounts, which S4U cannot log on. The agent holds the password for that session only.
 
-A login whose token holds BUILTIN\Administrators, enabled or deny-only, counts as a root login ([SESSIONS.md](SESSIONS.md#root-logins)). Windows serves TCP forwards only, and `session_account` is refused (`AG020`).
+A login whose token holds BUILTIN\Administrators, enabled or deny-only, counts as a root login ([SESSIONS.md](SESSIONS.md#root-logins)). When an Administrator runs `up` or `set`, elevated or through UAC, and its own account is one of the logins, by default or through `--logins`, it is added to `admin_logins`. Its sessions have full administrator rights with no UAC prompt. Name any other Administrator login, and an Entra ID account, in `--admin-logins`. `--admin-logins=` refuses them all until it is changed. Windows serves TCP forwards only, and `session_account` is refused (`AG020`).

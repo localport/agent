@@ -19,8 +19,8 @@ import (
 // the strictBackpressure timeout for queue space, or the recorder panicked.
 const CloseRecordingFailed = "recording_failed"
 
-// CloseRecordingRequired ends a connection whose resume names a recording that
-// a running channel or forwards helper does not have, and refuses a start in
+// CloseRecordingRequired ends a connection when its resume names a recording
+// and a running channel or forwards helper has none. It also refuses a start in
 // progress across such a resume.
 const CloseRecordingRequired = "recording_required"
 
@@ -50,8 +50,8 @@ func recordingStateOf(rec *sessionRecorder, attempted bool) recordingState {
 	return recordingNever
 }
 
-// violatedBy reports whether state cannot run under a: a recording that was
-// never attempted, under either policy, or one that failed under Strict.
+// violatedBy reports whether state cannot run under a: a recording never
+// attempted, under either policy, or a failed one under Strict.
 func (a *connAdmission) violatedBy(state recordingState) bool {
 	if a.Rec == nil {
 		return false

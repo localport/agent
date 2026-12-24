@@ -72,7 +72,7 @@ func (a *AgentState) IdentityDir(ref Ref) string {
 }
 
 // EnsureIdentityDir creates ref's state directory owner-only when missing,
-// refuses one that fails the private directory walk, and returns its path.
+// refuses it when the private directory walk fails, and returns its path.
 func (a *AgentState) EnsureIdentityDir(ref Ref) (string, error) {
 	dir := a.IdentityDir(ref)
 	if err := security.EnsurePrivateDir(a.base, dir, a.follow); err != nil {

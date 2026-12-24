@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"syscall"
 	"time"
 
 	"github.com/localport/agent/internal/netdeadline"
@@ -55,7 +56,7 @@ func (c Client) Probe(ctx context.Context) (Probe, error) {
 	}
 	defer conn.Close()
 	if err := sendMessage(conn, Request{V: Version, Kind: KindProbe}, nil); err != nil {
-		return Probe{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		return Probe{}, failedSend(conn, err)
 	}
 	resp, err := readResponse(conn)
 	if err != nil {
@@ -80,8 +81,8 @@ func (c Client) OpenMonitor(ctx context.Context) (*Monitor, error) {
 		return nil, err
 	}
 	if err := sendMessage(conn, Request{V: Version, Kind: KindMonitor}, nil); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		defer conn.Close()
+		return nil, failedSend(conn, err)
 	}
 	resp, err := readResponse(conn)
 	if err != nil {
@@ -118,8 +119,8 @@ func (c Client) Start(ctx context.Context, req Request, channel *os.File) (*Sess
 		return nil, err
 	}
 	if err := sendMessage(conn, req, channel); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		defer conn.Close()
+		return nil, failedSend(conn, err)
 	}
 	resp, err := readResponse(conn)
 	if err != nil {
@@ -143,4 +144,9 @@ func (c Client) Start(ctx context.Context, req Request, channel *os.File) (*Sess
 	}
 	conn.Close()
 	return nil, errors.New("launcher: unexpected response to a session request")
+}
+
+// peerClosed reports whether a send failed because the other end had closed.
+func peerClosed(err error) bool {
+	return errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)
 }

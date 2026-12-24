@@ -210,9 +210,9 @@ func SystemStore(dir string) (*Store, error) {
 	return &Store{Root: root, Base: root}, nil
 }
 
-// EnsureRoot creates the store directory owner-only when missing and refuses
-// one that fails the private directory walk. up, setup and login run it
-// before spending their one-time secret.
+// EnsureRoot creates the store directory owner-only when missing and refuses it
+// when the private directory walk fails. up, setup and login run it before
+// spending their one-time secret.
 func (s *Store) EnsureRoot() error {
 	base, follow := s.StateRoot()
 	if err := security.EnsurePrivateDir(base, s.Root, follow); err != nil {

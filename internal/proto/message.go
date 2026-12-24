@@ -104,8 +104,8 @@ type RegisterPayload struct {
 	// SessionAuth (pam, no_pam; on Windows s4u, s4u_domain_unreachable) and
 	// FullDiskAccess (granted, denied, unknown; omitted off macOS) are the
 	// session launcher's probe; SessionAccount is the device config's opt-in to
-	// run sessions as the session account, AllowRootLogin its opt-in to root
-	// and Administrators logins. Display only: the control plane shows them
+	// run sessions as the session account, AllowRootLogin whether its
+	// admin_logins names any login. Display only: the control plane shows them
 	// and decides nothing on them.
 	SessionAuth    string `json:"session_auth,omitempty"`
 	SessionAccount bool   `json:"session_account,omitempty"`

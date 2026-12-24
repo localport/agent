@@ -138,10 +138,10 @@ func TestSystemdUpgradeRestartsOnlyWhatRan(t *testing.T) {
 				if s.pkg {
 					exe = PackageExecutable
 				}
-				if err := s.Upgrade(context.Background(), exe); err != nil {
+				if err := upgradeRunning(s, exe); err != nil {
 					t.Fatal(err)
 				}
-				if want := append([]string{show, "systemctl daemon-reload"}, want...); !slices.Equal(r.calls, want) {
+				if want := append([]string{show, show, "systemctl daemon-reload"}, want...); !slices.Equal(r.calls, want) {
 					t.Fatalf("commands = %q, want %q", r.calls, want)
 				}
 				wantRecord := digestOf(socketText)
@@ -185,7 +185,7 @@ func TestSystemdUpgradeRecordsNothingAfterAFailedRestart(t *testing.T) {
 		fail: map[string]error{stopSockets: statusExit(1)},
 	}
 	s := newSystemd(t, r)
-	if err := s.Upgrade(context.Background(), exe); !errors.Is(err, r.fail[stopSockets]) {
+	if err := upgradeRunning(s, exe); !errors.Is(err, r.fail[stopSockets]) {
 		t.Fatalf("Upgrade = %v, want the socket stop failure", err)
 	}
 	if got := recordedDigest(t, s); got != "" {
@@ -213,7 +213,7 @@ func TestUpgradeStartsTheAgentAfterAFailedLauncherRestart(t *testing.T) {
 		if err := os.Mkdir(o.initDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		return manager{func() error { return o.Upgrade(context.Background(), exe) }, r,
+		return manager{func() error { return upgradeRunning(o, exe) }, r,
 			"rc-service " + OpenRCLauncherService + " restart", "rc-service " + OpenRCService + " start"}
 	}
 	procdManager := func(t *testing.T) manager {
@@ -223,7 +223,7 @@ func TestUpgradeStartsTheAgentAfterAFailedLauncherRestart(t *testing.T) {
 			list(ProcdLauncherService): fmt.Sprintf(`{%q:{"instances":{"instance1":{"running":true,"pid":43}}}}`, ProcdLauncherService),
 		}}
 		p := newProcd(t, r)
-		return manager{func() error { return p.Upgrade(context.Background(), exe) }, r,
+		return manager{func() error { return upgradeRunning(p, exe) }, r,
 			p.script(ProcdLauncherService) + " restart", p.script(ProcdService) + " start"}
 	}
 	for name, build := range map[string]func(*testing.T) manager{"openrc": openrcManager, "procd": procdManager} {
@@ -384,7 +384,7 @@ func TestSystemdUpgradeStartsTheAgentWhenTheRecordFails(t *testing.T) {
 			} else if err := s.recordSocketDigest(digestOf(socketText)); err != nil {
 				t.Fatal(err)
 			}
-			err := s.Upgrade(context.Background(), exe)
+			err := upgradeRunning(s, exe)
 			if err == nil {
 				t.Fatal("Upgrade succeeded")
 			}
@@ -456,7 +456,7 @@ func TestOpenRCUpgradeRestartsOnlyWhatRan(t *testing.T) {
 			if err := os.Mkdir(o.initDir, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := o.Upgrade(context.Background(), exe); err != nil {
+			if err := upgradeRunning(o, exe); err != nil {
 				t.Fatal(err)
 			}
 			want := append([]string{agentStatus, launcherStatus}, c.want...)
@@ -489,7 +489,7 @@ func TestProcdUpgradeRestartsOnlyWhatRan(t *testing.T) {
 				list(ProcdLauncherService): instance(ProcdLauncherService, c.launcherRuns),
 			}}
 			p := newProcd(t, r)
-			if err := p.Upgrade(context.Background(), exe); err != nil {
+			if err := upgradeRunning(p, exe); err != nil {
 				t.Fatal(err)
 			}
 			want := append([]string{list(ProcdService), list(ProcdLauncherService)}, c.want(p.script(ProcdService), p.script(ProcdLauncherService))...)
@@ -506,7 +506,8 @@ type fakeLaunchctl struct {
 	l      *launchd
 	loaded map[string]bool
 	events []string
-	// fail is the error of an event ("bootstrap <label>"), which then changes nothing.
+	// fail is the error of an event ("bootstrap <label>"). A failing event
+	// changes nothing.
 	fail map[string]error
 }
 
@@ -572,7 +573,8 @@ func TestLaunchdUpgradeStopsSwapsAndStarts(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.loaded, f.events = c.loaded, nil
-			if err := l.Upgrade(context.Background(), writeTestApp(t, t.TempDir(), "v2")); err != nil {
+			l.app.archive = testArchive(t, "v2")
+			if err := upgradeRunning(l, testAppExe(t)); err != nil {
 				t.Fatal(err)
 			}
 			if !slices.Equal(f.events, c.want) {
@@ -601,7 +603,8 @@ func TestLaunchdUpgradeStartsTheAgentAfterAFailedLauncherBootstrap(t *testing.T)
 	}
 	f.loaded = map[string]bool{LaunchdLabel: true, LaunchdLauncherLabel: true}
 	f.events, f.fail = nil, map[string]error{"bootstrap " + LaunchdLauncherLabel: failure}
-	if err := l.Upgrade(context.Background(), writeTestApp(t, t.TempDir(), "v2")); !errors.Is(err, failure) {
+	l.app.archive = testArchive(t, "v2")
+	if err := upgradeRunning(l, testAppExe(t)); !errors.Is(err, failure) {
 		t.Fatalf("Upgrade = %v, want the launcher bootstrap failure", err)
 	}
 	want := []string{"bootout " + LaunchdLabel + " with v1", "bootout " + LaunchdLauncherLabel + " with v1",
@@ -609,4 +612,57 @@ func TestLaunchdUpgradeStartsTheAgentAfterAFailedLauncherBootstrap(t *testing.T)
 	if !slices.Equal(f.events, want) {
 		t.Fatalf("launchctl events = %q, want %q", f.events, want)
 	}
+}
+
+// upgradeRunning upgrades the running jobs of m, like `service upgrade`.
+func upgradeRunning(m Manager, exe string) error {
+	running, err := m.Running(context.Background())
+	if err != nil {
+		return err
+	}
+	return m.Upgrade(context.Background(), exe, running)
+}
+
+// Upgrade starts every job in running, also those stopped by now, as after an
+// upgrade killed between stop and start.
+func TestUpgradeStartsAJobThatStoppedSince(t *testing.T) {
+	unixInitOnly(t)
+	t.Run("systemd", func(t *testing.T) {
+		r := &recorder{out: map[string]string{systemdStateQuery: systemdShow("inactive", "active", "active", "active"), systemdSocketCat: socketText}}
+		if err := newSystemd(t, r).Upgrade(context.Background(), exe, []string{SystemdUnit, SystemdLauncherService}); err != nil {
+			t.Fatal(err)
+		}
+		if last := r.calls[len(r.calls)-1]; last != "systemctl start "+SystemdUnit {
+			t.Fatalf("commands = %q, want the agent started last", r.calls)
+		}
+	})
+	t.Run("openrc", func(t *testing.T) {
+		r := &recorder{}
+		o := newOpenRC(t, r)
+		if err := os.Mkdir(o.initDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := o.Upgrade(context.Background(), exe, []string{OpenRCService}); err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"rc-service " + OpenRCService + " stop", "rc-service " + OpenRCService + " start"}; !slices.Equal(r.calls, want) {
+			t.Fatalf("commands = %q, want %q", r.calls, want)
+		}
+	})
+	t.Run("launchd", func(t *testing.T) {
+		f := &fakeLaunchctl{loaded: map[string]bool{}}
+		l := newLaunchd(t, nil)
+		l.run = f.run
+		f.l = &l
+		if err := l.Install(context.Background(), testAppExe(t)); err != nil {
+			t.Fatal(err)
+		}
+		f.loaded = map[string]bool{}
+		if err := l.Upgrade(context.Background(), testAppExe(t), []string{LaunchdLabel}); err != nil {
+			t.Fatal(err)
+		}
+		if !f.loaded[LaunchdLabel] || f.loaded[LaunchdLauncherLabel] {
+			t.Fatalf("loaded after the upgrade = %v, want only the agent", f.loaded)
+		}
+	})
 }

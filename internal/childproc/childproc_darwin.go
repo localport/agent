@@ -73,9 +73,3 @@ func (w *ExitWatch) Wait() error {
 
 // Close releases the kqueue.
 func (w *ExitWatch) Close() error { return unix.Close(w.kq) }
-
-// RevokeTTY revokes every open of the PTY slave at path. A macOS master is
-// a blocking file whose Close does not interrupt a blocked Read or Write;
-// the revoke ends both, also while a process outside the session still
-// holds the slave. The caller must own the slave or be root.
-func RevokeTTY(path string) error { return unix.Revoke(path) }

@@ -49,7 +49,7 @@ func forwardServerGuard() (*privacyGuard, error) {
 	return &g, nil
 }
 
-// RunForwardServer is `localport-session forward-server`: it serves the
+// RunForwardServer is `localport __forward-server`: it serves the
 // forward channel on descriptor 3 until the agent closes it, dialing only
 // what the permit_open entries in PermitOpenEnvVar allow and, on macOS
 // without Full Disk Access, no unix socket path in a protected folder.

@@ -42,7 +42,7 @@ func newPackageSystemd(t *testing.T, r *recorder) systemd {
 	t.Helper()
 	dirs := testSystemdDirs(t)
 	writeMarkedUnits(t, dirs.vendor, PackageExecutable)
-	s, err := detectSystemd(dirs, "systemctl", r.run, func() (string, error) { return PackageExecutable, nil })
+	s, err := detectSystemd(dirs, "systemctl", r.run)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,6 @@ func dirFiles(t *testing.T, dir string) []string {
 
 func TestDetectSystemdMode(t *testing.T) {
 	unixInitOnly(t)
-	executable := func() (string, error) { return exe, nil }
 	for _, c := range []struct {
 		name    string
 		vendor  string
@@ -123,7 +122,7 @@ func TestDetectSystemdMode(t *testing.T) {
 			}
 			writeFile(t, filepath.Join(dirs.vendor, SystemdUnit), strings.ReplaceAll(c.vendor, "VENDOR", dirs.vendor))
 		}
-		s, err := detectSystemd(dirs, "systemctl", (&recorder{}).run, executable)
+		s, err := detectSystemd(dirs, "systemctl", (&recorder{}).run)
 		if err != nil || s.pkg != c.wantPkg {
 			t.Errorf("%s: package mode = %v, %v, want %v", c.name, s.pkg, err, c.wantPkg)
 		}
@@ -201,11 +200,11 @@ func TestSystemdUpgradeKeepsTheEtcFallbackInstall(t *testing.T) {
 	unixInitOnly(t)
 	r := &recorder{out: map[string]string{systemdStateQuery: systemdShow("active", "active", "active", "active")}}
 	s := newSystemd(t, r)
-	writeMarkedUnits(t, s.dirs.etc, "/opt/localport/bin/localport")
-	if err := s.Upgrade(context.Background(), "/opt/localport/bin/localport"); err != nil {
+	writeMarkedUnits(t, s.dirs.etc, "/opt/bin/localport")
+	if err := upgradeRunning(s, "/opt/bin/localport"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(readFile(t, filepath.Join(s.dirs.etc, SystemdUnit)), "ExecStart=/opt/localport/bin/localport run --service") {
+	if !strings.Contains(readFile(t, filepath.Join(s.dirs.etc, SystemdUnit)), "ExecStart=/opt/bin/localport run --service") {
 		t.Fatal("the /etc fallback unit was not rewritten")
 	}
 	if files := dirFiles(t, s.dirs.local); len(files) > 0 {
@@ -238,7 +237,7 @@ func TestSystemdEtcFallbackWritesAndRemovesAroundAMask(t *testing.T) {
 	} {
 		r := &recorder{out: map[string]string{systemdStateQuery: systemdShow("active", "inactive", "active", "active", SystemdLauncherSocket)}}
 		s := newSystemd(t, r)
-		const binary = "/opt/localport/bin/localport"
+		const binary = "/opt/bin/localport"
 		writeMarkedUnits(t, s.dirs.etc, binary)
 		maskPath := filepath.Join(s.dirs.etc, SystemdLauncherSocket)
 		if err := os.Remove(maskPath); err != nil {
@@ -251,12 +250,12 @@ func TestSystemdEtcFallbackWritesAndRemovesAroundAMask(t *testing.T) {
 				t.Errorf("%s: the mask is gone or changed %s", c.name, when)
 			}
 		}
-		if err := s.Upgrade(context.Background(), binary); err != nil {
+		if err := upgradeRunning(s, binary); err != nil {
 			t.Errorf("%s: Upgrade = %v", c.name, err)
 			continue
 		}
 		maskIntact("after upgrade")
-		generated, err := systemdUnits(s.dirs.etc, binary, SessionExecutable(binary))
+		generated, err := systemdUnits(s.dirs.etc, binary)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -283,7 +282,7 @@ func TestSystemdEtcFallbackWritesAndRemovesAroundAMask(t *testing.T) {
 // it with the binary its launcher service runs.
 func TestSystemdEtcFallbackInstallWithTheAgentMasked(t *testing.T) {
 	unixInitOnly(t)
-	const binary = "/opt/localport/bin/localport"
+	const binary = "/opt/bin/localport"
 	maskAgent := func(dir string) string {
 		path := filepath.Join(dir, SystemdUnit)
 		if err := os.Remove(path); err != nil {
@@ -292,7 +291,7 @@ func TestSystemdEtcFallbackInstallWithTheAgentMasked(t *testing.T) {
 		if err := os.Symlink(os.DevNull, path); err != nil {
 			t.Fatal(err)
 		}
-		writeFile(t, filepath.Join(dir, SystemdLauncherService), "[Unit]\n"+systemdMarker+"\n"+unitDirLine(dir)+"\n\n[Service]\nExecStart="+SessionExecutable(binary)+" launcher\n")
+		writeFile(t, filepath.Join(dir, SystemdLauncherService), "[Unit]\n"+systemdMarker+"\n"+unitDirLine(dir)+"\n\n[Service]\nExecStart="+binary+" __launcher\n")
 		return path
 	}
 
@@ -316,7 +315,7 @@ func TestSystemdEtcFallbackInstallWithTheAgentMasked(t *testing.T) {
 	pkg := newPackageSystemd(t, &recorder{})
 	writeMarkedUnits(t, pkg.dirs.etc, binary)
 	maskAgent(pkg.dirs.etc)
-	err := pkg.checkOwner()
+	err := pkg.checkOwner(PackageExecutable)
 	if text, _ := errcode.Render(err); !errors.Is(err, ErrOtherInstall) || !strings.Contains(text, "runs "+binary) {
 		t.Fatalf("package owner check beside the masked binary install = %v, want ErrOtherInstall naming %s", err, binary)
 	}
@@ -346,7 +345,7 @@ func TestSystemdTarballUpgradeWithTheAgentMasked(t *testing.T) {
 	s := newSystemd(t, r)
 	writeMarkedUnits(t, s.dirs.local, exe)
 	maskPath := mask(t, s, SystemdUnit)
-	if err := s.Upgrade(context.Background(), "/usr/local/bin/localport"); err != nil {
+	if err := upgradeRunning(s, "/usr/local/bin/localport"); err != nil {
 		t.Fatal(err)
 	}
 	if target, err := os.Readlink(maskPath); err != nil || target != os.DevNull {
@@ -396,7 +395,7 @@ func TestSystemdTarballKeptMasksAreNotAnInstall(t *testing.T) {
 		if err := s.Uninstall(context.Background()); !errors.Is(err, ErrNotInstalled) {
 			t.Errorf("%s: Uninstall = %v, want ErrNotInstalled", c.name, err)
 		}
-		if _, err := s.Check(); !errors.Is(err, ErrForeignUnit) || !errors.Is(err, ErrMaskedUnit) {
+		if _, err := s.Check(exe); !errors.Is(err, ErrForeignUnit) || !errors.Is(err, ErrMaskedUnit) {
 			t.Errorf("%s: Check = %v, want ErrForeignUnit caused by ErrMaskedUnit", c.name, err)
 		}
 	}
@@ -440,7 +439,7 @@ func TestSystemdEditFullCopyIsNeverTheInstall(t *testing.T) {
 	}
 	pkg := newPackageSystemd(t, &recorder{})
 	writeUnitsFor(t, pkg.dirs.etc, s.dirs.local, exe)
-	if err := pkg.checkOwner(); err != nil {
+	if err := pkg.checkOwner(PackageExecutable); err != nil {
 		t.Fatalf("package owner check with a leftover copy = %v, want none", err)
 	}
 
@@ -496,11 +495,11 @@ func TestSystemdPackageModeWritesNoUnit(t *testing.T) {
 	}
 	r.calls = nil
 	r.out[systemdStateQuery] = systemdShow("active", "active", "active", "active")
-	if err := s.Upgrade(context.Background(), PackageExecutable); err != nil {
+	if err := upgradeRunning(s, PackageExecutable); err != nil {
 		t.Fatal(err)
 	}
 	// The sockets are as Install recorded them: only the launcher restarts.
-	if want := []string{systemdStateQuery, "systemctl daemon-reload", "systemctl stop " + SystemdUnit, systemdSocketCat, "systemctl restart " + SystemdLauncherService, "systemctl start " + SystemdUnit}; !slices.Equal(r.calls, want) {
+	if want := []string{systemdStateQuery, systemdStateQuery, "systemctl daemon-reload", "systemctl stop " + SystemdUnit, systemdSocketCat, "systemctl restart " + SystemdLauncherService, "systemctl start " + SystemdUnit}; !slices.Equal(r.calls, want) {
 		t.Fatalf("upgrade commands = %q, want %q", r.calls, want)
 	}
 	enable(t, s, "multi-user.target.wants", SystemdUnit)
@@ -571,27 +570,15 @@ func TestSystemdPackageInstalled(t *testing.T) {
 	}
 }
 
-// The session launcher decides its status socket from StatusPathOwned,
-// which in package mode reads the service state from any binary, the
-// package's /usr/bin/localport-session included; only a binary install's
-// units beside the package refuse it. Installed still refuses a binary that
-// is not the package's.
-func TestSystemdPackageStatusPathFromTheSessionLauncher(t *testing.T) {
+// The package's running units own the status path. Beside a binary install's
+// units, StatusPathOwned refuses.
+func TestSystemdPackageStatusPathOwned(t *testing.T) {
 	unixInitOnly(t)
-	for _, exe := range []string{SessionExecutable(PackageExecutable), "/usr/local/bin/localport-session"} {
-		t.Run(exe, func(t *testing.T) {
-			r := &recorder{out: map[string]string{systemdStateQuery: systemdShow("active", "active", "active", "inactive")}}
-			s := newPackageSystemd(t, r)
-			s.executable = func() (string, error) { return exe, nil }
-			if got, err := s.StatusPathOwned(); err != nil || !got {
-				t.Fatalf("StatusPathOwned from %s = %v, %v, want true", exe, got, err)
-			}
-			if _, err := s.Installed(); !errors.Is(err, ErrOtherInstall) {
-				t.Fatalf("Installed from %s = %v, want ErrOtherInstall", exe, err)
-			}
-		})
+	s := newPackageSystemd(t, &recorder{out: map[string]string{systemdStateQuery: systemdShow("active", "active", "active", "inactive")}})
+	if got, err := s.StatusPathOwned(); err != nil || !got {
+		t.Fatalf("StatusPathOwned = %v, %v, want true", got, err)
 	}
-	s := newPackageSystemd(t, &recorder{})
+	s = newPackageSystemd(t, &recorder{})
 	writeMarkedUnits(t, s.dirs.local, "/usr/local/bin/localport")
 	if _, err := s.StatusPathOwned(); !errors.Is(err, ErrOtherInstall) {
 		t.Fatalf("StatusPathOwned beside a binary install = %v, want ErrOtherInstall", err)
@@ -633,44 +620,48 @@ func TestSystemdPackageUninstallKeepsTheMask(t *testing.T) {
 	}
 }
 
-// One install owns the device service: in package mode a binary install's
-// agent unit, or a running binary that is not the package's, refuses
-// Installed, Check, Install and Upgrade before anything runs or is written,
-// and Uninstall leaves the other install's service alone.
+// One install owns the device service. Beside a binary install's agent unit, the
+// package refuses every operation before it runs or writes anything, and
+// Uninstall leaves the service alone. Check, Install and Upgrade also refuse the
+// package's units for any binary but the package's.
 func TestSystemdPackageRefusesAnotherInstall(t *testing.T) {
 	unixInitOnly(t)
 	for _, c := range []struct {
 		name  string
-		setup func(t *testing.T, s *systemd)
+		setup func(t *testing.T, s systemd)
+		exe   string
 	}{
-		{"binary install in /usr/local", func(t *testing.T, s *systemd) {
+		{"binary install in /usr/local", func(t *testing.T, s systemd) {
 			writeMarkedUnits(t, s.dirs.local, "/usr/local/bin/localport")
-		}},
-		{"binary install in /etc", func(t *testing.T, s *systemd) {
-			writeMarkedUnits(t, s.dirs.etc, "/opt/localport/bin/localport")
-		}},
-		{"another running binary", func(t *testing.T, s *systemd) {
-			s.executable = func() (string, error) { return "/usr/local/bin/localport", nil }
-		}},
+		}, PackageExecutable},
+		{"binary install in /etc", func(t *testing.T, s systemd) {
+			writeMarkedUnits(t, s.dirs.etc, "/opt/bin/localport")
+		}, PackageExecutable},
+		{"another service binary", func(*testing.T, systemd) {}, "/usr/local/bin/localport"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := &recorder{}
 			s := newPackageSystemd(t, r)
-			c.setup(t, &s)
+			c.setup(t, s)
 			before := map[string][]string{}
 			for _, dir := range []string{s.dirs.vendor, s.dirs.local, s.dirs.etc} {
 				before[dir] = dirFiles(t, dir)
 			}
-			if _, err := s.Installed(); !errors.Is(err, ErrOtherInstall) {
-				t.Errorf("Installed = %v, want ErrOtherInstall", err)
+			if c.exe == PackageExecutable {
+				if _, err := s.Installed(); !errors.Is(err, ErrOtherInstall) {
+					t.Errorf("Installed = %v, want ErrOtherInstall", err)
+				}
+				if _, err := s.Running(context.Background()); !errors.Is(err, ErrOtherInstall) {
+					t.Errorf("Running = %v, want ErrOtherInstall", err)
+				}
 			}
-			if _, err := s.Check(); !errors.Is(err, ErrOtherInstall) {
+			if _, err := s.Check(c.exe); !errors.Is(err, ErrOtherInstall) {
 				t.Errorf("Check = %v, want ErrOtherInstall", err)
 			}
-			if err := s.Install(context.Background(), PackageExecutable); !errors.Is(err, ErrOtherInstall) {
+			if err := s.Install(context.Background(), c.exe); !errors.Is(err, ErrOtherInstall) {
 				t.Errorf("Install = %v, want ErrOtherInstall", err)
 			}
-			if err := s.Upgrade(context.Background(), PackageExecutable); !errors.Is(err, ErrOtherInstall) {
+			if err := s.Upgrade(context.Background(), c.exe, nil); !errors.Is(err, ErrOtherInstall) {
 				t.Errorf("Upgrade = %v, want ErrOtherInstall", err)
 			}
 			if len(r.calls) > 0 {
@@ -687,11 +678,17 @@ func TestSystemdPackageRefusesAnotherInstall(t *testing.T) {
 	r := &recorder{}
 	s := newPackageSystemd(t, r)
 	writeMarkedUnits(t, s.dirs.local, "/usr/local/bin/localport")
-	if err := s.Uninstall(context.Background()); !errors.Is(err, ErrNotInstalled) {
-		t.Fatalf("Uninstall beside a binary install = %v, want ErrNotInstalled naming it", err)
+	if err := s.Uninstall(context.Background()); !errors.Is(err, ErrNotInstalled) || !errors.Is(err, ErrOtherInstall) {
+		t.Fatalf("Uninstall beside a binary install = %v, want ErrNotInstalled caused by ErrOtherInstall", err)
 	}
 	if len(r.calls) > 0 {
 		t.Fatalf("Uninstall ran commands against the other install's units: %q", r.calls)
+	}
+	if err := s.UninstallBinary(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if left := dirFiles(t, s.dirs.local); len(left) != 0 || len(dirFiles(t, s.dirs.vendor)) != len(systemdUnitNames) {
+		t.Fatalf("UninstallBinary left %q in %s, and %q in %s", left, s.dirs.local, dirFiles(t, s.dirs.vendor), s.dirs.vendor)
 	}
 }
 
@@ -706,7 +703,7 @@ func TestSystemdPackageAcceptsAnEditFullCopy(t *testing.T) {
 	for _, name := range systemdUnitNames {
 		r.out[show(name)] = "FragmentPath=" + filepath.Join(s.dirs.etc, name) + "\nDropInPaths=\n"
 	}
-	dropIns, err := s.Check()
+	dropIns, err := s.Check(PackageExecutable)
 	if err != nil {
 		t.Fatalf("Check with edit --full copies = %v", err)
 	}
@@ -721,7 +718,7 @@ func TestSystemdPackageAcceptsAnEditFullCopy(t *testing.T) {
 }
 
 // Check accepts the mode's unit through another path to the same file and an
-// `edit --full` copy in /etc running the running binary; it refuses a copy
+// `edit --full` copy in /etc running the service's binary; it refuses a copy
 // running another binary (ErrStaleOverride), before and after an install,
 // and any other fragment.
 func TestSystemdCheckFragments(t *testing.T) {
@@ -736,7 +733,7 @@ func TestSystemdCheckFragments(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.out[show] = "FragmentPath=" + filepath.Join(lib, "systemd", "system", SystemdUnit) + "\n"
-	if _, err := s.Check(); err != nil {
+	if _, err := s.Check(PackageExecutable); err != nil {
 		t.Fatalf("Check with the vendor unit through /lib = %v", err)
 	}
 
@@ -745,29 +742,29 @@ func TestSystemdCheckFragments(t *testing.T) {
 	r.out[show] = "FragmentPath=" + filepath.Join(tarball.dirs.etc, SystemdUnit) + "\n"
 	// Before an install: a copy left by an earlier one.
 	writeUnitsFor(t, tarball.dirs.etc, tarball.dirs.local, "/opt/old/localport")
-	if _, err := tarball.Check(); !errors.Is(err, ErrForeignUnit) || !errors.Is(err, ErrStaleOverride) {
+	if _, err := tarball.Check(exe); !errors.Is(err, ErrForeignUnit) || !errors.Is(err, ErrStaleOverride) {
 		t.Fatalf("Check with a leftover copy running another binary = %v, want ErrForeignUnit caused by ErrStaleOverride", err)
 	}
 	writeMarkedUnits(t, tarball.dirs.local, exe)
-	if _, err := tarball.Check(); !errors.Is(err, ErrStaleOverride) {
+	if _, err := tarball.Check(exe); !errors.Is(err, ErrStaleOverride) {
 		t.Fatalf("Check with a copy running another binary = %v, want ErrStaleOverride", err)
 	}
-	if text, _ := errcode.Render(func() error { _, err := tarball.Check(); return err }()); !strings.Contains(text, "/opt/old/localport") || !strings.Contains(text, "systemctl revert "+SystemdUnit) {
+	if text, _ := errcode.Render(func() error { _, err := tarball.Check(exe); return err }()); !strings.Contains(text, "/opt/old/localport") || !strings.Contains(text, "systemctl revert "+SystemdUnit) {
 		t.Fatalf("stale copy refusal = %q, want the binary it runs and the revert remedy", text)
 	}
 	writeUnitsFor(t, tarball.dirs.etc, tarball.dirs.local, exe)
-	dropIns, err := tarball.Check()
+	dropIns, err := tarball.Check(exe)
 	if err != nil || len(dropIns) != 1 || !strings.Contains(dropIns[0], "edit --full") {
 		t.Fatalf("Check with an edit --full copy running this binary = %q, %v, want it listed", dropIns, err)
 	}
 
 	writeFile(t, filepath.Join(tarball.dirs.etc, SystemdUnit), "[Service]\nExecStart=/usr/bin/someone-else\n")
-	if _, err := tarball.Check(); !errors.Is(err, ErrForeignUnit) {
+	if _, err := tarball.Check(exe); !errors.Is(err, ErrForeignUnit) {
 		t.Fatalf("Check with an unmarked /etc fragment = %v, want ErrForeignUnit", err)
 	}
 	r.out[show] = "FragmentPath=/opt/elsewhere/" + SystemdUnit + "\n"
 	writeMarkedUnits(t, tarball.dirs.etc, exe)
-	if _, err := tarball.Check(); !errors.Is(err, ErrForeignUnit) {
+	if _, err := tarball.Check(exe); !errors.Is(err, ErrForeignUnit) {
 		t.Fatalf("Check with a fragment outside /etc = %v, want ErrForeignUnit", err)
 	}
 }

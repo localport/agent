@@ -1,54 +1,40 @@
 #!/bin/sh
-# The in-container half of `make test-upgrade` (scripts/test-upgrade.sh),
-# run as root in a container whose PID 1 is systemd, or with OpenRC started:
+# The guest half of scripts/test-upgrade.sh: runs as root under systemd or OpenRC
+# and stops at the first failure.
 #
 #   test-upgrade-guest.sh <deb|rpm|apk> [STEP]
 #
-# /pkg/v1, /pkg/v2 and /pkg/v3 hold the packages of releases v0.0.1 to
-# v0.0.3. The steps, which `all` (the default) runs in order with `install`:
-#   install          install v1 (on systemd: the four units only in
-#                    /usr/lib/systemd/system, none enabled) and the device
-#                    service over a device entry with no credential, which the
-#                    service idles with; on systemd add an unmarked drop-in,
-#                    then a launcher socket drop-in that a second service
-#                    install applies (sockets restarted, launcher started once)
-#   enrol            instead of install: trust the CA at /dev-ca.pem, create
-#                    the login lptest and spend $UPGRADE_JOIN_TOKEN with
-#                    `localport up` on v1; prints the device's session host
-#   upgrade-running  upgrade to v2; both services run the v2 files; on apk
-#                    the launcher starts once
-#   mask             systemd: `systemctl mask --now` the agent
-#   upgrade-stopped  stop the agent, upgrade to v3; the agent stays stopped
-#                    (and masked when it was) and the launcher runs v3
-#   override         systemd, after mask: unmask the agent, `systemctl edit
-#                    --full` the launcher service, reinstall v3: the copy stays
-#                    and the upgrade lists it; revert it and mask the agent
-#   start-agent      start the agent again (session mode, after
-#                    upgrade-stopped)
-#   remove           remove the package; no unit file or enablement link of
-#                    ours is left (a mask stays and is then unmasked), the
-#                    device config stays, and a deb purge deletes it
-#   foreground       after remove: install v1 without the service, start a
-#                    root `run --system` over the uncredentialed device,
-#                    upgrade to v2 and check it restarted on v2; then run a
-#                    copy of v2 outside /usr/bin, upgrade to v3 and check the
-#                    copy keeps running. `all` runs remove again after it
-#   tarball          deb, after remove: a binary install in /usr/local: units
-#                    only in /usr/local/lib, upgrade, mask, uninstall; the
-#                    package refuses to install over it, and its binary
-#                    refuses to install over the package (AG181)
-#   kept-copy        deb, after tarball: `systemctl edit --full` the binary
-#                    install's agent; `service uninstall` keeps and lists the
-#                    copy, status reports no service, and a binary at another
-#                    path refuses to install over the copy (AG041)
-#   tarball-etc      deb, after kept-copy: with /usr/local read-only, a binary
-#                    install in /opt/localport/bin writes its units to
-#                    /etc/systemd/system, upgrades and uninstalls
-#   diagnostics      print the services' state and their full journal
-# On systemd every operation that can start the launcher runs in a window
-# (window_open, window_close) that fails, naming the operation, when systemd
-# started localport-session.service more often than the operation allows.
-# Prints one line per step and exits non-zero at the first failure.
+# /pkg/v1 to /pkg/v3 hold the packages and binaries of v0.0.1 to v0.0.3. `all`,
+# the default, runs the steps of its format in this order:
+#
+#   install          install v1 and the service, over a device with no credential
+#   upgrade-running  upgrade to v2; both services restart on it
+#   mask             systemd: mask the agent
+#   upgrade-stopped  upgrade to v3; a stopped or masked agent stays as it was
+#   override         systemd: an `edit --full` copy survives a reinstall
+#   remove           remove the package; the device config stays until a deb purge
+#   foreground       a root `run` restarts on an upgrade; a copy elsewhere does not.
+#                    `all` runs remove again after it.
+#   self-install     a download installs and upgrades itself, refuses an older or
+#                    different build and recovers from a killed upgrade
+#   self-rollback    systemd: a release that does not start is undone
+#   self-uninstall   `service uninstall` deletes the copy and keeps the config
+#   self-package     rpm, apk: the package beside a self-installed copy
+#   tarball          deb: a binary put in /usr/local/bin by hand is used in place
+#   kept-copy        deb: uninstall keeps an `edit --full` copy of a unit
+#   self-etc         deb: with /usr/local read-only, installs in /opt/bin
+#
+# Steps the caller runs by name:
+#
+#   enrol            in place of install: enrol with $UPGRADE_JOIN_TOKEN, trusting
+#                    /dev-ca.pem, and print the device's host
+#   start-agent      start the agent again after upgrade-stopped
+#   elevate          rpm: `up` of a non-root user through sudo and run0; it stops
+#                    before it spends a token
+#   selinux-begin    rpm: start of the denial check
+#   selinux          rpm: domains and labels are right, with no denial since
+#                    selinux-begin
+#   diagnostics      print the services' state and journal
 set -eu
 
 format=${1:?usage: test-upgrade-guest.sh <deb|rpm|apk> [STEP]}
@@ -66,6 +52,7 @@ diagnostics() {
 	else
 		tail -n 40 /var/log/localport/*.log /var/log/localport-session.log >&2 2>/dev/null || true
 	fi
+	[ ! -x /usr/bin/localport ] || /usr/bin/localport status >&2 || true
 }
 
 fail() {
@@ -173,16 +160,70 @@ masked() {
 	[ "$(readlink "/etc/systemd/system/$1")" = /dev/null ]
 }
 
-# extract N: unpacks release vN's deb into /tmp/vN.
-extract() {
-	rm -rf "/tmp/v$1"
-	dpkg-deb -x "/pkg/v$1/"localport_*.deb "/tmp/v$1"
+# release_file N: release vN's bare binary for this libc.
+release_file() {
+	case $format in
+	apk) echo "/pkg/v$1/localport_musl" ;;
+	*) echo "/pkg/v$1/localport_glibc" ;;
+	esac
 }
 
-# place N DIR: copies release vN's binaries into DIR, as install.sh does.
+# place N DIR: puts release vN's binary in DIR by hand.
 place() {
 	mkdir -p "$2"
-	install -m 0755 "/tmp/v$1/usr/bin/localport" "/tmp/v$1/usr/bin/localport-session" "$2/"
+	rm -f "$2/localport"
+	install -m 0755 "$(release_file "$1")" "$2/localport"
+}
+
+# download N: puts release vN's binary at $dl, owned by another account, as a
+# user's download is.
+dl=/var/tmp/localport-download/localport
+download() {
+	place "$1" "${dl%/*}"
+	chown nobody "${dl%/*}" "$dl"
+}
+
+# self_installed BINARY N: BINARY is release vN's file, root-owned and
+# recorded, and no upgrade is open.
+record_dir=/var/lib/localport-install
+self_installed() {
+	cmp -s "$1" "$(release_file "$2")" || fail "$1 is not release v0.0.$2's file"
+	for f in "$1:755" "$record_dir:755" "$record_dir/install.json:644"; do
+		mode=$(stat -c '%u:%g:%a' "${f%:*}") || fail "${f%:*} is missing"
+		[ "$mode" = "0:0:${f##*:}" ] || fail "${f%:*} is $mode, want 0:0:${f##*:}"
+	done
+	{ grep -qF "\"path\":\"$1\"" "$record_dir/install.json" && grep -qF "\"version\":\"v0.0.$2\"" "$record_dir/install.json"; } ||
+		fail "install.json does not record $1 as v0.0.$2: $(cat "$record_dir/install.json")"
+	for f in "$record_dir/upgrade.json" "${1%/*}/.localport-previous" "${1%/*}"/.localport-staged-*; do
+		[ ! -e "$f" ] || fail "$f is left"
+	done
+}
+
+# self_removed BINARY: BINARY, its record and the services are gone and the
+# device config is kept.
+self_removed() {
+	for f in "$1" "$record_dir" "${1%/*}/.localport-previous"; do
+		[ ! -e "$f" ] || fail "service uninstall left $f"
+	done
+	if [ "$manager" = systemd ]; then
+		no_units_left
+	else
+		for f in $definitions; do
+			[ ! -e "$f" ] || fail "service uninstall left $f"
+		done
+	fi
+	[ -f "$device_dir/agent.yaml" ] || fail "service uninstall deleted the device config"
+}
+
+# refused CODE COMMAND...: COMMAND fails with error CODE.
+refused() {
+	code=$1
+	shift
+	if "$@" >/tmp/refused.log 2>&1; then
+		cat /tmp/refused.log >&2
+		fail "$* succeeded, want $code"
+	fi
+	grep -qF "$code" /tmp/refused.log || { cat /tmp/refused.log >&2; fail "$* did not fail with $code"; }
 }
 
 active() {
@@ -258,7 +299,7 @@ step_install() {
 	window_open
 	/usr/bin/localport service install
 	runs_release localport-device /usr/bin/localport v0.0.1
-	runs_release localport-session /usr/bin/localport-session v0.0.1
+	runs_release localport-session /usr/bin/localport v0.0.1
 	window_close 1 "service install"
 	if [ "$manager" = systemd ]; then
 		window_open
@@ -306,9 +347,18 @@ step_enrol() {
 	window_open
 	/usr/bin/localport up "$UPGRADE_JOIN_TOKEN" --enable terminal --logins lptest </dev/null
 	runs_release localport-device /usr/bin/localport v0.0.1
-	runs_release localport-session /usr/bin/localport-session v0.0.1
+	runs_release localport-session /usr/bin/localport v0.0.1
 	window_close 1 "localport up"
-	/usr/bin/localport status
+	# The first probe's verdict can be a moment behind the start.
+	for _ in $(seq 30); do
+		status=$(/usr/bin/localport status) || fail "localport status failed: $status"
+		case $status in *"session auth"*"(checked"*) break ;; esac
+		sleep 1
+	done
+	echo "$status"
+	case $status in *"session auth"*"(checked"*) ;; *) fail "the launcher reported no probe" ;; esac
+	# Under SELinux this fails when the policy keeps the launcher from /etc/shadow.
+	case $status in *"session-account sessions"*) fail "the launcher refuses session-account sessions" ;; esac
 }
 
 step_upgrade_running() {
@@ -317,7 +367,7 @@ step_upgrade_running() {
 	window_open
 	install_release 2
 	runs_release localport-device /usr/bin/localport v0.0.2
-	runs_release localport-session /usr/bin/localport-session v0.0.2
+	runs_release localport-session /usr/bin/localport v0.0.2
 	window_close 1 "the package upgrade to v0.0.2"
 	if [ "$format" = apk ]; then
 		# localport's post-upgrade restarts the launcher once.
@@ -335,7 +385,7 @@ step_upgrade_stopped() {
 	window_close 0 "stopping the agent"
 	window_open
 	install_release 3
-	runs_release localport-session /usr/bin/localport-session v0.0.3
+	runs_release localport-session /usr/bin/localport v0.0.3
 	window_close 1 "the package upgrade to v0.0.3 with the agent stopped"
 	if active localport-device; then fail "the stopped agent was started by the upgrade"; fi
 	if [ -n "$was_masked" ] && ! masked localport-device.service; then fail "the upgrade unmasked the agent"; fi
@@ -354,7 +404,7 @@ step_override() {
 	grep -qx 'X-Managed-By=localport' "$copy" || fail "$copy is not a copy of the vendor unit"
 	window_open
 	install_release 3 reinstall
-	runs_release localport-session /usr/bin/localport-session v0.0.3
+	runs_release localport-session /usr/bin/localport v0.0.3
 	window_close 1 "the package reinstall of v0.0.3"
 	[ -f "$copy" ] || fail "the reinstall removed $copy"
 	grep -qF "$copy (a systemctl edit --full copy" /tmp/install.log || { cat /tmp/install.log >&2; fail "the upgrade did not list $copy"; }
@@ -422,7 +472,7 @@ step_foreground() {
 	window_close 1 "the package upgrade to v0.0.2 under a foreground run"
 	stop_foreground
 	mkdir -p /opt/localport-copy
-	cp /usr/bin/localport /usr/bin/localport-session /opt/localport-copy/
+	cp /usr/bin/localport /opt/localport-copy/
 	window_open
 	start_foreground /opt/localport-copy/localport
 	window_close 1 "a root foreground run of a copy"
@@ -479,12 +529,156 @@ step_remove() {
 	fi
 }
 
+step_self_install() {
+	step "a download installs itself in /usr/local/bin and upgrades to v0.0.2"
+	bin=/usr/local/bin/localport
+	[ ! -e "$bin" ] || fail "$bin exists before the self-install"
+	write_config
+	download 1
+	window_open
+	"$dl" service install
+	runs_release localport-device "$bin" v0.0.1 "$bin"
+	runs_release localport-session "$bin" v0.0.1 "$bin"
+	window_close 1 "the download's service install"
+	self_installed "$bin" 1
+	[ "$manager" != systemd ] || units_only_in /usr/local/lib/systemd/system
+
+	pids="$(main_pid localport-device) $(main_pid localport-session)"
+	window_open
+	"$dl" service upgrade
+	window_close 0 "service upgrade to the installed release"
+	[ "$(main_pid localport-device) $(main_pid localport-session)" = "$pids" ] || fail "service upgrade to the installed release restarted a service"
+
+	download 2
+	"$dl" status >/tmp/status.log 2>&1 || true
+	grep -qF "$dl service upgrade" /tmp/status.log || { cat /tmp/status.log >&2; fail "a newer copy does not name the upgrade command"; }
+	window_open
+	"$dl" service upgrade
+	runs_release localport-device "$bin" v0.0.2 "$bin"
+	runs_release localport-session "$bin" v0.0.2 "$bin"
+	window_close 1 "the download's service upgrade"
+	self_installed "$bin" 2
+
+	step "an older release and another build of the installed one are refused"
+	pids="$(main_pid localport-device) $(main_pid localport-session)"
+	download 1
+	refused AG201 "$dl" service upgrade
+	refused AG201 "$dl" service install
+	download 2
+	printf x >>"$dl"
+	refused AG202 "$dl" service upgrade
+	self_installed "$bin" 2
+	[ "$(main_pid localport-device) $(main_pid localport-session)" = "$pids" ] || fail "a refused upgrade restarted a service"
+
+	step "an upgrade to v0.0.3 killed before its record is undone"
+	download 3
+	window_open
+	"$dl" service upgrade >/tmp/killed.log 2>&1 &
+	upgrade=$!
+	# The command watches the restarted agent for 10 s before it records v3.
+	i=0
+	until cmp -s "$bin" "$(release_file 3)" && [ "$(readlink "/proc/$(main_pid localport-device)/exe" 2>/dev/null)" = "$bin" ]; do
+		kill -0 "$upgrade" 2>/dev/null || { cat /tmp/killed.log >&2; fail "the upgrade to v0.0.3 ended before it was killed"; }
+		i=$((i + 1))
+		[ "$i" -lt 600 ] || { cat /tmp/killed.log >&2; fail "the agent did not restart on v0.0.3"; }
+		sleep 0.1
+	done
+	kill -9 "$upgrade"
+	wait "$upgrade" 2>/dev/null || true
+	[ -e "$record_dir/upgrade.json" ] || fail "the killed upgrade left no journal"
+	download 2
+	"$dl" service upgrade
+	runs_release localport-device "$bin" v0.0.2 "$bin"
+	runs_release localport-session "$bin" v0.0.2 "$bin"
+	window_close 2 "the killed upgrade and the command that undid it"
+	self_installed "$bin" 2
+}
+
+step_self_rollback() {
+	step "an upgrade to v0.0.3 that does not start puts v0.0.2 back"
+	bin=/usr/local/bin/localport
+	dropin=/etc/systemd/system/localport-device.service.d/not-v3.conf
+	mkdir -p "${dropin%/*}"
+	printf '[Service]\nExecStartPre=/bin/sh -c "! %s version | grep -qF v0.0.3"\n' "$bin" >"$dropin"
+	systemctl daemon-reload
+	download 3
+	window_open
+	refused AG204 "$dl" service upgrade
+	runs_release localport-device "$bin" v0.0.2 "$bin"
+	runs_release localport-session "$bin" v0.0.2 "$bin"
+	window_close 2 "the failed upgrade and its rollback"
+	self_installed "$bin" 2
+	rm -f "$dropin"
+	systemctl daemon-reload
+}
+
+step_self_uninstall() {
+	step "the self-installed copy removes itself"
+	bin=/usr/local/bin/localport
+	window_open
+	"$bin" service uninstall
+	window_close 0 "the self-installed copy's service uninstall"
+	self_removed "$bin"
+	download 2
+	"$dl" service uninstall || fail "a second service uninstall failed"
+	self_removed "$bin"
+	rm -rf "${dl%/*}"
+}
+
+step_self_package() {
+	step "the package beside a self-installed copy"
+	bin=/usr/local/bin/localport
+	write_config
+	download 1
+	"$dl" service install
+	runs_release localport-device "$bin" v0.0.1 "$bin"
+	if [ "$format" = apk ]; then
+		pids="$(main_pid localport-device) $(main_pid localport-session)"
+		install_release 1
+		install_release 2
+		refused AG181 "$dl" service upgrade
+		apk del -q localport
+		self_installed "$bin" 1
+		[ "$(main_pid localport-device) $(main_pid localport-session)" = "$pids" ] || fail "the package restarted the copy's services"
+		install_release 2
+		"$bin" service uninstall
+		self_removed "$bin"
+		/usr/bin/localport service install
+		runs_release localport-device /usr/bin/localport v0.0.2
+		step_remove
+		rm -rf "${dl%/*}"
+		return
+	fi
+	rpm -i --nopre --nosignature /pkg/v1/localport-*.rpm || fail "rpm -i --nopre failed"
+	pids="$(main_pid localport-device) $(main_pid localport-session)"
+	dnf -q -y remove localport
+	self_installed "$bin" 1
+	units_only_in /usr/local/lib/systemd/system
+	[ "$(main_pid localport-device) $(main_pid localport-session)" = "$pids" ] || fail "removing the package restarted the copy's services"
+	if [ -e /sys/fs/selinux/enforce ]; then
+		semodule -l | grep -qx localport || fail "removing the package removed the module the copy's services need"
+	fi
+	rpm -i --nopre --nosignature /pkg/v1/localport-*.rpm || fail "the second rpm -i --nopre failed"
+	"$bin" service uninstall
+	self_removed_beside_package
+	step_remove
+	rm -rf "${dl%/*}"
+}
+
+# self_removed_beside_package: the copy and its units are gone and the
+# package's units are in place, stopped.
+self_removed_beside_package() {
+	for f in "$bin" "$record_dir"; do
+		[ ! -e "$f" ] || fail "service uninstall beside the package left $f"
+	done
+	units_only_in /usr/lib/systemd/system
+	if active localport-device; then fail "a service runs after service uninstall beside the package"; fi
+}
+
 step_tarball() {
-	step "binary install in /usr/local beside no package"
+	step "binary put in /usr/local/bin beside no package"
 	bin=/usr/local/bin
 	unitdir=/usr/local/lib/systemd/system
-	extract 1
-	extract 2
 	place 1 "$bin"
 	write_config
 	window_open
@@ -496,7 +690,7 @@ step_tarball() {
 	window_open
 	"$bin/localport" service upgrade
 	runs_release localport-device "$bin/localport" v0.0.2 "$bin/localport"
-	runs_release localport-session "$bin/localport-session" v0.0.2 "$bin/localport"
+	runs_release localport-session "$bin/localport" v0.0.2 "$bin/localport"
 	window_close 1 "the binary install's service upgrade"
 	window_open
 	systemctl mask --now localport-device.service || fail "systemctl mask of the binary install's agent failed"
@@ -509,6 +703,7 @@ step_tarball() {
 	"$bin/localport" service uninstall
 	window_close 0 "the binary install's service uninstall"
 	no_units_left
+	cmp -s "$bin/localport" "$(release_file 2)" || fail "service uninstall removed a binary it did not install"
 	masked localport-device.service || fail "service uninstall deleted the mask"
 	window_open
 	systemctl unmask localport-device.service
@@ -529,21 +724,24 @@ step_tarball() {
 	install_release 1
 	window_close 1 "the package install of v0.0.1 after the binary install"
 	window_open
-	if "$bin/localport" service install >/tmp/other.log 2>&1; then fail "the binary install's service install over the package succeeded"; fi
-	window_close 0 "the refused binary service install"
-	grep -qF AG181 /tmp/other.log || { cat /tmp/other.log >&2; fail "service install over the package did not refuse AG181"; }
+	"$bin/localport" service install >/tmp/other.log 2>&1 || { cat /tmp/other.log >&2; fail "service install from a binary beside the package failed"; }
+	runs_release localport-device /usr/bin/localport v0.0.1
+	runs_release localport-session /usr/bin/localport v0.0.1
+	window_close 1 "service install from a binary beside the package"
+	grep -qF 'upgrade the localport package with apt' /tmp/other.log || { cat /tmp/other.log >&2; fail "the newer binary does not name the package manager"; }
+	units_only_in /usr/lib/systemd/system
+	[ ! -e "$record_dir" ] || fail "a package host has an install record"
 	window_open
 	DEBIAN_FRONTEND=noninteractive apt-get purge -qq -y localport >/dev/null
 	window_close 0 "the package purge"
 	no_units_left
-	rm -f "$bin/localport" "$bin/localport-session"
+	rm -f "$bin/localport"
 }
 
 step_kept_copy() {
 	step "binary uninstall keeps and lists an edit --full copy; another binary refuses it"
 	bin=/usr/local/bin
 	copy=/etc/systemd/system/localport-device.service
-	extract 2
 	place 2 "$bin"
 	write_config
 	window_open
@@ -563,43 +761,167 @@ step_kept_copy() {
 	[ -f "$copy" ] || fail "service uninstall removed $copy"
 	"$bin/localport" status >/tmp/status.log 2>&1 || true
 	grep -qF 'not installed' /tmp/status.log || { cat /tmp/status.log >&2; fail "status does not report the device service as not installed"; }
-	place 2 /opt/localport/bin
+	place 2 /opt/bin
 	window_open
-	if /opt/localport/bin/localport service install >/tmp/other.log 2>&1; then fail "service install from another binary over the copy succeeded"; fi
+	refused AG041 /opt/bin/localport service install
 	window_close 0 "the refused service install over the copy"
-	{ grep -qF AG041 /tmp/other.log && grep -qF "runs $bin/localport," /tmp/other.log; } ||
-		{ cat /tmp/other.log >&2; fail "service install from another binary did not refuse the copy that runs $bin/localport"; }
+	grep -qF "runs $bin/localport," /tmp/refused.log ||
+		{ cat /tmp/refused.log >&2; fail "the refusal does not name the binary the copy runs"; }
 	window_open
 	rm -f "$copy"
 	systemctl daemon-reload
 	window_close 0 "removing the copy and daemon-reload"
 	no_units_left
-	rm -rf /opt/localport "$bin/localport" "$bin/localport-session"
+	rm -rf /opt/bin "$bin/localport"
 }
 
-step_tarball_etc() {
-	step "binary install with /usr/local read-only: units in /etc/systemd/system"
-	bin=/opt/localport/bin
+step_self_etc() {
+	step "self-install with /usr/local read-only: /opt/bin, units in /etc/systemd/system"
+	bin=/opt/bin/localport
 	mount --bind /usr/local /usr/local
 	mount -o remount,ro,bind /usr/local
-	place 1 "$bin"
 	write_config
+	download 1
 	window_open
-	"$bin/localport" service install
+	"$dl" service install >/tmp/self-etc.log 2>&1 || { cat /tmp/self-etc.log >&2; fail "service install with /usr/local read-only failed"; }
 	units_only_in /etc/systemd/system
-	runs_release localport-device "$bin/localport" v0.0.1 "$bin/localport"
-	window_close 1 "the /etc binary install's service install"
-	place 2 "$bin"
-	window_open
-	"$bin/localport" service upgrade
-	runs_release localport-device "$bin/localport" v0.0.2 "$bin/localport"
-	window_close 1 "the /etc binary install's service upgrade"
-	window_open
-	"$bin/localport" service uninstall
-	window_close 0 "the /etc binary install's service uninstall"
-	no_units_left
+	runs_release localport-device "$bin" v0.0.1 "$bin"
+	window_close 1 "service install with /usr/local read-only"
+	self_installed "$bin" 1
+	grep -qF "$bin is not on PATH" /tmp/self-etc.log || { cat /tmp/self-etc.log >&2; fail "service install does not say that $bin is not on PATH"; }
+	# The recorded path stays in use once /usr/local can be written again.
 	umount /usr/local
-	rm -rf /opt/localport
+	download 2
+	window_open
+	"$dl" service upgrade
+	runs_release localport-device "$bin" v0.0.2 "$bin"
+	window_close 1 "service upgrade of the copy in /opt/bin"
+	self_installed "$bin" 2
+	[ ! -e /usr/local/bin/localport ] || fail "the upgrade wrote a second copy to /usr/local/bin"
+	window_open
+	"$bin" service uninstall
+	window_close 0 "service uninstall of the copy in /opt/bin"
+	self_removed "$bin"
+	rm -rf /opt/bin "${dl%/*}"
+}
+
+# as_elevate_user TOOL COMMAND: COMMAND as the user, in a terminal, with TOOL the
+# only elevation tool on its PATH.
+elevate_home=/home/lpelevate
+as_elevate_user() {
+	rm -rf "$elevate_home/tools"
+	mkdir -p "$elevate_home/tools"
+	ln -s "$(command -v "$1")" "$elevate_home/tools/$1"
+	su - lpelevate -c "script -qec 'env PATH=$elevate_home/tools $2' /dev/null" 2>&1
+}
+
+step_elevate() {
+	bin=/usr/local/bin/localport
+	[ ! -e "$bin" ] || fail "$bin exists before the elevated up"
+	write_config
+	useradd --create-home lpelevate
+	printf '%s\n' 'lpelevate ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/lpelevate
+	chmod 0440 /etc/sudoers.d/lpelevate
+	tools=sudo
+	if command -v run0 >/dev/null 2>&1; then
+		tools="sudo run0"
+		cat >/etc/polkit-1/rules.d/49-localport-check.rules <<'EOF_RULE'
+polkit.addRule(function(action, subject) {
+	if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "lpelevate") return polkit.Result.YES;
+});
+EOF_RULE
+		systemctl restart polkit
+	fi
+	place 1 "$elevate_home/download"
+	# A well-formed token of no team: up checks the form before it dials.
+	printf 'lpj_%s_%064d\n' "$(printf '%052d' 0 | tr 0 a)" 0 >"$elevate_home/token"
+	chown -R lpelevate: "$elevate_home"
+	chmod 0600 "$elevate_home/token"
+	restorecon -R "$elevate_home"
+	for tool in $tools; do
+		step "a user without root installs and removes localport through $tool"
+		if out=$(as_elevate_user "$tool" "LOCALPORT_JOIN_TOKEN_FILE=$elevate_home/token $elevate_home/download/localport up --api https://127.0.0.1:1 --wait 0"); then
+			fail "up through $tool exited 0: $out"
+		fi
+		case $out in *"[AG126]"*) ;; *) fail "up through $tool did not reach the token spend: $out" ;; esac
+		self_installed "$bin" 1
+		case $(stat -c %C "$bin") in *:localport_exec_t:*) ;; *) fail "$bin is labelled $(stat -c %C "$bin"), want localport_exec_t" ;; esac
+		out=$(as_elevate_user "$tool" "$elevate_home/download/localport service uninstall") || fail "service uninstall through $tool: $out"
+		self_removed "$bin"
+	done
+	rm -f /etc/sudoers.d/lpelevate /etc/polkit-1/rules.d/49-localport-check.rules
+	# The user's manager outlives its last session by some seconds, and userdel
+	# refuses a user with processes.
+	loginctl terminate-user lpelevate 2>/dev/null || true
+	i=0
+	while pgrep -u lpelevate >/dev/null; do
+		i=$((i + 1))
+		[ "$i" -lt 60 ] || fail "lpelevate still has processes: $(ps -u lpelevate -o pid=,args=)"
+		sleep 0.5
+	done
+	userdel -r lpelevate
+}
+
+selinux_mark=/var/tmp/localport-selinux-mark
+
+step_selinux_begin() {
+	step "mark the start of the SELinux denial check"
+	# ausearch reads -ts in the locale's %x format.
+	LC_ALL=C date '+%x %T' >"$selinux_mark"
+}
+
+# in_domain SERVICE TYPE: SERVICE runs, within 30 s, in the SELinux type TYPE.
+in_domain() {
+	i=0
+	while pid=$(main_pid "$1") && [ -z "$pid" ]; do
+		i=$((i + 1))
+		[ "$i" -lt 60 ] || fail "$1 does not run"
+		sleep 0.5
+	done
+	label=$(tr -d '\0' <"/proc/$pid/attr/current")
+	case $label in
+	*:"$2":*) ;;
+	*) fail "$1 (pid $pid) runs as $label, want type $2" ;;
+	esac
+}
+
+step_selinux() {
+	step "SELinux domains, labels and denials (checked from $(id -Z))"
+	[ -f "$selinux_mark" ] || fail "no selinux-begin mark"
+	[ "$(getenforce)" = Enforcing ] || fail "SELinux is $(getenforce), want Enforcing"
+	systemctl -q is-active auditd || fail "auditd is not running, so denials would go unrecorded"
+	modules=$(semodule -l) || fail "semodule -l failed"
+	bin=
+	if rpm -q localport >/dev/null 2>&1; then
+		bin=/usr/bin/localport
+	elif [ -e /usr/local/bin/localport ]; then
+		bin=/usr/local/bin/localport
+	fi
+	if [ -n "$bin" ]; then
+		printf '%s\n' "$modules" | grep -qx localport || fail "the localport module is not loaded"
+		case $(stat -c %C "$bin") in
+		*:localport_exec_t:*) ;;
+		*) fail "$bin is labelled $(stat -c %C "$bin"), want localport_exec_t" ;;
+		esac
+		in_domain localport-device localport_t
+		in_domain localport-session localport_session_t
+	elif printf '%s\n' "$modules" | grep -qx localport; then
+		fail "the localport module is left after the removal"
+	fi
+	# The paths internal/service/selinux_linux.go selinuxLabelled names.
+	drift=$(restorecon -inRv /usr/bin/localport /usr/local/bin/localport /opt/bin/localport \
+		/etc/localport-device /var/lib/localport /run/localport 2>&1) || fail "restorecon: $drift"
+	[ -z "$drift" ] || fail "labels differ from the policy: $drift"
+	read -r since_date since_time <"$selinux_mark"
+	# ausearch exits 1 both with no match and on an error.
+	rc=0
+	denials=$(LC_ALL=C ausearch -i -m AVC,USER_AVC,SELINUX_ERR,USER_SELINUX_ERR -ts "$since_date" "$since_time" 2>&1) || rc=$?
+	case $rc:$denials in
+	"1:<no matches>") ;;
+	0:*) fail "SELinux denials since selinux-begin:
+$denials" ;;
+	*) fail "ausearch exited $rc: $denials" ;;
+	esac
 }
 
 case ${2:-all} in
@@ -612,15 +934,19 @@ all)
 	step_remove
 	step_foreground
 	step_remove
+	step_self_install
+	[ "$manager" = systemd ] && step_self_rollback
+	step_self_uninstall
+	[ "$format" = deb ] || step_self_package
 	if [ "$format" = deb ]; then
 		step_tarball
 		step_kept_copy
-		step_tarball_etc
+		step_self_etc
 	fi
 	echo "--- $format: ok"
 	;;
 diagnostics) diagnostics ;;
-install | enrol | upgrade-running | mask | upgrade-stopped | override | start-agent | remove | foreground | tarball | kept-copy | tarball-etc)
+install | enrol | upgrade-running | mask | upgrade-stopped | override | start-agent | remove | foreground | self-install | self-rollback | self-uninstall | self-package | elevate | tarball | kept-copy | self-etc | selinux-begin | selinux)
 	"step_$(echo "$2" | tr - _)"
 	echo "--- $format: $2 ok"
 	;;

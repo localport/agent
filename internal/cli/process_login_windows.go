@@ -3,7 +3,11 @@
 package cli
 
 import (
+	"strings"
+
 	"golang.org/x/sys/windows"
+
+	"github.com/localport/agent/internal/security"
 )
 
 // localAccountSID is S-1-5-113, "Local account" (MS-DTYP 2.4.2.4), present in
@@ -27,6 +31,37 @@ func processLogin() (login, noDefault string) {
 		func() (string, error) {
 			return userNameEx(windows.NameUserPrincipal)
 		})
+}
+
+// processAdministrator reports whether this process's account is in
+// Administrators, elevated or not. An unreadable token counts as no.
+func processAdministrator() bool {
+	administrator, err := security.HoldsAdministrators(windows.GetCurrentProcessToken())
+	return err == nil && administrator
+}
+
+// sameAccount reports whether logins a and b name one account, comparing SIDs
+// when the names differ. An unknown login matches nothing else.
+func sameAccount(a, b string) bool {
+	if strings.EqualFold(a, b) {
+		return true
+	}
+	sidA, errA := loginSID(a)
+	sidB, errB := loginSID(b)
+	return errA == nil && errB == nil && sidA.Equals(sidB)
+}
+
+// loginSID resolves a login; LookupAccountName does not take `.\user`.
+func loginSID(login string) (*windows.SID, error) {
+	if user, ok := strings.CutPrefix(login, `.\`); ok {
+		host, err := windows.ComputerName()
+		if err != nil {
+			return nil, err
+		}
+		login = host + `\` + user
+	}
+	sid, _, _, err := windows.LookupSID("", login)
+	return sid, err
 }
 
 // tokenHasGroup reports whether the token's group list holds sid, whatever

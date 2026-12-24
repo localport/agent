@@ -1,32 +1,29 @@
 #!/bin/sh
-# Creates the system accounts of the device service from
-# /usr/lib/sysusers.d/localport.conf when systemd-sysusers is present and
-# otherwise with the same values: the users and same-name groups "localport"
-# (the agent) and "localport-session" (sessions of session_account devices),
-# and the group "localport-status" (status readers). Idempotent. Package
-# removal and `localport service uninstall --purge` both keep them.
+# Runs after a deb, rpm or apk install, and after a deb or rpm upgrade. apk
+# upgrades run postupgrade.sh. Creates the system accounts, then:
 #
-# deb `configure` first reloads systemd when it runs, so it reads the units the
-# package ships in /usr/lib/systemd/system; a failed reload does not fail the
-# script. rpm needs no reload: systemd's file triggers on the unit directory do it.
+#   install  installs the SELinux policy module where SELinux is present
+#   upgrade  updates the module and restarts the running services
 #
-# On an upgrade (deb `configure <old-version>`, rpm `$1` of 2 or more) it then
-# runs `localport service upgrade`, which restarts only what was running on
-# the new binary (on a binary install it also rewrites the units); its
-# failure fails the script. apk runs post-upgrade (postupgrade.sh) instead of
-# this on upgrades.
+# Accounts, kept when the package is removed (same values as sysusers.conf):
+#
+#   localport          user and group  the agent
+#   localport-session  user and group  sessions of devices with session_account
+#   localport-status   group           readers of `localport status`
 set -e
 
 localport=/usr/bin/localport
 
-# The package owns /etc/pam.d/localport: with the binary install's record of
-# its write removed, localport's setup step never rewrites the file.
+# The package owns /etc/pam.d/localport. Without this record of a binary install,
+# localport never rewrites the file.
 rm -f /etc/localport-device/pam-localport.sha256
 
+# rpm needs no reload: systemd's file triggers do it.
 if [ "${1:-}" = configure ] && [ -d /run/systemd/system ]; then
 	systemctl daemon-reload || true
 fi
 
+# deb passes `configure [old version]`, rpm the number of installed versions.
 upgrading() {
 	case "$1" in
 	configure) [ -n "${2:-}" ] ;;
@@ -35,16 +32,23 @@ upgrading() {
 	esac
 }
 
-upgrade_service() {
+# package_hook install|upgrade
+package_hook() {
 	[ -x "$localport" ] || return 0
-	"$localport" service upgrade
+	"$localport" __package-hook "$1"
+}
+
+hook() {
+	if upgrading "$@"; then
+		package_hook upgrade
+	else
+		package_hook install
+	fi
 }
 
 if command -v systemd-sysusers >/dev/null 2>&1; then
 	systemd-sysusers localport.conf
-	if upgrading "$@"; then
-		upgrade_service
-	fi
+	hook "$@"
 	exit 0
 fi
 
@@ -88,6 +92,4 @@ account localport "Localport agent"
 account localport-session "Localport sessions"
 group localport-status
 
-if upgrading "$@"; then
-	upgrade_service
-fi
+hook "$@"

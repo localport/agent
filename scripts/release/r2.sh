@@ -9,9 +9,10 @@
 #   R2_ACCOUNT_ID, R2_BUCKET                    the bucket
 #   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY    an R2 token scoped to it
 #
-# push uploads packages, then indexes, then the signed entry points (InRelease,
-# repomd.xml, APKINDEX.tar.gz), then deletes removed files. Packages are cached
-# for a year, indexes are revalidated.
+# push uploads packages, then indexes and keys, then the signed entry points
+# (InRelease, repomd.xml, APKINDEX.tar.gz, packages.adb), then deletes removed
+# files. Packages are cached for a year, the rest is revalidated. It refuses a
+# tree with a file no group names, before any upload.
 set -euo pipefail
 
 cmd="${1:?usage: r2.sh pull|push <dir>}"
@@ -32,6 +33,26 @@ bucket="s3://$R2_BUCKET"
 readonly immutable="public, max-age=31536000, immutable"
 readonly revalidate="no-cache"
 
+readonly packages=('*.deb' '*.rpm' '*.apk' '*/by-hash/*' '*/repodata/*-*')
+readonly indexes=('*/Packages' '*/Packages.gz'
+	'localport-archive-keyring.gpg' '*.rsa.pub' 'RPM-GPG-KEY-localport' 'openwrt/*.pem')
+readonly entry_points=('*/Release' '*/Release.gpg' '*/InRelease'
+	'*/repomd.xml' '*/repomd.xml.asc' '*/APKINDEX.tar.gz' '*/packages.adb')
+
+# check_named fails when a file of the tree matches no group.
+check_named() {
+	local f p named unnamed=''
+	while IFS= read -r f; do
+		named=
+		for p in "${packages[@]}" "${indexes[@]}" "${entry_points[@]}"; do
+			# shellcheck disable=SC2053 # p is a pattern
+			if [[ $f == $p ]]; then named=1; break; fi
+		done
+		[ -n "$named" ] || unnamed+=" $f"
+	done < <(cd "$dir" && find . -type f | sed 's|^\./||')
+	[ -z "$unnamed" ] || die "no upload group names:$unnamed"
+}
+
 upload() {
 	# upload <cache-control> <include patterns...>
 	local cache="$1"
@@ -49,11 +70,10 @@ pull)
 	;;
 push)
 	[ -d "$dir" ] || die "$dir does not exist"
-	upload "$immutable" '*.deb' '*.rpm' '*.apk' '*/by-hash/*' '*/repodata/*-*'
-	upload "$revalidate" '*/Packages' '*/Packages.gz' \
-		'localport-archive-keyring.gpg' '*.rsa.pub' 'RPM-GPG-KEY-localport'
-	upload "$revalidate" '*/Release' '*/Release.gpg' '*/InRelease' \
-		'*/repomd.xml' '*/repomd.xml.asc' '*/APKINDEX.tar.gz'
+	check_named
+	upload "$immutable" "${packages[@]}"
+	upload "$revalidate" "${indexes[@]}"
+	upload "$revalidate" "${entry_points[@]}"
 	"${s3[@]}" sync "$dir" "$bucket" --delete --exclude '*' \
 		--include '*.deb' --include '*.rpm' --include '*.apk' \
 		--include '*/by-hash/*' --include '*/repodata/*'

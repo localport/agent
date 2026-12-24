@@ -1,33 +1,19 @@
 #!/usr/bin/env bash
-# Container image swap check (`make test-container-upgrade`): upgrades a
-# device whose host runs only containers, where a release is a new agent-host
-# image and no upgrade step runs. Builds the working tree's agent-host image
-# (packaging/host/Dockerfile) as v0.0.1 and v0.0.2 for the Docker host's
-# architecture and saves each as a tarball. A privileged Docker-in-Docker
-# container stands in for the host: it loads the tarballs with `docker load`,
-# as a host without registry access does, and runs the agent-host container in
-# its PID and network namespaces, device and state directories on volumes.
+# Upgrades the agent-host image (`make test-container-upgrade`) in a
+# Docker-in-Docker container, as on a container-only host. v0.0.1 enrols, the
+# container is recreated from v0.0.2 on the same volumes, and it must keep its
+# credential and serve a terminal session as lptest. Needs Docker and a running
+# control plane and edge.
 #
-#   1. v1 enrols with the join token; a terminal session as lptest runs.
-#   2. v2 is loaded and the container recreated from it with the same
-#      arguments and volumes: it runs v0.0.2, keeps its credential (the join
-#      token is not spent again) and a terminal session as lptest runs.
+# UPGRADE_JOIN_TOKEN  join token of a device with terminal access for lptest
+# UPGRADE_CA          CA of the API and the edge (PEM)
+# UPGRADE_EDGE_HOST, UPGRADE_EDGE_ADDR, UPGRADE_SESSION_CLIENT,
+# UPGRADE_SESSION_IDENTITY  as in scripts/test-upgrade.sh
 #
-# Environment (the Makefile sets the images):
-#   GO_GLIBC_IMAGE, GO_MUSL_IMAGE   build images
-#   DIND_IMAGE                      the host stand-in
-#   UPGRADE_JOIN_TOKEN              join token of a device with terminal
-#                                   access for the login lptest
-#   UPGRADE_CA                      PEM CA the device trusts for API and edge
-#   UPGRADE_EDGE_HOST, UPGRADE_EDGE_ADDR, UPGRADE_SESSION_CLIENT,
-#   UPGRADE_SESSION_IDENTITY        as in scripts/test-upgrade.sh session mode
+# To test on a real host, build the images alone:
 #
-# For a run on a real container-only host, CONTAINER_UPGRADE_SAVE=<dir> only
-# builds the images and writes agent-host-v1.tar and agent-host-v2.tar to
-# <dir>, and CONTAINER_UPGRADE_ARCH (amd64 or arm64, default the Docker
-# host's) picks the architecture; nothing else is needed or run.
-#
-# Needs Docker and a running control plane and edge; cleans up on exit.
+# CONTAINER_UPGRADE_SAVE  writes agent-host-v1.tar and agent-host-v2.tar there
+# CONTAINER_UPGRADE_ARCH  amd64 or arm64, the Docker host's by default
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -68,7 +54,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # go_run IMAGE SCRIPT: as in scripts/test-upgrade.sh, on the target
-# architecture (cgo builds the session launchers natively, emulated when the
+# architecture (cgo builds localport natively, emulated when the
 # Docker host's architecture differs).
 go_run() {
 	docker run --rm --platform "linux/$arch" -v "$root:/src:ro" -v "$work:/out" -v "$cache:/cache" -w /src \
@@ -83,8 +69,7 @@ go_run "$GO_GLIBC_IMAGE" '
 	apt-get update -qq; apt-get install -qq -y --no-install-recommends libpam0g-dev >/dev/null
 	for v in 1 2; do
 		ld="-s -w -X main.version=v0.0.$v"
-		CGO_ENABLED=0 go build -trimpath -ldflags "$ld" -o /out/v$v/localport-linux-'"$arch"' ./cmd/localport
-		CGO_ENABLED=1 go build -trimpath -tags pam -ldflags "$ld" -o /out/v$v/localport-session_linux_'"$arch"' ./cmd/localport-session
+		CGO_ENABLED=1 go build -trimpath -tags "pam netgo" -ldflags "$ld" -o /out/v$v/localport-linux-'"$arch"' ./cmd/localport
 	done
 	chown -R "$HOST_IDS" /out'
 # shellcheck disable=SC2016
@@ -92,8 +77,7 @@ go_run "$GO_MUSL_IMAGE" '
 	apk add -q --no-cache build-base linux-pam-dev
 	for v in 1 2; do
 		ld="-s -w -X main.version=v0.0.$v"
-		CGO_ENABLED=1 go build -trimpath -tags pam -ldflags "$ld" -o /out/v$v/localport-session_linux_'"$arch"'_musl ./cmd/localport-session
-		CGO_ENABLED=1 go build -trimpath -ldflags "$ld -linkmode=external -extldflags=-static" -o /out/v$v/localport-session_linux_'"$arch"'_musl_static ./cmd/localport-session
+		CGO_ENABLED=1 go build -trimpath -tags "pam netgo" -ldflags "$ld" -o /out/v$v/localport-linux-'"$arch"'-musl ./cmd/localport
 	done
 	chown -R "$HOST_IDS" /out'
 
@@ -149,13 +133,13 @@ diagnostics() { host_run docker logs --tail 60 lp >&2 2>&1 || true; }
 session_works() {
 	local out
 	for _ in $(seq 30); do
-		if out="$("$client" ssh ${identity:+--identity "$identity"} "lptest@$1" id -un </dev/null 2>&1)" && [ "$out" = lptest ]; then
+		if out="$("$client" ssh ${identity:+--identity "$identity"} "lptest@$1" id -un </dev/null 2>"$work/session.err")" && [ "$out" = lptest ]; then
 			echo "--- session on $2: ok"
 			return 0
 		fi
 		sleep 2
 	done
-	echo "FAIL: no session as lptest on $1 after $2: $out" >&2
+	echo "FAIL: no session as lptest on $1 after $2: $out $(cat "$work/session.err")" >&2
 	diagnostics
 	return 1
 }
@@ -174,11 +158,11 @@ session_works "$host" v0.0.1
 
 echo "--- v0.0.2: image swap"
 start_release 2
-host_run docker exec lp /usr/bin/localport version | grep -qF v0.0.2 || { echo "FAIL: the recreated container does not run v0.0.2" >&2; exit 1; }
+host_run docker exec lp /usr/bin/localport version | grep -F v0.0.2 >/dev/null || { echo "FAIL: the recreated container does not run v0.0.2" >&2; exit 1; }
 for _ in $(seq 30); do
-	host_run docker logs lp 2>&1 | grep -qF 'join token not used' && break
+	host_run docker logs lp 2>&1 | grep -F 'join token not used' >/dev/null && break
 	sleep 1
 done
-host_run docker logs lp 2>&1 | grep -qF 'join token not used' || { echo "FAIL: v0.0.2 did not keep the enrolled credential" >&2; diagnostics; exit 1; }
+host_run docker logs lp 2>&1 | grep -F 'join token not used' >/dev/null || { echo "FAIL: v0.0.2 did not keep the enrolled credential" >&2; diagnostics; exit 1; }
 session_works "$host" v0.0.2
 echo ">>> the image swap kept the device and its sessions"

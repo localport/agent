@@ -54,6 +54,8 @@ func (a *App) ErrorText(err error) string {
 // Run parses the global flags, then runs the command. A foreground run that
 // stopped for an upgrade returns here with every lock released and re-executes.
 func (a *App) Run(args []string) error {
+	command, _ := stripVerbose(args)
+	a.warnNewerCopy(command)
 	err := a.dispatch(args)
 	if restart, ok := errors.AsType[*upgradeRestart](err); ok {
 		return restart.finish()
@@ -61,17 +63,34 @@ func (a *App) Run(args []string) error {
 	return err
 }
 
+// stripVerbose removes the leading global --verbose (or -verbose) flags and
+// reports whether there were any. Every reader of the global flags uses it,
+// so the elevation allowlist sees the command dispatch runs.
+func stripVerbose(args []string) (rest []string, set bool) {
+	for len(args) > 0 && (args[0] == "--verbose" || args[0] == "-verbose") {
+		args, set = args[1:], true
+	}
+	return args, set
+}
+
 // dispatch is Run without the upgrade restart; the agent child's command
 // runs through it, so only the outermost Run finishes a restart.
 func (a *App) dispatch(args []string) error {
-	for len(args) > 0 && (args[0] == "--verbose" || args[0] == "-verbose") {
-		verbose, args = true, args[1:]
+	if rest, set := stripVerbose(args); set {
+		verbose, args = true, rest
 	}
 	if len(args) == 0 {
 		return runTunnel(a.version, args)
 	}
-	if args[0] == agentChildCommand {
+	switch args[0] {
+	case agentChildCommand:
 		return runAgentChild(a, args[1:])
+	case packageHookCommand:
+		return runPackageHook(a.version, args[1:])
+	case installCommand:
+		return runInstall(a.version, args[1:])
+	case upgradeCheckCommand:
+		return runUpgradeCheck(args[1:])
 	}
 	if rootRunsAsAgent(args[0]) {
 		return runRunAsAgent(args, os.Stdin, os.Stdout)
@@ -86,10 +105,7 @@ func (a *App) dispatch(args []string) error {
 	case "set":
 		return runSet(args[1:])
 	case "service":
-		return runService(args[1:])
-	case "system":
-		// The Windows installer's internal steps; not in `localport help`.
-		return runSystem(a.version, args[1:])
+		return runService(a.version, args[1:])
 	case "status":
 		return runStatus(args[1:])
 	case "access":

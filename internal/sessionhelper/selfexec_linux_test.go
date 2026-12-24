@@ -115,7 +115,7 @@ func TestLoaderProgramFD(t *testing.T) {
 		{arg0: programPath(212)},        // not open
 		{arg0: "/proc/self/fd/0210"},    // not canonical
 		{arg0: "/proc/self/fd/2"},       // a standard descriptor
-		{arg0: "localport-session"},     // a kernel exec by path
+		{arg0: "localport"},             // a kernel exec by path
 		{arg0: "/proc/self/fd/210/../"}, // not a number
 	} {
 		fd, ok := loaderProgramFD(tc.arg0)
@@ -139,14 +139,14 @@ func TestBindSelf(t *testing.T) {
 		wantArgs  []string
 		wantFiles []*os.File
 	}{
-		{name: "kernel-loaded", path: selfExePath, wantArgs: []string{"localport-session", ForwardServerMode}, wantFiles: []*os.File{channel}},
-		{name: "loader-run re-execution", program: prog, path: selfExePath, wantArgs: []string{"localport-session", "/proc/self/fd/4", ForwardServerMode}, wantFiles: []*os.File{channel, prog}},
-		{name: "loader-run other program", program: prog, path: "/bin/sh", wantArgs: []string{"localport-session", ForwardServerMode}, wantFiles: []*os.File{channel}},
+		{name: "kernel-loaded", path: selfExePath, wantArgs: []string{"localport", ForwardServerMode}, wantFiles: []*os.File{channel}},
+		{name: "loader-run re-execution", program: prog, path: selfExePath, wantArgs: []string{"localport", "/proc/self/fd/4", ForwardServerMode}, wantFiles: []*os.File{channel, prog}},
+		{name: "loader-run other program", program: prog, path: "/bin/sh", wantArgs: []string{"localport", ForwardServerMode}, wantFiles: []*os.File{channel}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hostProgram = tc.program
 			t.Cleanup(func() { hostProgram = nil })
-			cmd := &exec.Cmd{Path: tc.path, Args: []string{"localport-session", ForwardServerMode}, ExtraFiles: []*os.File{channel}}
+			cmd := &exec.Cmd{Path: tc.path, Args: []string{"localport", ForwardServerMode}, ExtraFiles: []*os.File{channel}}
 			bindSelf(cmd)
 			if !slices.Equal(cmd.Args, tc.wantArgs) || !slices.Equal(cmd.ExtraFiles, tc.wantFiles) || cmd.Path != tc.path {
 				t.Fatalf("bindSelf = %s %q %v; want %s %q %v", cmd.Path, cmd.Args, cmd.ExtraFiles, tc.path, tc.wantArgs, tc.wantFiles)

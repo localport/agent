@@ -861,8 +861,8 @@ func TestRefusedClientCertificateIsReported(t *testing.T) {
 	}
 }
 
-// A failed request waits for the connection's read error, which can arrive
-// after the write that failed.
+// A failed request waits for the connection's read error, since it can arrive
+// after the write error.
 func TestFirstReadErrorWaitsForTheReader(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
@@ -876,6 +876,36 @@ func TestFirstReadErrorWaitsForTheReader(t *testing.T) {
 	}
 	if err := (*readErrConn)(nil).firstReadError(time.Millisecond); err != nil {
 		t.Fatalf("a replaced connection has no read error, got %v", err)
+	}
+}
+
+// A failed write returns after the read error is recorded, since the HTTP/2
+// client closes the connection on a write error.
+func TestWriteErrorWaitsForTheReader(t *testing.T) {
+	device := httptest.NewUnstartedServer(nil)
+	device.StartTLS()
+	defer device.Close()
+	raw, err := tls.Dial("tcp", device.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // test server
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	conn := newReadErrConn(raw)
+
+	go func() { _, _ = conn.Read(make([]byte, 1)) }()
+	time.AfterFunc(100*time.Millisecond, device.CloseClientConnections)
+
+	// A past write deadline fails the write and leaves the read pending.
+	if err := conn.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte("x")); err == nil {
+		t.Fatal("want a write error")
+	}
+	select {
+	case <-conn.failed:
+	default:
+		t.Fatal("the write error was returned before the reader failed")
 	}
 }
 

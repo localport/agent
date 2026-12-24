@@ -35,7 +35,7 @@ const (
 	CloseFilesNarrowed  = "files_narrowed"
 	CodeLoginNotAllowed = "login_not_allowed"
 	// CodeRootLoginNotAllowed: the login is root (uid 0) or a Windows
-	// Administrators member, and the device does not set allow_root_login.
+	// Administrators member, and not one of the device's admin_logins.
 	CodeRootLoginNotAllowed = "root_login_not_allowed"
 	CodeKindDisabled        = "kind_disabled"
 	CodeAgentBusy           = "agent_busy"

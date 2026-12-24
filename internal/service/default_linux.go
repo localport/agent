@@ -27,7 +27,7 @@ func Default() (Manager, error) {
 		if !ok {
 			return nil, ErrUnsupported.With(nil, "systemd runs, but neither /usr/bin/systemctl nor /bin/systemctl exists")
 		}
-		return detectSystemd(systemdDirs{etc: systemdEtcDir, local: systemdLocalDir, vendor: systemdVendorDir}, systemctl, managerRun, Executable)
+		return detectSystemd(systemdDirs{etc: systemdEtcDir, local: systemdLocalDir, vendor: systemdVendorDir}, systemctl, managerRun)
 	}
 	// openrc-run tests this file to decide that OpenRC booted the system.
 	if ok, err := exists("/run/openrc/softlevel"); err != nil {
@@ -69,6 +69,15 @@ func SystemStateDir(deviceDir string) string {
 		return filepath.Join(deviceDir, stateDirName)
 	}
 	return varLibStateDir
+}
+
+// InstallRecordDir is the root-only directory of the self-installed binary's
+// record, on persistent storage: under procd /var is a tmpfs.
+func InstallRecordDir() string {
+	if procdBooted() {
+		return "/etc/localport-install"
+	}
+	return "/var/lib/localport-install"
 }
 
 func exists(path string) (bool, error) {

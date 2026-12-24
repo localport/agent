@@ -134,8 +134,8 @@ func TestConcurrentBumpsLoseNone(t *testing.T) {
 	}
 }
 
-// A file shorter than its epoch, or one that cannot be read, is unknown:
-// never Same, not even to itself, so a holder reloads; never an error.
+// A file shorter than its epoch, or an unreadable one, is unknown: never Same,
+// not even to itself, so a holder reloads; never an error.
 func TestAShortGenerationFileIsUnknown(t *testing.T) {
 	store := &Store{Root: t.TempDir()}
 	if err := os.WriteFile(filepath.Join(store.Root, generationFile), []byte("short"), 0o600); err != nil {

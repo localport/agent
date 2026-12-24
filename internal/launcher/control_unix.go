@@ -27,8 +27,8 @@ var controlOwner = func() uint32 { return 0 }
 // controlPeerCred is peerCred; tests make it fail.
 var controlPeerCred = peerCred
 
-// controlAnswerWait bounds the client's side of one exchange, which also
-// covers a run still starting before it accepts.
+// controlAnswerWait bounds the client's side of one exchange, including the
+// wait for a starting run to accept.
 const controlAnswerWait = 10 * time.Second
 
 // errNotControlSocket refuses a descriptor root passed that is not the

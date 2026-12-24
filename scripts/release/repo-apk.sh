@@ -39,7 +39,10 @@ for dir in "$pkgs"/apk/*/; do
 	dest="$repo/alpine/stable/$arch"
 	echo ">>> $arch"
 	mkdir -p "$dest"
-	cp "$dir"*.apk "$dest/"
+	# A published file stays: its URL is cached for a year.
+	for f in "$dir"*.apk; do
+		[ -e "$dest/$(basename "$f")" ] || cp "$f" "$dest/"
+	done
 
 	# Keep the newest $keep versions.
 	find "$dest" -maxdepth 1 -type f -name 'localport-*.apk' |

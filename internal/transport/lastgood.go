@@ -78,7 +78,7 @@ func dialEdge(ctx context.Context, d *net.Dialer, host, port string) (net.Conn, 
 		}
 		return fallback(err)
 	}
-	// DialContext resolves again and that lookup can fail on its own.
+	// DialContext resolves again, and the second lookup can fail.
 	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
 	if err != nil && lookupFailed(err) {
 		return fallback(err)

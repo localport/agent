@@ -149,7 +149,7 @@ func (r *deviceRunner) build(d config.LocalDevice, waits int) (spec config.Devic
 	if d.Paused {
 		r.served[d.Identity] = &servedDevice{local: d, paused: true}
 		r.publish(d.Identity, status.StatePaused, "")
-		fmt.Fprintf(os.Stderr, "  skipped: %s is paused; resume it %s\n", d.Identity, elevatedCommand("up"))
+		fmt.Fprintf(os.Stderr, "  skipped: %s is paused; resume it %s\n", d.Identity, elevatedCommand("up "+d.Identity.String()))
 		return config.DeviceSpec{}, false
 	}
 	if !r.probed && d.UsesLogins() {

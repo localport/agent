@@ -61,7 +61,7 @@ func runRelayed(cmd *exec.Cmd, stdin io.Reader, stdout, stderr io.Writer, hangup
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 		return runWithSignals(cmd, nil, hangupIgnored, stop, extra...)
 	}
-	master, slave, err := pty.Open()
+	master, slave, err := childproc.OpenPTY()
 	if err != nil {
 		return err
 	}
@@ -80,7 +80,7 @@ func runRelayed(cmd *exec.Cmd, stdin io.Reader, stdout, stderr io.Writer, hangup
 	cmd.Stdout, _ = child[1].(io.Writer)
 	cmd.Stderr, _ = child[2].(io.Writer)
 	cmd.SysProcAttr.Setctty, cmd.SysProcAttr.Ctty = true, ctty
-	r := &ptyRelay{master: master, slavePath: slave.Name(), term: term, hangupIgnored: hangupIgnored}
+	r := &ptyRelay{master: master, term: term, hangupIgnored: hangupIgnored}
 	if child[0] == slave {
 		// Made before the start, so a started child never lacks an input relay.
 		cr, cw, err := os.Pipe()
@@ -213,9 +213,8 @@ func runWithSignals(cmd *exec.Cmd, r *ptyRelay, hangupIgnored bool, stop <-chan 
 
 // ptyRelay copies between root's terminal and the PTY master.
 type ptyRelay struct {
-	master    *os.File
-	slavePath string
-	term      *os.File
+	master *os.File
+	term   *os.File
 	// input is the terminal root reads input from, nil when stdin is not
 	// one; it is in raw mode while root relays its input.
 	input         *os.File
@@ -431,8 +430,7 @@ func (r *ptyRelay) copyInput() {
 }
 
 // finish runs after the child exited: it drains the master for at most
-// relayDrainTimeout, ends it (a revoke first, which macOS needs to end a
-// blocked Read) and joins both copiers.
+// relayDrainTimeout, closes it and joins both copiers.
 func (r *ptyRelay) finish() {
 	t := time.NewTimer(relayDrainTimeout)
 	select {
@@ -440,7 +438,6 @@ func (r *ptyRelay) finish() {
 	case <-t.C:
 	}
 	t.Stop()
-	_ = childproc.RevokeTTY(r.slavePath)
 	_ = r.master.Close()
 	<-r.outputDone
 	if r.inputDone != nil {

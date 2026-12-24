@@ -49,13 +49,23 @@ func (s *Server) ServeBroker(ctx context.Context, sock *os.File) error {
 	defer s.begin(ctx)()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
+	err = s.serveBrokerRequests(ctx, conn)
+	if ctx.Err() != nil {
+		// The close above fails whatever step was running.
+		return nil
+	}
+	return err
+}
+
+// serveBrokerRequests answers requests on conn until it closes or one fails.
+func (s *Server) serveBrokerRequests(ctx context.Context, conn *net.UnixConn) error {
 	for {
 		req, fd, err := recvRequest(conn)
 		if fd != nil {
 			_ = fd.Close()
 		}
 		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 			return fmt.Errorf("monitor broker: %w", err)

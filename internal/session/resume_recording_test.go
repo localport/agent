@@ -189,8 +189,8 @@ func TestAResumeWithLiveRecordingsContinues(t *testing.T) {
 	}
 }
 
-// Only a running forwards helper counts: none started, or one that ended, does
-// not meet a resume that names a recording.
+// Under Strict, only a running forwards helper without a recording violates a
+// resume's recording. A helper not started, or ended, does not.
 func TestForwarderRecordingViolationNeedsARunningHelper(t *testing.T) {
 	s := NewServer(ServerConfig{})
 	c := &conn{s: s, failed: make(chan string, 1), channels: map[*channel]struct{}{}}

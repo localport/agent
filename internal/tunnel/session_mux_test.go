@@ -788,8 +788,8 @@ func fakeMuxClock(m *sessionMux) *atomic.Int64 {
 	return &clock
 }
 
-// A mux whose accept stream answered but that dropped before
-// sessionMuxStableAfter keeps the backoff growing.
+// An answered mux dropping before sessionMuxStableAfter keeps the backoff
+// growing.
 func TestSessionMuxBackoffKeepsGrowingWhenTheMuxDropsEarly(t *testing.T) {
 	edge := newFakeSessionEdge(t)
 	d := &pipeSessionDial{edge: edge}

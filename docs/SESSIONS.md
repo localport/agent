@@ -14,7 +14,7 @@ At most 8 connections run at once. A connection idle for its certificate's idle 
 
 ## Terminal sessions (Linux and macOS)
 
-The agent hands each terminal session to the root launcher, which checks the request against the root-owned `agent.yaml` (the device must enable the terminal and list the login) and starts a helper, `localport-session helper`, for it.
+The agent hands each terminal session to the root launcher, which checks the request against the root-owned `agent.yaml` (the device must enable the terminal and list the login) and starts a helper, `localport __helper`, for it.
 
 The helper runs the PAM service `localport` (`/etc/pam.d/localport`):
 
@@ -70,7 +70,7 @@ Rules:
 
 ## Root logins
 
-A session refuses a root login (uid 0; on Windows a login whose token holds BUILTIN\Administrators, enabled or deny-only) with `root_login_not_allowed` unless the device sets `--allow-root-login` (`allow_root_login: true` in `agent.yaml`). `--logins root` without it is refused (`AG182`). `localport status` and the dashboard show the setting.
+A session refuses a root login (uid 0; on Windows a login whose token holds BUILTIN\Administrators, enabled or deny-only) with `root_login_not_allowed` unless the device names it in `--admin-logins` (`admin_logins` in `agent.yaml`), whose entries must also be in `--logins`. `--logins root` without `--admin-logins root` is refused (`AG182`). `--admin-logins=` stores an empty list, which refuses every root login. `localport status` lists them; the dashboard shows whether a device has any.
 
 ## Agent running as a user
 
@@ -84,7 +84,7 @@ The agent starts each session as `localport __session helper`, its own binary in
 
 ## Full Disk Access (macOS)
 
-Full Disk Access for the launcher is opt-in. Grant it to **Localport** in System Settings, or with a configuration profile: `Identifier` `io.localport.session`, `IdentifierType` `bundleID`, and `CodeRequirement` from `codesign -dr -` of the installed app. The grant is keyed to the bundle identifier and the release signing certificate, so it survives upgrades.
+Full Disk Access for the launcher is opt-in. Grant it in System Settings > Privacy & Security > Full Disk Access: click **+** and choose **Localport** in Applications. A managed Mac takes a configuration profile: `Identifier` `io.localport.session`, `IdentifierType` `bundleID`, and `CodeRequirement` from `codesign -dr -` of the installed app. The grant is keyed to the bundle identifier and the release signing certificate, so it survives upgrades.
 
 Without it no session raises a privacy dialog on the Mac: files sessions stay in `files_root` or the login's home and never open the folders macOS protects, and a shell starts as its own responsible process. A session started with the grant ends when the grant is removed. [PROTOCOL.md](PROTOCOL.md) gives the rules.
 

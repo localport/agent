@@ -75,11 +75,13 @@ func runSet(args []string) (err error) {
 		}
 		return resetPins(file, who, ref, resetKinds)
 	}
-	ref, err := updateDevice(file, fs, device, who, name)
+	d, err := updateDevice(file, fs, device, who, name)
 	if err != nil {
 		return err
 	}
+	ref := d.Identity
 	fmt.Fprintf(os.Stderr, "  updated %s in %s\n", ref, file.Path)
+	printAdminLogins(d)
 	applyErr := applySettings(who)
 	if len(resetKinds) > 0 {
 		// After the config lock is released (the two locks never nest), and
@@ -102,31 +104,31 @@ func applySettings(who invoker) error {
 	return err
 }
 
-// updateDevice applies the flags to one device's entry under the local
-// config's lock, released before the service reloads.
-func updateDevice(file config.LocalConfigFile, fs *flag.FlagSet, device *deviceFlags, who invoker, name string) (identity.Ref, error) {
+// updateDevice applies the flags to one device's entry and returns it. It holds
+// the local config's lock, released before the service reloads.
+func updateDevice(file config.LocalConfigFile, fs *flag.FlagSet, device *deviceFlags, who invoker, name string) (config.LocalDevice, error) {
 	unlock, err := config.LockLocal(file)
 	if err != nil {
-		return identity.Ref{}, err
+		return config.LocalDevice{}, err
 	}
 	defer unlock()
 	local, err := config.LoadLocal(file)
 	if err != nil {
-		return identity.Ref{}, err
+		return config.LocalDevice{}, err
 	}
 	i, err := matchDevice(local.Devices, name)
 	if err != nil {
-		return identity.Ref{}, err
+		return config.LocalDevice{}, err
 	}
 	d := local.Devices[i]
 	if err := device.apply(fs, &d, who); err != nil {
-		return identity.Ref{}, err
+		return config.LocalDevice{}, err
 	}
 	local.Devices[i] = d
 	if err := config.WriteLocal(file, local, d.Identity); err != nil {
-		return identity.Ref{}, err
+		return config.LocalDevice{}, err
 	}
-	return d.Identity, nil
+	return d, nil
 }
 
 // lookupDevice reads the local config and returns the device name refers to.
@@ -213,7 +215,7 @@ func findDevice(devices []config.LocalDevice, name string) (int, error) {
 func usageSet(fs *flag.FlagSet) {
 	fmt.Fprint(os.Stderr, `Usage: localport set <device> [--enable LIST] [--logins LIST] [--files-root DIR]
                      [--rdp[=HOST:PORT]] [--vnc[=HOST:PORT]] [--host HOST] [--allow-ports LIST]
-                     [--permit-open LIST] [--allow-root-login[=false]]
+                     [--permit-open LIST] [--admin-logins LIST]
                      [--rdp-reset-pin] [--vnc-reset-pin]
 
   Change what an enrolled device allows, in the local config. <device> is its
@@ -224,6 +226,11 @@ func usageSet(fs *flag.FlagSet) {
   service. Only the changed device restarts and its open sessions end. A
   stopped service applies it when it starts; a run without root applies it
   when restarted.
+
+  --admin-logins names the logins that may be root or, on Windows, a member of
+  Administrators; sessions refuse the others. A Windows Administrator that
+  names its own account in --logins is added by itself, except an Entra ID
+  account. --admin-logins= refuses them all.
 
   --rdp-reset-pin and --vnc-reset-pin forget the RDP server certificate key or
   the VNC server key trusted on the device's first browser connection, after

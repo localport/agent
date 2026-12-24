@@ -47,7 +47,6 @@ render() {
 		-e "s|@SHA256_LINUX_AMD64@|$(sum localport-linux-amd64)|" \
 		-e "s|@SHA256_WINDOWS_AMD64@|$(sum localport-windows-amd64.exe)|" \
 		-e "s|@SHA256_WINDOWS_AMD64_ZIP@|$(sum localport-windows-amd64.zip)|" \
-		-e "s|@SHA256_WINDOWS_AMD64_SETUP@|$(sum "localport-setup-$version-windows-amd64.exe")|" \
 		"$1"
 }
 

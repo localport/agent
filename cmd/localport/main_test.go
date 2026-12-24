@@ -32,3 +32,13 @@ func TestReportHelpExitsZero(t *testing.T) {
 		t.Fatalf("report(%v) = %d, printed %q; want 0 and nothing", err, code, out.String())
 	}
 }
+
+func TestRunHiddenRefusesAnUnknownMode(t *testing.T) {
+	var out bytes.Buffer
+	if code := runHidden(&out, "__nope", nil); code != 2 {
+		t.Fatalf("runHidden(__nope) = %d, want 2", code)
+	}
+	if out.String() != "localport: unknown mode \"__nope\"\n" {
+		t.Fatalf("printed %q", out.String())
+	}
+}

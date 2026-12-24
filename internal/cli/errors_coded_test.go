@@ -20,11 +20,11 @@ func TestCommandInputErrorsAreTyped(t *testing.T) {
 		code string
 	}{
 		{"unknown flag", func() error { return runSet([]string{"--no-such-flag"}) }, isType[*errcode.Usage], ""},
-		{"service extra argument", func() error { return runService([]string{"install", "extra"}) }, isCode(errcode.ExtraArgument), "[" + string(errcode.ExtraArgument) + "]"},
+		{"service extra argument", func() error { return runService("test", []string{"install", "extra"}) }, isCode(errcode.ExtraArgument), "[" + string(errcode.ExtraArgument) + "]"},
 		{"status extra argument", func() error { return runStatus([]string{"extra"}) }, isCode(errcode.ExtraArgument), "[" + string(errcode.ExtraArgument) + "]"},
 		{"set without a device", func() error { return runSet(nil) }, isType[*errcode.Invalid], argument},
 		{"identity without a subcommand", func() error { return runIdentity(nil) }, isType[*errcode.Invalid], argument},
-		{"service unknown subcommand", func() error { return runService([]string{"restart"}) }, isType[*errcode.Invalid], argument},
+		{"service unknown subcommand", func() error { return runService("test", []string{"restart"}) }, isType[*errcode.Invalid], argument},
 	} {
 		err := c.run()
 		if err == nil || !c.want(err) {

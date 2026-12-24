@@ -18,14 +18,18 @@ import (
 	"github.com/localport/agent/internal/launcher"
 )
 
-// FilesServerMode is the localport-session mode that runs ServeFiles as the
-// login over standard input and output. On Unix it takes
-// `files-server <access> <privacy>`, the root and home in FilesRootEnvVar and
-// FilesHomeEnvVar and the event pipe on descriptor 3; on Windows
-// `files-server <access> <root> <home> <handle>`, handle being the event pipe.
+// FilesServerMode is the localport mode that runs ServeFiles as the login over
+// standard input and output. On Unix it takes `<access> <privacy>`, the root
+// and home in FilesRootEnvVar and FilesHomeEnvVar and the event pipe on
+// descriptor 3; on Windows `<access> <root> <home> <handle>`, handle being the
+// event pipe.
 // access is FilesAccess.Arg, privacy ParsePrivacyArg's value; home is empty
 // with a root unless privacy is on.
-const FilesServerMode = "files-server"
+const FilesServerMode = "__files-server"
+
+// OwnUIDFilesServerMode is FilesServerMode for an own-uid session, with the
+// same arguments: `localport __session files-server`.
+const OwnUIDFilesServerMode = "files-server"
 
 // FilesAccess is what an SFTP session may do beyond listing: read file
 // contents (Download) and change the file system (Upload: create, write,
