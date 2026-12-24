@@ -45,16 +45,46 @@ jobs:
       contents: read
     with:
       version: ${{ github.ref_name }}
-      cache: false
-      macos-release: true
+
+  # The app's executables use cgo, which needs the macOS SDK.
+  build-darwin-app:
+    name: Build Localport.app
+    needs: tag
+    runs-on: macos-26
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A cache another workflow run wrote could poison a release build.
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build
+        run: |
+          make build-darwin-app VERSION="$TAG" MACOS_RELEASE=1 \
+            BUILDVCS=true SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: darwin-app
+          path: bin/localport-app-darwin-*
+          if-no-files-found: error
+          retention-days: 7
 
   # The macOS signing key (release/keys/macos-signing.pem) is a secret of the
   # macos-signing environment, which needs a maintainer's approval. Only sign-app
   # and sign-cli see it; the job between them, which builds the CLI, does not.
+  # `make release-sign` checks both signatures with Apple's codesign.
   sign-app:
     name: Sign Localport.app
-    needs: builds
-    runs-on: macos-26
+    needs: build-darwin-app
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     environment: macos-signing
     permissions:
@@ -72,7 +102,7 @@ jobs:
       # Artifacts do not keep file modes.
       - run: chmod 0755 bin/localport-app-darwin-*
 
-      - name: Sign and verify
+      - name: Sign
         env:
           MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
           MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
@@ -89,7 +119,7 @@ jobs:
   build-darwin-cli:
     name: Build darwin CLI
     needs: sign-app
-    runs-on: macos-26
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -124,7 +154,7 @@ jobs:
   sign-cli:
     name: Sign darwin CLI
     needs: build-darwin-cli
-    runs-on: macos-26
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     environment: macos-signing
     permissions:
@@ -141,7 +171,7 @@ jobs:
 
       - run: chmod 0755 bin/localport-darwin-*
 
-      - name: Sign and verify
+      - name: Sign
         env:
           MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
           MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}

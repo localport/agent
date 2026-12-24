@@ -21,7 +21,8 @@ GO_BUILD = CGO_ENABLED=0 go build -trimpath -buildvcs=$(BUILDVCS) -ldflags "$(LD
 PLATFORMS = linux/amd64 linux/arm64 linux/arm darwin/amd64 darwin/arm64 windows/amd64
 
 # The session launcher in localport needs cgo (PAM, shadow, utmp), so Linux
-# release builds run in Docker and darwin ones on macOS. Windows needs no cgo.
+# release builds run in Docker and Localport.app builds on macOS. The darwin CLI
+# and Windows need no cgo.
 #
 # <libc>:<arch>. glibc builds cross compile on linux/amd64 against glibc 2.17.
 # musl builds run on the arch's own platform, ARMv6 for arm.
@@ -50,7 +51,7 @@ endif
 
 DIST = dist
 
-.PHONY: app-icon winres check-packaging check-build-context build build-all build-linux builder-image build-darwin build-darwin-app sign-darwin-app build-darwin-cli sign-darwin-cli dist release-sign release-dryrun packages repo repo-apk clean test test-root test-root-pam test-host-mode test-package-hooks test-build-check test-upgrade test-selinux test-selinux-clean test-upgrade-darwin test-openwrt-upgrade test-openwrt-upgrade-clean test-container-upgrade test-elevate vet-all smoke lint errwrapcheck fmt vet notices notices-check selinux-module selinux-module-check cargo-deny
+.PHONY: app-icon winres check-packaging check-build-context build build-all build-linux builder-image build-darwin build-darwin-app sign-darwin-app build-darwin-cli sign-darwin-cli dist release-sign release-dryrun packages repo repo-apk clean test test-root test-root-pam test-host-mode test-package-hooks test-build-check test-upgrade test-selinux test-selinux-clean test-upgrade-darwin test-macos-sign test-openwrt-upgrade test-openwrt-upgrade-clean test-container-upgrade test-elevate vet-all smoke lint errwrapcheck fmt vet notices notices-check selinux-module selinux-module-check cargo-deny
 
 build:
 	$(GO_BUILD) -o bin/localport ./cmd/localport
@@ -116,13 +117,12 @@ build-darwin-app:
 app-icon:
 	@./scripts/app-icon.sh
 
-# Signs with the release identity in MACOS_SIGN_KEYCHAIN, else ad-hoc.
+# Signs with the release identity in MACOS_SIGN_P12, else ad-hoc.
 sign-darwin-app:
 	@VERSION="$(VERSION)" SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" ./scripts/release/macos-sign.sh app bin
 
 # The CLI without cgo, with the signed app embedded.
 build-darwin-cli:
-	@[ "$$(uname -s)" = Darwin ] || { echo "build-darwin-cli needs macOS"; exit 1; }
 	@trap 'rm -f internal/macapp/Localport.app.tar.gz' EXIT; \
 	for arch in $(DARWIN_ARCHS); do \
 		[ -f bin/Localport.app-darwin-$$arch.tar.gz ] || { echo "bin/Localport.app-darwin-$$arch.tar.gz is missing: run make sign-darwin-app"; exit 1; }; \
@@ -139,6 +139,10 @@ build-darwin: build-darwin-app
 	@$(MAKE) --no-print-directory sign-darwin-app
 	@$(MAKE) --no-print-directory build-darwin-cli
 	@$(MAKE) --no-print-directory sign-darwin-cli
+
+# Release signing with a throwaway certificate, checked with codesign. macOS only.
+test-macos-sign:
+	@./scripts/test-macos-sign.sh
 
 # The release files and checksums.txt. Builds Windows itself and takes the Linux
 # and signed darwin binaries from bin/.

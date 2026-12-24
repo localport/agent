@@ -46,66 +46,28 @@ step() { echo "--- $*"; }
 work="$(mktemp -d)"
 identity_dir="${XDG_STATE_HOME:-$HOME/.local/state}/localport-upgrade-check"
 case "$identity_dir" in *[[:space:]]*) echo "the identity directory $identity_dir contains a space" >&2; exit 1 ;; esac
-kc="$identity_dir/upgrade-check.keychain-db"
-kc_password="$identity_dir/keychain-password"
 cert="$identity_dir/cert.pem"
 own_pid=
-keychains=()
-while IFS= read -r k; do keychains+=("$k"); done < <(security list-keychains -d user | xargs -n1)
 cleanup() {
 	local status=$?
 	if [ -n "$own_pid" ]; then kill "$own_pid" 2>/dev/null || true; wait "$own_pid" 2>/dev/null || true; fi
-	security list-keychains -d user -s "${keychains[@]}" || true
-	security lock-keychain "$kc" 2>/dev/null || true
 	rm -rf "$work"
 	exit "$status"
 }
 trap cleanup EXIT
 
 step "test signing identity"
-if [ -s "$kc" ] && [ -s "$kc_password" ] && [ -s "$cert" ]; then
-	security unlock-keychain -p "$(cat "$kc_password")" "$kc"
-	security list-keychains -d user -s "$kc" "${keychains[@]}"
-else
-(
-	umask 077
-	rm -rf "$identity_dir"
-	mkdir -p "$identity_dir"
-	cat >"$work/cert.cnf" <<'EOF'
-[req]
-distinguished_name = dn
-prompt = no
-x509_extensions = ext
-[dn]
-CN = Localport upgrade check
-[ext]
-basicConstraints = critical, CA:false
-keyUsage = critical, digitalSignature
-extendedKeyUsage = critical, codeSigning
-EOF
-	/usr/bin/openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -config "$work/cert.cnf" \
-		-keyout "$work/key.pem" -out "$cert" 2>/dev/null
-	pw="$(/usr/bin/openssl rand -hex 32)"
-	/usr/bin/openssl pkcs12 -export -inkey "$work/key.pem" -in "$cert" -passout "pass:$pw" -out "$work/id.p12"
-	rm -f "$work/key.pem"
-	kpw="$(/usr/bin/openssl rand -hex 32)"
-	printf '%s' "$kpw" >"$kc_password"
-	security create-keychain -p "$kpw" "$kc"
-	security set-keychain-settings -lut 3600 "$kc"
-	security unlock-keychain -p "$kpw" "$kc"
-	security import "$work/id.p12" -k "$kc" -P "$pw" -T /usr/bin/codesign >/dev/null
-	rm -f "$work/id.p12"
-	security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kpw" "$kc" >/dev/null
-	# codesign --keychain finds an identity only in a keychain on the search list.
-	security list-keychains -d user -s "$kc" "${keychains[@]}"
-)
+if [ ! -s "$identity_dir/identity.p12" ] || [ ! -s "$identity_dir/password" ] || [ ! -s "$cert" ]; then
+	"$root/scripts/macos-test-identity.sh" "$identity_dir"
 fi
 echo "  certificate SHA-1 $(/usr/bin/openssl x509 -in "$cert" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')"
 
 for v in 1 2; do
 	step "build and sign v0.0.$v"
 	make -C "$root" --no-print-directory build-darwin VERSION="v0.0.$v" MACOS_RELEASE=1 \
-		MACOS_SIGNING_CERT="$cert" MACOS_SIGN_CERT="$cert" MACOS_SIGN_KEYCHAIN="$kc" >/dev/null
+		MACOS_SIGNING_CERT="$cert" MACOS_SIGN_CERT="$cert" MACOS_SIGN_P12="$identity_dir/identity.p12" \
+		MACOS_SIGN_P12_PASSWORD_FILE="$identity_dir/password" >/dev/null
+	MACOS_SIGN_CERT="$cert" "$root/scripts/release/macos-verify.sh" "$root/bin"
 	mkdir -p "$work/v$v"
 	cp "$root/bin/localport-darwin-$arch" "$work/v$v/localport"
 done
