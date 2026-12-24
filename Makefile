@@ -204,12 +204,13 @@ notices-check:
 		exit 1; }
 
 # Run selinux-module after changing localport.te or localport.fc: it compiles them
-# into the CIL the binary embeds. The policy interfaces come from Fedora's build
-# archive, since the repositories drop a build once it is updated. Packages there
-# are unsigned, so their SHA-256 is pinned.
+# into the CIL the binary embeds. All three policy packages must have the same
+# version. They come from Fedora's build archive, since the repositories keep only
+# the latest build. Archive packages are unsigned, so their SHA-256 is pinned.
 SELINUX_POLICY = 45.34-1.fc45
 SELINUX_POLICY_URL = https://kojipkgs.fedoraproject.org/packages/selinux-policy/$(subst -,/,$(SELINUX_POLICY))/noarch
 SELINUX_POLICY_SHA256 = 4908349a72a73f3048bb57f3a9e6f39aa6d2d9018047e4ee74e83d84431cb429
+SELINUX_TARGETED_SHA256 = 80f88bed8bced1710c6db379acefd90771e79957df69f1ae391e16b1c1d8c254
 SELINUX_DEVEL_SHA256 = e077f03a6cf00459c528cb6858054470c66046954e7d62609f75ce6d74758294
 SELINUX_DIR = internal/service/selinux
 selinux-module:
@@ -228,8 +229,10 @@ selinux_build = docker run --rm --platform $(DOCKER_HOST_PLATFORM) -v "$(CURDIR)
 	$(FEDORA_IMAGE) sh -euc '\
 		mkdir /rpms && cd /rpms; \
 		curl -fsSL --proto "=https" -O $(SELINUX_POLICY_URL)/selinux-policy-$(SELINUX_POLICY).noarch.rpm \
+			-O $(SELINUX_POLICY_URL)/selinux-policy-targeted-$(SELINUX_POLICY).noarch.rpm \
 			-O $(SELINUX_POLICY_URL)/selinux-policy-devel-$(SELINUX_POLICY).noarch.rpm; \
 		echo "$(SELINUX_POLICY_SHA256)  selinux-policy-$(SELINUX_POLICY).noarch.rpm" | sha256sum -c --quiet; \
+		echo "$(SELINUX_TARGETED_SHA256)  selinux-policy-targeted-$(SELINUX_POLICY).noarch.rpm" | sha256sum -c --quiet; \
 		echo "$(SELINUX_DEVEL_SHA256)  selinux-policy-devel-$(SELINUX_POLICY).noarch.rpm" | sha256sum -c --quiet; \
 		log=$$(dnf -y -q install ./*.rpm policycoreutils 2>&1) || { echo "$$log"; exit 1; }; \
 		mkdir /build && cp /src/localport.te /src/localport.fc /build && cd /build; \
