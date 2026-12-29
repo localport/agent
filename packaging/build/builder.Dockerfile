@@ -54,7 +54,7 @@ USER root
 RUN for s in /opt/x-tools/*/*/sysroot; do cp -R /usr/include/security "$s/usr/include/"; done && \
 	rm -rf /home/build/ctng /home/build/src
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS musl
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS musl
 RUN apk add -q --no-cache \
 		gcc=15.2.0-r5 \
 		musl-dev=1.2.6-r3 \
