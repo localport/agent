@@ -14,7 +14,7 @@
 ARG GLIBC_BUILDER=ghcr.io/localport/builder:glibc@sha256:a5c089582c77a4bb724b668864c39df26eb1bbb6a92befb0f6d1d3edafbf2d0f
 ARG MUSL_BUILDER=ghcr.io/localport/builder:musl@sha256:ac75f2e4b563477080c465f21e8c845cba03e1e64c04ec9fadc74e892fb6de85
 
-FROM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS go-glibc
+FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS go-glibc
 
 FROM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS go-musl
 
