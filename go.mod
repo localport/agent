@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/coder/websocket v1.8.15
-	github.com/creack/pty v1.1.25-0.20260601142114-9246436fffe8
+	github.com/creack/pty v1.1.25
 	github.com/pkg/sftp v1.13.13
 	go.yaml.in/yaml/v4 v4.0.0
 	golang.org/x/crypto v0.61.0
